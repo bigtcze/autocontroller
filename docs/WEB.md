@@ -370,7 +370,7 @@ standalone components; the setup wizard (below) reuses them.
 ### Releases
 
 **Releases** shows each project's pending release proposal: its type (Maintenance, Hotfix or Feature), phase, coordinator
-issue, qualification run, version scope and the AI-drafted notes as plain text. For a Feature release that waits for
+issue, qualification run, the release PRs in scope and the AI-drafted notes as plain text. For a Feature release that waits for
 approval, the page shows the exact approval phrase with a copy button and a link to the coordinator issue. **The owner
 approves on GitHub** by posting that phrase; the console has no approve button and never posts it. Previous GitHub releases
 of one project load on demand from GitHub, and the first one that is neither a draft nor a pre-release is shown as the

@@ -375,7 +375,7 @@ class CoordinatorTests(unittest.TestCase):
             self.assertNotIn(key, back, f"{key} was never set, so it must stay absent")
 
     def test_version_scope_round_trips_so_the_version_cache_can_match(self):
-        """choose_tag reuses a stored tag only when version_scope equals the current scope (no repeat AI call)."""
+        """The stored release scope (every release PR) round-trips sorted, so the notes freshness check can compare it."""
         store = seeded_store(self)
         with store.write() as tx:
             tx.save_release("demo", self.coord(version_scope=[12, 10]))

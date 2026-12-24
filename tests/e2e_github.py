@@ -11,6 +11,7 @@ Every mutating call is recorded in `mutations` with its actor.
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import importlib.util
@@ -48,10 +49,11 @@ class _GhFailure(ctl.ControllerError):
 
 
 def notes_reply(prompt: str) -> str:
-    """A valid AI reply for the release-notes call: one Fixes line per PR in the prompt's evidence, all referenced."""
+    """A valid AI reply for the release-notes call: an introduction, then one Fixes line per PR in the prompt's
+    evidence, all referenced."""
     evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
     lines = [f'- {pr["title"]} (#{pr["number"]})' for pr in evidence['pull_requests']]
-    return '## Fixes\n' + '\n'.join(lines) + '\n'
+    return 'Notes for this release.\n\n## Fixes\n' + '\n'.join(lines) + '\n'
 
 
 def renovate_commit(sha: str) -> dict:
@@ -376,6 +378,10 @@ class FakeGitHub:
             (lag.add if lagging else lag.discard)(number)
             d['repos'][repo]['search_lag'] = sorted(lag)
         self._txn(change)
+
+    def set_tree(self, repo: str, sha: str, files: dict):
+        """Test-side: the files of commit `sha` (path -> text) that its git tree and blobs answer."""
+        self._txn(lambda d: d['repos'][repo].setdefault('trees', {}).__setitem__(sha, files))
 
     def set_compare_files(self, repo: str, files: list[dict]):
         """Test-side: the `files` list the compare endpoint returns for this repository (absent unless set)."""
@@ -819,11 +825,21 @@ class FakeGitHub:
                 raise _not_found(argv)
             return {'sha': rest[2], 'tree': {'sha': tree_of(rest[2])}}
         if rest[:2] == ['git', 'trees'] and len(rest) == 3:
-            files = r.get('trees', {}).get(rest[2])
-            if files is None:
+            sha = rest[2].partition('?')[0]
+            if sha not in r.get('trees', {}) and not _known_commit(d, sha):
                 raise _not_found(argv)
+            files = r.get('trees', {}).get(sha, {})  # a known commit with no recorded files: an empty tree
             return {'truncated': False, 'tree': [
-                {'path': p, 'type': 'blob', 'mode': '100644', 'size': len(c)} for p, c in files.items()]}
+                {'path': p, 'type': 'blob', 'mode': '100644', 'sha': _sha('blob', p, c), 'size': len(c)}
+                for p, c in files.items()]}
+        if rest[:2] == ['git', 'blobs'] and len(rest) == 3:
+            # The blob sha is derived from path and content by the tree read above, so this answers any tree file.
+            for files in r.get('trees', {}).values():
+                for p, c in files.items():
+                    if _sha('blob', p, c) == rest[2]:
+                        return {'encoding': 'base64', 'size': len(c),
+                                'content': base64.b64encode(c.encode()).decode()}
+            raise _not_found(argv)
         if rest[:1] == ['contents'] and len(rest) >= 2:
             path = '/'.join(rest[1:])
             ref = query.get('ref', '')
@@ -837,7 +853,6 @@ class FakeGitHub:
                 files[f'.github/workflows/{name}'] = text
             if path not in files:
                 raise _not_found(argv)
-            import base64
             return {'type': 'file', 'encoding': 'base64', 'size': len(files[path]),
                     'content': base64.b64encode(files[path].encode()).decode()}
         if rest[:1] == ['branches'] and len(rest) == 2:

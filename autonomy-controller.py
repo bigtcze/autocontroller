@@ -3897,8 +3897,25 @@ class ProjectWorker:
         return tag, tag_target(self.repo, tag)
 
     def release_version_scope(self, prs: list[dict]) -> list[int]:
-        """Sorted numbers of the unreleased non-Renovate PRs: the FEATURE version scope, shared with choose_tag."""
+        """Sorted numbers of every unreleased PR in the release scope, of any release type.
+
+        This is what the notes were generated from: `coord["version_scope"]` stores it on every path that picks a tag,
+        and a different list makes the notes stale (issue #194). A new FEATURE version is asked only when the
+        non-Renovate part changes (`version_bump_scope`)."""
+        return sorted(int(p["number"]) for p in prs)
+
+    def version_bump_scope(self, prs: list[dict]) -> list[int]:
+        """Sorted numbers of the unreleased non-Renovate PRs: the part of the scope a FEATURE version depends on."""
         return sorted(int(p["number"]) for p in prs if not releases.renovate_pr(p, self.repo))
+
+    def version_reusable(self, coord: dict, prs: list[dict]) -> bool:
+        """True when the persisted FEATURE tag still fits: the non-Renovate part of the stored scope, after dropping
+        the PRs that are Renovate now, equals the current non-Renovate scope. A late Renovate PR does not change the
+        version; the notes are regenerated separately (release_prepare/release_publish). Stored lists from earlier
+        versions hold only non-Renovate numbers (or [] for technical types), so the same comparison applies to them."""
+        renovate_now = {int(p["number"]) for p in prs if releases.renovate_pr(p, self.repo)}
+        stored = {int(n) for n in coord.get("version_scope") or []}
+        return sorted(stored - renovate_now) == self.version_bump_scope(prs)
 
     def release_prepare(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
         """Choose the exact tag, check collisions, write the coordinator body, then qualify."""
@@ -3916,16 +3933,26 @@ class ProjectWorker:
         # A FEATURE kept on its failed tag (issue #193) recovers the next free patch directly: no version call, the same
         # scope rule as choose_tag. Otherwise choose_tag reuses a persisted tag for the same scope or proposes one.
         failed = coord.get("tag")
+        # Notes name only the PRs of the scope they were generated from. Any change of the full scope (a PR the search
+        # index had not shown yet, of any type or of Renovate) makes them stale: drop them and regenerate once.
+        if coord.get("notes") and coord.get("version_scope") != self.release_version_scope(prs):
+            coord.pop("notes", None)
         recovered = self.recovery_tag(failed, main) if failed and coord["type"] == "FEATURE" else None
         if recovered is not None and recovered[0] != failed:
             # The kept FEATURE tag has a confirmed failed run: take the next free patch without a version call.
             tag, target = recovered
-            coord["version_scope"] = self.release_version_scope(prs)
         else:
             tag = self.choose_tag(state, baseline, ai_allowed, prs)
             if tag is None:
                 return
+            # Persist the choice and its scope before any further GitHub read (recovery_tag, the evidence reads), so a
+            # rate limit there cannot lose a paid version call (issue #194).
+            coord["version_scope"], coord["tag"] = self.release_version_scope(prs), tag
+            self.save_release_state(state)
             tag, target = self.recovery_tag(tag, main)
+        # Stored on every path that picks a tag (including a configured target_version and the recovery path), so the
+        # notes of this scope and the scope itself are persisted together and publish can compare them.
+        coord["version_scope"] = self.release_version_scope(prs)
         coord["tag"] = tag
         if target is not None and target != main:
             self.notice("release-tag-collision", f"tag {tag} already exists at {target[:12]}, not {main[:12]}; refusing")
@@ -3934,6 +3961,9 @@ class ProjectWorker:
             return
         notes = coord.get("notes")
         if releases.release_notes_errors(notes, tag, base_tag, prs, self.repo):
+            # Settle the tag, the scope and any dropped notes before the paid call: a rate limit or a failure during the
+            # evidence reads then leaves the new scope saved with no notes, never old notes beside a new scope (issue #194).
+            self.save_release_state(state)
             notes = self.generate_release_notes(state, tag, base_tag, prs, ai_allowed)
             if notes is None:
                 return
@@ -3981,6 +4011,10 @@ class ProjectWorker:
             return None
         notes = releases.compose_notes(tag, base_tag, self.repo, reply)
         errors = releases.release_notes_errors(notes, tag, base_tag, prs, self.repo)
+        if not errors:
+            # The link check runs only on notes the structural check accepted (an oversized reply is refused first).
+            errors = releases.notes_link_errors(notes, self.repo, tag, base_tag, evidence["documentation"],
+                                                evidence["screenshots"])
         if errors:
             self.retry("release:0", "release notes invalid: " + "; ".join(errors))
             self.save_release_state(state)
@@ -4007,13 +4041,20 @@ class ProjectWorker:
                 continue
             if isinstance(issue, dict) and not issue.get("pull_request"):
                 closed_issues.append({"number": number, "title": issue.get("title"), "body": issue.get("body")})
-        changed = []
+        changed, compare_files = [], []
         if base_tag:
             data = gh_json("api", f"repos/{self.repo}/compare/{base_tag}...{state['coordinator']['candidate']}")
-            changed = releases.changed_files(data.get("files") if isinstance(data, dict) else None)
+            compare_files = data.get("files") if isinstance(data, dict) else None
+            changed = releases.changed_files(compare_files)
+        candidate = state["coordinator"]["candidate"]
+        documentation, screenshots = releases.notes_documents(self.repo, candidate, compare_files or [], gh_json)
+        main_state = main_ci_state(self.repo, candidate, self.required_workflow)
         facts = (state.get("decision") or {}).get("facts", {})
         advisories = facts.get("security") if isinstance(facts.get("security"), list) else []
         return {"pull_requests": pull_requests, "closed_issues": closed_issues, "changed_files": changed,
+                "documentation": documentation, "screenshots": screenshots,
+                "checks": {"required_workflow": self.required_workflow, "main_ci": main_state},
+                "release_assets": [a.replace("{tag}", tag) for a in self.release_cfg.get("required_assets", [])],
                 "verified_advisories": [a for a in advisories if isinstance(a, dict)]}
 
     def blocker_label(self) -> str:
@@ -4186,12 +4227,18 @@ class ProjectWorker:
         if not self.publish_rechecks_pass(state, viewer, baseline, sha):
             return
         notes = coord.get("notes")
-        scope = self.release_prs_for_notes(baseline)
-        if releases.release_notes_errors(notes, tag, baseline["tag_name"] if baseline else None, scope, self.repo):
-            # Missing or stale notes (legacy state, or a scope that moved): regenerate in prepare; no tag is pushed.
+        prs = self.release_prs_for_notes(baseline)
+        # The release scope (every type, Renovate PRs included) is re-read here: a PR merged or indexed since the notes
+        # were generated makes them stale, so they are regenerated before any tag (issue #194).
+        scope_moved = coord.get("version_scope") != self.release_version_scope(prs)
+        if scope_moved or releases.release_notes_errors(notes, tag, baseline["tag_name"] if baseline else None,
+                                                        prs, self.repo):
+            # Missing or stale notes (legacy state, or a release scope that moved): regenerate in prepare; no tag is
+            # pushed. The approval is bound to this tag and SHA and stays valid.
             self.notice(f"release-notes:{coord['number']}",
-                        f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes; "
-                        f"regenerating them before any tag", warning=False, period=7 * 24 * 3600)
+                        f"{coord['type']} coordinator #{coord['number']} has no meaningful release notes for the "
+                        f"current release scope; regenerating them before any tag", warning=False,
+                        period=7 * 24 * 3600)
             # Not reset_coordinator: the approval is bound to this tag and SHA and stays valid; prepare regenerates notes.
             coord["phase"] = "prepare"
             self.save_release_state(state)
@@ -4469,14 +4516,16 @@ class ProjectWorker:
         return item
 
     def release_prs_for_notes(self, baseline: dict | None) -> list[dict]:
-        """Unreleased merged PRs for the notes and the FEATURE scope. Same slim, fork-tolerant read as the facts:
-        a merged fork PR is a non-Renovate row, never an exception (the strict reader raised here, a crash loop)."""
+        """Unreleased merged PRs for the notes and the release scope (every type).
+        Same slim, fork-tolerant read as the facts: a merged fork PR is a non-Renovate row, never an exception
+        (the strict reader raised here, a crash loop)."""
         published = baseline.get("published_at") if baseline else None
         _, numbers = releases.merged_pr_numbers(self.repo, self.base_branch, published, gh_json)
         return self.fetch_unreleased_prs(published, numbers)
 
     def choose_tag(self, state: dict, baseline: dict | None, ai_allowed: bool, prs: list[dict] | None = None) -> str | None:
-        """Technical: next patch. FEATURE: config target, persisted tag for the same scope, or one AI proposal.
+        """Technical: next patch. FEATURE: config target, the persisted tag while its non-Renovate scope is unchanged
+        (`version_reusable`), or one AI proposal. A late Renovate PR does not change the version.
 
         `prs` is the caller's unreleased PR scope; it is read here only when the caller did not pass one.
         """
@@ -4489,8 +4538,7 @@ class ProjectWorker:
             return str(target)
         if prs is None:
             prs = self.release_prs_for_notes(baseline)
-        scope = self.release_version_scope(prs)
-        if coord.get("tag") and coord.get("version_scope") == scope:
+        if coord.get("tag") and self.version_reusable(coord, prs):
             return coord["tag"]
         if not ai_allowed or self.quota_blocked() \
            or float(self.retry_map().get("release:0", {}).get("until", 0)) > time.time() \
@@ -4508,7 +4556,6 @@ class ProjectWorker:
         if tag is None or not releases.next_feature_tag_valid(tag, base_tag):
             self.retry("release:0", "version proposal was malformed or invalid")
             return None
-        coord["version_scope"] = scope
         return tag
 
     def release_latest(self) -> dict | None:

@@ -545,7 +545,7 @@ export const en = {
     qualification: 'Qualification run',
     candidate: 'Candidate',
     baseline: 'Baseline',
-    versionScope: 'Version scope',
+    versionScope: 'Release PRs in scope',
     notes: 'Release notes (AI draft)',
     noNotes: 'No notes yet.',
     approval: 'Approval',

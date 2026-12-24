@@ -4482,7 +4482,11 @@ class ReleaseNotesScenario(CoordinatorHarness):
     def test_skill_and_real_evidence_reach_the_notes_prompt(self):
         self._to_prepare()
         self.store.set_compare_files(REPO, [{'filename': 'src/thing.py', 'status': 'modified', 'additions': 1,
-                                             'deletions': 0, 'patch': '+SPEED_FIX = True'}])
+                                             'deletions': 0, 'patch': '+SPEED_FIX = True'},
+                                            {'filename': 'docs/shot.png', 'status': 'added', 'additions': 0,
+                                             'deletions': 0}])
+        self.store.set_tree(REPO, MAIN_A, {'README.md': 'Thing guide\n![shot](docs/shot.png)\n', 'docs/shot.png': 'PNG'})
+        self.worker.release_cfg['required_assets'] = ['autocontroller-{tag}.tar.gz']
         self.run_release()
         self.run_release()
         prompt = self.notes_calls()[0]
@@ -4492,6 +4496,28 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIn('Thing is slow', prompt, 'the admitted Issue closed by the PR is evidence')
         self.assertIn('src/thing.py', prompt, 'the changed filename from the source diff is evidence')
         self.assertIn('+SPEED_FIX = True', prompt, 'the changed file patch from the source diff is evidence')
+        evidence = json.loads(prompt[prompt.index('Evidence (JSON):') + len('Evidence (JSON):'):])
+        self.assertEqual(evidence['checks']['main_ci'], 'passed', 'the required check state reaches the notes')
+        self.assertEqual(evidence['release_assets'], ['autocontroller-v1.3.0.tar.gz'],
+                         'the configured asset is expanded with the release tag')
+        self.assertEqual([d['url'] for d in evidence['documentation']],
+                         [f'https://github.com/{REPO}/blob/{MAIN_A}/README.md'],
+                         'the README of the candidate is documentation evidence, at the candidate SHA')
+        self.assertEqual([s['url'] for s in evidence['screenshots']],
+                         [f'https://github.com/{REPO}/raw/{MAIN_A}/docs/shot.png'],
+                         'an existing screenshot named by the README is evidence')
+
+    def test_notes_with_a_fabricated_document_url_are_refused_and_retried(self):
+        self._to_prepare(feature=False)
+        self.ai_replies.extend(['FEATURE', 'v1.3.0'])
+        self.store.set_tree(REPO, MAIN_A, {'README.md': 'Thing guide\n', 'docs/shot.png': 'PNG'})
+        fabricated = (f'Intro.\n\nSee https://github.com/{REPO}/blob/{MAIN_A}/docs/invented.md for more.\n\n'
+                      f'## Fixes\n- Fixed the thing (#{self.pr})\n')
+        self.notes_replies.append(fabricated)
+        self.run_release()
+        self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'a fabricated document URL never reaches a tag')
+        self.assertNotIn('notes', self.coord())
+        self.assertIn('release:0', self.worker.retry_map())
 
     def test_preview_tag_message_and_published_body_are_the_same_ai_notes(self):
         self._to_prepare()
@@ -4523,6 +4549,12 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertNotIn('notes', self.coord(), 'no notes are persisted while backing off')
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while backing off')
         self._expire_backoff()
+        # An oversized reply is refused by the structural check first; the link check must not run on it at all.
+        with mock.patch.object(ctl.releases, 'notes_link_errors', side_effect=AssertionError('link check ran')):
+            self.notes_replies.append('Intro for this release.\n\n' + 'x' * (ctl.releases.NOTES_MAX_CHARS + 1) + '\n')
+            self.run_release()
+        self.assertNotIn('notes', self.coord(), 'an oversized reply is not persisted')
+        self._expire_backoff()
         self.notes_replies.append(f'- Add the thing (#{self.pr})\n')   # a bare title list, no section heading
         self.run_release()
         self.assertEqual(self.notes_replies, [], 'the bare title list was asked for and consumed')
@@ -4530,15 +4562,15 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertNotIn('notes', self.coord(), 'no title list is persisted')
         self.assertIn('release:0', self.worker.retry_map(), 'a bare title list backs off too')
         self._expire_backoff()
-        self.notes_replies.append(f'## Fixes\n- Fixed the thing (#{self.pr})\n')
+        valid = f'Intro for this release.\n\n## Fixes\n- Fixed the thing (#{self.pr})\n'
+        self.notes_replies.append(valid)
         with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True):
             self.run_release()                 # backoff expired, but quota is blocked: no notes call
-        self.assertEqual(len(self.notes_calls()), 2, 'a quota-blocked pass makes no notes call')
+        self.assertEqual(len(self.notes_calls()), 3, 'a quota-blocked pass makes no notes call (calls so far: fabricated, oversized, bare list)')
         self.assertNotIn('notes', self.coord(), 'no notes are persisted while quota is blocked')
-        self.assertEqual(self.notes_replies, [f'## Fixes\n- Fixed the thing (#{self.pr})\n'],
-                         'the queued valid reply is not consumed while quota is blocked')
+        self.assertEqual(self.notes_replies, [valid], 'the queued valid reply is not consumed while quota is blocked')
         self.run_release()                     # quota lifted: the next pass generates the notes
-        self.assertEqual(len(self.notes_calls()), 3, 'one notes call per attempt, none replayed')
+        self.assertEqual(len(self.notes_calls()), 4, 'one notes call per attempt, none replayed')
         self.assertIn(f'(#{self.pr})', self.coord()['notes'], 'the next valid reply is persisted')
 
     def test_changed_candidate_regenerates_the_notes(self):
@@ -4550,6 +4582,151 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.green_run(MAIN_B)
         self.run_release()
         self.assertEqual(len(self.notes_calls()), before + 1, 'a new candidate regenerates the notes once')
+
+    def test_a_feature_pr_indexed_after_the_notes_were_approved_regenerates_them_before_the_tag(self):
+        # The FEATURE scope grows after the notes were generated and approved (search lag, issue #194): the notes must
+        # never be tagged without the late PR, and the regenerated notes are the ones tagged.
+        self._grown_scope_regenerates_once(target_version=None)
+
+    def test_a_late_renovate_pr_on_a_feature_keeps_the_tag_and_the_approval_and_regenerates_once(self):
+        # A late Renovate PR changes the full scope, so the notes regenerate; the version is kept, so no version call.
+        self._grown_scope_regenerates_once(target_version=None, renovate=True)
+
+    def test_a_grown_scope_with_a_configured_target_version_regenerates_once_without_a_version_call(self):
+        # The same scope growth on the target_version path: choose_tag returns the configured tag, so no version call
+        # is made, and the stored scope must still be set on that path or publish would loop.
+        self._grown_scope_regenerates_once(target_version='v1.3.0')
+
+    def _grown_scope_regenerates_once(self, *, target_version: str | None, renovate: bool = False):
+        # `renovate=True` makes the late PR a Renovate PR: the notes regenerate, but the version and the tag are kept.
+        if target_version:
+            self.worker.release_cfg['target_version'] = target_version
+        self._to_prepare()
+        if renovate:
+            late = self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
+        else:
+            late = self.store.add_merged_pr(REPO, days_ago=0.2, user={'login': 'example-dev', 'type': 'User', 'id': 3003},
+                                            title='feat: late feature')
+        self.store.set_search_lag(REPO, late, True)
+        self.run_release()
+        self.run_release()
+        first = self.coord()['notes']
+        self.assertNotIn(f'(#{late})', first, 'the first notes are generated before the late PR is indexed')
+        self.run_release()
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)
+        self.store.set_search_lag(REPO, late, False)     # the index catches up before the tag
+        for _ in range(3):                               # approval moves to publish; publish sees the grown scope
+            if self.coord()['phase'] == 'prepare':
+                break
+            self.run_release()
+            self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed with the notes of the old scope')
+        self.assertEqual(self.coord()['phase'], 'prepare', 'publish sends the grown scope back to prepare')
+        self.assertEqual(len(self.notes_calls()), 1, 'publish only goes back to prepare; it makes no notes call')
+        versions = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        # A new non-Renovate PR asks for a version again on the AI path; a configured target or a late Renovate PR does not.
+        asks_version = target_version is None and not renovate
+        if asks_version:
+            self.ai_replies.append('v1.3.0')
+        self.run_release()                               # prepare: regeneration, then qualify
+        version_calls = sum(1 for _, title in self.ai_calls if title == 'version proposal') - versions
+        self.assertEqual(version_calls, 1 if asks_version else 0,
+                         'only a new non-Renovate PR on the AI path asks for a version')
+        self.assertEqual(len(self.notes_calls()), 2, 'exactly one regeneration, for the grown scope')
+        self.assertIn(f'"number": {late}', self.notes_calls()[-1], 'the late PR reaches the notes prompt evidence')
+        regenerated = self.coord()['notes']
+        self.assertIn(f'(#{late})', regenerated, 'the stored notes name the late PR')
+        for _ in range(6):                               # qualify, approval and publish, bounded
+            if self.store.tag(REPO, 'v1.3.0') is not None:
+                break
+            self.run_release()
+        self.assertEqual(self._tag_message('v1.3.0'), regenerated, 'the annotated tag carries the regenerated notes')
+        self.assertIn(f'(#{late})', self._tag_message('v1.3.0'), 'the tagged notes name the late PR')
+        self.assertEqual(len(self.notes_calls()), 2, 'no further notes call: the regenerated notes are reused')
+
+    def test_a_late_renovate_pr_on_a_maintenance_release_regenerates_the_notes_before_the_tag(self):
+        # A technical release whose notes were generated while a Renovate PR (a security fix) was not indexed yet: the
+        # index catches up before publish. No tag may carry the old notes; the notes regenerate once, with no version
+        # call (a technical tag is the next patch), and the regenerated notes are the ones tagged.
+        self._technical_baseline(renovate_prs=3)
+        self.green_run(MAIN_A)
+        late = self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)
+        self.attribute_main(OLD, MAIN_A, [int(n) for n in self.store.read()['repos'][REPO]['prs'] if int(n) != late] + [late])
+        self.store.set_search_lag(REPO, late, True)
+        self.ai_replies.append('MAINTENANCE')
+        self.run_release()                               # decision, then prepare: the notes miss the late PR
+        first = self.coord()['notes']
+        self.assertNotIn(f'(#{late})', first, 'the first notes are generated before the late PR is indexed')
+        self.run_release()                               # qualify (technical: no product qualification)
+        self.assertEqual(self.coord()['phase'], 'publish', 'the stale technical notes reach publish')
+        self.store.set_search_lag(REPO, late, False)     # the index catches up before the tag
+        self.ai_replies.append('MAINTENANCE')            # the changed facts re-decide once (the existing publish gate)
+        for _ in range(4):
+            if self.coord()['phase'] == 'prepare':
+                break
+            self.run_release()
+            self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'no tag is pushed with the notes of the old scope')
+        self.assertEqual(self.coord()['phase'], 'prepare', 'publish sends the grown scope back to prepare')
+        self.assertEqual(len(self.notes_calls()), 1, 'publish only goes back to prepare; it makes no notes call')
+        versions = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        self.run_release()                               # prepare: exactly one regeneration, for the whole scope
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal') - versions, 0,
+                         'a technical release asks for no version')
+        self.assertEqual(len(self.notes_calls()), 2, 'exactly one regeneration')
+        self.assertIn(f'"number": {late}', self.notes_calls()[-1], 'the late PR reaches the notes prompt evidence')
+        regenerated = self.coord()['notes']
+        self.assertIn(f'(#{late})', regenerated, 'the stored notes name the late PR')
+        for _ in range(6):
+            if self.store.tag(REPO, 'v1.2.5') is not None:
+                break
+            self.run_release()
+        self.assertEqual(self._tag_message('v1.2.5'), regenerated, 'the annotated tag carries the regenerated notes')
+        self.assertEqual(len(self.notes_calls()), 2, 'no further notes call: the regenerated notes are reused')
+
+    def test_a_rate_limit_during_the_notes_evidence_reads_does_not_pay_for_the_version_twice(self):
+        # The version call is paid and its tag and scope are saved before the evidence reads. A rate limit there leaves
+        # the saved tag, so the next pass does not ask for a version again.
+        self._to_prepare()
+        self.ai_replies.append('v1.3.0')
+        def throttled(*args, **kwargs):
+            raise ctl.GitHubRateLimited('graphql', time.time() + 60, 'evidence reads', dispatched=False)
+
+        with mock.patch.object(ctl.ProjectWorker, 'release_notes_evidence', side_effect=throttled):
+            with self.assertRaises(ctl.GitHubRateLimited):
+                self.run_release()
+        self.assertEqual(self.coord().get('tag'), 'v1.3.0', 'the tag chosen by the paid version call is saved')
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), 1)
+        self._expire_backoff()
+        self.run_release()
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal'), 1,
+                         'the next pass reuses the saved version: no second version call')
+
+    def test_a_persisted_coordinator_with_the_previous_scope_format_regenerates_once_and_publishes(self):
+        # Pre-upgrade state: a FEATURE coordinator stored the non-Renovate numbers only (no Renovate PR in the scope).
+        # The full scope is one list longer or different, so the notes regenerate once and publish without a loop.
+        self._to_prepare()
+        renovate = self.merged_pr(title=RENOVATE_TITLE, renovate=True, days_ago=0.2)   # in the scope from the start
+        self.run_release()                               # prepare: the version and the notes (current format)
+        self.run_release()                               # qualify
+        self.assertEqual(len(self.notes_calls()), 1, 'the first pass generates the notes once')
+        state = self.state()
+        full = state['coordinator']['version_scope']
+        self.assertIn(renovate, full, 'the Renovate PR is in the full scope')
+        # The previous format stored the non-Renovate numbers only: the same scope without the Renovate PR.
+        state['coordinator']['version_scope'] = [n for n in full if n != renovate]
+        self.assertNotEqual(state['coordinator']['version_scope'], full, 'the old format differs from the full scope')
+        self.worker.save_release_state(state)
+        versions = sum(1 for _, title in self.ai_calls if title == 'version proposal')
+        self.run_release()                               # the approval request is posted on the stored candidate
+        self.approve(self.coord()['number'], 'v1.3.0', MAIN_A)   # the scope is checked at publish, after approval
+        for _ in range(8):                               # publish sends the scope back to prepare; prepare regenerates
+            if self.store.tag(REPO, 'v1.3.0') is not None:
+                break
+            self.run_release()
+        self.assertEqual(len(self.notes_calls()), 2, 'the previous scope format regenerates the notes once')
+        self.assertEqual(sum(1 for _, title in self.ai_calls if title == 'version proposal') - versions, 0,
+                         'an unchanged non-Renovate scope keeps the version: no version call')
+        self.assertIsNotNone(self.store.tag(REPO, 'v1.3.0'), 'the persisted coordinator publishes after one regeneration')
+        self.assertEqual(len(self.notes_calls()), 2, 'no notes loop after the upgrade')
 
     def test_notes_saved_before_a_failed_coordinator_patch_are_reused_without_a_second_call(self):
         self._to_prepare()

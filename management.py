@@ -4822,7 +4822,7 @@ def _release_summary(coord: dict) -> dict:
 
 
 def _release_view(coord: dict) -> dict:
-    """One unfinished release: its identity, the qualification and request evidence, the version scope and notes.
+    """One unfinished release: its identity, the qualification and request evidence, the release PRs in scope and notes.
 
     The approval block is display only. It appears for a FEATURE release in the approval phase with a persisted
     request; the phrase is the one the owner would post, and nothing here posts it.
