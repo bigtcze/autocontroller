@@ -4443,9 +4443,8 @@ class ProjectWorker:
                 f"Available jobs: {', '.join(blocker_code(n) for n in observed)}.",
                 f"Workflow: {blocker_code(workflow)}. Run: https://github.com/{self.repo}/actions/runs/{run_id}",
                 "",
-                "To resume, correct `release.qualification_jobs` in the controller configuration, or the job name in the "
-                "workflow. The release resumes automatically once a successful run has every configured job; no reply "
-                "is needed.",
+                "To resume, either correct `release.qualification_jobs` in the controller configuration and run "
+                "`autocontroller apply`, or correct the job name in the workflow. No reply is needed.",
             ])
             gh_json("api", "--method", "POST", f"repos/{self.repo}/issues/{number}/comments", "-f", f"body={body}")
         except GitHubRateLimited:

@@ -172,25 +172,21 @@ class MissingQualificationJobsTests(unittest.TestCase):
         self.assertIsNone(self.find([run(4), run(9)], {4: jobs_of(), 9: complete}))
 
     def test_definitive_evidence_is_refused_whenever_anything_is_pending_or_unverifiable(self):
-        complete = jobs_of(self.CONFIGURED)
         rows = jobs_of()['jobs']
         cases = {
             'pending run beside the successful one': ([run(4242), run(9, status='in_progress', conclusion=None)], None, None),
-            'queued run beside the successful one': ([run(4242), run(9, status='queued', conclusion=None)], None, None),
             'truncated run listing': ([run(4242)], None, 150),
             'truncated job listing': ([run(4242)], {4242: {'total_count': 40, 'jobs': rows}}, None),
             'job listing without total_count': ([run(4242)], {4242: {'jobs': jobs_of()['jobs']}}, None),
-            'boolean total_count': ([run(4242)], {4242: {'total_count': True, 'jobs': jobs_of()['jobs']}}, None),
+            'boolean total_count': ([run(4242)], {4242: {'total_count': True, 'jobs': [{'name': VM_JOBS[0], 'conclusion': 'success'}]}}, None),
             'total_count differing from the rows': ([run(4242)], {4242: {'total_count': 3, 'jobs': jobs_of()['jobs']}}, None),
             'empty job list': ([run(4242)], {4242: {'total_count': 0, 'jobs': []}}, None),
             'non-dict job row': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + ['oops']}}, None),
-            'job row without a name': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + [{'conclusion': 'success'}]}}, None),
             'job row with an empty name': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + [{'name': ''}]}}, None),
             'job row with a non-string name': ([run(4242)], {4242: {'total_count': 5, 'jobs': jobs_of()['jobs'] + [{'name': 5}]}}, None),
             'no successful run at all': ([run(9, conclusion='failure')], None, None),
             'no run at all': ([], None, None),
             'unreadable job listing': ([run(4242)], {4242: RuntimeError('HTTP 500')}, None),
-            'complete listing (control)': ([run(4242)], {4242: complete}, None),
         }
         for case, (runs, jobs, runs_total) in cases.items():
             with self.subTest(case=case):

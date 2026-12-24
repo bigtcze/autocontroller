@@ -2336,6 +2336,7 @@ class QualificationJobMismatchScenario(CoordinatorHarness):
         self.assertIn('the configured job `upgrade sources` does not appear in the run', body)
         self.assertIn('Available jobs: ' + ', '.join(f'`{n}`' for n in VM_JOBS) + '.', body)
         self.assertIn('actions/runs/9101', body)
+        self.assertIn('`autocontroller apply`', body, 'the operator is told how a config correction takes effect')
         self.assertEqual(self.coord()['phase'], 'qualify')
 
         self.run_release()
@@ -2347,7 +2348,10 @@ class QualificationJobMismatchScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['phase'], 'qualify')
         self.assertEqual(len(self.mutations_to('dispatches')), 1)
 
-        self.worker.release_cfg['qualification_jobs'] = list(VM_JOBS)  # the job name is corrected
+        # The operator corrects config.json, which the controller reads once at startup: a restarted worker must see it.
+        self.worker.cfg['release']['qualification_jobs'] = list(VM_JOBS)
+        self._restart_configured()
+        self.assertEqual(self.worker.qualification_config(), (ctl.releases.VM_LIFECYCLE_WORKFLOW, VM_JOBS))
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'approval')
         self.assertEqual(self.coord()['qualification']['run_id'], 9102)
