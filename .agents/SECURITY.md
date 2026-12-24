@@ -39,7 +39,7 @@ repositories. Relevant threats:
   head is in the same repository; fork PRs are ignored.
 - Merges require the exact reviewed head SHA (for the review exception above, the exact verified head SHA), green `required` and no admin
   bypass. Feature releases require a new, unedited approval comment bound to tag and SHA, posted by the controller's authenticated account (numeric id). GitHub cannot distinguish a human from an agent with the same credentials, so this is a same-account model (see [docs/SECURITY.md](../docs/SECURITY.md#release-approval)).
-- A human-input blocker is freed only by an admin or write collaborator's comment (verified by numeric id); controller comments are identified by persisted IDs, never by account or content, and replies never grant authority (issue #150).
+- A human-input blocker is freed by an admin or write collaborator's comment (verified by numeric id) or by a relevant change to that Issue; controller comments are identified by persisted IDs, never by account or content, and replies never grant authority (issue #150). Blocker lines are read only from the agent's final message, and awaiting Issues are not offered to the selector.
 - Prompts label GitHub content as untrusted data. A follow-up Issue may carry the release-blocker label only when it is a genuine blocker found during authorized work; the label never authorizes work.
 - Least privilege: workflows default to `contents: read`; only the release
   `publish` job has `contents: write`. No `pull_request_target`, no secrets in
