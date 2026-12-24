@@ -501,9 +501,10 @@ UPDATE quota_probe SET phase = 'idle', due_at = 0 WHERE phase = 'observe' AND su
 """
 
 # Schema 6 (issue #150): a selector-reported human-input blocker per Issue. ``awaiting`` 1 means the blocker is waiting;
-# ``published`` is the nonce whose controller comment is recorded in ``comment_ids``; ``cursor`` is the last examined
-# comment ID.
+# ``published`` is the nonce whose controller comment is recorded in ``comment_ids``; ``cursor`` is the last comment ID
+# already examined; ``facts`` is the Issue facts at that time. Both come from ``tasks.selection_snapshot``, taken before the selector ran.
 _SCHEMA_V6 = """
+ALTER TABLE tasks ADD COLUMN selection_snapshot TEXT;
 CREATE TABLE issue_blockers (
   project_id INTEGER NOT NULL REFERENCES projects(id),
   number INTEGER NOT NULL CHECK (number > 0),
@@ -512,7 +513,7 @@ CREATE TABLE issue_blockers (
   needed TEXT NOT NULL DEFAULT '' CHECK (length(needed) <= 600),
   nonce TEXT,
   published TEXT,
-  facts TEXT,
+  facts TEXT NOT NULL DEFAULT '',
   comment_ids TEXT NOT NULL DEFAULT '[]',
   cursor INTEGER NOT NULL DEFAULT 0 CHECK (cursor >= 0),
   PRIMARY KEY (project_id, number)
@@ -1006,7 +1007,8 @@ CHECKPOINT_COLUMNS = {
     "pr_number": "pr_number", "repairing": "repairing", "retry_same_task": "retry_same_task",
     "review_feedback": "review_feedback", "agent_completed_phase": "agent_completed_phase",
     "ready_sha": "ready_sha", "merge_commit": "merge_commit", "decision": "decision",
-    "chosen_issue": "chosen_issue", "selection_head": "selection_head", "diverged_head": "diverged_head",
+    "chosen_issue": "chosen_issue", "selection_head": "selection_head",
+    "selection_snapshot": "selection_snapshot", "diverged_head": "diverged_head",
     "review_missing_head": "review_missing_head", "bootstrap_ci_sha": "bootstrap_ci_sha",
     "bootstrap_ci_since": "bootstrap_ci_since", "bootstrap_main_sha": "bootstrap_main_sha",
     "bootstrap_main_since": "bootstrap_main_since", "ci_wait_sha": "ci_wait_sha",

@@ -1,5 +1,6 @@
 """Agent-owned backlog selection; no Python priority/dependency ranking."""
 import importlib.util
+import json
 import tempfile
 import threading
 import time
@@ -15,6 +16,9 @@ ROOT=Path(__file__).resolve().parents[1]
 SPEC=importlib.util.spec_from_file_location('selection_controller',str(ROOT/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+
+
+NO_SNAPSHOT = {'cursor': 0, 'facts': {}}  # an offline selection snapshot for tests that are not about blocker wakes
 
 
 def issue(n,title=None,status='Backlog',priority='P3'):
@@ -44,6 +48,9 @@ class AgentBacklogSelection(unittest.TestCase):
         mock.start();self.addCleanup(mock.stop)
         # Exact lookups answer from the same fake board as active_items (see tests/project_board_lookup.py).
         mock=patch.object(m.GitHubProject,'item',new=project_board_lookup.item_from_active)
+        mock.start();self.addCleanup(mock.stop)
+        # The selection snapshot is a GitHub read taken before each selector run; these tests stub it offline (issue #150).
+        mock=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT)
         mock.start();self.addCleanup(mock.stop)
 
     def run_one(self,cards):
@@ -443,7 +450,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(self.worker.db.load_blockers('demo'), {})
 
     def test_reply_during_a_persisted_no_action_is_not_swallowed(self):
-        """Fix 1 (issue #150): a reply that frees a blocker while a persisted NO_ACTION decision is applied must wake
+        """Issue #150: a reply that frees a blocker while a persisted NO_ACTION decision is applied must wake
         the next normal pass. The resume path must not poll first, or the old decision stores a signature that hides it.
         """
         self.block_issue_80()
@@ -457,7 +464,7 @@ class HumanInputBlockers(unittest.TestCase):
         again.assert_called_once()
 
     def test_lingering_selection_with_only_awaiting_issues_releases_the_pass(self):
-        """Fix 2 (issue #150): with no actionable Issue, no marker and no decision, the selection task is finished, so
+        """Issue #150: with no actionable Issue, no marker and no decision, the selection task is finished, so
         the next pass reaches Renovate, release and blocker polling instead of resuming the same selection forever.
         """
         self.block_issue_80()
@@ -475,8 +482,8 @@ class HumanInputBlockers(unittest.TestCase):
         run.assert_not_called()
 
     def test_issue_edit_after_an_interrupted_publish_still_frees_the_blocker(self):
-        """Fix 3 (issue #150): the baseline is persisted before the POST. An Issue edit made in response to the comment,
-        after the POST whose state save failed, must still differ from the baseline and free the blocker.
+        """Issue #150: when the save after a comment POST fails, the POSTed comment is still adopted, not duplicated. An
+        Issue edit made in response to the comment must still free the blocker.
         """
         self.cards = [issue(80)]
         real_save = storage.Tx.save_blocker
@@ -498,8 +505,100 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(len(self.gh.posts), 1, 'the adopted comment is reused, not posted again')
         self.assertFalse(restarted.db.load_blockers('demo')[80]['awaiting'])
 
+    def test_reply_posted_during_the_selector_run_wakes_on_the_next_poll(self):
+        """A reply made while the selector runs is newer than the snapshot cursor, so the next poll wakes the Issue."""
+        self.cards = [issue(80)]
+
+        def running(*args, **kwargs):
+            self.gh.permissions['alice'] = ('write', 7)
+            self.gh.add_comment(80, author=7, body='Use the new schema', login='alice')
+            return (0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')
+
+        with patch.object(self.worker, 'run_wrapper', side_effect=running):
+            self.run_one()
+        self.assertEqual(len(self.gh.posts), 1)
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()
+        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+
+    def test_issue_edit_during_the_selector_run_frees_the_blocker(self):
+        """An Issue edit made while the selector runs differs from the facts in the snapshot, so it frees the blocker."""
+        self.cards = [issue(80)]
+
+        def running(*args, **kwargs):
+            self.gh.issues[80]['labels'] = [{'name': 'clarified'}]
+            return (0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')
+
+        with patch.object(self.worker, 'run_wrapper', side_effect=running):
+            self.run_one()
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()
+        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+
+    def test_restart_mid_selection_resumes_the_stored_snapshot_and_a_later_reply_still_wakes(self):
+        """A marked selection resumes on a new worker with its stored snapshot: no new snapshot is taken, the stored
+        cursor and facts govern the row, and a reply made after the start still wakes it."""
+        self.cards = [issue(80)]
+        cdb.seed_checkpoint(self.worker, {'kind': 'selection', 'number': 0, 'phase': 'selection',
+                                          'url': 'https://github.com/org/repo', 'selection_head': 'head-a',
+                                          'selection_snapshot': json.dumps({'cursor': 4000,
+                                                                            'facts': {'80': 'stored-facts'}})})
+        cdb.seed_marker(self.worker.state_home, 'demo', {'status': 'settled', 'session_id': 'ses-demo'})
+        restarted = self.new_worker()
+        observed = {'state': 'settled', 'evidence': [], 'text': BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION'}
+        with patch.object(restarted, 'selection_snapshot') as fresh, \
+             patch.object(restarted, 'checkout_head', return_value='head-a'), \
+             patch.object(restarted, 'release_settled', return_value=True):
+            restarted.select_next_issue(self.cards, checkpoint=cdb.read_checkpoint(restarted), observed=observed)
+        fresh.assert_not_called()  # a marked selection keeps its stored snapshot, never a new one
+        row = restarted.db.load_blockers('demo')[80]
+        self.assertEqual((row['cursor'], row['facts']), (4000, 'stored-facts'))
+        cdb.release_marker(self.state, 'demo')
+        self.gh.permissions['alice'] = ('write', 7)
+        self.gh.add_comment(80, author=7, body='Reply after the selection started', login='alice')
+        with patch.object(restarted, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one(worker=restarted)
+        again.assert_called_once()  # the reply is newer than the stored cursor, so the next normal pass wakes the row
+
+    def test_reblock_in_the_same_pass_as_a_free_ignores_the_reply_that_freed_it(self):
+        """A reply frees a blocker, and the same pass re-reports it. That reply must not wake the Issue again, but a
+        later reply must. The re-report's cursor comes from its own snapshot, taken after the freeing reply."""
+        self.block_issue_80()
+        self.gh.permissions['alice'] = ('write', 7)
+        freeing_reply = self.gh.add_comment(80, author=7, body='Use the new schema', login='alice')
+        # One pass: the poll frees Issue #80 on the reply, then the selector (fresh snapshot) reports it again.
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION')) as reported:
+            self.run_one()
+        reported.assert_called_once()
+        row = self.worker.db.load_blockers('demo')[80]
+        self.assertTrue(row['awaiting'])
+        self.assertEqual(row['cursor'], freeing_reply)  # from the snapshot of the selection that re-reported it
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_not_called()  # the freeing reply is not counted a second time
+        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.gh.add_comment(80, author=7, body='A new reply', login='alice')
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
+            self.run_one()
+        again.assert_called_once()  # a reply made after the re-report wakes it
+
+    def test_no_actionable_guard_with_a_marker_still_reconciles_the_owned_session(self):
+        """The no-actionable guard applies only without a marker: an owned session is reconciled, not dropped."""
+        self.block_issue_80()
+        cdb.seed_checkpoint(self.worker, {'kind': 'selection', 'number': 0, 'phase': 'selection',
+                                          'url': 'https://github.com/org/repo'})
+        cdb.seed_marker(self.worker.state_home, 'demo', {'status': 'resuming', 'session_id': 'ses-demo'})
+        with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as run:
+            self.worker.select_next_issue([issue(80)], checkpoint=cdb.read_checkpoint(self.worker),
+                                          observed={'state': 'active', 'evidence': [], 'text': ''})
+        run.assert_called_once()  # the owned session is reconciled, not finished by the no-actionable guard
+        self.assertTrue(self.worker.has_marker(), 'an owned session must not be dropped by the no-actionable guard')
+        self.assertEqual(cdb.read_checkpoint(self.worker)['kind'], 'selection')
+
     def test_authorised_reply_after_an_unavailable_check_still_frees_the_blocker(self):
-        """Fix 4 (issue #150): an unavailable permission verdict does not hide a later authorised reply, and the
+        """Issue #150: an unavailable permission verdict does not hide a later authorised reply, and the
         cursor stays before the unavailable comment, so it is checked again.
         """
         self.block_issue_80()
@@ -514,17 +613,19 @@ class HumanInputBlockers(unittest.TestCase):
 
     def test_unavailable_then_unauthorised_keeps_the_cursor_before_the_unavailable_comment(self):
         self.block_issue_80()
-        blocker_comment = self.gh.posts[0]
+        cursor_before_replies = self.worker.db.load_blockers('demo')[80]['cursor']
         self.gh.permissions['alice'] = 'gh: Internal Server Error (HTTP 500)'
         self.gh.permissions['mallory'] = ('read', 9)
-        self.gh.add_comment(80, author=7, body='Unverifiable', login='alice')
+        unverifiable = self.gh.add_comment(80, author=7, body='Unverifiable', login='alice')
         self.gh.add_comment(80, author=9, body='Unauthorised', login='mallory')
         with patch.object(self.worker, 'run_wrapper') as again:
             self.run_one()
         again.assert_not_called()
         row = self.worker.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
-        self.assertEqual(row['cursor'], blocker_comment)
+        # The cursor stops before the unverifiable comment, so it is checked again; the snapshot cursor is the start.
+        self.assertEqual(row['cursor'], cursor_before_replies)
+        self.assertLess(row['cursor'], unverifiable)
 
 
 class FakeGitHub:
@@ -575,7 +676,10 @@ class FakeGitHub:
                 raise m.ControllerError(outcome)
             grant, uid = outcome
             return {'permission': grant, 'user': {'id': uid, 'login': login}}
-        if '/issues?' in path:  # the activity list read by selector_signature
+        if path.endswith('/issues/comments?sort=created&direction=desc&per_page=1'):  # selection_snapshot cursor
+            newest = max((c['id'] for cs in self.comments.values() for c in cs), default=None)
+            return [] if newest is None else [{'id': newest}]
+        if '/issues?' in path:  # the activity list read by selector_signature and the snapshot facts
             return [dict(i) for i in self.issues.values()]
         if '/issues/' not in path:
             raise m.ControllerError(f'offline fake: unexpected GitHub path {path}')
@@ -588,6 +692,8 @@ class FakeGitHub:
         return dict(self.issues[n])
 
     def gh_api_pages(self, path, max_items=1000):
+        if '/issues?' in path:  # the open Issues the selection snapshot reads for facts
+            return [dict(i) for i in self.issues.values()]
         n = int(path.split('/issues/')[1].split('/')[0])
         return [dict(c) for c in self.comments.get(n, [])]
 
@@ -619,6 +725,7 @@ class OutsiderCommentWake(unittest.TestCase):
         for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
             p=patch.object(w,name,return_value=True);p.start();self.addCleanup(p.stop)
         p=patch.object(w,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
+        p=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT);p.start();self.addCleanup(p.stop)  # offline (#150)
         p=patch.object(m,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
 
     def board(self,body='a'*64,status='Backlog'):
@@ -723,6 +830,8 @@ class SelectionReconcile(unittest.TestCase):
                 threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
+        mock=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT)  # offline (issue #150)
+        mock.start();self.addCleanup(mock.stop)
 
     def test_selected_issue_retries_github_without_new_ai_call(self):
         w=self.w

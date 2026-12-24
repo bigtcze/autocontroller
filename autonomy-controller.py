@@ -2761,6 +2761,33 @@ class ProjectWorker:
                 if isinstance(i,dict) and i.get("number") in ids and "pull_request" not in i}
         return {"board":sha256_json(rows),"issues":issues}
 
+    def selection_snapshot(self, board: list[dict]) -> dict:
+        """Snapshot taken before a selector run (issue #150): the newest repo comment ID and each board Issue's facts.
+
+        The cursor is read first. Comment IDs increase repo-wide, so a reply made after this read has a larger ID; a reply
+        made before it is already covered by the cursor. The open-Issue list is one page (100 most recent); a board Issue
+        missing from it gets one exact read. Malformed answers raise and no AI call happens.
+        """
+        newest = gh_json("api", f"repos/{self.repo}/issues/comments?sort=created&direction=desc&per_page=1")
+        if not isinstance(newest, list) or any(not isinstance(c, dict) or not isinstance(c.get("id"), int)
+                                               or isinstance(c.get("id"), bool) for c in newest):
+            raise ControllerError("GitHub issue comment response is not a list of comments with integer ids")
+        cursor = newest[0]["id"] if newest else 0
+        listed = gh_json("api", f"repos/{self.repo}/issues?state=open&per_page=100")
+        if not isinstance(listed, list) or any(not isinstance(i, dict) for i in listed):
+            raise ControllerError("GitHub open issue list response is not a list of objects")
+        by_number = {int(i["number"]): i for i in listed if "number" in i}
+        facts = {}
+        for card in board:
+            number = int(card["number"])
+            issue = by_number.get(number)
+            if issue is None:  # outside the first page or closed since the list: one exact read
+                issue = gh_json("api", f"repos/{self.repo}/issues/{number}")
+            if not isinstance(issue, dict):
+                raise ControllerError("GitHub Issue response is not an object")
+            facts[str(number)] = blocker_facts(card, issue)
+        return {"cursor": cursor, "facts": facts}
+
     def select_next_issue(self, board: list[dict], *, checkpoint: dict | None = None,
                           observed: dict | None = None):
         """One orchestrator triage session, with durable recovery before any model call.
@@ -2801,7 +2828,10 @@ class ProjectWorker:
                     self.finish_checkpoint("selection-no-actionable", retry_key=key)
                     return
                 if not self.has_marker():
+                    # The snapshot must exist before the selector runs. A read failure raises here, so the worker's
+                    # transient backoff applies and no AI call happens (issue #150).
                     checkpoint["selection_head"]=self.checkout_head()
+                    checkpoint["selection_snapshot"]=json.dumps(self.selection_snapshot(board),sort_keys=True)
                     self.save_checkpoint(checkpoint)
                 rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
                                          timeout_seconds=int(self.global_cfg.get("selection_timeout_seconds",900)))
@@ -2873,13 +2903,18 @@ class ProjectWorker:
             checkpoint["chosen_issue"]=chosen
         listed={int(i["number"]) for i in board}
         blockers=self.db.load_blockers(self.name)
+        # The snapshot was taken before the selector ran: a reply or edit made during the run is after it and wakes the row.
+        # Without one (a selection already running across the upgrade), facts are empty and the cursor is 0: the first
+        # poll frees the row at most once, and nothing is lost.
+        snapshot=json.loads(checkpoint["selection_snapshot"]) if checkpoint.get("selection_snapshot") else {}
         fresh={}
         for number,report in selection_blockers(tail).items():
             if number not in listed:
                 self.notice(f"blocker-unlisted:{number}",f"orchestrator reported a blocker for Issue #{number}, which is not a listed candidate; ignored",warning=False)
             elif not blockers.get(number,{}).get("awaiting"):
-                # facts start empty: publish records the baseline, so a stale digest can never free a new blocker at once
-                fresh[number]={**report,"awaiting":1,"nonce":os.urandom(12).hex(),"published":None,"facts":None}
+                fresh[number]={**report,"awaiting":1,"nonce":os.urandom(12).hex(),"published":None,
+                               "facts":snapshot.get("facts",{}).get(str(number),""),
+                               "cursor":int(snapshot.get("cursor",0))}
         with self.db.write() as tx:
             for number,row in fresh.items():
                 tx.save_blocker(self.name,number,row)
@@ -2913,26 +2948,16 @@ class ProjectWorker:
             return
         for number in pending:
             try:
-                self.publish_blocker(number, cards[number], viewer)
+                self.publish_blocker(number, viewer)
             except GitHubRateLimited:
                 raise
             except ControllerError as exc:
                 self.notice(f"blocker-post:{number}", f"blocker comment for Issue #{number} not published; retrying: {str(exc)[:200]}")
 
-    def publish_blocker(self, number: int, card: dict, viewer: dict) -> None:
+    def publish_blocker(self, number: int, viewer: dict) -> None:
         row = self.db.load_blockers(self.name)[number]
         nonce = row["nonce"]
         first = f"{BLOCKER_COMMENT_PREFIX}{nonce} -->"
-        # The baseline is persisted before any comment is listed or posted, so an Issue edit made in response to a
-        # comment whose later save fails still differs from it and frees the blocker (issue #150).
-        facts = row["facts"]
-        if facts is None:
-            issue = gh_json("api", f"repos/{self.repo}/issues/{number}")
-            if not isinstance(issue, dict):
-                raise ControllerError("GitHub Issue response is not an object")
-            facts = blocker_facts(card, issue)
-            with self.db.write() as tx:
-                tx.save_blocker(self.name, number, {"facts": facts})
         comments = gh_api_pages(f"repos/{self.repo}/issues/{number}/comments?per_page=100")
         adopted = next((c for c in comments if comment_author_id(c) == viewer["id"]
                         and str(c.get("body") or "").splitlines()[:1] == [first]), None)
@@ -2953,12 +2978,7 @@ class ProjectWorker:
         if not isinstance(cid, int) or isinstance(cid, bool):
             raise ControllerError("blocker comment response has no comment id")
         with self.db.write() as tx:
-            tx.save_blocker(self.name, number, {
-                "published": nonce,
-                "comment_ids": sorted({*row["comment_ids"], cid}),
-                # Only the first publish sets the cursor: older comments on the Issue are never treated as replies.
-                "cursor": int(row["cursor"]) or cid,
-                "facts": facts})
+            tx.save_blocker(self.name, number, {"published": nonce, "comment_ids": sorted({*row["comment_ids"], cid})})
 
     def reply_authorised(self, comment: dict, cache: dict) -> bool | None:
         """True for a user with write or higher; False when definitively not; None when verification is unavailable.
@@ -3029,10 +3049,9 @@ class ProjectWorker:
             if not unavailable:
                 last = comment["id"]  # definitively unauthorised, and nothing unavailable before it
         if freed:
-            # The cursor moves to the newest comment, so a consumed reply can never count again after a re-block.
-            newest = max([cursor, *(c["id"] for c in new)])
+            # The cursor stays: a re-block gets its cursor from the selection snapshot that reported it (issue #150).
             with self.db.write() as tx:
-                tx.save_blocker(self.name, number, {"awaiting": 0, "facts": facts, "cursor": newest})
+                tx.save_blocker(self.name, number, {"awaiting": 0, "facts": facts})
                 # A freed Issue is actionable again: drop the idle signature so the next pass selects (issue #150).
                 tx.set_runtime(self.name, {"selector_signature": None, "selector_review_after": None})
             self.notice(f"blocker-freed:{number}", f"Issue #{number} changed or has a reply from an authorised user; re-evaluating", warning=False)

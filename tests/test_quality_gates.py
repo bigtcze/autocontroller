@@ -37,6 +37,8 @@ class Gates(unittest.TestCase):
                                threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'checkout'))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
+        snapshot=patch.object(m.ProjectWorker,'selection_snapshot',return_value={'cursor':0,'facts':{}})  # offline (#150)
+        snapshot.start();self.addCleanup(snapshot.stop)
         self.pr={'number':21,'state':'open','merged_at':None,'draft':False,
                  'head':{'sha':SHA,'repo':{'full_name':'org/demo'}},
                  'base':{'ref':'main'},'merge_commit_sha':None}

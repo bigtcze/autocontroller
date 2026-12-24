@@ -774,6 +774,11 @@ class FakeGitHub:
                 rows = [x for x in rows if (x.get('user') or {}).get('login') == query['creator']]
             rows = sorted(rows, key=lambda x: -x['number'])
             return [rows] if slurp else rows
+        if rest == ['issues', 'comments'] and query.get('sort') == 'created' and query.get('per_page') == '1':
+            # The repo-wide newest comment the selection snapshot reads (issue #150); IDs are strictly increasing.
+            newest = [c for cs in r['comments'].values() for c in cs]
+            rows = sorted(newest, key=lambda c: -c['id'])[:1]
+            return [rows] if slurp else rows
         if rest[:1] == ['issues'] and len(rest) == 2:
             issue = r['issues'].get(rest[1])
             if issue is None:
