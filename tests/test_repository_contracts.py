@@ -439,10 +439,14 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertLess(prep, run)
 
     def test_vm_job_gui_build_uses_the_release_workflow_pin_and_commands(self):
-        pin = 'jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01'
-        self.assertIn(pin, workflow_text('release.yml'))
+        # The pin is whatever release.yml uses (Renovate moves it); the vm job must use that same single ref.
+        release_refs = {ref for ref in USES.findall(workflow_text('release.yml')) if ref.startswith('jdx/mise-action@')}
+        self.assertEqual(len(release_refs), 1, 'release.yml must pin exactly one jdx/mise-action ref')
+        (pin,) = release_refs
+        self.assertRegex(pin, SHA_PIN)
         block = self._vm_job_steps()
-        self.assertIn(pin, block)
+        vm_refs = {ref for ref in USES.findall(block) if ref.startswith('jdx/mise-action@')}
+        self.assertEqual(vm_refs, {pin})
         self.assertIn('npm ci --no-audit --no-fund --ignore-scripts', block)
 
     def test_vm_job_passes_the_packages_directory_to_the_run_step(self):
