@@ -29,8 +29,10 @@ import sqlite3
 import stat
 import threading
 import time
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Literal, Required, TypedDict, cast
 
 LOG = logging.getLogger("autocontroller.storage")
 
@@ -41,7 +43,7 @@ MARKER_PURPOSES = ('task', 'release', 'legacy')
 DB_ENV = "AUTOCONTROLLER_DB"
 
 
-def role_db_path(environ, root):
+def role_db_path(environ: Mapping[str, str], root: str | os.PathLike[str]) -> Path:
     """The controller database the managed runtime reads role rows from: AUTOCONTROLLER_DB when set (absolute),
     else <root>/state/controller.db. One rule shared by serve and the web digest, so they always read the same file.
     Raises ValueError for a relative override."""
@@ -84,7 +86,7 @@ class MarkerExists(StorageError):
 class ImportRefused(StorageError):
     """Malformed authoritative legacy input. Carries the path and a short reason."""
 
-    def __init__(self, path, reason: str):
+    def __init__(self, path: str | os.PathLike[str], reason: str):
         super().__init__(f"{path}: {reason}")
         self.path = str(path)
         self.reason = reason
@@ -524,7 +526,7 @@ CREATE TABLE issue_blockers (
 MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6)]
 
 
-def _statements(sql: str):
+def _statements(sql: str) -> list[str]:
     """Split a migration script into complete statements (comments are kept with their statement)."""
     statements, buffer = [], ""
     for line in sql.splitlines(keepends=True):
@@ -586,7 +588,7 @@ def _ensure_private_file(path: Path) -> None:
     os.chmod(path, 0o600)
 
 
-def connect(path, *, readonly: bool = False) -> sqlite3.Connection:
+def connect(path: str | os.PathLike[str], *, readonly: bool = False) -> sqlite3.Connection:
     """Open one connection with the contract pragmas and check the schema version.
 
     Never creates, migrates, recreates or clears a database. A missing file is an error for
@@ -624,10 +626,174 @@ def connect(path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
+# --- typed shapes exchanged with the controller (issue #153) ---------------------------------------------------
+# These are checked at the typed boundaries only. Rows read from sqlite are dynamic: the loaders that assemble a
+# shape from a column map cast once, at that boundary, and say so in their docstring.
+TaskPhase = Literal["selection", "code", "repair", "ci", "merge", "postmerge"]
+ReleasePhase = Literal["create", "prepare", "qualify", "approval", "publish", "verify"]
+ReleaseType = Literal["FEATURE", "HOTFIX", "MAINTENANCE"]
+ExecutionStatus = Literal["starting", "running", "resuming", "adopted-active", "settled", "stopped", "unstarted"]
+
+
+class ReviewEvidence(TypedDict):
+    sha: str | None
+    tree: str | None
+    session: str | None
+    root: str | None
+    outcome: str | None
+
+
+class Checkpoint(TypedDict, total=False):
+    """The owned task's checkpoint. Keys are optional: an absent key is a cleared column (save_checkpoint).
+
+    The identity keys kind, number, url and phase are required by the write path at runtime, not by this type,
+    because an empty checkpoint (no owned task) is a valid read result.
+    """
+    kind: str
+    number: int
+    url: str
+    phase: TaskPhase
+    pr_number: int
+    repairing: bool
+    retry_same_task: bool
+    review_feedback: str
+    agent_completed_phase: str
+    ready_sha: str
+    merge_commit: str
+    decision: Literal["issue", "none"]
+    chosen_issue: int
+    selection_head: str
+    selection_snapshot: str
+    diverged_head: str
+    review_missing_head: str
+    bootstrap_ci_sha: str
+    bootstrap_ci_since: float
+    bootstrap_main_sha: str
+    bootstrap_main_since: float
+    ci_wait_sha: str
+    ci_wait_since: float
+    ci_assess_after: float
+    ci_assessing: bool
+    ci_wait_findings: str
+    legacy_restored: bool
+    legacy_review_resume: bool
+    started: float
+    outcome: str
+    legacy_hold_reason: str
+    review_evidence: ReviewEvidence
+    review_negative_tree: str
+    review_negative_session: str
+    review_negative_body: str
+    review_negative_seen_body: str
+    revision: int
+
+
+class RetryEntry(TypedDict):
+    failures: int
+    until: float
+    reason: str
+    hold_settled: bool
+    deferred: bool
+
+
+class RecoveryEvidence(TypedDict):
+    head: str | None
+    status: str | None
+
+
+class Recovery(TypedDict, total=False):
+    """controller.recovery. The import writer omits ``task``; set_recovery ignores it, so it is optional here."""
+    task: str
+    phase: Required[TaskPhase]
+    evidence: RecoveryEvidence | None
+    count: Required[int]
+    fresh_root_due: Literal["timeout", "budget"] | None
+
+
+class Backoff(TypedDict):
+    failures: int
+    until: float
+    reason: str
+
+
+class Marker(TypedDict, total=False):
+    """The wrapper's pending marker (the cycle.pending shape). Absent keys are NULL columns."""
+    title: str
+    requested_title: str
+    session_id: str
+    session_allocated: bool
+    status: ExecutionStatus
+    agent: str
+    model: str
+    pid: int
+    boot_id: str
+    head_before: str
+    resume_attempts: int
+    last_resume: float
+    adopted_at: float
+    checkpointed_at: float
+    checkpointed_legacy: bool
+    session_checkpointed_at: float
+    settled_message: str
+    settled_at: float
+    started: float
+    opencode: str
+
+
+class Qualification(TypedDict):
+    sha: str | None
+    run_id: int | None
+    dispatched_at: float | None
+
+
+class Request(TypedDict, total=False):
+    id: int | None
+    created_at: str | None
+    tag: str | None
+    sha: str | None
+    author_id: int | None  # the writer stores it; load_release does not read it back (no controller writes it)
+
+
+class AttributionRefusal(TypedDict, total=False):
+    baseline: str | None
+    candidate: str | None
+    unattributed: list[str]
+    verified_main: str | None
+
+
+class ReleaseCoordinator(TypedDict, total=False):
+    """The controller's release coordinator. type, phase, number, nonce and tag are always written (tag/number None
+    until set); every other key is optional, and an unset column is an absent key."""
+    type: Required[ReleaseType]
+    phase: Required[ReleasePhase]
+    number: Required[int | None]
+    nonce: Required[str]
+    tag: Required[str | None]
+    revision: int
+    request_nonce: str | None
+    baseline: str | None
+    candidate: str | None
+    notes: str
+    notes_reconciled: str
+    qualification: Qualification
+    request: Request | None
+    attribution_refused: AttributionRefusal
+    version_scope: list[int]
+
+
+class ProjectEntry(TypedDict, total=False):
+    """A project row as upsert_project writes it. name, repo and checkout are required by the writer."""
+    name: Required[str]
+    repo: Required[str]
+    checkout: Required[str]
+    board_owner: str | None
+    board_number: int | None
+
+
 class Store:
     """Per-thread connections to one database. Never share a connection between threads."""
 
-    def __init__(self, path, *, readonly: bool = False):
+    def __init__(self, path: str | os.PathLike[str], *, readonly: bool = False) -> None:
         self.path = Path(path)
         self.readonly = readonly
         self._tls = threading.local()
@@ -645,11 +811,11 @@ class Store:
                 self._opened.append(conn)
         return conn
 
-    def read(self):
+    def read(self) -> sqlite3.Connection:
         """Read-only view on this thread's connection (no BEGIN; autocommit reads are consistent)."""
         return self._conn()
 
-    def load_latest_finished_checkpoint(self, project: str, kind: str, number: int) -> dict:
+    def load_latest_finished_checkpoint(self, project: str, kind: str, number: int) -> Checkpoint:
         """The newest finished task of this subject, whatever its outcome, as a checkpoint dict (empty when none)."""
         conn = self._conn()
         row = conn.execute("SELECT t.id, t.outcome FROM tasks t JOIN projects p ON p.id = t.project_id "
@@ -662,7 +828,7 @@ class Store:
         out["outcome"] = row[1]
         return out
 
-    def load_checkpoint(self, project: str) -> dict:
+    def load_checkpoint(self, project: str) -> Checkpoint:
         """The owned unfinished task as a controller checkpoint dict (empty when none)."""
         conn = self._conn()
         row = conn.execute("SELECT t.* FROM tasks t JOIN projects p ON p.id = t.project_id "
@@ -672,12 +838,12 @@ class Store:
         return self._task_checkpoint(conn, int(row[0]))
 
     @staticmethod
-    def _task_checkpoint(conn: sqlite3.Connection, task_id: int) -> dict:
+    def _task_checkpoint(conn: sqlite3.Connection, task_id: int) -> Checkpoint:
         """The checkpoint dict of one task row (owned or parked), read on ``conn`` so a transaction sees its own writes."""
         cursor = conn.execute("SELECT t.* FROM tasks t WHERE t.id = ?", (task_id,))
         names = [d[0] for d in cursor.description]
         data = dict(zip(names, cursor.fetchone(), strict=True))
-        out: dict = {}
+        out: dict[str, Any] = {}  # sqlite row values are dynamic; cast to Checkpoint once, below
         for key, column in CHECKPOINT_COLUMNS.items():
             value = data.get(column)
             if value is None:
@@ -697,7 +863,7 @@ class Store:
                     if value is not None:
                         out[key] = value
         out["revision"] = data["revision"]
-        return out
+        return cast(Checkpoint, out)
 
     def parked_subjects(self, project: str) -> set[tuple[str, int]]:
         """(kind, number) of the unfinished imported parked tasks (owned=0) of ``project``."""
@@ -706,7 +872,7 @@ class Store:
             "WHERE p.name = ? AND p.removed_at IS NULL AND t.owned = 0 AND t.finished_at IS NULL", (project,)).fetchall()
         return {(kind, int(number)) for kind, number in rows}
 
-    def load_retries(self, project: str) -> dict:
+    def load_retries(self, project: str) -> dict[str, RetryEntry]:
         """Retry entries keyed the way the controller keys them: ``kind:number``."""
         rows = self._conn().execute("SELECT r.kind, r.number, r.failures, r.until, r.reason, r.hold_settled, r.deferred "
                                     "FROM retries r JOIN projects p ON p.id = r.project_id WHERE p.name = ? AND p.removed_at IS NULL",
@@ -725,7 +891,7 @@ class Store:
                          "published": published, "facts": facts, "comment_ids": json.loads(comment_ids), "cursor": cursor}
                 for number, awaiting, blocker, needed, nonce, published, facts, comment_ids, cursor in rows}
 
-    def load_release(self, project: str) -> dict | None:
+    def load_release(self, project: str) -> ReleaseCoordinator | None:
         """The unfinished release for ``project`` in the controller's coordinator shape, or None."""
         conn = self._conn()
         row = conn.execute("SELECT r.id, r.type, r.phase, r.number, r.nonce, r.request_nonce, r.baseline, "
@@ -737,7 +903,7 @@ class Store:
         rid = row[0]
         # Only keys the controller set come back: an unset column is an absent key, never None (code tests "x" in coord).
         # The controller always writes number and tag (None until set); its other keys are optional.
-        coord = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4], "tag": row[8],
+        coord: dict[str, Any] = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4], "tag": row[8],
                  "revision": row[11]}
         for key, value in (("request_nonce", row[5]), ("baseline", row[6]),
                            ("candidate", row[7]), ("notes", row[9]), ("notes_reconciled", row[10])):
@@ -761,7 +927,7 @@ class Store:
                 if verified is not None:  # the controller sets verified_main only when it verified one
                     refusal["verified_main"] = verified
                 coord["attribution_refused"] = refusal
-        return coord
+        return cast(ReleaseCoordinator, coord)  # sqlite columns are dynamic; keys follow the loop above
 
     def load_decision(self, project: str) -> dict | None:
         row = self._conn().execute("SELECT d.facts_key, d.outcome, d.facts FROM release_decisions d "
@@ -778,7 +944,7 @@ class Store:
                 for n, r, c, rm in self._conn().execute(
                     "SELECT name, repo, checkout, removed_at FROM projects ORDER BY name")]
 
-    def load_recovery(self, project: str) -> dict | None:
+    def load_recovery(self, project: str) -> Recovery | None:
         """The recovery record of the owned unfinished task in ``controller.recovery`` shape, or None."""
         row = self._conn().execute(
             "SELECT t.kind, t.number, r.phase, r.evidence_head, r.evidence_status, r.count, r.fresh_root_due "
@@ -787,8 +953,8 @@ class Store:
         if row is None:
             return None
         kind, number, phase, head, status, count, due = row
-        record = {"task": f"{kind}:{number}", "phase": phase, "evidence": {"head": head, "status": status},
-                  "count": count}
+        record: Recovery = {"task": f"{kind}:{number}", "phase": phase,
+                            "evidence": {"head": head, "status": status}, "count": count}
         if due is not None:
             record["fresh_root_due"] = due
         return record
@@ -805,7 +971,7 @@ class Store:
         names = [d[0] for d in cursor.description]
         return {k: v for k, v in zip(names, row, strict=True) if k != "project_id" and v is not None}
 
-    def load_marker(self, project: str) -> dict | None:
+    def load_marker(self, project: str) -> Marker | None:
         """The wrapper's pending marker as the dict the wrapper and controller read (None when absent)."""
         row = self.load_execution(project)
         return None if row is None else _marker_view(row)
@@ -816,7 +982,7 @@ class Store:
             "SELECT n.key, n.message, n.at FROM notices n JOIN projects p ON p.id = n.project_id "
             "WHERE p.name = ? AND p.removed_at IS NULL", (project,))}
 
-    def load_backoff(self, project: str) -> dict:
+    def load_backoff(self, project: str) -> Backoff:
         """Worker backoff in the controller's ``{failures, until, reason}`` shape (zeros when none)."""
         row = self._conn().execute(
             "SELECT r.backoff_failures, r.backoff_until, r.backoff_reason FROM project_runtime r "
@@ -836,7 +1002,7 @@ class Store:
         skip = {"project_id", "backoff_failures", "backoff_until", "backoff_reason"}
         return {k: v for k, v in zip(names, row, strict=True) if k not in skip and v is not None}
 
-    def load_cache(self, project: str, name: str):
+    def load_cache(self, project: str, name: str) -> Any:
         """A cached payload (``facts`` or ``pr``) as stored, or None."""
         row = self._conn().execute(
             "SELECT c.payload FROM release_cache c JOIN projects p ON p.id = c.project_id "
@@ -867,7 +1033,7 @@ class Store:
         return _snapshot_read(self._conn(), _load_budget)
 
     @contextmanager
-    def write(self):
+    def write(self) -> Iterator[Tx]:
         """One short write transaction: BEGIN IMMEDIATE, commit on success, rollback on any error.
 
         Lock contention is bounded by busy_timeout at BEGIN; exhaustion raises StorageBusy and
@@ -894,7 +1060,7 @@ class Store:
                 pass  # no transaction is open (COMMIT already ended it) or the connection is unusable
             raise
 
-    def close(self):
+    def close(self) -> None:
         """Close every per-thread connection this store opened. Callers must not use the store afterwards."""
         with self._opened_lock:
             opened, self._opened = self._opened, []
@@ -903,7 +1069,7 @@ class Store:
         self._tls = threading.local()
 
 
-def _triple(model) -> tuple[str, str, str]:
+def _triple(model: Any) -> tuple[str, str, str]:
     """(provider_id, model_id, variant) as non-empty strings, matching ai_quota's model validation."""
     if (not isinstance(model, (list, tuple)) or len(model) != 3 or
             not all(isinstance(part, str) and part.strip() for part in model)):
@@ -911,12 +1077,12 @@ def _triple(model) -> tuple[str, str, str]:
     return model[0], model[1], model[2]
 
 
-def _model_key(model) -> str:
+def _model_key(model: Any) -> str:
     """Same key text ai_quota uses for a model triple (compact JSON list)."""
     return json.dumps(list(model), ensure_ascii=False, separators=(",", ":"))
 
 
-def _snapshot_read(conn: sqlite3.Connection, loader):
+def _snapshot_read(conn: sqlite3.Connection, loader: Callable[[sqlite3.Connection], dict[str, Any]]) -> dict[str, Any]:
     """Run ``loader`` inside one deferred read transaction, so every table is read from the same snapshot.
 
     A deferred BEGIN takes no write lock, so this also works on a ``query_only`` connection. The
@@ -958,7 +1124,7 @@ def _load_quota(conn: sqlite3.Connection) -> dict:
                 (source_id,))]
             seen = [f for (f,) in q("SELECT fingerprint FROM quota_seen WHERE source_id=? ORDER BY seq", (source_id,))]
             sources[source_id] = {"reports": reports, "seen": seen}
-    unresolved = {}
+    unresolved: dict[str, list[str]] = {}
     for source_id, identity in q("SELECT source_id, identity FROM quota_unresolved ORDER BY source_id, identity"):
         unresolved.setdefault(source_id, []).append(identity)
     probe = None
@@ -1028,6 +1194,13 @@ REVIEW_NEGATIVE_KEYS = {"review_negative_tree": "tree", "review_negative_session
 BOOL_COLUMNS = frozenset({"repairing", "retry_same_task", "legacy_restored", "legacy_review_resume", "ci_assessing"})
 
 
+def _rowid(cursor: sqlite3.Cursor) -> int:
+    """The row id of the INSERT that produced ``cursor``. sqlite3 types it Optional; an INSERT always sets it."""
+    if cursor.lastrowid is None:
+        raise StorageError("INSERT did not report a row id")
+    return int(cursor.lastrowid)
+
+
 class Tx:
     """Typed operations inside one BEGIN IMMEDIATE transaction. Each op is a dict adapter over typed columns."""
 
@@ -1040,7 +1213,7 @@ class Tx:
             raise StorageError(f"unknown active project {name!r}")
         return int(row[0])
 
-    def save_checkpoint(self, project: str, checkpoint: dict, *, expected_revision: int | None = None,
+    def save_checkpoint(self, project: str, checkpoint: Checkpoint, *, expected_revision: int | None = None,
                         owned: bool = True) -> int:
         """Replace the owned task's checkpoint, like the controller's whole-dict ``save_checkpoint``.
 
@@ -1058,7 +1231,7 @@ class Tx:
         row = None if not owned else self.conn.execute(
             "SELECT id, revision FROM tasks WHERE project_id = ? AND owned = 1 AND finished_at IS NULL",
             (pid,)).fetchone()
-        values = {}
+        values: dict[str, object] = {}
         for key, column in CHECKPOINT_COLUMNS.items():
             value = checkpoint.get(key)
             if key in BOOL_COLUMNS and value is not None:
@@ -1073,8 +1246,8 @@ class Tx:
                 values["started_at"] = now
             cols = ["project_id", "owned", "updated_at", "revision"] + list(values)
             args = [pid, 1 if owned else 0, now, 0] + list(values.values())
-            task_id = int(self.conn.execute(
-                f"INSERT INTO tasks ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", args).lastrowid)
+            task_id = _rowid(self.conn.execute(
+                f"INSERT INTO tasks ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", args))
             self._write_task_evidence(task_id, checkpoint)
             return 0
         task_id, revision = int(row[0]), int(row[1])
@@ -1090,7 +1263,7 @@ class Tx:
         self._write_task_evidence(task_id, checkpoint)
         return revision + 1
 
-    def _write_task_evidence(self, task_id: int, checkpoint: dict) -> None:
+    def _write_task_evidence(self, task_id: int, checkpoint: Checkpoint) -> None:
         """Replace the task's review evidence rows from the checkpoint (absent keys clear their row)."""
         self.conn.execute("DELETE FROM task_evidence WHERE task_id = ?", (task_id,))
         evidence = checkpoint.get(REVIEW_EVIDENCE_KEY)
@@ -1127,7 +1300,7 @@ class Tx:
                           "WHERE project_id = ? AND owned = 1 AND finished_at IS NULL",
                           (reason, time.time(), pid))
 
-    def promote_parked(self, project: str) -> dict | None:
+    def promote_parked(self, project: str) -> Checkpoint | None:
         """Promote the oldest unfinished parked task (owned=0) to the owned slot; None when there is nothing to promote.
 
         Refuses (returns None) while the project already has an owned unfinished task. The parked row was stored as a
@@ -1202,7 +1375,7 @@ class Tx:
         self.conn.execute(f"DELETE FROM issue_blockers WHERE project_id = ? AND number NOT IN "
                           f"({','.join('?' * len(keep))})", [pid, *keep])
 
-    def set_recovery(self, project: str, record: dict | None) -> None:
+    def set_recovery(self, project: str, record: Recovery | None) -> None:
         """Store the recovery record ``{task, phase, evidence:{head,status}, count}``; None clears it."""
         if record is None:
             self.clear_recovery(project)
@@ -1212,7 +1385,7 @@ class Tx:
                                 (pid,)).fetchone()
         if row is None:
             raise StorageError("recovery record without an owned task")
-        evidence = record.get("evidence") or {}
+        evidence: RecoveryEvidence = record.get("evidence") or {"head": None, "status": None}
         self.conn.execute(
             "INSERT INTO task_recovery (task_id, phase, evidence_head, evidence_status, count, fresh_root_due) "
             "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET phase = excluded.phase, "
@@ -1226,7 +1399,7 @@ class Tx:
         self.conn.execute("DELETE FROM task_recovery WHERE task_id IN (SELECT id FROM tasks "
                           "WHERE project_id = ? AND owned = 1 AND finished_at IS NULL)", (pid,))
 
-    def upsert_project(self, entry: dict, *, now: float | None = None) -> int:
+    def upsert_project(self, entry: ProjectEntry, *, now: float | None = None) -> int:
         """Register or refresh an active project from a config entry (name, repo, checkout, board fields)."""
         name, repo, checkout = str(entry["name"]), str(entry["repo"]), str(entry["checkout"])
         stamp = time.time() if now is None else float(now)
@@ -1236,7 +1409,7 @@ class Tx:
                 "INSERT INTO projects (name, repo, checkout, board_owner, board_number, registered_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (name, repo, checkout, entry.get("board_owner"), entry.get("board_number"), stamp))
-            return int(cur.lastrowid)
+            return _rowid(cur)
         self.conn.execute("UPDATE projects SET repo = ?, checkout = ?, board_owner = ?, board_number = ? "
                           "WHERE id = ?", (repo, checkout, entry.get("board_owner"), entry.get("board_number"),
                                            int(row[0])))
@@ -1262,10 +1435,10 @@ class Tx:
         cols = list(data)
         cur = self.conn.execute(f"INSERT INTO executions ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                                 [data[c] for c in cols])
-        return int(cur.lastrowid)
+        return _rowid(cur)
 
     # --- the wrapper's pending marker: one unreleased execution per project -------------------------
-    def create_marker(self, project: str, marker: dict) -> int:
+    def create_marker(self, project: str, marker: Marker) -> int:
         """O_EXCL create: insert ``marker`` as the project's unreleased task execution.
 
         The owner is the project's owned unfinished task, read in this same transaction; without one nothing is
@@ -1288,7 +1461,7 @@ class Tx:
             if self._unreleased_exists(pid):
                 raise MarkerExists(f"pending marker already exists for {project!r}") from exc
             raise StorageError(f"pending marker refused: {exc}") from exc
-        return int(cur.lastrowid)
+        return _rowid(cur)
 
     def marker_title(self, project: str) -> tuple[bool, str | None]:
         """(exists, title) of the project's unreleased execution, read inside this transaction."""
@@ -1297,7 +1470,7 @@ class Tx:
                                 "AND purpose IN ('task', 'release', 'legacy')", (pid,)).fetchone()
         return (row is not None, None if row is None else row[0])
 
-    def replace_marker(self, project: str, marker: dict, *, expected_title: str | None = None) -> None:
+    def replace_marker(self, project: str, marker: Marker, *, expected_title: str | None = None) -> None:
         """Atomic replace: write every marker column of the project's unreleased execution (absent keys -> NULL).
 
         ``expected_title`` is the title of the marker the caller loaded (None = the legacy title-less marker). The
@@ -1328,7 +1501,7 @@ class Tx:
         if cur.rowcount != 1:
             raise StorageError(f"no pending marker for {project!r}")
 
-    def release_execution_matching(self, execution_id: int, session_id, started_at) -> str | None:
+    def release_execution_matching(self, execution_id: int, session_id: str | None, started_at: float | None) -> str | None:
         """Release one unreleased execution by row id, only when its session id and start also match.
 
         Identity is the row id (unique for the life of the database), never a project name, so a project renamed
@@ -1377,7 +1550,7 @@ class Tx:
                               [*fields.values(), pid])
 
     # --- release coordinator --------------------------------------------------------------------------
-    def save_release(self, project: str, coord: dict, *, expected_revision: int | None = None,
+    def save_release(self, project: str, coord: ReleaseCoordinator, *, expected_revision: int | None = None,
                      scope: list[int] | None = None) -> int:
         """Write the unfinished release for ``project``. A candidate change resets dependent evidence in this txn.
 
@@ -1399,7 +1572,7 @@ class Tx:
                 (pid, coord["type"], coord["phase"], coord.get("number"), coord["nonce"],
                  coord.get("request_nonce"), coord.get("baseline"), coord.get("candidate"), coord.get("tag"),
                  coord.get("notes"), coord.get("notes_reconciled"), now))
-            release_id = int(cur.lastrowid)
+            release_id = _rowid(cur)
             self._write_release_evidence(release_id, coord)
             self._write_scope(release_id, scope)
             return 0
@@ -1431,9 +1604,9 @@ class Tx:
             self._write_scope(release_id, scope)
         return revision + 1
 
-    def _write_release_evidence(self, release_id: int, coord: dict) -> None:
+    def _write_release_evidence(self, release_id: int, coord: ReleaseCoordinator) -> None:
         self.conn.execute("DELETE FROM release_evidence WHERE release_id = ?", (release_id,))
-        qual = coord.get("qualification") or {}
+        qual: Qualification = coord.get("qualification") or {"sha": None, "run_id": None, "dispatched_at": None}
         if qual.get("sha") or qual.get("run_id") or qual.get("dispatched_at"):
             self.conn.execute("INSERT INTO release_evidence (release_id, kind, sha, run_id, dispatched_at) "
                               "VALUES (?, 'qualification', ?, ?, ?)",
@@ -1476,7 +1649,7 @@ class Tx:
         pid = self._project_id(project)
         self.conn.execute("DELETE FROM release_decisions WHERE project_id = ?", (pid,))
 
-    def set_cache(self, project: str, name: str, payload, *, at: float) -> None:
+    def set_cache(self, project: str, name: str, payload: Any, *, at: float) -> None:
         pid = self._project_id(project)
         self.conn.execute("INSERT INTO release_cache (project_id, name, payload, updated_at) VALUES (?, ?, ?, ?) "
                           "ON CONFLICT(project_id, name) DO UPDATE SET payload = excluded.payload, "
@@ -1534,7 +1707,8 @@ class Tx:
             self.conn.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES (?, ?, ?, ?)",
                               (provider, model, json.dumps(data, sort_keys=True), now))
 
-    def put_model(self, provider: str, model: str, data: dict, alias_of=None) -> None:
+    def put_model(self, provider: str, model: str, data: dict[str, Any],
+                  alias_of: tuple[str, str] | None = None) -> None:
         """Store one custom model's normalized metadata. alias_of=(source_provider, source_model) records the copy."""
         self.conn.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES (?, ?, ?, ?) "
                           "ON CONFLICT(provider, model) DO UPDATE SET data = excluded.data, "
@@ -1713,7 +1887,7 @@ RETRY_KINDS = TASK_KINDS + ("release",)
 LEGACY_PHASES = ("review", "release-approval", "release-publish", "release-verify")
 
 
-def _read_json_auth(path: Path, expected: type = dict):
+def _read_json_auth(path: Path, expected: type = dict) -> Any:
     """An authoritative legacy JSON file: None when absent; ImportRefused on a symlink, bad JSON or wrong type."""
     path = Path(path)
     if not path.exists() and not path.is_symlink():
@@ -1729,7 +1903,7 @@ def _read_json_auth(path: Path, expected: type = dict):
     return data
 
 
-def _read_json_cache(path: Path, notes: list, expected: type = dict):
+def _read_json_cache(path: Path, notes: list[str], expected: type = dict) -> Any:
     """A cache JSON file: None when absent; malformed or wrong-typed content is dropped with a note."""
     path = Path(path)
     if not path.exists() and not path.is_symlink():
@@ -1745,13 +1919,13 @@ def _read_json_cache(path: Path, notes: list, expected: type = dict):
 
 
 def _import_checkpoint(project: str, pdir: Path, tx: "Tx", summary: dict, *, pending: bool,
-                       retries: dict, orphan: bool = False) -> tuple[dict | None, str | None]:
+                       retries: dict, orphan: bool = False) -> tuple[Checkpoint | None, str | None]:
     """Import cycle.json (authoritative). Returns (checkpoint, retry key to clear from retries.json or None).
 
     ``retries`` is the already-read retries.json (authoritative); the caller applies the clear key to it.
     """
     path = pdir / "cycle.json"
-    cp = _read_json_auth(path)
+    cp = _read_json_auth(path)  # parsed legacy JSON: dynamic until the checks below validate its keys
     if cp is None:
         return None, None
     if not isinstance(cp.get("kind"), str) or not isinstance(cp.get("phase"), str):
@@ -1792,11 +1966,13 @@ def _import_checkpoint(project: str, pdir: Path, tx: "Tx", summary: dict, *, pen
         review_clear = clear_key if reason.startswith("Independent review") else None
     else:
         review_clear = None
-    tx.save_checkpoint(project, cp, owned=not orphan)
-    return cp, review_clear
+    # cp is parsed legacy JSON. Above: unknown keys are refused and kind, phase, number and url are type-checked. Other
+    # values are not validated here; save_checkpoint's column and CHECK constraints are the remaining guard.
+    tx.save_checkpoint(project, cast(Checkpoint, cp), owned=not orphan)
+    return cast(Checkpoint, cp), review_clear
 
 
-def _import_retries(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", summary: dict,
+def _import_retries(project: str, pdir: Path, checkpoint: Checkpoint | None, tx: "Tx", summary: dict,
                     clear_keys: list[str]) -> None:
     """Import retries.json (authoritative). Parked/blocked reconciliation follows migrate_legacy_blockers."""
     path = pdir / "retries.json"
@@ -1832,11 +2008,13 @@ def _import_retries(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx",
                 # Same task as the current checkpoint: the copy is redundant and dropped.
                 summary["dropped_parked"] = summary.get("dropped_parked", 0) + 1
             else:
-                restored = {k: v for k, v in parked.items() if k not in RESTORE_DROP and k not in
-                            ("settled_blocker", "agent_blocked_reason")}
+                # parked is parsed legacy JSON (dynamic). The key check below is the guard; the cast is its result.
+                restored: dict[str, Any] = {k: v for k, v in parked.items() if k not in RESTORE_DROP and k not in
+                                            ("settled_blocker", "agent_blocked_reason")}
                 restored["phase"] = "code"
                 restored["legacy_restored"] = True
-                blocked = entry.get("blocked") if isinstance(entry.get("blocked"), dict) else {}
+                raw_blocked = entry.get("blocked")
+                blocked = raw_blocked if isinstance(raw_blocked, dict) else {}
                 reason_text = str(blocked.get("reason") or "")[:300]
                 restored["review_feedback"] = (
                     "The previous run reported an obstacle" + (f": {reason_text}" if reason_text else "") + ". "
@@ -1845,7 +2023,8 @@ def _import_retries(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx",
                 unknown = set(restored) - set(CHECKPOINT_COLUMNS) - {REVIEW_EVIDENCE_KEY} - set(REVIEW_NEGATIVE_KEYS)
                 if unknown:
                     raise ImportRefused(path, f"parked {key!r}: unknown keys {sorted(unknown)}")
-                tx.save_checkpoint(project, restored, owned=False)
+                # Only the keys are checked just above; the values are parsed legacy JSON and are not type-checked here.
+                tx.save_checkpoint(project, cast(Checkpoint, restored), owned=False)
                 summary["parked_imported"] = summary.get("parked_imported", 0) + 1
         if held:
             # Parked/blocked entries are dropped to a plain retry with until=0 (migrate_legacy_blockers).
@@ -1863,7 +2042,7 @@ COORDINATOR_KEYS = frozenset({"type", "phase", "number", "nonce", "request_nonce
                               "attribution_refused"})
 
 
-def _is_int(value) -> bool:
+def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -1871,7 +2050,7 @@ def _import_recovery(project: str, pdir: Path, tx: "Tx", summary: dict) -> None:
     """Import recovery.json (authoritative) onto the owned task it names. fresh-root-due maps to budget/timeout."""
     path = pdir / "recovery.json"
     flag = pdir / "fresh-root-due"
-    due = None
+    due: Literal["budget", "timeout"] | None = None
     if flag.is_file() and not flag.is_symlink():
         due = "budget" if flag.read_text(encoding="utf-8") == RECOVERY_BUDGET_TEXT else "timeout"
     record = _read_json_auth(path)
@@ -1895,7 +2074,9 @@ def _import_recovery(project: str, pdir: Path, tx: "Tx", summary: dict) -> None:
     if owned is None or f"{owned[0]}:{owned[1]}" != task:
         summary["notes"].append(f"{project}: recovery for {task} has no matching task; dropped")
         return
-    tx.set_recovery(project, {"phase": phase, "evidence": evidence, "count": count, "fresh_root_due": due})
+    # phase, evidence and count were validated above; the payload is built from that validated set.
+    tx.set_recovery(project, cast(Recovery, {"phase": phase, "evidence": evidence, "count": count,
+                                              "fresh_root_due": due}))
     summary["recovery"] = summary.get("recovery", 0) + 1
 
 
@@ -1933,7 +2114,7 @@ def _import_release(project: str, pdir: Path, tx: "Tx", summary: dict) -> None:
     if request is not None and (not isinstance(request, dict) or not isinstance(request.get("created_at"), str)):
         raise ImportRefused(path, "request needs created_at as ISO text")
     body = {k: v for k, v in coord.items() if k != "version_scope"}
-    tx.save_release(project, body, scope=scope)
+    tx.save_release(project, cast(ReleaseCoordinator, body), scope=scope)  # keys and required fields checked above
     summary["releases"] = summary.get("releases", 0) + 1
 
 
@@ -1985,7 +2166,7 @@ def _import_runtime(project: str, pdir: Path, tx: "Tx", summary: dict) -> None:
             tx.set_cache(project, name, payload, at=(pdir / cache).stat().st_mtime)
 
 
-def _is_float_like(value) -> bool:
+def _is_float_like(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -2064,7 +2245,8 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def activate(state_dir, config: dict, *, install_root, lock_held_by_caller: bool = False) -> dict | None:
+def activate(state_dir: str | os.PathLike[str], config: dict[str, Any], *, install_root: str | os.PathLike[str],
+             lock_held_by_caller: bool = False) -> dict[str, Any] | None:
     """Build and atomically publish ``controller.db`` from the legacy JSON (design D6 item 7).
 
     Returns None when ``controller.db`` already exists (no re-import). Raises StorageError while
@@ -2130,7 +2312,7 @@ LEGACY_PROJECT_FILES = frozenset({
 LEGACY_GLOBAL_FILES = frozenset({"ai-cooldown.json", "github-api.json", "memory/metrics.json"})
 
 
-def retire_legacy(state_dir) -> list[str]:
+def retire_legacy(state_dir: str | os.PathLike[str]) -> list[str]:
     """Delete the known legacy JSON files and nothing else. Unknown files are logged and kept. Returns deleted paths.
 
     Called by the controller only after a successful activation (or on startup of an already-active database), never
@@ -2154,12 +2336,12 @@ def retire_legacy(state_dir) -> list[str]:
                 deleted.append(str(path))
             elif path.name not in LEGACY_PROJECT_FILES and not path.name.startswith(DB_NAME):
                 logged.append(str(path))
-    for path in logged:
-        LOG.warning("retire_legacy: keeping unknown file %s", path)
+    for kept in logged:
+        LOG.warning("retire_legacy: keeping unknown file %s", kept)
     return deleted
 
 
-def dry_run_import(state_dir, config: dict) -> dict:
+def dry_run_import(state_dir: str | os.PathLike[str], config: dict[str, Any]) -> dict[str, Any]:
     """Validate the import in ``:memory:``: migrations and the whole import in one transaction. Writes no file."""
     conn = sqlite3.connect(":memory:", isolation_level=None)
     try:
@@ -2237,7 +2419,7 @@ def _config_projects(config: dict) -> tuple[dict, list[str]]:
     if not isinstance(projects, list):
         raise ImportRefused(CONFIG_FILE, "projects is not a list")
     # Enabled entries are registered first, so a disabled entry can never clash with one by being seen first.
-    def is_enabled(item) -> bool:
+    def is_enabled(item: tuple[int, Any]) -> bool:
         return not isinstance(item[1], dict) or bool(item[1].get("enabled", True))
     ordered = sorted(enumerate(projects), key=lambda item: not is_enabled(item))
     for index, entry in ordered:
@@ -2348,12 +2530,12 @@ MARKER_BOOLEANS = ("session_allocated", "checkpointed_legacy")
 _MARKER_KEY_OF = {column: key for key, column in MARKER_FIELDS.items()}
 
 
-def _marker_columns(marker: dict) -> dict:
+def _marker_columns(marker: Marker) -> dict[str, object]:
     """Marker dict (the wrapper's old cycle.pending shape) -> every execution column; absent keys become None."""
     unknown = set(marker) - set(MARKER_FIELDS)
     if unknown:
         raise ValueError(f"unknown marker keys: {sorted(unknown)}")
-    columns = {column: None for column in MARKER_FIELDS.values()}
+    columns: dict[str, object] = {column: None for column in MARKER_FIELDS.values()}
     for key, value in marker.items():
         if value is None:
             continue
@@ -2361,17 +2543,17 @@ def _marker_columns(marker: dict) -> dict:
     return columns
 
 
-def _marker_view(row: dict) -> dict:
+def _marker_view(row: dict[str, Any]) -> Marker:
     """An unreleased execution row (NULLs already omitted) -> the marker dict the wrapper and controller read."""
-    marker = {}
+    marker: dict[str, Any] = {}
     for column, value in row.items():
         key = _MARKER_KEY_OF.get(column)
         if key is not None and not (key == "started" and value == 0.0):  # 0.0 = absent (see create_marker)
             marker[key] = bool(value) if key in MARKER_BOOLEANS else value
-    return marker
+    return cast(Marker, marker)  # sqlite columns are dynamic; keys come from MARKER_FIELDS
 
 
-def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", summary: dict,
+def _import_marker(project: str, pdir: Path, checkpoint: Checkpoint | None, tx: "Tx", summary: dict,
                    *, orphan: bool = False) -> None:
     """Import cycle.pending (authoritative wrapper marker) as one unreleased execution row."""
     path = pdir / "cycle.pending"
@@ -2407,7 +2589,7 @@ def _import_marker(project: str, pdir: Path, checkpoint: dict | None, tx: "Tx", 
     summary["markers"] = summary.get("markers", 0) + 1
 
 
-def migrate_existing(path) -> int:
+def migrate_existing(path: str | os.PathLike[str]) -> int:
     """Apply pending migrations to an existing writable database (the controller's activation path only).
 
     Returns the schema version the database had before this call (equal to SCHEMA_VERSION when it was already current),
@@ -2423,7 +2605,7 @@ def migrate_existing(path) -> int:
         conn.close()
 
 
-def create_database(path, *, origin: str, now: float | None = None) -> None:
+def create_database(path: str | os.PathLike[str], *, origin: str, now: float | None = None) -> None:
     """Create a brand-new database with the full migration chain and its meta row.
 
     Used for fresh installs and by the activation build (``controller.db.tmp``). Refuses to
@@ -2452,7 +2634,7 @@ def create_database(path, *, origin: str, now: float | None = None) -> None:
         conn.close()
 
 
-def read_role_models(path) -> dict:
+def read_role_models(path: str | os.PathLike[str]) -> dict[str, dict[str, str | None]]:
     """{role: {"model": ..., "variant": ... or None}} from a read-only open. {} when the database is missing,
     still schema 1 (no table) or unreadable: the runtime works before the controller has ever activated it."""
     path = Path(path)
@@ -2474,7 +2656,7 @@ def read_role_models(path) -> dict:
     return {role: {"model": model, "variant": variant} for role, model, variant in rows}
 
 
-def read_role_models_checked(path) -> dict | None:
+def read_role_models_checked(path: str | os.PathLike[str]) -> dict[str, dict[str, str | None]] | None:
     """Like read_role_models, but None when the rows cannot be known: the database is missing, unreadable, or still
     schema 1 (no role_models table, so the import has not run). An empty dict means the table exists and has no rows.
     Read-only; used by status, which must not report every role unassigned for a database it could not read."""
@@ -2497,7 +2679,7 @@ def read_role_models_checked(path) -> dict | None:
     return {role: {"model": model, "variant": variant} for role, model, variant in rows}
 
 
-def read_model_catalog(path) -> dict:
+def read_model_catalog(path: str | os.PathLike[str]) -> dict[tuple[str, str], dict[str, Any]]:
     """{(provider, model): normalized metadata + "refreshed_at"} from a read-only open. {} when the database is missing,
     below schema 4 (no table) or unreadable: the catalog is empty until the runtime has been refreshed."""
     path = Path(path)
@@ -2577,7 +2759,7 @@ def _lock_held(lock_path: Path) -> bool:
         os.close(fd)
 
 
-def transition_pending(install_root, *, lock_held_by_caller: bool = False) -> str | None:
+def transition_pending(install_root: str | os.PathLike[str], *, lock_held_by_caller: bool = False) -> str | None:
     """Reason a version transition is pending in ``install_root``, or None when activation may proceed.
 
     ``lock_held_by_caller``: the caller holds lifecycle.lock exclusively itself (controller activation), so the

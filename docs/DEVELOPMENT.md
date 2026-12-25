@@ -21,6 +21,7 @@ Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts 
 ```sh
 mise run ci                   # syntax checks + lint + full offline regression suite + web GUI checks
 mise run lint                 # Ruff, ShellCheck and actionlint (versions pinned in mise.toml; Ruff config in ruff.toml, actionlint config in .github/actionlint.yaml)
+mise run typecheck            # incremental mypy: the core typed modules and web_app.py (see "Type checking" below)
 mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
 bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff, ShellCheck or actionlint)
 bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
@@ -36,6 +37,20 @@ Without `mise`, you can run the syntax checks and the test suite, but not Ruff, 
 - blocking shims for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram`.
 
 The tests use a simulated GitHub and Engram backend, and mostly a simulated OpenCode. `tests/test_real_runtime_e2e.py` runs the real pinned OpenCode against a local model fixture. It needs the pinned packages installed (`python3 managed_runtime.py runtime fetch --out DIR` then `runtime install --archives DIR`; see [RUNTIME.md](RUNTIME.md)) and fails without them. The tests spend no AI tokens, need no network beyond that one-time fetch, and never write to GitHub.
+
+## Type checking
+
+`mise run typecheck` runs mypy 2.5.0 (pinned in `mise.toml`; dev/CI only, never a runtime dependency; the `pipx:mypy` backend needs the pinned `uv`). It is incremental: only the modules listed in `mypy.ini` are checked, and new modules join when they are typed. It runs two invocations:
+
+- **Core** (`mypy.ini`): `storage.py`, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. They are checked where the controller and the storage layer exchange them.
+- **Web** (`web_app.py`): checked with the private web venv's interpreter, after `python3 management.py web-env verify`. It is checked for types but its route handlers are not annotated, because FastAPI turns return annotations into response models and that would change `web/openapi.json`. The shared `ERR_*` response maps are typed.
+
+Type checking does not cover the modules below. Imports from them are followed silently, so errors inside them are not reported, and callers inside them are not checked against the shapes:
+
+- `autonomy-controller.py`, `opencode-project-safe.py`, `lifecycle.py`, `management.py`, `memory.py`, `onboarding.py`, `managed_runtime.py`, `opencode_probe.py`, `release_artifacts.py`, `task_tools.py` and `ast_grep_tools.py`;
+- `tests/`, `scripts/` and `vmtest/`.
+
+Migration order: smaller modules first, then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`. `autonomy-controller.py` adopts the storage shapes at its call sites.
 
 ## Test suites
 

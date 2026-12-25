@@ -5,6 +5,7 @@
 ```sh
 mise run ci                       # = syntax + lint (pinned) + test
 mise run lint                     # ruff check, shellcheck (shell files), actionlint (workflows)
+mise run typecheck                # incremental mypy: core typed modules (mypy.ini) and web_app.py (web venv); dev/CI only
 bash scripts/check-syntax.sh      # py_compile all Python, bash -n, JSON validation
 bash scripts/offline-tests.sh     # full unittest suite, hermetic
 bash scripts/offline-tests.sh settled  # one static group (scripts/test-groups.txt), same environment

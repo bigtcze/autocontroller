@@ -10,7 +10,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import quote
 
 import github_api  # only for the CommandError type: throttles and stops must propagate, not become "unreadable"
@@ -26,9 +26,12 @@ WEB_FLOW_ID = 19864447  # GitHub.com `web-flow`, the committer of commits GitHub
 RELEASE_TYPES = ('NO_RELEASE', 'FEATURE', 'HOTFIX', 'MAINTENANCE')
 
 
-def version(tag: str) -> tuple[int, int, int] | None:
+def version(tag: object) -> tuple[int, int, int] | None:
     match = SEMVER.fullmatch(str(tag or ''))
-    return tuple(map(int,match.groups())) if match else None
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    return int(major), int(minor), int(patch)
 
 
 def is_feature_release(tag: str, previous_tag: str | None) -> bool:
@@ -209,9 +212,10 @@ def slim_pr(pr: dict) -> dict:
     Everything the facts and the verified-identity checks use (number, title, body for advisory IDs, merged_at,
     base ref and repository, user identity, head repository) and nothing else.
     """
-    base = pr.get('base') if isinstance(pr.get('base'), dict) else {}
-    head = pr.get('head') if isinstance(pr.get('head'), dict) else {}
-    user = pr.get('user') if isinstance(pr.get('user'), dict) else None
+    raw_base, raw_head, raw_user = pr.get('base'), pr.get('head'), pr.get('user')
+    base = raw_base if isinstance(raw_base, dict) else {}
+    head = raw_head if isinstance(raw_head, dict) else {}
+    user = raw_user if isinstance(raw_user, dict) else None
     return {'number': pr.get('number'), 'title': pr.get('title'), 'body': pr.get('body'),
             'merged_at': pr.get('merged_at'),
             'base': {'ref': base.get('ref'), 'repo': _repo_name(base.get('repo'))},
@@ -239,9 +243,11 @@ def original_renovate_commit(commits: Any, head_sha: str) -> bool:
     if not head_sha or not isinstance(commits, list) or len(commits) != 1 or not isinstance(commits[0], dict):
         return False
     row = commits[0]
-    committer = row.get('committer') if isinstance(row.get('committer'), dict) else {}
-    commit = row.get('commit') if isinstance(row.get('commit'), dict) else {}
-    signature = commit.get('verification') if isinstance(commit.get('verification'), dict) else {}
+    raw_committer, raw_commit = row.get('committer'), row.get('commit')
+    committer = raw_committer if isinstance(raw_committer, dict) else {}
+    commit = raw_commit if isinstance(raw_commit, dict) else {}
+    raw_signature = commit.get('verification')
+    signature = raw_signature if isinstance(raw_signature, dict) else {}
     parents = row.get('parents')
     return (row.get('sha') == head_sha and isinstance(parents, list) and len(parents) == 1
             and is_renovate_identity(row.get('author'))
@@ -529,7 +535,8 @@ def gate_decision(outcome: str, facts: dict) -> str | None:
         return f'{outcome} may only ship verified Renovate changes; other work needs FEATURE approval'
     if outcome == 'MAINTENANCE':
         return None if facts.get('maintenance_eligible') is True else 'maintenance threshold not met'
-    security = facts.get('security') if isinstance(facts.get('security'), list) else []
+    raw_security = facts.get('security')
+    security = raw_security if isinstance(raw_security, list) else []
     severe = [row for row in security if isinstance(row, dict) and row.get('source') == 'github-advisory'
               and row.get('severity') in ('high', 'critical')]
     return None if severe else 'HOTFIX needs a verified high or critical advisory'
@@ -607,7 +614,8 @@ def parse_version_reply(text: str) -> str | None:
     return lines[-1] if sum(bool(SEMVER.fullmatch(line)) for line in lines) == 1 else None
 
 
-def _workflow_runs(repo: str, workflow: str, sha: str, gh_json: Callable, extra_query: str = ''):
+def _workflow_runs(repo: str, workflow: str, sha: str, gh_json: Callable[..., Any],
+                   extra_query: str = '') -> tuple[list[dict[str, Any]] | None, list[str]]:
     """Validated rows of `workflow`'s runs on `sha`: (rows | None, errors).
 
     Only the gh call, the validation of its envelope and the path/sha row filter are shared. Each caller keeps its own
@@ -636,7 +644,8 @@ def _successful_candidates(rows: list[dict]) -> list[dict]:
     return sorted(candidates, key=lambda r: r['id'], reverse=True)
 
 
-def _job_listing(repo: str, workflow: str, run_id: int, gh_json: Callable):
+def _job_listing(repo: str, workflow: str, run_id: int,
+                 gh_json: Callable[..., Any]) -> tuple[dict[str, Any] | None, list[str]]:
     """The job listing of one run: (listing | None, errors). Unreadable or truncated is an error (fail closed)."""
     try:
         listing = gh_json('api', f'repos/{repo}/actions/runs/{run_id}/jobs?per_page=100')
@@ -651,7 +660,8 @@ def _job_listing(repo: str, workflow: str, run_id: int, gh_json: Callable):
     return listing, []
 
 
-def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...], gh_json: Callable):
+def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
+                      gh_json: Callable[..., Any]) -> tuple[int | None, bool, list[str]]:
     """Find a successful run of `workflow` on exactly `sha` whose jobs all succeeded once each.
 
     Returns (run_id | None, pending, errors). `pending` is True when a non-completed run of that
@@ -660,13 +670,13 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
     if not HEX40.fullmatch(sha or ''):
         return None, False, ['qualification sha must be 40 hex characters']
     rows, errors = _workflow_runs(repo, workflow, sha, gh_json)
-    if errors:
+    if errors or rows is None:
         return None, False, errors
     pending = any(r.get('status') != 'completed' for r in rows)
     for run in _successful_candidates(rows):
         run_id = run['id']
         listing, errors = _job_listing(repo, workflow, run_id, gh_json)
-        if errors:
+        if errors or listing is None:
             return None, pending, errors
         job_rows = listing['jobs']
         ok = all(sum(1 for j in job_rows if isinstance(j, dict) and j.get('name') == name) == 1
@@ -678,7 +688,8 @@ def qualification_run(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
     return None, pending, []
 
 
-def missing_qualification_jobs(repo: str, workflow: str, sha: str, jobs: tuple[str, ...], gh_json: Callable):
+def missing_qualification_jobs(repo: str, workflow: str, sha: str, jobs: tuple[str, ...],
+                               gh_json: Callable[..., Any]) -> tuple[int, list[str], list[str]] | None:
     """Configured job names absent from the newest successful run of `workflow` on `sha`.
 
     Returns (run_id, missing, observed) or None. Only definitive evidence counts, so nothing is reported on a guess:
@@ -690,14 +701,14 @@ def missing_qualification_jobs(repo: str, workflow: str, sha: str, jobs: tuple[s
     if not HEX40.fullmatch(sha or ''):
         return None
     rows, errors = _workflow_runs(repo, workflow, sha, gh_json)
-    if errors or any(r.get('status') != 'completed' for r in rows):
+    if errors or rows is None or any(r.get('status') != 'completed' for r in rows):
         return None
     candidates = _successful_candidates(rows)
     if not candidates:
         return None
     run_id = candidates[0]['id']
     listing, errors = _job_listing(repo, workflow, run_id, gh_json)
-    if errors:
+    if errors or listing is None:
         return None
     job_rows = listing['jobs']
     if (not job_rows or 'total_count' not in listing or isinstance(listing['total_count'], bool)
@@ -710,7 +721,8 @@ def missing_qualification_jobs(repo: str, workflow: str, sha: str, jobs: tuple[s
     return (run_id, missing, observed) if missing else None
 
 
-def failed_qualification_run(repo: str, workflow: str, sha: str, gh_json: Callable):
+def failed_qualification_run(repo: str, workflow: str, sha: str,
+                             gh_json: Callable[..., Any]) -> tuple[int | None, list[str]]:
     """Newest completed, non-successful run of `workflow` on exactly `sha`.
 
     Returns (run_id | None, errors). A truncated or unreadable listing returns errors (fail closed).
@@ -718,7 +730,7 @@ def failed_qualification_run(repo: str, workflow: str, sha: str, gh_json: Callab
     if not HEX40.fullmatch(sha or ''):
         return None, ['qualification sha must be 40 hex characters']
     rows, errors = _workflow_runs(repo, workflow, sha, gh_json)
-    if errors:
+    if errors or rows is None:
         return None, errors
     failed = [r for r in rows if r.get('status') == 'completed' and r.get('conclusion') not in (None, 'success', 'skipped')
               and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
@@ -730,7 +742,8 @@ def failed_qualification_run(repo: str, workflow: str, sha: str, gh_json: Callab
 RELEASE_RUN_FAILED = ('failure', 'timed_out', 'startup_failure', 'cancelled')
 
 
-def release_workflow_failure(repo: str, workflow: str, tag: str, sha: str, gh_json: Callable):
+def release_workflow_failure(repo: str, workflow: str, tag: str, sha: str,
+                             gh_json: Callable[..., Any]) -> tuple[int | None, list[str]]:
     """Confirmed failure of the native release workflow for exactly (`tag`, `sha`): (run_id | None, errors).
 
     Only the newest push run of that workflow for the tag decides (highest id). It counts as a failure only when it
@@ -740,7 +753,7 @@ def release_workflow_failure(repo: str, workflow: str, tag: str, sha: str, gh_js
     if not HEX40.fullmatch(sha or ''):
         return None, ['release sha must be 40 hex characters']
     rows, errors = _workflow_runs(repo, workflow, sha, gh_json, extra_query='&event=push')
-    if errors:
+    if errors or rows is None:
         return None, errors
     mine = [r for r in rows if r.get('event') == 'push' and r.get('head_branch') == tag
             and isinstance(r.get('id'), int) and not isinstance(r.get('id'), bool)]
@@ -959,7 +972,7 @@ def _urls(text: str) -> set[str]:
     return {u.rstrip(NOTES_TRAILING) for u in NOTES_URL.findall(text)}
 
 
-def _url_tokens(text: str):
+def _url_tokens(text: str) -> Iterator[str]:
     """Each whitespace-delimited token of `text` that contains `://` or `www.` (backslashes ignored, any case), with
     surrounding punctuation stripped. An autolink's inner URL is its own token. Must match what GitHub renders."""
     text = NOTES_AUTOLINK.sub(lambda m: ' ' + m[0][1:-1] + ' ', text)
@@ -1026,7 +1039,9 @@ def notes_link_errors(notes: Any, repo: str, tag: str, base_tag: str | None, doc
              if not NOTES_CLOSING.match(text, m.end())]
     if glued:
         errors.append('a link, image or autolink may be followed only by punctuation or a space')
-    labels, image_targets, link_targets = [], [], []
+    labels: list[str] = []
+    image_targets: list[str] = []
+    link_targets: list[str] = []
 
     def take(m: re.Match) -> str:
         (image_targets if m[1] else link_targets).append(m[3])
@@ -1121,7 +1136,7 @@ def cut_at_space(text: str, limit: int) -> str:
     return text[:breaks[-1]].rstrip() if breaks else ''
 
 
-def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple[list[dict], list[dict]]:
+def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """(documentation, screenshots) evidence read from the candidate `sha` (the tag does not exist yet).
 
     Documentation: the root README, then the documentation files this release changed (most changed first), skipping
@@ -1135,7 +1150,8 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
     changed: dict[str, int] = {}
     for row in files if isinstance(files, list) else []:
         if isinstance(row, dict) and isinstance(row.get('filename'), str):
-            counts = [row.get(k) if isinstance(row.get(k), int) else 0 for k in ('additions', 'deletions')]
+            additions, deletions = row.get('additions'), row.get('deletions')
+            counts = [value if isinstance(value, int) else 0 for value in (additions, deletions)]
             changed[row['filename']] = sum(counts)
 
     def usable(path: str, suffixes: tuple[str, ...]) -> bool:
@@ -1157,7 +1173,7 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
     documentation = [{'path': p, 'url': f'https://github.com/{repo}/blob/{sha}/{quote(p)}',
                       'excerpt': cut_at_space(texts[p], NOTES_DOC_CHARS)} for p in selected]
 
-    screenshots = []
+    candidates: list[tuple[bool, str, dict[str, str]]] = []
     images = sorted(p for p in blobs if usable(p, NOTES_IMAGE_SUFFIXES))
     for path in images:
         name = path.rsplit('/', 1)[-1]
@@ -1167,9 +1183,9 @@ def notes_documents(repo: str, sha: str, files: Any, gh_json: Callable) -> tuple
                         for line in text.splitlines() if mention.search(line)), None)
         if context is None and path not in changed:
             continue
-        screenshots.append((context is None, path, {'path': path, 'url': f'https://github.com/{repo}/raw/{sha}/{quote(path)}',
-                                                    'context': (context or '')[:NOTES_CONTEXT_CHARS]}))
-    screenshots = [row for _, _, row in sorted(screenshots, key=lambda t: (t[0], t[1]))[:NOTES_SCREENSHOT_LIMIT]]
+        candidates.append((context is None, path, {'path': path, 'url': f'https://github.com/{repo}/raw/{sha}/{quote(path)}',
+                                                   'context': (context or '')[:NOTES_CONTEXT_CHARS]}))
+    screenshots = [row for _, _, row in sorted(candidates, key=lambda t: (t[0], t[1]))[:NOTES_SCREENSHOT_LIMIT]]
     return documentation, screenshots
 
 

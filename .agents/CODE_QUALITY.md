@@ -32,6 +32,14 @@
   actionlint (workflows, with ShellCheck on `run:` steps) run via `mise run lint`
   and in `mise run ci` (issue #155). Do not add other linters, or widen Ruff
   rules into style churn, without an Issue; do not reformat unrelated code.
+- Type checking: mypy (pinned in `mise.toml`, config in `mypy.ini`) runs via
+  `mise run typecheck` and in `mise run ci`. It is incremental: the core typed
+  modules must stay fully annotated, and the controller's storage shapes
+  (TypedDicts in `storage.py`) are checked at the typed boundaries only. Use
+  `cast` or `Any` only for truly dynamic data (sqlite rows, parsed JSON), and
+  every `# type: ignore` needs a specific error code and a reason. Route handlers
+  in `web_app.py` stay unannotated (FastAPI return annotations change
+  `web/openapi.json`). Unchecked modules are listed in `docs/DEVELOPMENT.md`.
 - Comments explain safety reasons and invariants, not history.
 
 ## Module size and cohesion

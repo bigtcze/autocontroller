@@ -53,6 +53,7 @@ fetch --out DIR` and `runtime install --archives DIR`). The tests run offline.
 ```sh
 mise run ci                  # syntax + lint + full offline regression suite
 mise run lint                # Ruff, ShellCheck and actionlint (pinned in mise.toml; dev/CI only, not runtime dependencies)
+mise run typecheck           # incremental mypy over the core typed modules and web_app.py (pinned; dev/CI only; docs/DEVELOPMENT.md)
 mise run web                 # web GUI in web/: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, build (Node pinned in mise.toml; dev/CI only)
 # without mise: syntax and tests only; Ruff, ShellCheck and actionlint need `mise run lint` or pinned tools.
 # The first mise tool install needs network; the offline guarantee applies to the test suite.

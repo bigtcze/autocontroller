@@ -719,27 +719,30 @@ class ProviderConfigWriteOut(ProviderConfigOut):
 
 # Documented error responses. The codes match web_app's handlers. Every 422 is ErrorOut: body and path validation
 # answer `invalid_request` with the field names only (see the RequestValidationError handler).
-_E = {'model': ErrorOut}
-ERR_UNAUTH = {401: {**_E, 'description': 'No valid session cookie (`unauthenticated`).'}}
-ERR_CSRF = {403: {**_E, 'description': '`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`.'}}
-ERR_MUTATION = {415: {**_E, 'description': '`json_required`: mutations need application/json.'}, **ERR_CSRF}
-ERR_BUSY = {409: {**_E, 'description': '`conflict`, `busy` or `refused`: the management layer refused the change.'}}
-ERR_NOT_FOUND = {404: {**_E, 'description': '`not_found`: unknown project, role or log.'}}
-ERR_RUNTIME = {503: {**_E, 'description': '`runtime_unavailable` or `auth_unavailable`.'}}
-ERR_MEMORY = {503: {**_E, 'description': '`memory_unavailable`: the memory store is missing or unreadable, Engram is '
+_E: dict[str, Any] = {'model': ErrorOut}
+# One documented response: FastAPI's `responses=` mapping of status code to OpenAPI fragment. Typed here, at the
+# shared definitions, so every route's `responses={**ERR_...}` checks; the route handlers stay unannotated.
+ResponseSpec = dict[int | str, dict[str, Any]]  # FastAPI's responses= key type
+ERR_UNAUTH: ResponseSpec = {401: {**_E, 'description': 'No valid session cookie (`unauthenticated`).'}}
+ERR_CSRF: ResponseSpec = {403: {**_E, 'description': '`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`.'}}
+ERR_MUTATION: ResponseSpec = {415: {**_E, 'description': '`json_required`: mutations need application/json.'}, **ERR_CSRF}
+ERR_BUSY: ResponseSpec = {409: {**_E, 'description': '`conflict`, `busy` or `refused`: the management layer refused the change.'}}
+ERR_NOT_FOUND: ResponseSpec = {404: {**_E, 'description': '`not_found`: unknown project, role or log.'}}
+ERR_RUNTIME: ResponseSpec = {503: {**_E, 'description': '`runtime_unavailable` or `auth_unavailable`.'}}
+ERR_MEMORY: ResponseSpec = {503: {**_E, 'description': '`memory_unavailable`: the memory store is missing or unreadable, Engram is '
                                          'unreachable, or a mutation is refused while the adapter failure marker exists.'}}
-ERR_SETTINGS = {422: {**_E, 'description': '`invalid_settings` or `invalid_request`.'}}
+ERR_SETTINGS: ResponseSpec = {422: {**_E, 'description': '`invalid_settings` or `invalid_request`.'}}
 # Routes with a body or path parameter: a validation failure or a management refusal is ErrorOut (`invalid_request`,
 # or `invalid_settings` for settings). Declaring 422 here also stops FastAPI adding its own HTTPValidationError.
-ERR_BODY = {422: {**_E, 'description': '`invalid_request` (a body or path field failed validation; `detail` names the '
+ERR_BODY: ResponseSpec = {422: {**_E, 'description': '`invalid_request` (a body or path field failed validation; `detail` names the '
                                        'fields only) or `invalid_settings`.'}}
-ERR_RATE = {429: {**_E, 'description': '`rate_limited`: too many failed attempts; see the Retry-After header.'}}
-ERR_SETUP = {403: {**_E, 'description': '`invalid_setup_token`.'},
+ERR_RATE: ResponseSpec = {429: {**_E, 'description': '`rate_limited`: too many failed attempts; see the Retry-After header.'}}
+ERR_SETUP: ResponseSpec = {403: {**_E, 'description': '`invalid_setup_token`.'},
              409: {**_E, 'description': '`already_configured`: an administrator already exists.'}}
-ERR_LOGIN = {401: {**_E, 'description': '`invalid_credentials`.'}}
-ERR_PASSWORD = {403: {**_E, 'description': '`invalid_current_password`.'}}
-ERR_PROVIDER = {422: {**_E, 'description': '`provider_error`: the runtime or the endpoint refused; `detail` is its message.'}}
-ERR_PROVIDER_CONFLICT = {409: {**_E, 'description': '`refused` (still referenced), `credentials_would_move` (a stored credential '
+ERR_LOGIN: ResponseSpec = {401: {**_E, 'description': '`invalid_credentials`.'}}
+ERR_PASSWORD: ResponseSpec = {403: {**_E, 'description': '`invalid_current_password`.'}}
+ERR_PROVIDER: ResponseSpec = {422: {**_E, 'description': '`provider_error`: the runtime or the endpoint refused; `detail` is its message.'}}
+ERR_PROVIDER_CONFLICT: ResponseSpec = {409: {**_E, 'description': '`refused` (still referenced), `credentials_would_move` (a stored credential '
                                                        'would be sent elsewhere: confirm with keep_credentials), '
                                                        '`conflict` (config changed) or `busy`.'}}
 
