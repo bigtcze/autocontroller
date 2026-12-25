@@ -44,7 +44,7 @@ rm -rf -- "$H"
 | `tests/e2e_world.py` | Disposable world: temp state, bare remotes, real git clones, transport patch, memory socket guard, external-access guard. `World(tmp, real_wrapper=True)` selects the real wrapper; `E2E_ENGRAM_BINARY` selects the Engram binary |
 | `tests/e2e_github.py` | Stateful, multi-repo, thread-safe **GitHub service double** patched at the `gh` argv level (loaded from `autonomy-controller.py` by path) |
 | `tests/e2e_agent.py` | **Scripted step engine** (`perform_step`), shared by the scripted wrapper double and the fake OpenCode. Learning operations go through the real `memory.cli()` launcher |
-| `tests/e2e_real_wrapper.py` | Launcher that loads `opencode-project-safe.py` by path and runs its `main()`. Only settle timing is shortened: `QUIET_SECONDS=0`, `time.sleep` capped at 0.05 s, and the `--interrupt-owned` drain deadline (`INTERRUPT_DRAIN_SECONDS`, 30 s in the product) set to 2 s for the fake-OpenCode suites only. The real-runtime suite sets `AUTONOMY_E2E_PRODUCT_DRAIN=1` and keeps the 30 s product deadline |
+| `tests/e2e_real_wrapper.py` | Launcher that loads `opencode-project-safe.py` by path and runs its `main()`. Only timing is shortened: `QUIET_SECONDS=0` and `time.sleep` capped at 0.05 s. The `--interrupt-owned` drain deadline (`INTERRUPT_DRAIN_SECONDS`) stays the product's 30 s, so every test that expects a drain to succeed keeps it. Only a test that expects the drain to fail sets `AUTONOMY_E2E_SHORT_DRAIN`, which makes the deadline 2 s and keeps that failure fast |
 | `tests/e2e_opencode.py` | **Fake OpenCode V2 CLI** used only by the real wrapper: `api` discovery, session list/get, interrupt, `run --title`, `run --session`, and a stateful active-session model (owned root, nested descendants, foreign roots, poll-driven lifetimes, interrupts, persisted API faults). Unmodelled forms exit 97 |
 | `tests/test_e2e_active_sessions.py` | 43 tests on the real wrapper and real controller for owned-root adoption, pending-attempt deadlines (`PendingDeadlineTests`, issue #163), descendant settling, interruption and restart, foreign and ambiguous refusal, API outage and `--interrupt-owned`. Described in the "Wrapper active-session paths" row below |
 | `tests/e2e_memory_cli.py` | Launcher that imports `memory` from the repository root and calls the real `memory.cli()`. Only `memory.ROOT` and `memory.socket_path` are redirected; it refuses an unset socket or one under `/run/user/` |
@@ -189,9 +189,11 @@ launcher. The token comparison itself happens inside `memory.cli()`.
   real subagent durations and real interrupt delivery are NOT simulated and are not verified
   live. `tests/test_e2e_active_sessions.py` proves the wrapper's and controller's decisions
   against that model only.
-- The active-session tests shorten two product timings in the launcher: the settle quiet period
-  (`QUIET_SECONDS=0`) and the `--interrupt-owned` drain deadline (2 s instead of 30 s). The
-  deadline logic is the real one; only its length is shortened.
+- The active-session tests shorten the settle quiet period in the launcher (`QUIET_SECONDS=0`). The
+  `--interrupt-owned` drain deadline stays the product's 30 s, except in the three tests that expect a
+  drain to fail (`AUTONOMY_E2E_SHORT_DRAIN`, 2 s). Those tests check that the drain fails, not how long
+  it takes. A successful drain is never timed against 2 s: `test_interrupts_owned_root_then_descendants_never_the_foreign_root`
+  delays the fake's interrupts so its first round takes about 2.1 s, and it must still drain under the product deadline.
 - `previous_guard_alive` checks a live pid whose `/proc/<pid>/cmdline` contains
   `opencode-project-safe`. The E2E test uses a stand-in process with that text in its argv. It
   does not prove the real launcher's cmdline, which is only verified on a live host.

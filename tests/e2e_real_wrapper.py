@@ -11,13 +11,14 @@ marker, the unique `[guard:...]` title, session checkpointing, the recovery turn
 (`finish_recovery` -> `resume_turn`, which requires the nonce in the output), the
 `--clear-unstarted` verification and the exit codes (78 when blocked).
 
-Only settle timing is shortened, and only inside this subprocess:
+Only timing is shortened, and only inside this subprocess:
 
 - `mod.QUIET_SECONDS` is set to 0 (the wrapper waits 60 s of quiet after a session);
 - `time.sleep` is replaced by `min(requested, 0.05)` (the wrapper polls at 1 s and 5 s);
-- `mod.INTERRUPT_DRAIN_SECONDS` is 2 s instead of 30 s, so a drain-failure test stays fast. Only the
-  fake-OpenCode suites use that override. A run with `AUTONOMY_E2E_PRODUCT_DRAIN` set (the real-runtime suite
-  does this) keeps the product deadline, because the real runtime's drain under CPU load can exceed 2 s.
+- `mod.INTERRUPT_DRAIN_SECONDS` stays the product's 30 s, unless `AUTONOMY_E2E_SHORT_DRAIN` is set. Only a test
+  that expects the drain to fail (the owned tree never empties, so the round loop runs into its deadline) sets it,
+  and then the deadline is 2 s so that failure stays fast. A test that expects a successful drain must not rely on
+  a 2 s deadline: on a slow host one round can take longer than 2 s.
 
 The OpenCode binary is `AUTONOMY_OPENCODE`, which the controller sets to the fake OpenCode V2
 shim (`tests/e2e_opencode.py`). No real OpenCode, network or production path is involved.
@@ -30,10 +31,10 @@ import time
 
 WRAPPER = Path(__file__).resolve().parent.parent / 'opencode-project-safe.py'
 SETTLE_SLEEP_CAP = 0.05
-# Drain deadline for --interrupt-owned in fake-OpenCode tests (product default: 30 s). Still a real deadline.
+# Drain deadline for --interrupt-owned when a failed-drain test opts in (product default: 30 s). Still a real deadline.
 INTERRUPT_DRAIN_SECONDS_E2E = 2
-# Set by the real-runtime suite (tests/real_runtime.py wrapper_env): keep the product deadline.
-PRODUCT_DRAIN_FLAG = 'AUTONOMY_E2E_PRODUCT_DRAIN'
+# Set only by tests that expect the drain to fail (see the module docstring).
+SHORT_DRAIN_FLAG = 'AUTONOMY_E2E_SHORT_DRAIN'
 
 
 def load_wrapper():
@@ -55,7 +56,7 @@ def main(argv: list[str]) -> int:
     time.sleep = lambda seconds: real_sleep(min(float(seconds), SETTLE_SLEEP_CAP))
     module = load_wrapper()
     module.QUIET_SECONDS = 0
-    if not os.environ.get(PRODUCT_DRAIN_FLAG):
+    if os.environ.get(SHORT_DRAIN_FLAG):
         module.INTERRUPT_DRAIN_SECONDS = INTERRUPT_DRAIN_SECONDS_E2E
     sys.argv = [str(WRAPPER), *argv]
     module.main()

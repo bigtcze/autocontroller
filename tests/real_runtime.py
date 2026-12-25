@@ -246,9 +246,7 @@ class RealRuntime:
                 'AUTONOMY_PROJECT_ROOT': str(self.repo), 'AUTONOMY_PROJECT_NAME': 'alpha',
                 'AUTONOMY_OPENCODE': str(LAUNCHER),
                 'AUTONOMY_CONTROLLER_DB': str(self.base / 'controller.db'),
-                'AUTONOMY_QUOTA_STATE': str(self.base / 'controller.db'),
-                # The product drain deadline: the real runtime's drain is not sized for the fake's 2 s.
-                'AUTONOMY_E2E_PRODUCT_DRAIN': '1'}
+                'AUTONOMY_QUOTA_STATE': str(self.base / 'controller.db')}
 
     def wrapper(self, title='e2e', prompt='do it', timeout=TIMEOUT * 2):
         """The REAL safe wrapper through the launcher-shaped entry point (tests/e2e_real_wrapper.py)."""
