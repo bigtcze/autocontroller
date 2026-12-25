@@ -65,7 +65,7 @@ RELEASE_PHASE_RANK = {"create": 0, "prepare": 1, "qualify": 2, "approval": 3, "p
 DRAIN_REQUEST = "drain.request"
 DRAIN_READY = "drain.ready"
 # Startup readiness marker, bound to this process (pid + start ticks). Published only after Engram and
-# every enabled worker initialized; removed on shutdown. Read by lifecycle.controller_ready.
+# every enabled worker initialized; removed on shutdown. Read by lifecycle_service.controller_ready.
 CONTROLLER_READY = "ready.json"
 
 

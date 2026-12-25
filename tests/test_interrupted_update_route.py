@@ -6,7 +6,7 @@ The route is `python3 <extracted>/onboarding.py update --recover --yes --install
 - The install is a temp tree in release format holding a previous release. That stand-in is this checkout's files
   without the programs the previous release did not ship, and each .py executable carries a marker line.
   It has its state, the real transition record, and a real rollback/incoming snapshot that holds a state copy.
-- The update is interrupted by lifecycle.install_program_files with its copy stopped at each point.
+- The update is interrupted by lifecycle_program.install_program_files with its copy stopped at each point.
 - Recovery runs as a subprocess with an isolated HOME and PATH. The only fake is a systemctl that reports an inactive
   unit, so nothing starts. The program dirs tests/ and web/ are stubs, because recovery does not read them.
 

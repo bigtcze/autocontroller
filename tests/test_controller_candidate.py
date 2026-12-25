@@ -140,7 +140,7 @@ class ActivationLockTest(unittest.TestCase):
         self.assertFalse(lifecycle_legacy.legacy_request_path(self.root).exists())
 
     def test_a_database_the_wizard_created_before_the_first_start_activates_and_syncs_its_projects(self):
-        # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle._create_fresh_database). The
+        # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle_database._create_fresh_database). The
         # controller's first start then finds an existing current-schema database: no legacy import, no OMO role import,
         # no runtime restart, but its config projects are still registered.
         import lifecycle

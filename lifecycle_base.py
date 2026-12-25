@@ -8,7 +8,9 @@ Writes are staged next to the destination and atomically replaced.
 
 `operation` is the only place that takes lifecycle.lock (blocking) and onboarding.lock together. It is taken by
 update and rollback (lifecycle.py), uninstall and remove (lifecycle_removal), recover (lifecycle_transition) and the
-onboarding apply (onboarding.py). Every caller takes it before it changes the install. `_lifecycle_lock_held` only probes."""
+onboarding apply (onboarding.py). Other takers: `_create_fresh_database` (lifecycle_database) and the controller's
+activation (autonomy-controller.py), both non-blocking; onboarding.py also takes onboarding.lock directly.
+`_lifecycle_lock_held` only probes."""
 from __future__ import annotations
 
 import fcntl
@@ -177,7 +179,9 @@ def _present(path: Path) -> bool:
 
 
 # ---- file reads and exclusive writes ------------------------------------------------
-# _write_exclusive is the only creator here (O_EXCL, O_NOFOLLOW); the others read. Status and doctor use the readers.
+# _write_exclusive creates with O_EXCL and O_NOFOLLOW. _copy and _write_json stage a temp file and replace it.
+# The readers do not write.
+
 
 def _digest(path: Path) -> str | None:
     if path.is_symlink() or not path.is_file():

@@ -467,7 +467,7 @@ class MainReadinessTest(unittest.TestCase):
 
 
 class ProbeRequirementTest(unittest.TestCase):
-    """lifecycle.healthy readiness: observed AND window elapsed; bounded; reasons are reported."""
+    """lifecycle_service.healthy readiness: observed AND window elapsed; bounded; reasons are reported."""
 
     def run_healthy(self, ready, *, state=HEALTHY_STATE, seconds=3, ready_timeout=10, check=lambda: True):
         clock = FakeClock()

@@ -124,7 +124,7 @@ class DrainTest(unittest.TestCase):
 
 
 class ControllerDrainContractTest(unittest.TestCase):
-    """The real controller's sync_drain_ready must produce what lifecycle.drain_ready accepts."""
+    """The real controller's sync_drain_ready must produce what lifecycle_service.drain_ready accepts."""
 
     def test_sync_writes_ready_that_lifecycle_accepts(self):
         with tempfile.TemporaryDirectory() as tmp:

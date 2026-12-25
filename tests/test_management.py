@@ -3680,7 +3680,7 @@ class UpdateLaunchTests(unittest.TestCase):
         previous.mkdir(parents=True, exist_ok=True)
         (previous / 'VERSION').write_text(json.dumps({'tag': 'v1.0.0', 'commit': 'b' * 40}), encoding='utf-8')
         if present:
-            # A real program set must list release_artifacts.py among its executables (lifecycle._check_program).
+            # A real program set must list release_artifacts.py among its executables (lifecycle_program._check_program).
             program = {'schema': 2, 'executable': ['release_artifacts.py'], 'data': list(data_names), 'dirs': []}
             (previous / 'PROGRAM.json').write_text(json.dumps(program), encoding='utf-8')
 
