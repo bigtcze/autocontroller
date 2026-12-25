@@ -588,17 +588,16 @@ class RepositoryContractTests(unittest.TestCase):
                             for command in typecheck))
         mypy_ini = configparser.ConfigParser()
         mypy_ini.read(ROOT / 'mypy.ini', encoding='utf-8')
-        self.assertEqual(mypy_ini['mypy']['follow_imports'], 'silent')
-        self.assertNotIn('ignore_missing_imports', mypy_ini['mypy'])
-        # The core check: the checked-file list and the strict section must name the same modules. A module in one
-        # list only fails here; this does not check the annotations themselves, which mypy checks.
-        self.assertTrue(mypy_ini.getboolean('mypy', 'check_untyped_defs', fallback=False))
-        files = {Path(name.strip()).stem for name in mypy_ini['mypy']['files'].split(',')}
-        strict = {module.strip() for section in mypy_ini.sections()
-                  if section.startswith('mypy-') and mypy_ini.getboolean(section, 'disallow_untyped_defs', fallback=False)
-                  for module in section[len('mypy-'):].split(',')}
+        # Exact comparison: every option of [mypy] and every section is compared, so a relaxing option (ignore_errors,
+        # exclude, disable_error_code) or an extra per-module section fails here. Dropping a module from both the
+        # files list and the strict header is not detected.
+        config = {name: dict(mypy_ini[name]) for name in mypy_ini.sections()}
+        core = config.pop('mypy')
+        files = [name.strip().removesuffix('.py') for name in core.pop('files').split(',')]
         self.assertIn('storage', files)
-        self.assertEqual(files, strict)
+        self.assertEqual(core, {'python_version': '3.11', 'follow_imports': 'silent', 'check_untyped_defs': 'True',
+                                'warn_unused_ignores': 'True', 'warn_redundant_casts': 'True'})
+        self.assertEqual(config, {'mypy-' + ','.join(files): {'disallow_untyped_defs': 'True'}})
         # The workflow's checks job must verify the web venv before the typecheck step needs it.
         text = workflow_text('regression.yml')
         checks = text[text.index('\n  checks:'):]
