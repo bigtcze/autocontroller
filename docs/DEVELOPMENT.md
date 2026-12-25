@@ -49,7 +49,7 @@ mypy reports a mistyped TypedDict key on subscript access (`coord["tag"] = ...`)
 
 Type checking does not cover the modules below. Imports from them are followed silently, so errors inside them are not reported, and callers inside them are not checked against the shapes:
 
-- `autonomy-controller.py`, `opencode-project-safe.py`, `lifecycle.py`, `management.py`, `memory.py`, `onboarding.py`, `managed_runtime.py`, `opencode_probe.py`, `release_artifacts.py`, `task_tools.py` and `ast_grep_tools.py`;
+- `autonomy-controller.py`, `opencode-project-safe.py`, the `guard_*.py` modules, `lifecycle.py`, `management.py`, `memory.py`, `onboarding.py`, `managed_runtime.py`, `opencode_probe.py`, `release_artifacts.py`, `task_tools.py` and `ast_grep_tools.py`;
 - `tests/`, `scripts/` and `vmtest/`.
 
 To move a module into the checked set:

@@ -406,7 +406,7 @@ CI_WAIT_ASSESS_SECONDS = 3600
 CI_WAIT_VERDICT = re.compile(r"^AUTOCONTROLLER_CI_WAIT: (legitimate|remediated|blocked)\b(.*)$", re.M)
 CI_WAIT_FINDINGS_CAP = 1500
 # --retire-timed-out-root exit code (issue #260): the wrapper verified the recovery root stopped but kept its marker
-# because the checkout is detached or mid-operation. Must match opencode-project-safe.py RETIRE_CHECKOUT_REFUSED.
+# because the checkout is detached or mid-operation. Must match RETIRE_CHECKOUT_REFUSED in guard_pending.py.
 RETIRE_CHECKOUT_REFUSED = 3
 # Outcome of an AI-free Renovate merge task given back to selection before any agent ran on it (issue #230).
 RENOVATE_REQUEUED = "renovate-requeued"
@@ -420,9 +420,9 @@ DEFERRAL_PREFIX = "AUTOCONTROLLER_TASK_DEFERRED:"
 TASK_DEFERRED = re.compile(r"^AUTOCONTROLLER_TASK_DEFERRED: until=(\S+) reason=(.*)$")
 # First line of a checkpoint's review_feedback while the last phase result stands rejected (issue #256).
 REJECTION_PREFIX = "Phase result rejected at the last controller check: "
-# The recovery completion nonce the wrapper appends to a same-root recovery turn (opencode-project-safe.py).
+# The recovery completion nonce the wrapper appends to a same-root recovery turn (guard_recovery.py).
 RECOVERY_NONCE = re.compile(r"PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}")
-# Every wrapper status line (opencode-project-safe.py log()) starts with this prefix.
+# Every wrapper status line (guard_api.py log()) starts with this prefix.
 GUARD_LOG_PREFIX = "[autonomy-guard] "
 # A known deadline further away than this is treated as unknown (periodic backoff), never clamped.
 DEFERRAL_MAX_SECONDS = 90 * 86400
@@ -1126,7 +1126,7 @@ def task_deferral(output: str, now: float | None = None) -> tuple[float | None, 
     (None): the periodic backoff applies, never a clamp.
     """
     lines = [line for line in output.splitlines() if line.strip()]
-    # The wrapper prints its own `[autonomy-guard] ...` lines after OpenCode returns (opencode-project-safe.py log()):
+    # The wrapper prints its own `[autonomy-guard] ...` lines after OpenCode returns (guard_api.py log()):
     # drop only those trailing lines, then the one optional recovery nonce, before the last-line rule.
     while lines and lines[-1].startswith(GUARD_LOG_PREFIX):
         lines = lines[:-1]

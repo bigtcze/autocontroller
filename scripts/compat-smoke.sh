@@ -47,7 +47,7 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' \
 
 echo "== imports (side-effect-free runtime modules)"
 # Each module is loaded from its file, so a missing file or a top-level error fails here.
-# opencode-project-safe.py is not imported: it reads AUTONOMY_* variables at import time.
+# opencode-project-safe.py and the guard_*.py modules are not imported: guard_api reads AUTONOMY_* variables at import time.
 python3 -B - <<'PY'
 import importlib.util
 import sys
@@ -97,7 +97,7 @@ print('config ok: config.example.json (with one placeholder project)')
 PY
 
 echo "== compile every top-level runtime module in memory (no __pycache__, no import)"
-# opencode-project-safe.py reads AUTONOMY_* variables at import time, so it is compiled, not imported.
+# opencode-project-safe.py and the guard_*.py modules read AUTONOMY_* variables at import time, so they are compiled, not imported.
 python3 -B - <<'PY'
 from pathlib import Path
 

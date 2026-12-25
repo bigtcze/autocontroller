@@ -1,5 +1,4 @@
 """Read-only `--oracle-reviews` evidence listing in the safe wrapper (stubbed OpenCode API, no network)."""
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -9,6 +8,8 @@ import urllib.parse
 from pathlib import Path
 from unittest.mock import patch
 
+import wrapper_loader
+
 WRAPPER = Path(__file__).resolve().parents[1] / 'opencode-project-safe.py'
 PROJECT = 'demo'
 ROOT_TITLE = 'demo kind #5 [guard:1-2]'
@@ -16,13 +17,9 @@ HEAD_TREE = 'a' * 40
 
 
 def load_wrapper(tmp):
-    env = {'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': PROJECT,
-           'AUTONOMY_CONTROLLER_DB': tmp + '/controller.db', 'AUTONOMY_OPENCODE': '/bin/true'}
-    with patch.dict(os.environ, env):
-        spec = importlib.util.spec_from_file_location('oracle_wrapper', str(WRAPPER))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    return mod
+    return wrapper_loader.load_wrapper(
+        'oracle_wrapper', AUTONOMY_PROJECT_ROOT=tmp, AUTONOMY_PROJECT_NAME=PROJECT,
+        AUTONOMY_CONTROLLER_DB=tmp + '/controller.db', AUTONOMY_OPENCODE='/bin/true')
 
 
 class FakeApi:
@@ -85,11 +82,13 @@ class OracleReviewsTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
         self.mod = load_wrapper(self.tmp)
+        self.guard_api = self.mod.guards['guard_api']
+        self.guard_reviews = self.mod.guards['guard_reviews']
 
     def run_listing(self, api, head_tree=HEAD_TREE):
-        with patch.object(self.mod, 'opencode_api', side_effect=api), \
-                patch.object(self.mod, 'verify_v2_service', return_value=None):
-            return self.mod.oracle_reviews('kind', 5, head_tree)
+        with patch.object(self.guard_api, 'opencode_api', side_effect=api), \
+                patch.object(self.guard_api, 'verify_v2_service', return_value=None):
+            return self.guard_reviews.oracle_reviews('kind', 5, head_tree)
 
     def base_sessions(self, **extra):
         sessions = {'ses_root': root('ses_root', directory=self.tmp)}
@@ -294,7 +293,9 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.mod = load_wrapper(str(self.root))
-        self.mod.ROOT = self.root.resolve()
+        self.guard_api = self.mod.guards['guard_api']
+        self.guard_reviews = self.mod.guards['guard_reviews']
+        self.guard_api.ROOT = self.root.resolve()
 
     def snapshot(self, extra=None, change=None, remove=(), gitlink=None, chmod=None):
         """Snapshot tree of the checkout's files (plus extras), built from the store only; ROOT is never written."""
@@ -319,7 +320,7 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
                               text=True, timeout=60).stdout.strip()
 
     def classify(self, tree):
-        return self.mod._compare_tree('proj_1', tree, self.head_tree)
+        return self.guard_reviews._compare_tree('proj_1', tree, self.head_tree)
 
     def test_extra_git_ignored_files_are_equivalent(self):
         # Reproduces the live case: OpenCode snapshot holds files under the ignored `.agent/`.
@@ -348,7 +349,7 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
 
     def test_missing_snapshot_store_is_unverifiable(self):
         tree = self.snapshot(extra={'.agent/n.md': 'x'})
-        self.mod.ROOT = Path(self.data_home).resolve()  # no store has this worktree
+        self.guard_api.ROOT = Path(self.data_home).resolve()  # no store has this worktree
         self.assertEqual(self.classify(tree)[0], 'unverifiable')
 
     def test_wrong_worktree_store_is_unverifiable(self):
@@ -373,7 +374,7 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
 
     def test_git_timeout_is_infrastructure_failure_not_evidence(self):
         tree = self.snapshot(extra={'.agent/n.md': 'x'})
-        with patch.object(self.mod.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 60)):
+        with patch.object(self.guard_reviews.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 60)):
             with self.assertRaises(subprocess.TimeoutExpired):
                 self.classify(tree)
 
@@ -396,9 +397,9 @@ class SnapshotTreeClassificationTests(unittest.TestCase):
                       pages={'parentID=null': [{'data': [root('ses_root', directory=str(self.root))],
                                                 'cursor': {'next': None}}],
                              'parentID=ses_root': [{'data': [sessions['ses_o']], 'cursor': {'next': None}}]})
-        with patch.object(self.mod, 'opencode_api', side_effect=api), \
-                patch.object(self.mod, 'verify_v2_service', return_value=None):
-            cand = self.mod.oracle_reviews('kind', 5, self.head_tree)['candidates'][0]
+        with patch.object(self.guard_api, 'opencode_api', side_effect=api), \
+                patch.object(self.guard_api, 'verify_v2_service', return_value=None):
+            cand = self.guard_reviews.oracle_reviews('kind', 5, self.head_tree)['candidates'][0]
         self.assertEqual(cand['tree_checks'][tree]['result'], 'equivalent')
         self.assertNotIn(self.head_tree, cand['tree_checks'])
 

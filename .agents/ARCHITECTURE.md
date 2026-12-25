@@ -8,7 +8,7 @@
 | `autocontroller.service` | systemd user unit (`NoNewPrivileges`, `UMask=0077`, private `RuntimeDirectory`) |
 | `onboarding.py` | Interactive/resumable enrollment; CLI entry point |
 | `autonomy-controller.py` | Main loop, `ProjectWorker` per repository, GitHub/CI/merge/release orchestration, checkpoint recovery |
-| `opencode-project-safe.py` | Wrapper around the pinned OpenCode CLI/API owning exactly one root session per task |
+| `opencode-project-safe.py`, `guard_*.py` | Wrapper around the pinned OpenCode CLI/API owning exactly one root session per task. The CLI and guarded run are in the wrapper; the guard logic is split into `guard_*.py` modules beside it (see docs/ARCHITECTURE.md "Guard modules") |
 | `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, qualification validation and repair-label provisioning); release-notes prompt, output normalisation and validation |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
