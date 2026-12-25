@@ -689,11 +689,12 @@ class ReleaseFixtureContractTests(unittest.TestCase):
 
 class StorageModuleContractTests(unittest.TestCase):
     """storage.py is the interface; its parts depend one way and leave the write transaction to Store (issue #160)."""
-    DOMAINS = {'storage_projects', 'storage_tasks', 'storage_executions', 'storage_releases', 'storage_quota',
-               'storage_models'}
+    SHARED = {'storage', 'storage_connection', 'storage_schema', 'storage_transaction', 'storage_import'}
 
     def setUp(self):
         self.trees = {p.stem: ast.parse(p.read_text(encoding='utf-8')) for p in ROOT.glob('storage*.py')}
+        self.assertLess(self.SHARED, set(self.trees))
+        self.domains = set(self.trees) - self.SHARED  # every other part is a domain, so a new one is covered too
 
     def imports(self, name):
         found = set()
@@ -705,24 +706,27 @@ class StorageModuleContractTests(unittest.TestCase):
         return found & set(self.trees)
 
     def test_parts_never_import_storage_and_domains_never_import_each_other(self):
-        self.assertLess(self.DOMAINS, set(self.trees))
         for name in set(self.trees) - {'storage'}:
             self.assertNotIn('storage', self.imports(name), name)
-        for name in self.DOMAINS:
+        for name in self.domains:
             self.assertEqual(self.imports(name), {'storage_connection'}, name)
 
     def test_domain_modules_never_control_a_transaction(self):
-        for name in self.DOMAINS | {'storage_transaction', 'storage_import'}:
+        for name in self.domains | {'storage_transaction', 'storage_import'}:
             for node in ast.walk(self.trees[name]):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
                     self.assertNotRegex(node.value, r'^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\b', name)
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr.startswith('execute')):  # SQL keywords are case-insensitive
+                    for part in (c for arg in node.args for c in ast.walk(arg) if isinstance(c, ast.Constant)):
+                        self.assertNotRegex(str(part.value), r'(?i)^\s*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT)\b', name)
                 if isinstance(node, ast.Attribute):
                     self.assertNotIn(node.attr, ('commit', 'rollback', 'executescript'), name)
 
     def test_no_domain_operation_shadows_another(self):
         for suffix in ('Reads', 'Writes'):
             owner = {}
-            for name in self.DOMAINS:
+            for name in self.domains:
                 for cls in self.trees[name].body:
                     if isinstance(cls, ast.ClassDef) and cls.name.endswith(suffix):
                         for method in cls.body:

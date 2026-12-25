@@ -2,8 +2,8 @@
 
 Holds the storage errors, the database location, the pragmas every connection gets, and the two bases the domain
 modules extend: ``Reads`` (operations on the calling thread's connection) and ``Writes`` (operations inside the one open
-transaction). It imports no other storage module. Domain modules never open a connection for their operations and never
-begin or end a write transaction: ``storage.Store`` owns both.
+transaction). It imports no other storage module. ``storage.Store`` owns the connections and the write transaction: domain
+modules never begin or end one, and only the ``read_*`` functions of ``storage_models`` open a connection, read-only.
 """
 from __future__ import annotations
 

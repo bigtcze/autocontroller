@@ -13,6 +13,7 @@ MARKER_PURPOSES = ('task', 'release', 'legacy')
 ExecutionStatus = Literal["starting", "running", "resuming", "adopted-active", "settled", "stopped", "unstarted"]
 
 
+# The Marker loader builds a dynamic dict and casts, so mypy does not check its keys and values (docs/DEVELOPMENT.md).
 class Marker(TypedDict, total=False):
     """The wrapper's pending marker (the cycle.pending shape). Absent keys are NULL columns.
 
