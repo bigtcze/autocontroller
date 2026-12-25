@@ -98,7 +98,7 @@ class ActiveSessionBase(RealWrapperBase):
                     if p['state'] == 'open' and p['head']['sha'] == SHA_ISSUE)
 
     # ----- the REAL wrapper, invoked directly (refusals, --checkpoint, --interrupt-owned) ----
-    def direct(self, *argv: str, timeout: int = 60, quota: bool = False) -> tuple[int, str]:
+    def direct(self, *argv: str, timeout: int = 60, quota: bool = False, short_drain: bool = False) -> tuple[int, str]:
         # The controller saves the owned task before every wrapper run (owner rule); mirror that here.
         cdb.ensure_owned_task(self.world.state, 'alpha')
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.tmp),
@@ -107,6 +107,8 @@ class ActiveSessionBase(RealWrapperBase):
                'AUTONOMY_OPENCODE': str(self.world.opencode), 'AUTONOMY_PHASE': 'code'}
         if quota:
             env['AUTONOMY_QUOTA_STATE'] = str(self.world.state / storage.DB_NAME)
+        if short_drain:  # only for a test that expects the drain to fail; see tests/e2e_real_wrapper.py
+            env['AUTONOMY_E2E_SHORT_DRAIN'] = '1'
         proc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER), *argv], cwd=self.checkout, env=env,
                               capture_output=True, text=True, timeout=timeout, check=False)
         return proc.returncode, proc.stdout + proc.stderr
@@ -563,6 +565,10 @@ class InterruptOwnedTests(ActiveSessionBase):
         self.seed_child('ses_owned_grandchild', 'ses_owned_child', active_polls=-1)
         self.world.seed_opencode_session('ses_foreign', title='someone else', directory=self.checkout,
                                          active_polls=-1)
+        # Each owned interrupt takes 0.7 s, so the first drain round takes about 2.1 s, longer than the 2 s deadline of
+        # the short-drain opt-in. A successful drain must finish under the product deadline, whatever the host speed.
+        self.world.opencode.write_text(f'#!/bin/sh\ncase "$*" in */interrupt) sleep 0.7;; esac\n'
+                                       f'exec {sys.executable} {ew.FAKE_OPENCODE} "$@"\n', encoding='utf-8')
         rc, out = self.direct('--interrupt-owned')
         self.assertEqual(rc, 0, out)
         interrupts = [r['session_id'] for r in self.log_rows() if r.get('kind') == 'interrupt']
@@ -573,7 +579,7 @@ class InterruptOwnedTests(ActiveSessionBase):
     def test_ignored_interrupt_is_not_verified_and_exits_non_zero(self):
         self.seed_marker('ses_stubborn')
         self.seed_root('ses_stubborn', active_polls=-1, ignore_interrupts=True)
-        rc, out = self.direct('--interrupt-owned', timeout=60)
+        rc, out = self.direct('--interrupt-owned', timeout=60, short_drain=True)
         self.assertEqual(rc, 2, out)
         self.assertIn('did not drain', out)
 
@@ -626,7 +632,7 @@ class InterruptOwnedTests(ActiveSessionBase):
     def test_job_that_survives_cancel_fails_closed_and_keeps_the_marker(self):
         self.seed_stopped_tree('ses_stuck_root', 'ses_stuck_child')
         self.seed_job('job_stuck', 'ses_stuck_child', ignore_cancel=True)
-        rc, out = self.direct('--interrupt-owned')
+        rc, out = self.direct('--interrupt-owned', short_drain=True)
         self.assertEqual(rc, 2, out)
         self.assertIn('INTERRUPT NOT VERIFIED', out)
         self.assertIn('did not drain', out)
@@ -877,7 +883,11 @@ class PendingDeadlineTests(ActiveSessionBase):
         issue = self.add_backlog('Feature Q')
         self.seed_expired_attempt(issue, started_ago=20000, ignore_interrupts=True)
         worker = self.world.worker('alpha')
-        with patch.object(worker, 'retire_root', wraps=worker.retire_root) as retire, \
+        # The world's worker strips AUTONOMY_* from os.environ around each iteration, so the opt-in is added to this
+        # worker's wrapper environment instead (every wrapper call uses self.env()).
+        worker_env = worker.env
+        with patch.object(worker, 'env', lambda: {**worker_env(), 'AUTONOMY_E2E_SHORT_DRAIN': '1'}), \
+             patch.object(worker, 'retire_root', wraps=worker.retire_root) as retire, \
              self.assertRaises(ew.ctl.ControllerError):
             worker.one_iteration()
         retire.assert_not_called()  # retirement is never attempted without a verified interrupt
