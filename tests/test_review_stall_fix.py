@@ -6,12 +6,14 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import controller_parts  # noqa: E402
 import controller_db as cdb
 import json
 import storage
 
 spec=importlib.util.spec_from_file_location('legacy_review_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+import controller_github  # noqa: E402
 SHA='a'*40
 NEW='b'*40
 URL='https://github.com/org/demo/issues/68'
@@ -56,9 +58,9 @@ class ReviewTransition(unittest.TestCase):
     def patches(self):
         stack=ExitStack();self.addCleanup(stack.close)
         stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
-        stack.enter_context(patch.object(m,'pr_data',side_effect=lambda *a:dict(self.pr)))
+        stack.enter_context(patch.object(controller_github,'pr_data',side_effect=lambda *a:dict(self.pr)))
         stack.enter_context(patch.object(self.w,'checkout_state',return_value=('main',False)))
-        stack.enter_context(patch.object(m,'command',return_value=''))
+        stack.enter_context(patch.object(controller_github,'command',return_value=''))
         def agent(prompt,*args,**kwargs):
             self.prompts.append(prompt)
             return 0,'legacy or new OMO session completed'
@@ -134,7 +136,7 @@ class ReviewTransition(unittest.TestCase):
         self.assertEqual(first,second)
 
     def test_no_custom_verdict_token_survives(self):
-        s=(Path(__file__).resolve().parents[1]/'autonomy-controller.py').read_text()
+        s=''.join(p.read_text() for p in controller_parts.source_paths())
         self.assertNotIn('AUTOCONTROLLER_REVIEW_PASS',s)
         self.assertNotIn('AUTOCONTROLLER_REVIEW_FAIL',s)
 

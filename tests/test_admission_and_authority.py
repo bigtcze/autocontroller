@@ -17,6 +17,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+import controller_parts  # noqa: E402
 import controller_db as cdb
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,9 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('admission_controller', str(ROOT / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+import controller_github  # noqa: E402
 releases = m.releases
 bootstrap_policy = m.bootstrap
-REAL_RENOVATE_PRS = m.renovate_prs
+REAL_RENOVATE_PRS = controller_github.renovate_prs
 
 REPO = 'org/repo'
 SHA = 'a' * 40
@@ -141,16 +143,16 @@ class ControllerCase(unittest.TestCase):
         self.p(self.w, 'checkout_problem', return_value='')
         self.p(self.w, 'quota_blocked', return_value=False)
         self.p(self.w, 'cleanup_checkout')
-        self.renovate = self.p(m, 'renovate_prs', return_value=[])
-        self.issue_state = self.p(m, 'issue_state', return_value='open')
-        self.command = self.p(m, 'command', return_value='')
+        self.renovate = self.p(controller_github, 'renovate_prs', return_value=[])
+        self.issue_state = self.p(controller_github, 'issue_state', return_value='open')
+        self.command = self.p(controller_github, 'command', return_value='')
         self.set_status = self.p(self.w.project, 'set_status')
         self.items = self.p(self.w.project, 'active_items', return_value=[])
         self.p(m.GitHubProject, 'item', new=project_board_lookup.item_from_active)
         self.agent = self.p(self.w, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION'))
         # Offline guard: any GitHub read not explicitly fixture-backed by a test
         # fails loudly instead of reaching the real gh binary.
-        self.gh_json = self.p(m, 'gh_json', side_effect=self.unfixtured_gh)
+        self.gh_json = self.p(controller_github, 'gh_json', side_effect=self.unfixtured_gh)
         self.p(m.ProjectWorker, 'selection_snapshot', return_value={'cursor': 0, 'facts': {}})  # offline (issue #150)
         self.mark_bootstrap_complete()
 
@@ -225,7 +227,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         # Real _cycle: the CI gate itself must block, not a mock.
         self.stage('ci')
         self.p(self.w, 'related_pr', return_value=bootstrap_pr(merged=False))
-        self.p(m, 'pr_ci_state', return_value='failed')
+        self.p(controller_github, 'pr_ci_state', return_value='failed')
         self.gh_json.side_effect = self.bootstrap_tree_fixture()
         # This test is about the CI gate; the review gate is given a trusted candidate for the head.
         self.p(self.w, 'review_evidence', return_value=({'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve',
@@ -244,7 +246,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
     def test_failed_merged_main_ci_blocks_ordinary_work_without_ai(self):
         self.stage('postmerge', merge_commit=MERGE, ready_sha=SHA, bootstrap_main_since=time.time())
         self.p(self.w, 'related_pr', return_value=bootstrap_pr(merged=True))
-        self.p(m, 'main_ci_state', return_value='failed')
+        self.p(controller_github, 'main_ci_state', return_value='failed')
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'], 'repair')
         self.agent.assert_not_called()
@@ -363,7 +365,7 @@ class NativeRolePauseOnRepair(NativeRolePauseKeepsEvidence):
         pr = {'number': 21, 'state': 'open', 'merged_at': None, 'draft': False,
               'head': {'sha': SHA, 'repo': {'full_name': REPO}}, 'base': {'ref': 'main'}, 'merge_commit_sha': None}
         self.p(self.w, 'related_pr', return_value=pr)
-        self.p(m, 'pr_ci_state', return_value='failed')
+        self.p(controller_github, 'pr_ci_state', return_value='failed')
         self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
         self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
         self.agent.assert_not_called()
@@ -400,8 +402,8 @@ class BootstrapPriority(ControllerCase):
     def test_ordinary_work_resumes_only_after_verified_bootstrap_proof(self):
         self.items.return_value = [board_item(OTHER)]
         self.renovate.return_value = [renovate_pr(8)]
-        self.p(m, 'pr_data', return_value=renovate_pr(8))
-        self.p(m, 'gh_api_pages', return_value=[])
+        self.p(controller_github, 'pr_data', return_value=renovate_pr(8))
+        self.p(controller_github, 'gh_api_pages', return_value=[])
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
         self.assertEqual([c.args[:2] for c in cycle.call_args_list], [('renovate', 8)])
@@ -434,7 +436,7 @@ class AdmissionWithoutReady(ControllerCase):
             'rateLimit': {'cost': 1}}}
 
     def test_unset_blank_backlog_todo_and_custom_statuses_are_offered_and_others_never(self):
-        with patch.object(m, 'command', return_value=json.dumps(self.raw_board())):
+        with patch.object(controller_github, 'command', return_value=json.dumps(self.raw_board())):
             board = m.GitHubProject(REPO, 'org', 2).active_items()
         self.assertEqual({i['number'] for i in board}, {10, 11, 12, 13, 14, 15})
         self.items.return_value = board
@@ -491,8 +493,8 @@ class ForkPullRequests(ControllerCase):
         self.renovate.side_effect = REAL_RENOVATE_PRS
         fork = renovate_pr(77, head_repo='example-fork/repo')
         spoof = renovate_pr(78, head_repo='example-fork/repo', typ='User', bot_id=1)
-        self.p(m, 'gh_api_pages', side_effect=lambda path: [] if '/commits' in path else [renovate_pr(8), fork, spoof])
-        self.p(m, 'pr_data', return_value=renovate_pr(8))
+        self.p(controller_github, 'gh_api_pages', side_effect=lambda path: [] if '/commits' in path else [renovate_pr(8), fork, spoof])
+        self.p(controller_github, 'pr_data', return_value=renovate_pr(8))
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
         self.assertEqual([c.args[:2] for c in cycle.call_args_list], [('renovate', 8)])
@@ -504,7 +506,7 @@ class ForkPullRequests(ControllerCase):
         self.items.return_value = [board_item(OTHER)]
         fork = renovate_pr(77, head_repo='example-fork/repo')
         spoof = renovate_pr(78, head_repo='example-fork/repo', typ='User', bot_id=1)
-        self.p(m, 'gh_api_pages', return_value=[fork, spoof])
+        self.p(controller_github, 'gh_api_pages', return_value=[fork, spoof])
         self.gh_json.side_effect = self.activity_only_fixture
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
@@ -522,8 +524,8 @@ class ForkPullRequests(ControllerCase):
                        'state': 'OPEN', 'headRefOid': SHA, 'baseRefName': 'main',
                        'isCrossRepository': True, 'headRepository': {'nameWithOwner': 'example-fork/repo'},
                        'mergeCommit': None}]}}}}}
-        self.p(m, 'gh_json', side_effect=lambda *a, **k: payload if 'graphql' in a else {})
-        self.assertIsNone(m.linked_issue_pr(REPO, OTHER))
+        self.p(controller_github, 'gh_json', side_effect=lambda *a, **k: payload if 'graphql' in a else {})
+        self.assertIsNone(controller_github.linked_issue_pr(REPO, OTHER))
         self.agent.return_value = (1, 'failed')
         self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
         self.assertEqual(self.merge_commands(), [])
@@ -555,15 +557,19 @@ class NoAutoAdmission(ControllerCase):
         # trip or hide the check. Only executable string literals count.
         # Release coordination (design §3) admits its own coordinator and repair Issues with item-add;
         # no other function may. Task admission still never calls it (runtime test below).
-        tree = ast.parse((ROOT / 'autonomy-controller.py').read_text(encoding='utf-8'))
+        # The entry point and every controller_*.py part.
+        trees = [ast.parse(p.read_text(encoding='utf-8')) for p in controller_parts.source_paths()]
         allowed = {'admit_coordinator', 'admit_coordinator_item', 'admit_repair_issue'}
-        hits = executable_strings_containing(tree, 'item-add')
-        owners = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
-                  and any(getattr(c, 'lineno', -1) in hits for c in ast.walk(n))}
+        hits, owners = [], set()
+        for tree in trees:  # line numbers are per file
+            found = executable_strings_containing(tree, 'item-add')
+            hits += found
+            owners |= {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+                       and any(getattr(c, 'lineno', -1) in found for c in ast.walk(n))}
         self.assertTrue(hits, 'the release admission path must be the only item-add user')
         self.assertLessEqual(owners, allowed, f'unexpected item-add in {owners - allowed}')
         # The work_prompt exclusion must cover instruction text only: no executable call inside it.
-        work = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'work_prompt']
+        work = [n for tree in trees for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'work_prompt']
         self.assertEqual(len(work), 1)
         banned = {'command', 'gh_json', 'gh_api_pages', 'run'}
         for call in (n for n in ast.walk(work[0]) if isinstance(n, ast.Call)):
@@ -591,7 +597,7 @@ class NoAutoAdmission(ControllerCase):
         self.assertEqual(executable_strings_containing(inside, 'item-add'), [])
 
     def test_no_cycle_invokes_project_item_add_at_runtime(self):
-        gh = self.p(m, 'gh_json', return_value={})
+        gh = self.p(controller_github, 'gh_json', return_value={})
         self.p(self.w, 'related_pr', return_value=None)
         self.items.return_value = [board_item(OTHER)]
         self.agent.return_value = (1, 'failed')

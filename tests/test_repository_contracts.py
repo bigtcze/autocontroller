@@ -20,6 +20,7 @@ import release_artifacts
 import release_policy
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import test_groups  # noqa: E402
+import controller_parts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_DIRS = {'.git', '__pycache__', '.pytest_cache'}
@@ -35,7 +36,7 @@ UNPINNED_IMAGE = re.compile(r'(?<!distro: )\b(?:debian|ubuntu):[0-9.]+(?![0-9.])
 
 
 def global_cfg_defaults():
-    """Literal defaults of every `global_cfg.get("key", default)` in autonomy-controller.py (no import)."""
+    """Literal defaults of every `global_cfg.get("key", default)` in the controller sources (no import)."""
     def value(node):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
             return value(node.left) * value(node.right)  # e.g. 2*1024*1024*1024
@@ -45,9 +46,8 @@ def global_cfg_defaults():
         return (isinstance(node, ast.Name) and node.id == 'global_cfg') or \
                (isinstance(node, ast.Attribute) and node.attr == 'global_cfg')
 
-    tree = ast.parse((ROOT / 'autonomy-controller.py').read_text(encoding='utf-8'))
     defaults = {}
-    for node in ast.walk(tree):
+    for node in (n for p in controller_parts.source_paths() for n in ast.walk(ast.parse(p.read_text(encoding='utf-8')))):
         if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'get'
                 and is_global_cfg(node.func.value) and len(node.args) == 2
                 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
@@ -840,6 +840,66 @@ class LifecycleModuleContractTests(unittest.TestCase):
                     imported.add(node.module)
             for other in imported & set(parts):
                 self.assertLess(shipped.index(f'{other}.py'), shipped.index(f'{name}.py'), name)
+
+
+class ControllerModuleContractTests(unittest.TestCase):
+    """autonomy-controller.py is the entry point over the controller_*.py parts (#157): the parts ship first, in import
+    order, and never import the entry point back. Names are always reached through the owning module."""
+    ENTRY = 'autonomy-controller.py'
+
+    def setUp(self):
+        self.parts = {p.stem: ast.parse(p.read_text(encoding='utf-8')) for p in ROOT.glob('controller_*.py')}
+        self.entry = ast.parse((ROOT / self.ENTRY).read_text(encoding='utf-8'))
+        self.assertTrue(self.parts)
+
+    @staticmethod
+    def imported(node):
+        if isinstance(node, ast.Import):
+            return {alias.name for alias in node.names}
+        return {node.module or ''} if isinstance(node, ast.ImportFrom) else set()
+
+    def test_no_part_loads_the_entry_point(self):
+        for name, tree in self.parts.items():
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    self.assertNotEqual(node.attr, 'spec_from_file_location', f'{name}:{node.lineno} loads a file by path')
+                self.assertNotIn('importlib.util', self.imported(node), name)
+
+    def test_parts_are_imported_whole_and_only_at_module_level(self):
+        for name, tree in {**self.parts, 'entry point': self.entry}.items():
+            for node in ast.walk(tree):
+                if self.imported(node) & set(self.parts):
+                    self.assertIsInstance(node, ast.Import, f'{name}:{node.lineno} uses from-import on a part')
+                    self.assertIn(node, tree.body, f'{name}:{node.lineno} imports a part inside a block')
+
+    def test_the_entry_point_imports_every_part(self):
+        # Eager: a part first imported after an update would come from the new release into the old process.
+        eager = set().union(*(self.imported(node) for node in self.entry.body))
+        self.assertEqual(set(self.parts) - eager, set())
+
+    def test_parts_ship_in_import_order_and_before_the_entry_point(self):
+        # Every import ships earlier than its importer, so the graph between the parts has no cycle.
+        shipped = list(release_artifacts.EXECUTABLE_PROGRAM_FILES)
+        for name, tree in self.parts.items():
+            self.assertIn(f'{name}.py', shipped)
+            self.assertLess(shipped.index(f'{name}.py'), shipped.index(self.ENTRY))
+            for other in set().union(*(self.imported(node) for node in ast.walk(tree))):
+                if f'{other}.py' in shipped:
+                    self.assertLess(shipped.index(f'{other}.py'), shipped.index(f'{name}.py'), name)
+
+    def test_no_test_patches_a_moved_name_on_the_entry_point(self):
+        # The controller calls the owning module, so such a patch would change nothing. onboarding.py does call through
+        # the entry point (`o.c`), and so does lifecycle_release.controller(); those handles are not listed here.
+        moved = {t.id for node in self.entry.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute)
+                 and isinstance(node.value.value, ast.Name) and node.value.value.id in self.parts for t in node.targets}
+        self.assertIn('gh_json', moved)
+        for path in (ROOT / 'tests').glob('*.py'):
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                # patch.object(m, 'x'), a helper such as self.p(m, 'x'), setattr, or a (m, 'x', ...) table row.
+                items = node.args if isinstance(node, ast.Call) else node.elts if isinstance(node, ast.Tuple) else []
+                if (len(items) > 1 and isinstance(items[1], ast.Constant) and items[1].value in moved
+                        and ast.unparse(items[0]).split('.')[-1] in {'m', 'mod', 'ctl', 'controller'}):
+                    self.fail(f'{path.name}:{node.lineno} patches {items[1].value} on the entry point; patch its part')
 
 
 class V1_1_1FixtureContractTests(unittest.TestCase):

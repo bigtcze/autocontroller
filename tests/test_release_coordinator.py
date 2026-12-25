@@ -25,6 +25,9 @@ import ai_quota
 import storage
 from controller_db import read_quota
 import controller_db as cdb
+import controller_base  # noqa: E402
+import controller_github  # noqa: E402
+import controller_quota  # noqa: E402
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -75,7 +78,7 @@ class CoordinatorHarness(unittest.TestCase):
         self.ai_patch.start()
         self.addCleanup(self.ai_patch.stop)
         cmd_fn, run_fn = eg.patch_targets(self.store)
-        self.p_cmd = mock.patch.object(ctl, 'command', side_effect=cmd_fn)
+        self.p_cmd = mock.patch.object(controller_github, 'command', side_effect=cmd_fn)
         self.p_run = mock.patch.object(ctl.subprocess, 'run', side_effect=run_fn)
         self.p_cmd.start(); self.p_run.start()
         self.addCleanup(self.p_cmd.stop); self.addCleanup(self.p_run.stop)
@@ -230,7 +233,7 @@ class CoordinatorHarness(unittest.TestCase):
     def tag_commit(self, tag: str) -> str | None:
         """The commit a tag resolves to, through annotated tag objects (what GitHub's ref API reports)."""
         r = self.store.read()['repos'][REPO]
-        return ctl.tag_target(REPO, tag) if r['tags'].get(tag) is not None else None
+        return controller_github.tag_target(REPO, tag) if r['tags'].get(tag) is not None else None
 
     def mutations_to(self, fragment: str) -> list[list[str]]:
         return [m['argv'] for m in self.store.mutations() if any(fragment in a for a in m['argv'])]
@@ -1155,8 +1158,8 @@ class RenovateDecisionScenario(CoordinatorHarness):
         self.ai_replies.append('NO_RELEASE')
         self.run_release()
         self.assertEqual(self.ai_count(), 1)
-        with mock.patch.object(ctl, 'gh_json', side_effect=ctl.gh_json) as gh, \
-                mock.patch.object(ctl, 'pr_data', side_effect=ctl.pr_data) as pr:
+        with mock.patch.object(controller_github, 'gh_json', side_effect=controller_github.gh_json) as gh, \
+                mock.patch.object(controller_github, 'pr_data', side_effect=controller_github.pr_data) as pr:
             for _ in range(3):
                 self.run_release()
         searches = [c for c in gh.call_args_list if any('search/issues' in str(a) for a in c.args)]
@@ -1173,7 +1176,7 @@ class RenovateDecisionScenario(CoordinatorHarness):
         self.set_main(MAIN_B)
         self.green_run(MAIN_B)
         self.ai_replies.append('NO_RELEASE')
-        with mock.patch.object(ctl, 'gh_json', side_effect=ctl.gh_json) as gh:
+        with mock.patch.object(controller_github, 'gh_json', side_effect=controller_github.gh_json) as gh:
             self.run_release()
         searches = [c for c in gh.call_args_list if any('search/issues' in str(a) for a in c.args)]
         self.assertEqual(len(searches), 1, 'a new main SHA recomputes the unreleased set')
@@ -1212,12 +1215,12 @@ class IdleReleaseCacheScenario(CoordinatorHarness):
     def _gh_calls(self, passes: int) -> list[str]:
         """gh API paths of `passes` idle release passes (the facts' search and release reads included)."""
         seen = []
-        real = ctl.gh_json
+        real = controller_github.gh_json
 
         def spy(*args, **kwargs):
             seen.append(' '.join(str(a) for a in args))
             return real(*args, **kwargs)
-        with mock.patch.object(ctl, 'gh_json', side_effect=spy):
+        with mock.patch.object(controller_github, 'gh_json', side_effect=spy):
             for _ in range(passes):
                 self.run_release()
         return seen
@@ -1627,13 +1630,13 @@ class TechnicalReleaseScenario(CoordinatorHarness):
     def test_technical_publish_with_a_truncated_commit_list_refuses_and_pushes_nothing(self):
         # Item 1 (fail closed): the commit list reports more commits than it returns and the second page is empty.
         self._technical_baseline(renovate_prs=3)
-        real = ctl.gh_json
+        real = controller_github.gh_json
         def truncated(*args, **kwargs):
             value = real(*args, **kwargs)
             if args[:1] == ('api',) and any('/compare/' in str(a) for a in args) and str(args[-1]).endswith('&page=1'):
                 value = dict(value, total_commits=value['total_commits'] + 5)
             return value
-        with mock.patch.object(ctl, 'gh_json', side_effect=truncated):
+        with mock.patch.object(controller_github, 'gh_json', side_effect=truncated):
             self._publish_patch('MAINTENANCE')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'an incomplete commit list never ships')
         self.assertEqual(self.mutations_to('refs'), [])
@@ -1654,7 +1657,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         n = self.merged_pr(title='feat: from a fork', renovate=False)
         self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)]['head'].__setitem__('repo', {'full_name': 'example-fork/app'}))
         self.attribute_main(OLD, MAIN_A, [n])
-        baseline = ctl.releases.latest_release(REPO, ctl.gh_api_pages)
+        baseline = ctl.releases.latest_release(REPO, controller_github.gh_api_pages)
         facts = self.worker.release_facts(baseline, OLD, MAIN_A)
         self.assertIsNotNone(facts, 'a merged fork PR must not make the facts unavailable')
         self.assertEqual(facts['non_renovate_total'], 1)
@@ -1802,7 +1805,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         with self.worker.db.write() as tx:
             for k, v in state.items():
                 tx.set_notice(self.worker.name, k, v['message'], at=v['at'])
-        with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn:
+        with mock.patch.object(controller_base.LOG, 'info') as info, mock.patch.object(controller_base.LOG, 'warning') as warn:
             self.run_release()
         self.assertEqual(info.call_count + warn.call_count, 0, 'the same NO_RELEASE is not repeated after an hour')
 
@@ -1824,7 +1827,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
             for k, v in state.items():
                 tx.set_notice(self.worker.name, k, v['message'], at=v['at'])
         self.ai_replies.append('MAINTENANCE')
-        with mock.patch.object(ctl.LOG, 'info') as info, mock.patch.object(ctl.LOG, 'warning') as warn:
+        with mock.patch.object(controller_base.LOG, 'info') as info, mock.patch.object(controller_base.LOG, 'warning') as warn:
             self.run_release()
         self.assertEqual(info.call_count + warn.call_count, 0, 'an identical gate refusal is not repeated after an hour')
 
@@ -2141,7 +2144,7 @@ class QualificationRepairScenario(CoordinatorHarness):
         previous = {'sha': OLD, 'run_id': 123, 'dispatched_at': 1}
         state['coordinator']['qualification'] = previous.copy()
         self.worker.save_release_state(state)
-        real = ctl.command
+        real = controller_github.command
 
         def reject(argv, **kwargs):
             if any('/dispatches' in a for a in argv):
@@ -2149,7 +2152,7 @@ class QualificationRepairScenario(CoordinatorHarness):
             return real(argv, **kwargs)
 
         before_ai, before_retries = self.ai_count(), self.worker.retry_map()
-        with mock.patch.object(ctl, 'command', side_effect=reject):
+        with mock.patch.object(controller_github, 'command', side_effect=reject):
             with self.assertRaises(ctl.GitHubRateLimited):
                 self.run_release()
         self.assertEqual(self.coord()['qualification'], previous)
@@ -2166,14 +2169,14 @@ class QualificationRepairScenario(CoordinatorHarness):
         previous = {'sha': OLD, 'run_id': 123, 'dispatched_at': 1}
         state['coordinator']['qualification'] = previous.copy()
         self.worker.save_release_state(state)
-        real = ctl.command
+        real = controller_github.command
 
         def drain_before_dispatch(argv, **kwargs):
             if any('/dispatches' in a for a in argv):
                 raise ctl.github_api.Stopped('controller draining; call not started')
             return real(argv, **kwargs)
 
-        with mock.patch.object(ctl, 'command', side_effect=drain_before_dispatch):
+        with mock.patch.object(controller_github, 'command', side_effect=drain_before_dispatch):
             with self.assertRaises(ctl.github_api.Stopped):
                 self.run_release()
         self.assertEqual(self.coord()['qualification'], previous)
@@ -2184,7 +2187,7 @@ class QualificationRepairScenario(CoordinatorHarness):
 
     def test_sent_throttle_keeps_dispatch_marker_and_reconciles_without_second_post(self):
         self._to_qualify_on_controller_repo()
-        real = ctl.command
+        real = controller_github.command
 
         def sent_then_throttled(argv, **kwargs):
             result = real(argv, **kwargs)
@@ -2193,7 +2196,7 @@ class QualificationRepairScenario(CoordinatorHarness):
             return result
 
         before_ai, before_retries = self.ai_count(), self.worker.retry_map()
-        with mock.patch.object(ctl, 'command', side_effect=sent_then_throttled):
+        with mock.patch.object(controller_github, 'command', side_effect=sent_then_throttled):
             with self.assertRaises(ctl.GitHubRateLimited):
                 self.run_release()
         self.assertEqual(len(self.mutations_to('dispatches')), 1)
@@ -2269,13 +2272,13 @@ class QualificationRepairScenario(CoordinatorHarness):
         self._to_qualify_on_controller_repo()
         self.vm_run(MAIN_A, run_id=9003, conclusion='failure', jobs_ok=False)
         viewer = self.worker.viewer()
-        real_pages = ctl.gh_api_pages
+        real_pages = controller_github.gh_api_pages
         seen = []
 
         def recording_pages(path, *a, **kw):
             seen.append(path)
             return real_pages(path, *a, **kw)
-        with mock.patch.object(ctl, 'gh_api_pages', side_effect=recording_pages):
+        with mock.patch.object(controller_github, 'gh_api_pages', side_effect=recording_pages):
             self.worker.ensure_repair_issue(viewer, MAIN_A, 9003, ctl.releases.VM_LIFECYCLE_WORKFLOW)
         searches = [p for p in seen if '/issues?state=all' in p and 'creator=' in p]
         self.assertEqual(len(searches), 1, 'the repair search runs once')
@@ -2489,7 +2492,7 @@ class StaleRetryScheduling(CoordinatorHarness):
 
     def _open_work(self):
         items = self.worker.project.active_items()
-        prs = ctl.renovate_prs(REPO)
+        prs = controller_github.renovate_prs(REPO)
         return self.worker.open_work(items, prs, self.worker.retry_map())
 
     def test_expired_renovate_retry_for_a_vanished_pr_does_not_block(self):
@@ -2908,7 +2911,7 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         self.addCleanup(self.managed.stop)
 
     def _resolve(self, config):
-        return ctl._release_model_resolver(self.state, config)()
+        return controller_quota._release_model_resolver(self.state, config)()
 
     def test_unset_model_with_an_orchestrator_row_resolves_to_that_model(self):
         cdb.clear_roles(self.db)
@@ -2967,7 +2970,7 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
 
     def test_the_resolved_model_is_read_at_resolution_time_not_captured_at_startup(self):
         cdb.clear_roles(self.db)
-        resolver = ctl._release_model_resolver(self.state, {})
+        resolver = controller_quota._release_model_resolver(self.state, {})
         self.assertIsNone(resolver())
         cdb.assign_roles(self.db, model='example-provider/late-pick', roles=['orchestrator'])
         self.assertEqual(resolver(), ('example-provider', 'late-pick', 'default'))
@@ -2983,7 +2986,7 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         coord = QuotaCoordinator(self.db, threading.Lock(), clock=lambda: now[0],
                                  session_id_factory=iter(f'ses_{i}' for i in range(1, 99)).__next__,
                                  turn_id_factory=iter(f'msg_{i}' for i in range(1, 99)).__next__,
-                                 release_model_resolver=ctl._release_model_resolver(self.state, {}))
+                                 release_model_resolver=controller_quota._release_model_resolver(self.state, {}))
         self.addCleanup(coord.close)
         coord.report_unresolved('release-decision:app', 'ses_1', ['ses_1'])
         adapter = _ProbeAdapter()
@@ -3518,14 +3521,14 @@ class ReleaseWorkflowRecovery(CoordinatorHarness):
     def test_unreadable_release_run_listing_is_not_a_failure_and_verify_keeps_waiting(self):
         self._failed_feature_tag()
         self.release_run('v1.3.0', MAIN_A, run_id=7001)     # would be a confirmed failure if it were readable
-        real = ctl.command
+        real = controller_github.command
 
         def unreadable(argv, **kwargs):
             if any('actions/workflows/release.yml/runs' in a for a in argv):
                 raise ctl.ControllerError('Command rc=1: gh: Server Error (HTTP 500)')
             return real(argv, **kwargs)
 
-        with mock.patch.object(ctl, 'command', side_effect=unreadable):
+        with mock.patch.object(controller_github, 'command', side_effect=unreadable):
             self.run_release()
         self.assertEqual(self._repairs(), [], 'an unreadable listing creates no repair Issue')
         self.assertEqual((self.coord()['phase'], self.coord()['tag']), ('verify', 'v1.3.0'))
@@ -3607,8 +3610,8 @@ class ReleaseDefaultAndValidation(CoordinatorHarness):
     def test_explicit_false_opts_out_and_makes_no_github_calls(self):
         worker = self._worker_with({'enabled': False})
         self.assertFalse(worker.release_enabled())
-        with mock.patch.object(ctl, 'gh_json', side_effect=AssertionError('no GitHub call')), \
-             mock.patch.object(ctl, 'gh_api_pages', side_effect=AssertionError('no GitHub call')):
+        with mock.patch.object(controller_github, 'gh_json', side_effect=AssertionError('no GitHub call')), \
+             mock.patch.object(controller_github, 'gh_api_pages', side_effect=AssertionError('no GitHub call')):
             worker.release_step([], ai_allowed=True)
 
     def test_own_repository_without_a_release_object_validates_with_the_default_label(self):
@@ -3794,14 +3797,14 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._legacy_disabled_issue()
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
         calls = []
-        real_command = ctl.command
+        real_command = controller_github.command
 
         def counting_command(argv, **kwargs):
             if argv[:1] == ['gh']:
                 calls.append(list(argv))
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'quota_blocked', return_value=True), \
-                mock.patch.object(ctl, 'command', side_effect=counting_command), \
+                mock.patch.object(controller_github, 'command', side_effect=counting_command), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no agent run on a blocked pass')):
             self.worker.one_iteration()
@@ -3841,12 +3844,12 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
             self.worker.one_iteration()
         calls = []
-        real = ctl.gh_api_pages
+        real = controller_github.gh_api_pages
 
         def counting(path, *a, **k):
             calls.append(path)
             return real(path, *a, **k)
-        with mock.patch.object(ctl, 'gh_api_pages', side_effect=counting), \
+        with mock.patch.object(controller_github, 'gh_api_pages', side_effect=counting), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
             self.worker.one_iteration()
         self.assertFalse([p for p in calls if 'creator=' in p and 'release-blocker' in p],
@@ -3925,7 +3928,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         n = self._closed_hand_issue_with_checkpoint()
         cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'settled', 'session_id': 'ses-1', 'settled_message': 'msg-1'})
         releases = []
-        real_command = ctl.command
+        real_command = controller_github.command
 
         def refuse_only_the_release(argv, **kwargs):
             if '--release-settled' in argv:
@@ -3934,7 +3937,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl, 'command', side_effect=refuse_only_the_release), \
+                mock.patch.object(controller_github, 'command', side_effect=refuse_only_the_release), \
                 mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
                                   side_effect=AssertionError('a settled marker is never retired')), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
@@ -3999,7 +4002,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._closed_hand_issue_with_checkpoint()
         cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
         cleared = []
-        real_command = ctl.command
+        real_command = controller_github.command
 
         def clear_as_the_wrapper_does(argv, **kwargs):
             if '--clear-unstarted' in argv:
@@ -4009,7 +4012,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl, 'command', side_effect=clear_as_the_wrapper_does), \
+                mock.patch.object(controller_github, 'command', side_effect=clear_as_the_wrapper_does), \
                 mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
                                   side_effect=AssertionError('an unstarted marker is never retired')), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
@@ -4023,7 +4026,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         n = self._closed_hand_issue_with_checkpoint()
         cdb.seed_marker(self.worker.state_home,self.worker.name,{'status': 'starting', 'session_id': 'ses-1', 'title': 'x'})
         attempts = []
-        real_command = ctl.command
+        real_command = controller_github.command
 
         def refuse_the_clear(argv, **kwargs):
             if '--clear-unstarted' in argv:
@@ -4032,7 +4035,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             return real_command(argv, **kwargs)
         with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
                                return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl, 'command', side_effect=refuse_the_clear), \
+                mock.patch.object(controller_github, 'command', side_effect=refuse_the_clear), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run on a refused clear')):
             self.worker.one_iteration()
@@ -4121,14 +4124,14 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         # The listing raises through one_iteration: no flag, nothing closed, no selection, no agent run.
         self._due_feature()
         n = self._legacy_disabled_issue()
-        real_pages = ctl.gh_api_pages
+        real_pages = controller_github.gh_api_pages
 
         def listing(path, *a, **k):
             if 'release-blocker' in path:
                 raise ctl.ControllerError('legacy listing unavailable')
             return real_pages(path, *a, **k)
         runs = []
-        with mock.patch.object(ctl, 'gh_api_pages', side_effect=listing), \
+        with mock.patch.object(controller_github, 'gh_api_pages', side_effect=listing), \
                 mock.patch.object(ctl.ProjectWorker, 'select_next_issue', side_effect=AssertionError('no selection')), \
                 mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
                                   side_effect=lambda *a, **k: runs.append(a) or (0, '')):

@@ -22,6 +22,7 @@ import project_board_lookup
 spec = importlib.util.spec_from_file_location('review_gate_controller', str(Path(__file__).resolve().parents[1] / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+import controller_github  # noqa: E402
 
 SHA = 'a' * 40          # reviewed PR head
 NEW = 'b' * 40          # later head (fixer correction)
@@ -77,18 +78,18 @@ class ReviewGate(unittest.TestCase):
         self.related_pr_stub.start()
         self.related_pr_active = True
         self.addCleanup(self.stop_related_pr_stub)
-        stack.enter_context(patch.object(m, 'pr_data', side_effect=lambda *a: dict(self.pr)))
+        stack.enter_context(patch.object(controller_github, 'pr_data', side_effect=lambda *a: dict(self.pr)))
         stack.enter_context(patch.object(self.w, 'checkout_state', return_value=('main', False)))
         stack.enter_context(patch.object(self.w, 'checkout_problem', return_value=''))
-        stack.enter_context(patch.object(m, 'command', side_effect=self._command))
-        stack.enter_context(patch.object(m, 'pr_ci_state', return_value='passed'))
-        stack.enter_context(patch.object(m, 'issue_state', return_value='closed'))
-        stack.enter_context(patch.object(m, 'main_ci_state', return_value='passed'))
+        stack.enter_context(patch.object(controller_github, 'command', side_effect=self._command))
+        stack.enter_context(patch.object(controller_github, 'pr_ci_state', return_value='passed'))
+        stack.enter_context(patch.object(controller_github, 'issue_state', return_value='closed'))
+        stack.enter_context(patch.object(controller_github, 'main_ci_state', return_value='passed'))
         stack.enter_context(patch.object(self.w.project, 'active_items', return_value=[]))
         stack.enter_context(patch.object(m.GitHubProject, 'item', new=project_board_lookup.item_from_active))
-        stack.enter_context(patch.object(m, 'gh_json', side_effect=self._gh_json))
+        stack.enter_context(patch.object(controller_github, 'gh_json', side_effect=self._gh_json))
         # The PR commit list ends at the current head, whichever PR (the original or the repair) the path names.
-        stack.enter_context(patch.object(m, 'gh_api_pages', side_effect=lambda path, **kw: [
+        stack.enter_context(patch.object(controller_github, 'gh_api_pages', side_effect=lambda path, **kw: [
             {'sha': self._head_of(path), 'commit': {'message': 'feat: change'}}]))
         stack.enter_context(patch.object(m.subprocess, 'run', side_effect=self._run))
         stack.enter_context(patch.object(self.w, 'run_wrapper', side_effect=self._agent))
@@ -648,7 +649,7 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('approve', session='ses_ok', idle=2)]
         self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
         self.checkpoint_ci_state = 'failed'
-        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch = patch.object(controller_github, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
         ci_patch.start()
         self.addCleanup(ci_patch.stop)
 
@@ -674,7 +675,7 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('approve', session='ses_ok', idle=2)]
         self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
         self.checkpoint_ci_state = 'failed'
-        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch = patch.object(controller_github, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
         ci_patch.start()
         self.addCleanup(ci_patch.stop)
 
@@ -803,7 +804,7 @@ class ReviewGate(unittest.TestCase):
         # setUp stubs related_pr with a fixed PR; this test needs the real rule (repair pin in ci).
         # patch.object on an instance sets an attribute; stopping it restores the class method.
         self.stop_related_pr_stub()
-        pr_stub = patch.object(m, 'pr_data', side_effect=lambda repo, n: dict(self.pr_store[int(n)]))
+        pr_stub = patch.object(controller_github, 'pr_data', side_effect=lambda repo, n: dict(self.pr_store[int(n)]))
         pr_stub.start()
         self.addCleanup(pr_stub.stop)
         cp = {'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',

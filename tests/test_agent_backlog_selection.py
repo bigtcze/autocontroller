@@ -17,6 +17,9 @@ ROOT=Path(__file__).resolve().parents[1]
 SPEC=importlib.util.spec_from_file_location('selection_controller',str(ROOT/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+import controller_base  # noqa: E402
+import controller_github  # noqa: E402
+import controller_protocol  # noqa: E402
 
 
 NO_SNAPSHOT = {'cursor': 0, 'facts': {}}  # an offline selection snapshot for tests that are not about blocker wakes
@@ -56,7 +59,7 @@ class AgentBacklogSelection(unittest.TestCase):
 
     def run_one(self,cards):
         w=self.worker
-        with patch.object(m,'renovate_prs',return_value=[]), \
+        with patch.object(controller_github,'renovate_prs',return_value=[]), \
              patch.object(w.project,'active_items',return_value=cards), \
              patch.object(w,'quota_blocked',return_value=False):
             return w.one_iteration()
@@ -66,7 +69,7 @@ class AgentBacklogSelection(unittest.TestCase):
         cards=[issue(10,'High priority',status='In Progress',priority='P0'),
                issue(80,'Actual prerequisite',priority='P3')]
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #80')) as run, \
-             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status') as status:
             self.run_one(cards)
         self.assertEqual(cdb.read_checkpoint(w)['number'],80)
@@ -82,7 +85,7 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_selected_task_resumes_after_restart_without_reselecting(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #80')), \
-             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status'):
             self.run_one([issue(80)])
         with patch.object(w,'_cycle') as cycle,patch.object(w,'select_next_issue') as selector:
@@ -102,7 +105,7 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_closed_issue_cannot_be_selected_even_if_card_stays_backlog(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #8')), \
-             patch.object(m,'issue_state',return_value='closed'), \
+             patch.object(controller_github,'issue_state',return_value='closed'), \
              patch.object(w.project,'set_status') as status:
             self.run_one([issue(8)])
         status.assert_not_called()
@@ -122,7 +125,7 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_change_to_backlog_wakes_another_agent_decision(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(m,'gh_json',return_value=[]):
+             patch.object(controller_github,'gh_json',return_value=[]):
             self.run_one([issue(10)])
             self.run_one([issue(10)])  # Same Project and issues, no new AI.
             self.run_one([issue(10),issue(11)])  # New issue needs judgment.
@@ -133,10 +136,10 @@ class AgentBacklogSelection(unittest.TestCase):
         cdb.seed_checkpoint(w,{'kind':'selection','number':0,'phase':'selection',
                                'url':'https://github.com/org/repo'})
         cdb.seed_marker(w.state_home,w.name,{'status':'resuming','session_id':'ses-demo'})
-        with patch.object(w,'select_next_issue') as select,patch.object(m,'renovate_prs') as prs, \
+        with patch.object(w,'select_next_issue') as select,patch.object(controller_github,'renovate_prs') as prs, \
              patch.object(w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
              patch.object(w.project,'active_items',return_value=[issue(77)]):
-            self.assertEqual(w.one_iteration(),m.QUOTA_POLL_SECONDS)
+            self.assertEqual(w.one_iteration(),controller_base.QUOTA_POLL_SECONDS)
         select.assert_not_called()
         prs.assert_not_called()
         self.assertTrue(w.has_marker())
@@ -189,7 +192,7 @@ class AgentBacklogSelection(unittest.TestCase):
         # It is selected like any other Issue and never creates a release checkpoint field.
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #12')) as run, \
-             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status'):
             self.run_one([issue(12,'Release v5.0.0')])
         self.assertEqual(run.call_count,1)
@@ -204,18 +207,18 @@ class AgentBacklogSelection(unittest.TestCase):
         board=[dict(issue(15),body_sha256='a'*64)]
         first=[{'number':15,'updated_at':'2026-11-25T08:00:00Z','state':'open','labels':[]}]
         second=[{'number':15,'updated_at':'2026-11-25T12:00:00Z','state':'open','labels':[{'name':'bug'}]}]
-        with patch.object(m,'gh_json',side_effect=[first,second]):
+        with patch.object(controller_github,'gh_json',side_effect=[first,second]):
             before=w.selector_signature(board)
             after=w.selector_signature(board)
-        self.assertTrue(m.selector_wake(before,after)[0])
+        self.assertTrue(controller_protocol.selector_wake(before,after)[0])
 
     def test_project_custom_status_options_are_allowed(self):
         gp=m.GitHubProject('org/repo','org',2)
-        with patch.object(m,'gh_json',side_effect=[{'id':'PROJECT'},
+        with patch.object(controller_github,'gh_json',side_effect=[{'id':'PROJECT'},
              {'fields':[{'name':'Status','id':'STATUS',
                         'options':[{'name':'Planned','id':'A'},{'name':'Working','id':'B'}]}]}]):
             gp.ensure_metadata()
-        with patch.object(m,'command') as cmd:
+        with patch.object(controller_github,'command') as cmd:
             gp.set_status(issue(1,'Task',status='Planned'),'In Progress')
         cmd.assert_not_called()  # custom status doesn't block the whole worker
 
@@ -246,10 +249,10 @@ class HumanInputBlockers(unittest.TestCase):
         mock = patch.object(m.ProjectWorker, 'checkout_head', return_value='head-a')
         mock.start()
         self.addCleanup(mock.stop)
-        for target, name, kw in ((m, 'gh_json', {'side_effect': self.gh.gh_json}),
-                                 (m, 'gh_api_pages', {'side_effect': self.gh.gh_api_pages}),
-                                 (m, 'renovate_prs', {'return_value': []}),
-                                 (m, 'issue_state', {'return_value': 'open'}),
+        for target, name, kw in ((controller_github, 'gh_json', {'side_effect': self.gh.gh_json}),
+                                 (controller_github, 'gh_api_pages', {'side_effect': self.gh.gh_api_pages}),
+                                 (controller_github, 'renovate_prs', {'return_value': []}),
+                                 (controller_github, 'issue_state', {'return_value': 'open'}),
                                  (m.ProjectWorker, 'quota_blocked', {'return_value': False}),
                                  (m.GitHubProject, 'item', {'new': project_board_lookup.item_from_active})):
             mock = patch.object(target, name, **kw)
@@ -345,22 +348,22 @@ class HumanInputBlockers(unittest.TestCase):
     def test_blocker_lines_never_change_the_decision(self):
         """Only the decision lines decide: a blocker line, valid or not, neither raises nor overrides a decision."""
         selected_and_blocked = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #80'
-        self.assertEqual(m.selection_verdict(selected_and_blocked), 80)
-        self.assertEqual(m.selection_verdict('AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=broken\nAUTOCONTROLLER_NO_ACTION'),
+        self.assertEqual(controller_protocol.selection_verdict(selected_and_blocked), 80)
+        self.assertEqual(controller_protocol.selection_verdict('AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=broken\nAUTOCONTROLLER_NO_ACTION'),
                          None)
-        self.assertEqual(m.selection_verdict(BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'), 81)
+        self.assertEqual(controller_protocol.selection_verdict(BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'), 81)
 
     def test_blocker_lines_parse_last_wins_and_malformed_lines_are_reported_not_raised(self):
         repeated = BLOCK_80 + '\nAUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=Later  wording   needed=Other input\n'
-        blocked, malformed = m.selection_blockers(repeated)
+        blocked, malformed = controller_protocol.selection_blockers(repeated)
         self.assertEqual(blocked[80], {'blocker': 'Later wording', 'needed': 'Other input'})
         self.assertEqual(malformed, [])
-        blocked, malformed = m.selection_blockers('AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=missing the needed field')
+        blocked, malformed = controller_protocol.selection_blockers('AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=missing the needed field')
         self.assertEqual(blocked, {})
         self.assertEqual(malformed, ['AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=missing the needed field'])
         # An overlong field is accepted and truncated to 300 characters: it must not cost a paid retry.
         long_text = 'x' * 450
-        blocked, _ = m.selection_blockers(f'AUTOCONTROLLER_ISSUE_BLOCKED #81 blocker={long_text} needed={long_text}')
+        blocked, _ = controller_protocol.selection_blockers(f'AUTOCONTROLLER_ISSUE_BLOCKED #81 blocker={long_text} needed={long_text}')
         self.assertEqual(blocked[81], {'blocker': 'x' * 300, 'needed': 'x' * 300})
 
     def test_blocker_post_failure_does_not_stop_the_selected_issue(self):
@@ -879,13 +882,13 @@ class OutsiderCommentWake(unittest.TestCase):
             p=patch.object(w,name,return_value=True);p.start();self.addCleanup(p.stop)
         p=patch.object(w,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
         p=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT);p.start();self.addCleanup(p.stop)  # offline (#150)
-        p=patch.object(m,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
+        p=patch.object(controller_github,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
 
     def board(self,body='a'*64,status='Backlog'):
         return [dict(issue(10,status=status),body_sha256=body)]
 
     def run_with_activity(self,rows,board):
-        with patch.object(m,'gh_json',return_value=rows):
+        with patch.object(controller_github,'gh_json',return_value=rows):
             return self.worker.one_iteration()
 
     def test_outsider_comment_after_no_action_does_not_start_ai(self):
@@ -965,13 +968,13 @@ class OutsiderCommentWake(unittest.TestCase):
 
     def test_selector_wake_pure_decider(self):
         stored={'board':'b1','issues':{'10':'x'}}
-        self.assertEqual(m.selector_wake(stored,{'board':'b1','issues':{'10':'x'}})[0],False)
-        self.assertEqual(m.selector_wake(stored,{'board':'b2','issues':{'10':'x'}})[0],True)
-        self.assertEqual(m.selector_wake(stored,{'board':'b1','issues':{'10':'y'}})[0],True)
-        self.assertEqual(m.selector_wake(stored,{'board':'b1','issues':{'10':'x','11':'z'}})[0],False)
-        self.assertEqual(m.selector_wake('old','old'),(False,'old'))
-        self.assertEqual(m.selector_wake('old','new')[0],True)
-        self.assertEqual(m.selector_wake('old',{'board':'b','issues':{}})[0],True)
+        self.assertEqual(controller_protocol.selector_wake(stored,{'board':'b1','issues':{'10':'x'}})[0],False)
+        self.assertEqual(controller_protocol.selector_wake(stored,{'board':'b2','issues':{'10':'x'}})[0],True)
+        self.assertEqual(controller_protocol.selector_wake(stored,{'board':'b1','issues':{'10':'y'}})[0],True)
+        self.assertEqual(controller_protocol.selector_wake(stored,{'board':'b1','issues':{'10':'x','11':'z'}})[0],False)
+        self.assertEqual(controller_protocol.selector_wake('old','old'),(False,'old'))
+        self.assertEqual(controller_protocol.selector_wake('old','new')[0],True)
+        self.assertEqual(controller_protocol.selector_wake('old',{'board':'b','issues':{}})[0],True)
 
 
 class SelectionReconcile(unittest.TestCase):
@@ -991,7 +994,7 @@ class SelectionReconcile(unittest.TestCase):
         with patch.object(w,'checkout_neutral',return_value=True), \
              patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #18')) as model, \
              patch.object(w.project,'item',side_effect=[RuntimeError('temporary GitHub failure'),issue(18)]), \
-             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status'):
             with self.assertRaises(RuntimeError):
                 w.select_next_issue([issue(18)])
@@ -1015,7 +1018,7 @@ class SelectionReconcile(unittest.TestCase):
         with patch.object(w,'checkout_neutral',return_value=True), \
              patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #18')), \
              patch.object(w.project,'item',return_value=issue(18)), \
-             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.project,'set_status') as status:
             w.select_next_issue([issue(18)])
         status.assert_not_called()

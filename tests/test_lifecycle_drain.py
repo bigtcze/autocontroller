@@ -18,6 +18,7 @@ import lifecycle_service  # noqa: E402
 SPEC = importlib.util.spec_from_file_location('controller', ROOT / 'autonomy-controller.py')
 ctl = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ctl)
+import controller_activation  # noqa: E402
 
 
 class FakeClock:
@@ -58,9 +59,9 @@ class DrainTest(unittest.TestCase):
         return {'timeout': 60, 'alive': lambda pid: True, 'clock': self.clock, **extra}
 
     def test_constants_match_controller(self):
-        self.assertEqual(lifecycle_service.DRAIN_REQUEST, ctl.DRAIN_REQUEST)
-        self.assertEqual(lifecycle_service.DRAIN_READY, ctl.DRAIN_READY)
-        self.assertEqual(lifecycle_service.CONTROLLER_READY, ctl.CONTROLLER_READY)
+        self.assertEqual(lifecycle_service.DRAIN_REQUEST, controller_activation.DRAIN_REQUEST)
+        self.assertEqual(lifecycle_service.DRAIN_READY, controller_activation.DRAIN_READY)
+        self.assertEqual(lifecycle_service.CONTROLLER_READY, controller_activation.CONTROLLER_READY)
 
     def test_request_visible_during_body_and_withdrawn_after(self):
         with lifecycle_service.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(2))) as nonce:
@@ -130,7 +131,7 @@ class ControllerDrainContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             nonce = 'a' * 32
-            ctl.json_atomic(state / ctl.DRAIN_REQUEST, {'nonce': nonce, 'requested_at': 1.0})
+            ctl.json_atomic(state / controller_activation.DRAIN_REQUEST, {'nonce': nonce, 'requested_at': 1.0})
             # S2: the request is live only while its updater holds lifecycle.lock.
             lock = state / 'lifecycle.lock'
             lock.touch()
@@ -142,7 +143,7 @@ class ControllerDrainContractTest(unittest.TestCase):
                 def __init__(self):
                     self.parked = type('E', (), {'is_set': lambda s: True})()
 
-            ctl.sync_drain_ready(state, [Parked()], lock)
+            controller_activation.sync_drain_ready(state, [Parked()], lock)
             self.assertTrue(lifecycle_service.drain_ready(state, nonce, alive=lambda pid: pid == os.getpid()))
 
 

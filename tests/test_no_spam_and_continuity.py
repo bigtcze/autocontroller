@@ -12,6 +12,8 @@ import controller_db as cdb
 SPEC=importlib.util.spec_from_file_location('ac_continuity',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+import controller_base  # noqa: E402
+import controller_github  # noqa: E402
 
 
 class Continuity(unittest.TestCase):
@@ -46,7 +48,7 @@ class Continuity(unittest.TestCase):
         self.assertEqual(self.make_worker().worker_ready(),0)
 
     def test_same_notice_is_suppressed_across_restart(self):
-        with patch.object(m.LOG,'warning') as w:
+        with patch.object(controller_base.LOG,'warning') as w:
             self.w.notice('github','GitHub unavailable')
             self.w.notice('github','GitHub unavailable')
             self.make_worker().notice('github','GitHub unavailable')
@@ -56,7 +58,7 @@ class Continuity(unittest.TestCase):
         # Issue #230: AI-free Renovate merges go on during the block, so that list is the one permitted read.
         self.w.quota.report_failures('project:app', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
-        with patch.object(m,'renovate_prs',return_value=[]) as prs, patch.object(self.w,'run_wrapper') as run, \
+        with patch.object(controller_github,'renovate_prs',return_value=[]) as prs, patch.object(self.w,'run_wrapper') as run, \
              patch.object(self.w.project,'active_items',return_value=[]):
             wait=self.w.one_iteration()
             self.w.one_iteration()
@@ -67,8 +69,8 @@ class Continuity(unittest.TestCase):
         # A durable quota block without an active release coordinator must read nothing but the Renovate list (issue #230).
         self.w.quota.report_failures('project:app', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
-        with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs',return_value=[]), patch.object(self.w.project,'active_items') as items, \
+        with patch.object(controller_github,'gh_json') as gh, patch.object(controller_github,'gh_api_pages') as pages, \
+             patch.object(controller_github,'renovate_prs',return_value=[]), patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
@@ -79,8 +81,8 @@ class Continuity(unittest.TestCase):
         self.w.release_cfg={'enabled':True}
         self.w.quota.report_failures('project:app', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
-        with patch.object(m,'gh_json') as gh, patch.object(m,'gh_api_pages') as pages, \
-             patch.object(m,'renovate_prs',return_value=[]), patch.object(self.w.project,'active_items') as items, \
+        with patch.object(controller_github,'gh_json') as gh, patch.object(controller_github,'gh_api_pages') as pages, \
+             patch.object(controller_github,'renovate_prs',return_value=[]), patch.object(self.w.project,'active_items') as items, \
              patch.object(self.w,'release_step') as step, patch.object(self.w,'run_wrapper') as run:
             self.w.one_iteration()
             gh.assert_not_called();pages.assert_not_called()
@@ -92,7 +94,7 @@ class Continuity(unittest.TestCase):
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
+             patch.object(controller_github,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with('issue',28,checkpoint['url'],None)
             prs.assert_not_called()
@@ -101,13 +103,13 @@ class Continuity(unittest.TestCase):
         url='https://github.com/org/app/issues/19'
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'run_wrapper',return_value=(0,'ok')), \
-             patch.object(m,'issue_state',return_value='open'):
+             patch.object(controller_github,'issue_state',return_value='open'):
             self.w._cycle('issue',19,url,None)
         self.assertFalse(cdb.read_checkpoint(self.w))
         self.assertGreater(self.w.retry_map()['issue:19']['until'],time.time())
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'quota_blocked',return_value=False), \
-             patch.object(m,'renovate_prs',return_value=[]), \
+             patch.object(controller_github,'renovate_prs',return_value=[]), \
              patch.object(self.w.project,'active_items',return_value=[
                   {'number':19,'status':'In Progress','url':url,'item_id':'X'},
                   {'number':20,'status':'Backlog','url':'https://github.com/org/app/issues/20','item_id':'Y'}]), \
@@ -119,13 +121,13 @@ class Continuity(unittest.TestCase):
     def test_dirty_incomplete_task_never_advances(self):
         with patch.object(self.w,'checkout_neutral',return_value=False), \
              patch.object(self.w,'run_wrapper',return_value=(0,'ok')), \
-             patch.object(m,'issue_state',return_value='open'):
+             patch.object(controller_github,'issue_state',return_value='open'):
             self.w._cycle('issue',19,'https://github.com/org/app/issues/19',None)
         self.assertTrue(cdb.read_checkpoint(self.w))
         with patch.object(self.w,'checkout_neutral',return_value=False), \
              patch.object(self.w,'quota_blocked',return_value=False), \
              patch.object(self.w.project,'active_items',return_value=[]), \
-             patch.object(m,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
+             patch.object(controller_github,'renovate_prs') as prs, patch.object(self.w,'_cycle') as cycle:
             # The retry is active so there is no new agent call or unrelated PR.
             self.w.one_iteration()
             prs.assert_not_called(); cycle.assert_not_called()
@@ -138,14 +140,14 @@ class Continuity(unittest.TestCase):
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'observe_pending',return_value=observation), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent process failed')), \
-             patch.object(m,'issue_state',return_value='open'):
+             patch.object(controller_github,'issue_state',return_value='open'):
             self.w._cycle('issue',23,url,None)
         self.assertEqual(cdb.read_checkpoint(self.w)['number'],23)
         second=self.make_worker()
         with patch.object(second,'checkout_neutral',return_value=True), \
              patch.object(second,'observe_pending',return_value=observation), \
              patch.object(second.project,'active_items',return_value=[]), \
-             patch.object(second,'_cycle') as cycle, patch.object(m,'renovate_prs') as prs:
+             patch.object(second,'_cycle') as cycle, patch.object(controller_github,'renovate_prs') as prs:
             second.one_iteration()
             cycle.assert_not_called()
             with patch.object(m.time,'time',return_value=time.time()+1000):
@@ -170,7 +172,7 @@ class Continuity(unittest.TestCase):
         url='https://github.com/org/app/issues/23'
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':23,'url':url})
         with patch.object(self.w,'checkout_neutral',return_value=True), \
-             patch.object(m,'issue_state',return_value='closed'), \
+             patch.object(controller_github,'issue_state',return_value='closed'), \
              patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('issue',23,url,None)
         run.assert_not_called()
@@ -186,7 +188,7 @@ class Continuity(unittest.TestCase):
     def test_failed_clean_task_backoffs_and_releases_checkpoint(self):
         with patch.object(self.w,'checkout_neutral',return_value=True), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found')), \
-             patch.object(m,'issue_state',return_value='open'):
+             patch.object(controller_github,'issue_state',return_value='open'):
             self.w._cycle('issue',10,'https://github.com/org/app/issues/10',None)
         self.assertFalse(cdb.read_checkpoint(self.w))
         self.assertGreater(self.w.retry_map()['issue:10']['until'],time.time())
@@ -205,7 +207,7 @@ class Continuity(unittest.TestCase):
              patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(self.w,'observe_pending',side_effect=[m.ControllerError('API unavailable'),
                  {'state':'unstarted','evidence':[],'text':''}]), \
-             patch.object(m,'command',side_effect=fake_command), \
+             patch.object(controller_github,'command',side_effect=fake_command), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
             self.assertTrue(self.w.has_marker())
@@ -217,13 +219,13 @@ class Continuity(unittest.TestCase):
 
     def test_unverified_marker_is_never_deleted(self):
         cdb.seed_marker(self.w.state_home,self.w.name,{'status':'starting','title':'unique'})
-        with patch.object(m,'command',side_effect=m.ControllerError('API unavailable')):
+        with patch.object(controller_github,'command',side_effect=m.ControllerError('API unavailable')):
             self.assertFalse(self.w.clear_verified_unstarted_marker())
         self.assertTrue(self.w.has_marker())
 
     def test_unresolved_real_session_is_not_deleted(self):
         cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses01'})
-        with patch.object(m,'command') as cmd:
+        with patch.object(controller_github,'command') as cmd:
             self.assertFalse(self.w.clear_verified_unstarted_marker())
             cmd.assert_not_called()
         self.assertTrue(self.w.has_marker())
@@ -232,7 +234,7 @@ class Continuity(unittest.TestCase):
         boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
         cdb.seed_runtime(self.w,{'unsafe_pgid':999999,'unsafe_boot_id':boot})
         with patch.object(self.w,'group_alive',return_value=True):
-            with self.assertRaises(m.FatalWorkerError):self.w.ensure_unsafe_group_gone()
+            with self.assertRaises(controller_base.FatalWorkerError):self.w.ensure_unsafe_group_gone()
         with patch.object(self.w,'group_alive',return_value=False):
             self.w.ensure_unsafe_group_gone()
         self.assertFalse(cdb.read_runtime(self.w).get('unsafe_pgid'))

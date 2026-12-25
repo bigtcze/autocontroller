@@ -11,6 +11,7 @@ DIR=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('controller_releases', DIR/'autonomy-controller.py')
 ctl=importlib.util.module_from_spec(spec);spec.loader.exec_module(ctl)
 import release_policy as rp  # noqa: E402  (follows the controller module load above)
+import controller_github  # noqa: E402
 
 SHA='a'*40
 OLD='b'*40
@@ -817,9 +818,9 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_tag_push_refuses_empty_or_placeholder_notes_with_no_api_write(self):
         for message in ['', '# v1.2.3', 'Release v1.2.3']:
-            with self.subTest(message=message), unittest.mock.patch.object(ctl, 'gh_json') as api:
+            with self.subTest(message=message), unittest.mock.patch.object(controller_github, 'gh_json') as api:
                 with self.assertRaises(ctl.ControllerError):
-                    ctl.push_annotated_tag(REPO,'v1.2.3',SHA,message)
+                    controller_github.push_annotated_tag(REPO,'v1.2.3',SHA,message)
                 api.assert_not_called()
 
     def test_placeholder_or_empty_notes_have_no_meaningful_content(self):

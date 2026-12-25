@@ -14,8 +14,10 @@ SPEC = importlib.util.spec_from_file_location("quota_step_controller",
                                               str(Path(__file__).resolve().parents[1] / "autonomy-controller.py"))
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+import controller_base  # noqa: E402
+import controller_quota  # noqa: E402
 
-POLL = m.QUOTA_POLL_SECONDS
+POLL = controller_base.QUOTA_POLL_SECONDS
 NOW = 1_000.0
 
 
@@ -37,7 +39,7 @@ class FakeQuota:
 
 
 def step(quota, *, next_check=NOW + POLL, previous="clear", now=NOW):
-    return m.shared_quota_step(quota, object(), next_check=next_check, now=now,
+    return controller_quota.shared_quota_step(quota, object(), next_check=next_check, now=now,
                                allow_mutation=lambda: True, previous_status=previous)
 
 
@@ -60,7 +62,7 @@ class SharedQuotaStepTests(unittest.TestCase):
         self.assertEqual(next_check, NOW + POLL)
 
     def test_due_submission_does_not_tick_early_after_uncertain_draining_or_unavailable(self):
-        for previous in sorted(m.QUOTA_NO_EARLY_TICK):
+        for previous in sorted(controller_quota.QUOTA_NO_EARLY_TICK):
             with self.subTest(previous=previous):
                 quota = FakeQuota(due=True)
                 next_check, status = step(quota, previous=previous)
@@ -69,11 +71,11 @@ class SharedQuotaStepTests(unittest.TestCase):
                 self.assertEqual(next_check, NOW + POLL)
 
     def test_the_no_early_tick_set_is_exactly_the_specified_statuses(self):
-        self.assertEqual(m.QUOTA_NO_EARLY_TICK,
+        self.assertEqual(controller_quota.QUOTA_NO_EARLY_TICK,
                          frozenset({"active", "uncertain", "draining", "terminal-uncertain", "stale", "state unavailable"}))
 
     def test_cadence_always_ticks_even_after_an_uncertain_status_and_nothing_due(self):
-        for previous in sorted(m.QUOTA_NO_EARLY_TICK) + ["clear"]:
+        for previous in sorted(controller_quota.QUOTA_NO_EARLY_TICK) + ["clear"]:
             with self.subTest(previous=previous):
                 quota = FakeQuota(due=False, status="uncertain")
                 next_check, status = step(quota, next_check=NOW, previous=previous)

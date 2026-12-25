@@ -17,6 +17,7 @@ import controller_db as cdb
 import e2e_world as ew
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
 from test_e2e_controller import R, SHA_ISSUE
+import controller_github  # noqa: E402
 
 ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head',
                   'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}
@@ -411,8 +412,8 @@ class RejectionReasonTests(SettledBase):
         worker = self.world.worker('alpha')
 
         def git(*argv):
-            ew.ctl.command(['git', '-C', str(worker.directory), *argv])
-        real = ew.ctl.command
+            controller_github.command(['git', '-C', str(worker.directory), *argv])
+        real = controller_github.command
         pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
 
         def failing(*names):
@@ -420,7 +421,7 @@ class RejectionReasonTests(SettledBase):
                 if any(name in argv for name in names):
                     raise ew.ctl.ControllerError('simulated Git failure')
                 return real(argv, *args, **kwargs)
-            return patch.object(ew.ctl, 'command', run)
+            return patch.object(controller_github, 'command', run)
         for names in (('rev-list',), ('rev-list', 'for-each-ref')):  # a synced branch whose check cannot be read
             with self.subTest(names=names), failing(*names), self.assertRaises(ew.ctl.ControllerError):
                 worker.code_evidence_complete('issue', 1, pr)
@@ -703,7 +704,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         from unittest.mock import patch
 
         self.reach_ci_then_break('operation')
-        real_command = ew.ctl.command
+        real_command = controller_github.command
         bad_reports = {
             'nonzero exit': ew.ctl.ControllerError('Command rc=2: --checkout-problem: simulated'),
             'non-JSON': '{not json',
@@ -717,7 +718,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
                         raise _report
                     return _report
                 return real_command(argv, *args, **kwargs)
-            with self.subTest(report=name), patch.object(ew.ctl, 'command', fake):
+            with self.subTest(report=name), patch.object(controller_github, 'command', fake):
                 with self.assertRaises(ew.ctl.ControllerError):
                     self.drive('alpha', 1)
                 self.assertEqual(self.checkpoint()['phase'], 'ci', 'the phase is kept')
@@ -857,7 +858,7 @@ class RepairFastPathTests(SettledBase):
                                     'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                     'descendants': [ORACLE_APPROVE], 'output': 'repair opened'}])
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        with patch.object(ew.ctl, 'repair_pr', side_effect=throttle):
+        with patch.object(controller_github, 'repair_pr', side_effect=throttle):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
                 self.drive('alpha', 1)
         cp = self.checkpoint()

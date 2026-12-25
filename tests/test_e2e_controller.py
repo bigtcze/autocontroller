@@ -19,6 +19,7 @@ import e2e_world as ew
 import storage
 from controller_db import ensure_db, read_quota
 import controller_db as cdb
+import controller_github  # noqa: E402
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -843,7 +844,7 @@ class IdleReadCostTests(E2EBase):
     def _gh_calls_of_one_pass(self) -> list:
         """gh CLI invocations of one `one_iteration` pass (the seams used by ProjectWorker)."""
         calls = []
-        fake_command, fake_run = ew.ctl.command, ew.ctl.subprocess.run
+        fake_command, fake_run = controller_github.command, ew.ctl.subprocess.run
 
         def command(argv, **kwargs):
             if argv[:1] == ['gh']:
@@ -855,7 +856,7 @@ class IdleReadCostTests(E2EBase):
                 calls.append(list(argv))
             return fake_run(argv, *args, **kwargs)
 
-        with unittest.mock.patch.object(ew.ctl, 'command', new=command), \
+        with unittest.mock.patch.object(controller_github, 'command', new=command), \
              unittest.mock.patch.object(ew.ctl.subprocess, 'run', new=run):
             self.expire_retries('alpha')
             self.world.worker('alpha').one_iteration()
@@ -1234,7 +1235,7 @@ class CrashRecoveryTests(E2EBase):
         worker = self.restart()
         clock = [1_000.0]
         attempts = []
-        fake_command = ew.ctl.command
+        fake_command = controller_github.command
         api = ew.ctl.github_api
 
         def runner(argv, **kwargs):
@@ -1252,7 +1253,7 @@ class CrashRecoveryTests(E2EBase):
 
         def command(argv, **kwargs):
             if argv[:3] == ['gh', 'pr', 'merge']:
-                rc, out, error = ew.ctl.gh_call(argv, **kwargs)
+                rc, out, error = controller_github.gh_call(argv, **kwargs)
                 self.fail(f'expected a typed GitHub throttle, got rc={rc}: {out} {error}')
             return fake_command(argv, **kwargs)
 
@@ -1261,7 +1262,7 @@ class CrashRecoveryTests(E2EBase):
         budget_store = storage.Store(state)
         self.addCleanup(budget_store.close)
         budget.configure(budget_store, stop=worker.stop)
-        with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(ew.ctl, 'command', command):
+        with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(controller_github, 'command', command):
             with self.assertRaises(ew.ctl.GitHubRateLimited) as caught:
                 worker.one_iteration()
         self.assertTrue(caught.exception.dispatched)
@@ -1285,7 +1286,7 @@ class CrashRecoveryTests(E2EBase):
         clock[0] = 1_061.0
         merge_sha = self.gh.pr(R, pr)['merge_commit_sha']
         self.gh.set_run(R, merge_sha, 'completed', 'success')
-        with unittest.mock.patch.object(api, 'API', restored), unittest.mock.patch.object(ew.ctl, 'command', command):
+        with unittest.mock.patch.object(api, 'API', restored), unittest.mock.patch.object(controller_github, 'command', command):
             worker.one_iteration()
             self.assertEqual(self.checkpoint()['phase'], 'postmerge')
             worker.one_iteration()
@@ -1344,7 +1345,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         return pr
 
     def _route(self, pr: int) -> str:
-        return self.restart().renovate_route(pr, ew.ctl.gh_json('api', f'repos/{R}/pulls/{pr}'))
+        return self.restart().renovate_route(pr, controller_github.gh_json('api', f'repos/{R}/pulls/{pr}'))
 
     def _blocked(self):
         return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
@@ -1649,7 +1650,7 @@ class FakeChecksExitCodeTests(E2EBase):
             done = ew.eg.checks_result(self.gh, list(argv))
             self.assertEqual(done.returncode, code, f'gh pr checks exit for {bucket}')
             with unittest.mock.patch.object(ew.ctl.subprocess, 'run', return_value=done):
-                self.assertEqual(ew.ctl.pr_ci_state(R, pr), state, f'controller state for {bucket}')
+                self.assertEqual(controller_github.pr_ci_state(R, pr), state, f'controller state for {bucket}')
 
 
 class WorkerRunLoopOutageTests(E2EBase):

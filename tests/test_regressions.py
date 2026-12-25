@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import controller_parts  # noqa: E402
 import controller_db as cdb
 import json
 import subprocess
@@ -13,6 +14,9 @@ import time
 
 spec=importlib.util.spec_from_file_location('reviewed_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+import controller_base  # noqa: E402
+import controller_github  # noqa: E402
+import controller_protocol  # noqa: E402
 
 
 def issue(n,status='Backlog'):
@@ -49,20 +53,20 @@ class Regressions(unittest.TestCase):
         self.w.reconcile_legacy_workflow_issues=lambda: None
 
     def test_unset_project_status_is_automatic_backlog(self):
-        item=m.normalize_project_item({'type':'ISSUE','content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}},'own/repo')
+        item=controller_github.normalize_project_item({'type':'ISSUE','content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}},'own/repo')
         self.assertEqual(item['status'],'Backlog')
 
     def test_pagination_fail_closed(self):
         node={'id':'1','type':'ISSUE','status':{'name':'Backlog'},'content':{'__typename':'Issue','title':'ticket','url':'https://github.com/own/repo/issues/1'}}
         conn={'totalCount':2,'pageInfo':{'hasNextPage':False,'endCursor':None},'nodes':[node]}
         page={'data':{'repositoryOwner':{'projectV2':{'items':conn}}}}
-        with patch.object(m,'gh_call',return_value=(0,json.dumps(page),'')):
+        with patch.object(controller_github,'gh_call',return_value=(0,json.dumps(page),'')):
             with self.assertRaises(m.ControllerError):self.w.project.active_items()
 
     def test_retry_item_omitted_from_agent_candidates(self):
         cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
         with patch.object(self.w,'quota_blocked',return_value=False), \
-             patch.object(m,'renovate_prs',return_value=[]), \
+             patch.object(controller_github,'renovate_prs',return_value=[]), \
              patch.object(self.w.project,'active_items',return_value=[issue(1)]), \
              patch.object(self.w,'select_next_issue') as select:
             self.w.one_iteration()
@@ -87,14 +91,14 @@ class Regressions(unittest.TestCase):
 
     def test_dirty_checkout_requires_checkpoint(self):
         (self.repo/'unfinished.txt').write_text('work')
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(m,'renovate_prs') as prs:
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(controller_github,'renovate_prs') as prs:
             with self.assertRaises(m.ControllerError):self.w.one_iteration()
             prs.assert_not_called()
 
     def test_dirty_checkout_resumes_same_target_only(self):
         (self.repo/'unfinished.txt').write_text('work')
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':17,'url':issue(17)['url']})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs, \
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as prs, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',17,issue(17)['url'],None)
             prs.assert_not_called()
@@ -108,7 +112,7 @@ class Regressions(unittest.TestCase):
 
     def test_pre_session_quota_retry_keeps_exact_target(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':9,'url':issue(9)['url'],'retry_same_task':True})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(m,'renovate_prs') as prs, \
+        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as prs, \
              patch.object(self.w.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',9,issue(9)['url'],None);prs.assert_not_called()
 
@@ -133,7 +137,7 @@ class Regressions(unittest.TestCase):
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
                                           'phase':'postmerge','pr_number':8,'merge_commit':'b'*40})
         (self.repo/'temp.txt').write_text('uncommitted')
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(m,'main_ci_state',return_value='passed'), \
+        with patch.object(self.w,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='passed'), \
              patch.object(self.w.project,'set_status') as status:
             with self.assertRaises(m.ControllerError):
                 self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
@@ -152,7 +156,7 @@ class Regressions(unittest.TestCase):
             self.assertFalse(self.w.quota_blocked())
 
     def test_quota_text_without_native_observation_does_not_block(self):
-        with patch.object(self.w,'related_pr',return_value=None),patch.object(m,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(m,'command',return_value=''),patch.object(self.w,'checkout_neutral',return_value=True):
+        with patch.object(self.w,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w,'checkout_neutral',return_value=True):
             self.w._cycle('issue',9,issue(9)['url'],None)
             self.assertFalse(self.w.quota_blocked())
 
@@ -168,7 +172,7 @@ class Regressions(unittest.TestCase):
         pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
                                           'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'ready_sha':'a'*40})
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(m,'main_ci_state',return_value='pending') as ci, \
+        with patch.object(self.w,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='pending') as ci, \
              patch.object(self.w.project,'set_status') as status:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         ci.assert_called_with('own/repo','b'*40,'ci.yml')
@@ -176,9 +180,9 @@ class Regressions(unittest.TestCase):
         self.assertIn('ci.yml on merged main commit',self.w.db.load_notices(self.w.name)['main-ci:renovate:8']['message'])
 
     def test_main_ci_state_error_names_the_workflow_it_could_not_read(self):
-        with patch.object(m,'gh_json',return_value={'total_count':0}):
+        with patch.object(controller_github,'gh_json',return_value={'total_count':0}):
             with self.assertRaisesRegex(m.ControllerError,'Cannot verify ci.yml on main'):
-                m.main_ci_state('own/repo','a'*40,'ci.yml')
+                controller_github.main_ci_state('own/repo','a'*40,'ci.yml')
 
     def test_controller_state_is_outside_checkout(self):
         self.assertNotIn(self.repo,self.w.pdir.parents)
@@ -188,8 +192,8 @@ if __name__=='__main__':unittest.main()
 
 class AgentSelectionTests(unittest.TestCase):
     def test_python_priority_is_not_an_issue_selector(self):
-        self.assertFalse(hasattr(m,'pick_issue'))
-        selection=m.selection_prompt('own/repo',[issue(1,'In Progress'),
+        self.assertFalse(controller_parts.defines(m,'pick_issue'))
+        selection=controller_protocol.selection_prompt('own/repo',[issue(1,'In Progress'),
                              {**issue(9),'priority':'P0'}])
         self.assertIn('Choose based on engineering judgment',selection)
         self.assertIn('not issue numbers',selection)
@@ -510,7 +514,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
              patch.object(self.w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
              patch.object(self.w.project,'active_items',return_value=[]), \
              patch.object(self.w,'memory_gate'), patch.object(self.w,'ensure_unsafe_group_gone'):
-            self.assertEqual(self.w.one_iteration(),m.QUOTA_POLL_SECONDS)
+            self.assertEqual(self.w.one_iteration(),controller_base.QUOTA_POLL_SECONDS)
         cycle.assert_not_called()
         run.assert_not_called()
         self.assertEqual(self.w.recovery_record(),before,'an active root leaves the recovery count untouched')

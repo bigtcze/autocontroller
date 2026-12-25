@@ -16,6 +16,8 @@ from unittest import mock
 
 import test_controller_readiness as readiness  # noqa: F401  (puts the repository on sys.path)
 import storage
+import controller_base  # noqa: E402
+import controller_config  # noqa: E402
 
 ctl = readiness.ctl
 
@@ -54,16 +56,16 @@ class OmoImportTests(unittest.TestCase):
         self.state.mkdir(parents=True, mode=0o700)
         self.lock = self.root / storage.LIFECYCLE_LOCK_NAME
         self.lock.write_text("")
-        self.omo = self.home / ".config" / "opencode" / ctl.OMO_CONFIG_NAME
+        self.omo = self.home / ".config" / "opencode" / controller_config.OMO_CONFIG_NAME
         self.omo.parent.mkdir(parents=True)
         env = {"HOME": str(self.home)}
-        patches = [mock.patch.dict(os.environ, env), mock.patch.object(ctl, "DEFAULT_HOME", self.home),
+        patches = [mock.patch.dict(os.environ, env), mock.patch.object(controller_base, "DEFAULT_HOME", self.home),
                    mock.patch.object(ctl, "INSTALL_ROOT", self.root),
                    mock.patch.object(storage, "retire_legacy", return_value=[])]
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        os.environ.pop(ctl.OMO_PRESET_ENV, None)
+        os.environ.pop(controller_config.OMO_PRESET_ENV, None)
         os.environ.pop("XDG_CONFIG_HOME", None)
         # Every activation here may queue a runtime restart (issue #118, B1). Never let it reach systemctl: the restart
         # is mocked class-wide, and the tests that assert the restart patch subprocess.run themselves.
@@ -155,7 +157,7 @@ class OmoImportTests(unittest.TestCase):
 
     def test_xdg_config_home_is_honored(self):
         xdg = self.home / "xdg"
-        target = xdg / "opencode" / ctl.OMO_CONFIG_NAME
+        target = xdg / "opencode" / controller_config.OMO_CONFIG_NAME
         target.parent.mkdir(parents=True)
         target.write_text(json.dumps(preset_doc("main", {"explorer": {"model": "example-provider/xdg"}})))
         with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg)}):
@@ -196,7 +198,7 @@ class OmoImportTests(unittest.TestCase):
 
     def test_unexpected_import_failure_is_logged_and_does_not_fail_activation(self):
         self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix"}}))
-        with mock.patch.object(ctl, "omo_role_models", side_effect=RuntimeError("boom")):
+        with mock.patch.object(controller_config, "omo_role_models", side_effect=RuntimeError("boom")):
             with self.assertLogs("autonomous-dev", level=logging.WARNING) as logs:
                 self.assertEqual(self.activate_upgrade(), {})
         self.assertIn(str(self.omo), "\n".join(logs.output))
@@ -292,7 +294,7 @@ class OmoImportTests(unittest.TestCase):
         doc = {"preset": "main", "presets": {"main": {"fixer": {"model": "example-provider/main"}},
                                              "alt": {"fixer": {"model": "example-provider/alt"}}}}
         self.write_omo(doc)
-        with mock.patch.dict(os.environ, {ctl.OMO_PRESET_ENV: "alt"}):
+        with mock.patch.dict(os.environ, {controller_config.OMO_PRESET_ENV: "alt"}):
             self.assertEqual(self.activate_upgrade()["fixer"]["model"], "example-provider/alt")
 
 

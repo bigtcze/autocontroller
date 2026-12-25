@@ -17,6 +17,8 @@ from unittest.mock import patch
 
 from test_project_recovery import RecoveryBase, m, NOW, NAME
 import controller_db as cdb
+import controller_base  # noqa: E402
+import controller_github  # noqa: E402
 
 ROOT_ID = "ses_root"
 MODEL_TUPLE = ("acme", "model-x", "default")
@@ -113,14 +115,14 @@ class AccountingBase(RecoveryBase):
 
     def fake_wrapper_observation(self, observation_text):
         """Answer the wrapper's --observe-pending with ``observation_text``; git reads stay real."""
-        real_command = m.command
+        real_command = controller_github.command
 
         def fake_command(argv, **kwargs):
             if len(argv) > 1 and argv[1] == str(self.worker.wrapper) and argv[-1] == "--observe-pending":
                 return observation_text
             return real_command(argv, **kwargs)
 
-        return patch.object(m, "command", side_effect=fake_command)
+        return patch.object(controller_github, "command", side_effect=fake_command)
 
     def run_pass(self, rc, observation_text, *, phase="code"):
         """One real run_wrapper pass: the fake wrapper exits with ``rc`` and answers --observe-pending with the text.
@@ -128,7 +130,7 @@ class AccountingBase(RecoveryBase):
         The fake wrapper admits one same-root recovery turn while it runs, after run_wrapper has read its attempt count:
         the marker's resume_attempts goes up by one, as the real wrapper does. Returns run_wrapper's rc and fresh-root.
         """
-        real_command = m.command
+        real_command = controller_github.command
         real_popen = m.subprocess.Popen
 
         def admit_turn():
@@ -153,7 +155,7 @@ class AccountingBase(RecoveryBase):
             return real_popen(argv, *args, **kwargs)
 
         with patch.object(m.subprocess, "Popen", side_effect=fake_popen), \
-             patch.object(m, "command", side_effect=fake_command), \
+             patch.object(controller_github, "command", side_effect=fake_command), \
              patch.object(self.worker, "memory_gate"), patch.object(self.worker, "env", return_value={}), \
              patch.object(self.worker, "drain_group"), patch.object(self.worker, "stall_check", return_value=None), \
              patch.object(self.worker, "request_fresh_root") as fresh:
@@ -282,7 +284,7 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
             str(self.checkout): observed("stopped", ["provider.auth"], turns=["msg_alpha"]),
             str(beta_dir): observed("stopped", ["provider.rate-limit"], turns=["msg_beta"]),
         }
-        real_command = m.command
+        real_command = controller_github.command
 
         def fake_command(argv, **kwargs):
             if len(argv) > 1 and argv[1] == str(self.worker.wrapper) and argv[-1] == "--observe-pending":
@@ -299,7 +301,7 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
             except Exception as exc:  # reported below, never swallowed
                 errors.append(exc)
 
-        with patch.object(m, "command", side_effect=fake_command):
+        with patch.object(controller_github, "command", side_effect=fake_command):
             threads = [threading.Thread(target=observe, args=(self.worker,)),
                        threading.Thread(target=observe, args=(beta_worker,))]
             for t in threads:
@@ -348,7 +350,7 @@ class RunningProcessIsNotSignalled(AccountingBase):
         polls_after_gate = []
         killpg_calls = []
         result = {}
-        real_command = m.command
+        real_command = controller_github.command
 
         class RunningProc:
             pid = 5151
@@ -382,7 +384,7 @@ class RunningProcessIsNotSignalled(AccountingBase):
 
         def run_alpha():
             with patch.object(m.subprocess, "Popen", side_effect=fake_popen), \
-                 patch.object(m, "command", side_effect=fake_command), \
+                 patch.object(controller_github, "command", side_effect=fake_command), \
                  patch.object(self.worker, "memory_gate"), patch.object(self.worker, "env", return_value={}), \
                  patch.object(self.worker, "drain_group"), patch.object(self.worker, "stall_check", return_value=None), \
                  patch.object(self.worker, "request_fresh_root"), \
@@ -407,7 +409,7 @@ class RunningProcessIsNotSignalled(AccountingBase):
                 return observed("stopped", ["provider.rate-limit"], turns=["msg_beta"])
             return real_command(argv, **kwargs)
 
-        with patch.object(m, "command", side_effect=other_command):
+        with patch.object(controller_github, "command", side_effect=other_command):
             other.observe_pending()
         self.assertTrue(self.worker.quota.blocked(), "beta's failure closed the shared gate")
         gate_closed.set()
@@ -448,7 +450,7 @@ class ObservationWarning(AccountingBase):
     names sanitized distinct types only and says new AI work is paused until the availability check succeeds."""
 
     def test_generic_type_is_accepted_and_the_warning_names_it(self):
-        with self.assertLogs(m.LOG, level="WARNING") as logs:
+        with self.assertLogs(controller_base.LOG, level="WARNING") as logs:
             with self.fake_wrapper_observation(observed("stopped", ["provider.auth", "provider.auth"], turns=["a", "b"])):
                 self.worker.observe_pending()
         text = "\n".join(logs.output)
@@ -468,7 +470,7 @@ class ObservationWarning(AccountingBase):
 
     def test_warning_names_sanitized_types_only(self):
         hostile = "bad type with spaces and\nnewlines"
-        with self.assertLogs(m.LOG, level="WARNING") as logs:
+        with self.assertLogs(controller_base.LOG, level="WARNING") as logs:
             with self.fake_wrapper_observation(observed("stopped", [hostile], turns=["a"])):
                 self.worker.observe_pending()
         text = "\n".join(logs.output)

@@ -5,11 +5,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import controller_parts  # noqa: E402
 import controller_db as cdb
 
 SPEC=importlib.util.spec_from_file_location("autonomy_controller",str(Path(__file__).resolve().parents[1]/"autonomy-controller.py"))
 m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+import controller_github  # noqa: E402
+import controller_protocol  # noqa: E402
 
 
 def issue(n,status="Backlog",repo="example-owner/example-project"):
@@ -18,29 +21,29 @@ def issue(n,status="Backlog",repo="example-owner/example-project"):
 
 class SelectionTests(unittest.TestCase):
     def test_filters_foreign_project_item(self):
-        self.assertIsNone(m.normalize_project_item({"content":{"type":"Issue","url":"https://github.com/other/repo/issues/5"}},"example-owner/example-project"))
+        self.assertIsNone(controller_github.normalize_project_item({"content":{"type":"Issue","url":"https://github.com/other/repo/issues/5"}},"example-owner/example-project"))
     def test_filters_pr_project_item(self):
-        self.assertIsNone(m.normalize_project_item({"content":{"type":"PullRequest","url":"https://github.com/example-owner/example-project/pull/5"}},"example-owner/example-project"))
+        self.assertIsNone(controller_github.normalize_project_item({"content":{"type":"PullRequest","url":"https://github.com/example-owner/example-project/pull/5"}},"example-owner/example-project"))
     def test_keeps_only_own_issue(self):
-        o=m.normalize_project_item({"id":"a","status":"Backlog","content":{"type":"Issue","url":"https://github.com/example-owner/example-project/issues/7"}},"example-owner/example-project")
+        o=controller_github.normalize_project_item({"id":"a","status":"Backlog","content":{"type":"Issue","url":"https://github.com/example-owner/example-project/issues/7"}},"example-owner/example-project")
         self.assertEqual(o["number"],7)
     def test_selection_is_an_agent_decision_not_status_or_priority_rank(self):
-        prompt=m.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')])
+        prompt=controller_protocol.selection_prompt('example-owner/example-project', [issue(7,'Review'),issue(3,'Backlog')])
         self.assertIn('AUTOCONTROLLER_SELECT_ISSUE', prompt)
         self.assertIn('GitHub Project Issues', prompt)
         self.assertIn('only Issues you may select', prompt)
         self.assertNotIn('p0:0',prompt)
 
     def test_selection_verdict_one_number_or_no_action(self):
-        self.assertEqual(m.selection_verdict('Done\nAUTOCONTROLLER_SELECT_ISSUE #37'),37)
-        self.assertIsNone(m.selection_verdict('Reason: all blocked\nAUTOCONTROLLER_NO_ACTION'))
+        self.assertEqual(controller_protocol.selection_verdict('Done\nAUTOCONTROLLER_SELECT_ISSUE #37'),37)
+        self.assertIsNone(controller_protocol.selection_verdict('Reason: all blocked\nAUTOCONTROLLER_NO_ACTION'))
         for raw in ('no marker', 'AUTOCONTROLLER_SELECT_ISSUE #1\nAUTOCONTROLLER_SELECT_ISSUE #2',
                     'AUTOCONTROLLER_NO_ACTION\nAUTOCONTROLLER_SELECT_ISSUE #1'):
             with self.subTest(raw=raw), self.assertRaises(m.ControllerError):
-                m.selection_verdict(raw)
+                controller_protocol.selection_verdict(raw)
 
     def test_custom_project_status_is_not_silently_dropped(self):
-        item=m.normalize_project_item({'status':'Development Queue',
+        item=controller_github.normalize_project_item({'status':'Development Queue',
             'content':{'type':'Issue','url':'https://github.com/example-owner/example-project/issues/7'}},'example-owner/example-project')
         self.assertEqual(item['status'],'Development Queue')
 
@@ -49,10 +52,10 @@ class SelectionTests(unittest.TestCase):
         same_repo={"head":{"ref":"renovate/go-something","repo":{"full_name":repo}},
                    "base":{"ref":"main","repo":{"full_name":repo}}}
         bot={"login":"renovate[bot]","type":"Bot","id":29139614}
-        self.assertTrue(m.is_renovate({"user":bot,**same_repo},repo))
-        self.assertFalse(m.is_renovate({"user":{"login":"dependabot[bot]","type":"Bot","id":1},**same_repo},repo))
+        self.assertTrue(controller_github.is_renovate({"user":bot,**same_repo},repo))
+        self.assertFalse(controller_github.is_renovate({"user":{"login":"dependabot[bot]","type":"Bot","id":1},**same_repo},repo))
         # Branch prefix alone is never identity.
-        self.assertFalse(m.is_renovate({"head":{"ref":"renovate/go-something"}},repo))
+        self.assertFalse(controller_github.is_renovate({"head":{"ref":"renovate/go-something"}},repo))
 
     def test_renovate_identity_rejects_impersonation(self):
         repo="example-owner/example-project"
@@ -64,36 +67,36 @@ class SelectionTests(unittest.TestCase):
                      {"login":"app/renovate","type":"Bot","id":29139614},   # no GraphQL author path
                      {"login":"renovate[bot]"}):                            # missing type/id
             with self.subTest(user=user):
-                self.assertFalse(m.is_renovate({"user":user,**same_repo},repo))
+                self.assertFalse(controller_github.is_renovate({"user":user,**same_repo},repo))
                 self.assertFalse(m.releases.renovate_pr({"user":user,**same_repo},repo))
-        self.assertTrue(m.is_renovate({"user":{"login":"Renovate[bot]","type":"Bot","id":29139614},**same_repo},repo))
+        self.assertTrue(controller_github.is_renovate({"user":{"login":"Renovate[bot]","type":"Bot","id":29139614},**same_repo},repo))
 
     def test_fork_renovate_pr_from_genuine_bot_rejected(self):
         repo="example-owner/example-project"
         fork={"user":{"login":"renovate[bot]","type":"Bot","id":29139614},
               "head":{"ref":"renovate/pkg","repo":{"full_name":"attacker/example-project"}},
               "base":{"ref":"main","repo":{"full_name":repo}}}
-        self.assertFalse(m.is_renovate(fork,repo))
+        self.assertFalse(controller_github.is_renovate(fork,repo))
         self.assertFalse(m.releases.renovate_pr(fork,repo))
 
     def test_missing_head_repository_rejected(self):
         repo="example-owner/example-project"
         bot={"login":"renovate[bot]","type":"Bot","id":29139614}
         no_head={"user":bot,"head":{"ref":"renovate/pkg","repo":None},"base":{"ref":"main","repo":{"full_name":repo}}}
-        self.assertFalse(m.is_renovate(no_head,repo))
-        self.assertFalse(m.is_renovate({"user":bot,"head":{"ref":"renovate/pkg"}},repo))
+        self.assertFalse(controller_github.is_renovate(no_head,repo))
+        self.assertFalse(controller_github.is_renovate({"user":bot,"head":{"ref":"renovate/pkg"}},repo))
 
     def test_renovate_issue_filter_uses_identity_not_login_text(self):
         self.assertTrue(m.releases.is_renovate_identity({"login":"renovate[bot]","type":"Bot","id":29139614}))
         self.assertFalse(m.releases.is_renovate_identity({"login":"renovate","type":"User","id":29139614}))
     def test_ordinary_failure_text_is_not_quota_evidence(self):
         # Quota classification comes from owned native-turn observations, not prose.
-        self.assertFalse(hasattr(m, 'QUOTA_ERROR'))
+        self.assertFalse(controller_parts.defines(m, 'QUOTA_ERROR'))
     def test_project_metadata_supports_default_todo_status(self):
         gp=m.GitHubProject("example-owner/example-project","example-owner",1)
         def fake(*args,**kwargs):
             return {"id":"PVT1"} if "view" in args else {"fields":[{"name":"Status","id":"FIELD","options":[{"name":"Todo","id":"a"},{"name":"In Progress","id":"b"},{"name":"Done","id":"c"}]}]}
-        with patch.object(m,"gh_json",side_effect=fake):
+        with patch.object(controller_github,"gh_json",side_effect=fake):
             gp.ensure_metadata()
         self.assertEqual(gp.project_id,"PVT1")
         self.assertEqual(gp.options["todo"],"a")
@@ -145,10 +148,10 @@ class SelectionTests(unittest.TestCase):
     def test_project_list_fails_closed_on_truncation(self):
         gp=m.GitHubProject("example-owner/example-project","example-owner",1)
         page={"data":{"repositoryOwner":{"projectV2":{"items":{"totalCount":100,"pageInfo":{"hasNextPage":False,"endCursor":None},"nodes":[]}}}}}
-        with patch.object(m,"gh_call",return_value=(0,json.dumps(page),"")):
+        with patch.object(controller_github,"gh_call",return_value=(0,json.dumps(page),"")):
             with self.assertRaises(m.ControllerError):gp.active_items()
     def test_pr_completion_url_validation(self):
-        self.assertTrue(m.PR_URL.match("https://github.com/example-owner/example-project/pull/14"))
+        self.assertTrue(controller_github.PR_URL.match("https://github.com/example-owner/example-project/pull/14"))
     def test_state_write_is_atomic_and_private(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/"a.json"
@@ -176,7 +179,7 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(self.w.retry_map()["issue:3"]["until"],600)
         self.assertEqual(self.w.retry_map()["issue:3"]["failures"],1)
     def test_idle_does_not_spawn_opencode(self):
-        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]),patch.object(m,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
+        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]),patch.object(controller_github,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
             self.assertEqual(self.w.one_iteration(),self.w.idle_poll_seconds())
             wrapper.assert_not_called()
 
@@ -199,7 +202,7 @@ class WorkerTests(unittest.TestCase):
         self.assertNotEqual(self.w.idle_poll_seconds(),self.w.interval)
     def test_renovate_has_priority_over_backlog(self):
         pr={"number":42,"html_url":"https://github.com/example-owner/example-project/pull/42"}
-        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(m,"renovate_prs",return_value=[pr]),patch.object(m,"pr_data",return_value={**pr,"state":"open"}),patch.object(self.w,"_cycle") as cycle:
+        with patch.object(self.w,"quota_blocked",return_value=False),patch.object(self.w.project,"active_items",return_value=[]) as items,patch.object(controller_github,"renovate_prs",return_value=[pr]),patch.object(controller_github,"pr_data",return_value={**pr,"state":"open"}),patch.object(self.w,"_cycle") as cycle:
             self.w.one_iteration()
             cycle.assert_called_once_with("renovate",42,pr["html_url"],None)
             items.assert_not_called()  # an existing Renovate PR does not depend on the board
@@ -218,17 +221,17 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(restarted.close)
         self.assertTrue(restarted.quota_blocked())
     def test_run_cycle_no_auto_done_if_issue_remains_open(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(0,"")),patch.object(m,"issue_state",return_value="open"),patch.object(self.w,"retry") as retry:
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(0,"")),patch.object(controller_github,"issue_state",return_value="open"),patch.object(self.w,"retry") as retry:
             self.w._cycle("issue",7,"https://github.com/example-owner/example-project/issues/7",None)
             retry.assert_called_once()
     def test_closed_issue_without_verified_pr_never_sets_done(self):
         item=issue(7,"In Progress")
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper") as run,patch.object(m,"issue_state",return_value="closed"),patch.object(self.w.project,"set_status") as setter,patch.object(self.w,"checkout_neutral",return_value=True):
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper") as run,patch.object(controller_github,"issue_state",return_value="closed"),patch.object(self.w.project,"set_status") as setter,patch.object(self.w,"checkout_neutral",return_value=True):
             self.w._cycle("issue",7,item["url"],item)
             run.assert_not_called()
             setter.assert_not_called()
     def test_ordinary_failure_text_does_not_create_quota_block(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(m,"issue_state",return_value="open"):
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(controller_github,"issue_state",return_value="open"):
             self.w._cycle("issue",7,"url",None)
         self.assertFalse(self.w.quota_blocked())
 

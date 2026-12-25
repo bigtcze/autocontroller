@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
 
+import controller_parts  # noqa: E402
 import controller_db as cdb
 import storage
 import wrapper_loader
@@ -22,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('unified_recovery_controller', str(ROOT / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
+import controller_github  # noqa: E402
+import controller_protocol  # noqa: E402
 
 SHA = 'a' * 40
 REPO = 'example-owner/alpha'
@@ -180,8 +183,8 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
         self.assertEqual(cp['number'], 12)
 
     def test_restore_never_selects_or_starts_work_or_calls_github(self):
-        with patch.object(m, 'gh_json', side_effect=AssertionError('no network')), \
-                patch.object(m, 'gh_api_pages', side_effect=AssertionError('no network')):
+        with patch.object(controller_github, 'gh_json', side_effect=AssertionError('no network')), \
+                patch.object(controller_github, 'gh_api_pages', side_effect=AssertionError('no network')):
             self.import_legacy(retries={'issue:12': legacy_parked()})
             self.worker.restore_parked()
         self.assertEqual(self.checkpoint()['number'], 12)
@@ -265,10 +268,10 @@ class LegacyRestoredCheckpointTests(UnifiedRecoveryBase):
             seen.append(self.checkpoint())
             return 1, ''
 
-        with patch.object(m, 'issue_state', side_effect=gh_error or (lambda repo, number: issue_state)), \
-                patch.object(m, 'linked_issue_pr', return_value=linked), \
-                patch.object(m, 'pr_data', return_value=pr), \
-                patch.object(m, 'renovate_prs', return_value=[]), \
+        with patch.object(controller_github, 'issue_state', side_effect=gh_error or (lambda repo, number: issue_state)), \
+                patch.object(controller_github, 'linked_issue_pr', return_value=linked), \
+                patch.object(controller_github, 'pr_data', return_value=pr), \
+                patch.object(controller_github, 'renovate_prs', return_value=[]), \
                 patch.object(self.worker, 'quota_blocked', return_value=False), \
                 patch.object(self.worker, 'checkout_neutral', return_value=True), \
                 patch.object(self.worker, 'run_wrapper', side_effect=record_then_stop):
@@ -329,10 +332,10 @@ class AgentObstacleNeverTerminalTests(UnifiedRecoveryBase):
         for name in ('BLOCKED_LINE', 'BLOCKED_RECHECK_SECONDS', 'blocked_reason', 'record_blocker',
                      'record_settled_blocker', 'recheck_blockers', 'restore_parked', 'drop_parked',
                      'prune_closed_holds', 'blocker_conditions', 'blockers_of'):
-            self.assertFalse(hasattr(m, name), f'{name} must be removed')
+            self.assertFalse(controller_parts.defines(m, name), f'{name} must be removed')
         self.assertTrue(hasattr(m, 'remember_agent_completion'))
         self.assertTrue(hasattr(m, 'clear_agent_completion'))
-        self.assertTrue(hasattr(m, '_is_gone'))
+        self.assertTrue(hasattr(controller_github, '_is_gone'))
         self.assertTrue(hasattr(m.ProjectWorker, 'repo_readable'))
 
 
@@ -450,7 +453,7 @@ class PromptContractTests(unittest.TestCase):
     """No prompt may tell an agent to park itself with the removed marker."""
 
     def test_work_prompt_has_no_blocked_marker_and_keeps_the_recovery_rule(self):
-        text = m.work_prompt('example-owner/alpha', 'issue', 12, URL, project_owner='example-owner', project_number=1)
+        text = controller_protocol.work_prompt('example-owner/alpha', 'issue', 12, URL, project_owner='example-owner', project_number=1)
         self.assertNotIn('AUTOCONTROLLER_BLOCKED', text)
         self.assertIn('investigate an alternative authorized approach', text)
         self.assertIn('AUTOCONTROLLER_TASK_DEFERRED: until=', text)

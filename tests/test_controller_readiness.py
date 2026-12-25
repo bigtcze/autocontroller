@@ -34,6 +34,8 @@ from test_drain import DrainFixture, wait_until  # noqa: E402
 spec = importlib.util.spec_from_file_location('readiness_controller', ROOT / 'autonomy-controller.py')
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
+import controller_activation  # noqa: E402
+import controller_config  # noqa: E402
 
 HEALTHY_STATE = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 4242, 'NRestarts': 0}
 
@@ -55,12 +57,12 @@ class LoadConfigDigestTest(unittest.TestCase):
     def test_digest_and_parse_come_from_the_same_bytes(self):
         text = '{"projects": [{"name": "example-project"}]}\n'
         self.path.write_text(text, encoding='utf-8')
-        config, digest = ctl.load_config(self.path)
+        config, digest = controller_config.load_config(self.path)
         self.assertEqual(config, {'projects': [{'name': 'example-project'}]})
         self.assertEqual(digest, __import__('hashlib').sha256(text.encode('utf-8')).hexdigest())
 
     def test_a_missing_file_gives_no_config_and_no_digest(self):
-        self.assertEqual(ctl.load_config(self.path), (None, None))
+        self.assertEqual(controller_config.load_config(self.path), (None, None))
 
     def test_a_file_replaced_between_reads_cannot_split_digest_and_parse(self):
         # The old code read the bytes for the digest and then parsed the path again. Only one read happens now:
@@ -77,7 +79,7 @@ class LoadConfigDigestTest(unittest.TestCase):
             return data
 
         with mock.patch.object(Path, 'read_bytes', read_then_swap):
-            config, digest = ctl.load_config(self.path)
+            config, digest = controller_config.load_config(self.path)
         self.assertEqual(len(calls), 1, 'config.json is read once')
         self.assertEqual(config, {'projects': []})
         self.assertEqual(digest, __import__('hashlib').sha256(b'{"projects": []}').hexdigest())
@@ -85,7 +87,7 @@ class LoadConfigDigestTest(unittest.TestCase):
     def test_invalid_json_keeps_json_reads_message(self):
         self.path.write_text('{not json', encoding='utf-8')
         with self.assertRaises(ctl.ControllerError) as raised:
-            ctl.load_config(self.path)
+            controller_config.load_config(self.path)
         self.assertIn(f'Invalid persistent state {self.path}:', str(raised.exception))
         expected = None
         try:
@@ -101,15 +103,15 @@ class ProcessStartTicksTest(unittest.TestCase):
         with mock.patch.object(lc.Path, 'read_text', return_value=line):
             self.assertEqual(lc.process_start_ticks(77), 424242)
         with mock.patch.object(ctl.Path, 'read_text', return_value=line):
-            self.assertEqual(ctl.process_start_ticks(77), 424242)
+            self.assertEqual(controller_activation.process_start_ticks(77), 424242)
 
     def test_real_self_pid_returns_a_positive_integer(self):
         self.assertIsInstance(lc.process_start_ticks(os.getpid()), int)
-        self.assertGreater(ctl.process_start_ticks(os.getpid()), 0)
+        self.assertGreater(controller_activation.process_start_ticks(os.getpid()), 0)
 
     def test_missing_pid_returns_none(self):
         self.assertIsNone(lc.process_start_ticks(999999999))
-        self.assertIsNone(ctl.process_start_ticks(999999999))
+        self.assertIsNone(controller_activation.process_start_ticks(999999999))
 
 
 class ControllerReadyTest(unittest.TestCase):
@@ -172,7 +174,7 @@ class SyncControllerReadyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name) / 'state'
         self.state.mkdir(mode=0o700)
-        self.marker = self.state / ctl.CONTROLLER_READY
+        self.marker = self.state / controller_activation.CONTROLLER_READY
 
     @staticmethod
     def worker(initialized: bool):
@@ -182,30 +184,30 @@ class SyncControllerReadyTest(unittest.TestCase):
         return w
 
     def test_not_published_while_any_worker_is_uninitialized(self):
-        self.assertFalse(ctl.sync_controller_ready(self.state, [self.worker(True), self.worker(False)]))
+        self.assertFalse(controller_activation.sync_controller_ready(self.state, [self.worker(True), self.worker(False)]))
         self.assertFalse(self.marker.exists())
 
     def test_published_when_every_worker_is_initialized(self):
-        self.assertTrue(ctl.sync_controller_ready(self.state, [self.worker(True), self.worker(True)]))
+        self.assertTrue(controller_activation.sync_controller_ready(self.state, [self.worker(True), self.worker(True)]))
         self.assertTrue(self.marker.exists())
 
     def test_helper_edge_case_empty_list_publishes(self):
         # Helper edge case only: validate_config rejects zero enabled projects, so main() never passes [].
-        self.assertTrue(ctl.sync_controller_ready(self.state, []))
+        self.assertTrue(controller_activation.sync_controller_ready(self.state, []))
         self.assertTrue(self.marker.exists())
 
     def test_marker_binds_this_process_and_its_real_start_ticks(self):
-        ctl.sync_controller_ready(self.state, [self.worker(True)], 'a' * 64)
+        controller_activation.sync_controller_ready(self.state, [self.worker(True)], 'a' * 64)
         doc = json.loads(self.marker.read_text(encoding='utf-8'))
         self.assertEqual(doc['schema'], 1)
         self.assertEqual(doc['pid'], os.getpid())
-        self.assertEqual(doc['started'], ctl.process_start_ticks(os.getpid()))
+        self.assertEqual(doc['started'], controller_activation.process_start_ticks(os.getpid()))
         # config_sha256 is the digest of the config bytes this process loaded (web pending detection).
         self.assertEqual(doc['config_sha256'], 'a' * 64)
         self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
 
     def test_lifecycle_accepts_the_marker_written_by_this_process(self):
-        ctl.sync_controller_ready(self.state, [self.worker(True)])
+        controller_activation.sync_controller_ready(self.state, [self.worker(True)])
         self.assertTrue(lifecycle_service.controller_ready(self.state, os.getpid()))
 
 
@@ -313,13 +315,13 @@ class MainReadinessTest(unittest.TestCase):
 
         def startup(self):
             # A marker from a previous process must already be gone before Engram startup begins.
-            MainReadinessTest.Harness.marker_at_startup = (MainReadinessTest.state / ctl.CONTROLLER_READY).exists()
+            MainReadinessTest.Harness.marker_at_startup = (MainReadinessTest.state / controller_activation.CONTROLLER_READY).exists()
             if MainReadinessTest.Harness.startup_error:
                 raise MainReadinessTest.Harness.startup_error
 
         def check(self, full=False):
             # Runs once per loop, after that loop's readiness publication: record what the loop wrote, then stop.
-            path = MainReadinessTest.state / ctl.CONTROLLER_READY
+            path = MainReadinessTest.state / controller_activation.CONTROLLER_READY
             MainReadinessTest.Harness.observed.append(json.loads(path.read_text()) if path.exists() else None)
             if len(MainReadinessTest.Harness.observed) >= MainReadinessTest.Harness.checks_before_stop:
                 MainReadinessTest.Harness.stop_event.set()
@@ -366,17 +368,17 @@ class MainReadinessTest(unittest.TestCase):
         MainReadinessTest.Harness.recorded = []
         MainReadinessTest.Harness.checks_before_stop = 1
         MainReadinessTest.Harness.stop_event = None
-        self.marker = MainReadinessTest.state / ctl.CONTROLLER_READY
+        self.marker = MainReadinessTest.state / controller_activation.CONTROLLER_READY
         # main() owns the budget for one process; this harness runs it inside the test process.
         patches = [mock.patch.object(ctl.github_api, 'API', ctl.github_api.Budget()),
                    mock.patch.object(ctl, 'DEFAULT_STATE', MainReadinessTest.state),
                    mock.patch.object(ctl, 'INSTALL_ROOT', install),
-                   mock.patch.object(ctl, 'INSTALL_ROOT_LOCK', install / 'lifecycle.lock'),
+                   mock.patch.object(controller_activation, 'INSTALL_ROOT_LOCK', install / 'lifecycle.lock'),
                    mock.patch.object(ctl.learning, 'Runtime', MainReadinessTest.FakeRuntime),
                    mock.patch.object(ctl, 'ProjectWorker', MainReadinessTest.FakeWorker),
                    mock.patch.object(ctl.threading, 'Event', NoWaitEvent),
                    # A fresh controller.db here would import the developer's OMO roles and restart the runtime unit (B1).
-                   mock.patch.object(ctl, 'omo_config_path', lambda: base / 'no-omo' / 'oh-my-opencode-slim.json'),
+                   mock.patch.object(controller_config, 'omo_config_path', lambda: base / 'no-omo' / 'oh-my-opencode-slim.json'),
                    mock.patch.object(ctl, 'restart_managed_runtime', lambda: None),
                    mock.patch.object(sys, 'argv', ['autonomy-controller.py', '--config', str(config)])]
         for p in patches:
@@ -392,21 +394,21 @@ class MainReadinessTest(unittest.TestCase):
         observed = MainReadinessTest.Harness.observed
         self.assertTrue(observed and observed[0] is not None, 'marker must exist during the loop')
         self.assertEqual(observed[0]['pid'], os.getpid())
-        self.assertEqual(observed[0]['started'], ctl.process_start_ticks(os.getpid()))
+        self.assertEqual(observed[0]['started'], controller_activation.process_start_ticks(os.getpid()))
         self.assertFalse(self.marker.exists(), 'shutdown must invalidate readiness')
         self.assertTrue(MainReadinessTest.Harness.recorded, 'a clean stop must record the runtime phase')
         self.assertEqual(MainReadinessTest.Harness.recorded[-1], ('stopped', None), 'a clean stop is recorded as stopped')
 
     def test_marker_is_published_once_per_process_not_rewritten_each_loop(self):
         MainReadinessTest.Harness.checks_before_stop = 3
-        real = ctl.sync_controller_ready
+        real = controller_activation.sync_controller_ready
         calls = []
 
         def counting(state_home, workers, config_sha256=None):
             published = real(state_home, workers, config_sha256)
             calls.append(published)
             return published
-        with mock.patch.object(ctl, 'sync_controller_ready', side_effect=counting):
+        with mock.patch.object(controller_activation, 'sync_controller_ready', side_effect=counting):
             self.assertEqual(ctl.main(), 0)
         self.assertEqual(len(MainReadinessTest.Harness.observed), 3)
         self.assertEqual(calls, [True], 'after publishing, the loop must stop calling the publisher')

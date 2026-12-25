@@ -25,6 +25,8 @@ for entry in (str(ROOT), str(TESTS)):
 
 import storage  # noqa: E402
 import test_controller_readiness as readiness  # noqa: E402
+import controller_activation  # noqa: E402
+import controller_config  # noqa: E402
 
 ctl = readiness.ctl
 FIXTURE = TESTS / "fixtures" / "state_v1_0_0"
@@ -63,7 +65,7 @@ class ActivationLockTest(unittest.TestCase):
         # Activation may import OMO roles and queue a runtime restart (issue #118, B1). Isolate both: never read the
         # developer's OMO config and never reach systemctl.
         for patch in (mock.patch.object(self.ctl, "restart_managed_runtime", lambda: None),
-                      mock.patch.object(self.ctl, "omo_config_path", lambda: self.root / "no-omo.json")):
+                      mock.patch.object(controller_config, "omo_config_path", lambda: self.root / "no-omo.json")):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -79,7 +81,7 @@ class ActivationLockTest(unittest.TestCase):
         import fcntl
         fd = self.hold()
         with mock.patch.object(storage, "activate", side_effect=AssertionError("must not activate")):
-            with self.assertRaises(self.ctl.ActivationBusy):
+            with self.assertRaises(controller_activation.ActivationBusy):
                 self.ctl.activate_in_process(self.state, {"projects": []}, self.lock)
         self.assertFalse((self.state / storage.DB_NAME).exists())
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -206,12 +208,12 @@ class CandidateTest(unittest.TestCase):
         patches = [mock.patch.object(ctl.github_api, "API", ctl.github_api.Budget()),
                    mock.patch.object(ctl, "DEFAULT_STATE", self.state),
                    mock.patch.object(ctl, "INSTALL_ROOT", install),
-                   mock.patch.object(ctl, "INSTALL_ROOT_LOCK", install / "lifecycle.lock"),
+                   mock.patch.object(controller_activation, "INSTALL_ROOT_LOCK", install / "lifecycle.lock"),
                    mock.patch.object(ctl.learning, "Runtime", H.FakeRuntime),
                    mock.patch.object(ctl, "ProjectWorker", counting),
                    mock.patch.object(ctl.threading, "Event", readiness.NoWaitEvent),
                    # A fresh controller.db would import the developer's OMO roles and restart the runtime unit (B1).
-                   mock.patch.object(ctl, "omo_config_path", lambda: install / "no-omo" / "oh-my-opencode-slim.json"),
+                   mock.patch.object(controller_config, "omo_config_path", lambda: install / "no-omo" / "oh-my-opencode-slim.json"),
                    mock.patch.object(ctl, "restart_managed_runtime", lambda: None),
                    mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(self.config_path)])]
         for p in patches:
@@ -221,7 +223,7 @@ class CandidateTest(unittest.TestCase):
         self.addCleanup(os.umask, old_umask)
         saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
         self.addCleanup(lambda: [signal.signal(s, h) for s, h in saved.items()])
-        self.marker = self.state / ctl.CONTROLLER_READY
+        self.marker = self.state / controller_activation.CONTROLLER_READY
 
     def db_artifacts(self):
         return sorted(p.name for p in self.state.iterdir() if p.name.startswith(storage.DB_NAME))
@@ -238,7 +240,7 @@ class CandidateTest(unittest.TestCase):
         def stopping_check(runtime, full=False):
             calls["n"] += 1
             n = calls["n"]
-            path = self.state / ctl.CONTROLLER_READY
+            path = self.state / controller_activation.CONTROLLER_READY
             H.Harness.observed.append(json.loads(path.read_text()) if path.exists() else None)
             done = bool(on_check(n)) if on_check else False
             if done or n >= max_checks:
@@ -447,13 +449,13 @@ class CandidateTest(unittest.TestCase):
 
     def test_candidate_with_live_drain_request_publishes_drain_ready(self):
         self.hold_lifecycle_lock()
-        with mock.patch.object(ctl, "INSTALL_ROOT_LOCK", self.state.parent / storage.LIFECYCLE_LOCK_NAME):
-            ctl.json_atomic(self.state / ctl.DRAIN_REQUEST, {"nonce": "n-1", "requested_at": 1.0})
+        with mock.patch.object(controller_activation, "INSTALL_ROOT_LOCK", self.state.parent / storage.LIFECYCLE_LOCK_NAME):
+            ctl.json_atomic(self.state / controller_activation.DRAIN_REQUEST, {"nonce": "n-1", "requested_at": 1.0})
             seen = {}
 
             def inspect(n):
-                seen["drain"] = (json.loads((self.state / ctl.DRAIN_READY).read_text())
-                                 if (self.state / ctl.DRAIN_READY).exists() else None)
+                seen["drain"] = (json.loads((self.state / controller_activation.DRAIN_READY).read_text())
+                                 if (self.state / controller_activation.DRAIN_READY).exists() else None)
                 return True
             self.assertEqual(self.run_main(on_check=inspect), 0)
         self.assertEqual(seen["drain"] and seen["drain"]["nonce"], "n-1", "a candidate acknowledges a live drain")

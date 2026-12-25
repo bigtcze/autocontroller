@@ -18,6 +18,7 @@ DIR = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('controller_drain', DIR / 'autonomy-controller.py')
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
+import controller_activation  # noqa: E402
 
 
 def wait_until(predicate, timeout=10.0):
@@ -77,7 +78,7 @@ class DrainFixture(unittest.TestCase):
         if getattr(self, '_held', None) is None:
             self.hold_lock()
             self._held = True
-        ctl.json_atomic(self.state / ctl.DRAIN_REQUEST, {'nonce': nonce, 'requested_at': time.time()})
+        ctl.json_atomic(self.state / controller_activation.DRAIN_REQUEST, {'nonce': nonce, 'requested_at': time.time()})
 
     def start(self, worker):
         thread = threading.Thread(target=worker.run, daemon=True)
@@ -88,26 +89,26 @@ class DrainFixture(unittest.TestCase):
 
 class ReadDrainRequestTests(DrainFixture):
     def test_absent_request_means_no_drain(self):
-        self.assertIsNone(ctl.read_drain_request(self.state))
+        self.assertIsNone(controller_activation.read_drain_request(self.state))
 
     def test_valid_request_returns_its_nonce(self):
         self.request('abc')
-        self.assertEqual(ctl.read_drain_request(self.state, self.lock)['nonce'], 'abc')
+        self.assertEqual(controller_activation.read_drain_request(self.state, self.lock)['nonce'], 'abc')
 
     def test_unparseable_request_still_drains_without_nonce(self):
         self.hold_lock()
-        (self.state / ctl.DRAIN_REQUEST).write_text('{not json', encoding='utf-8')
-        self.assertEqual(ctl.read_drain_request(self.state, self.lock)['nonce'], None)
+        (self.state / controller_activation.DRAIN_REQUEST).write_text('{not json', encoding='utf-8')
+        self.assertEqual(controller_activation.read_drain_request(self.state, self.lock)['nonce'], None)
 
     def test_request_without_nonce_still_drains_without_nonce(self):
         self.hold_lock()
-        (self.state / ctl.DRAIN_REQUEST).write_text('{"requested_at": 1}', encoding='utf-8')
-        self.assertEqual(ctl.read_drain_request(self.state, self.lock)['nonce'], None)
+        (self.state / controller_activation.DRAIN_REQUEST).write_text('{"requested_at": 1}', encoding='utf-8')
+        self.assertEqual(controller_activation.read_drain_request(self.state, self.lock)['nonce'], None)
 
     def test_dangling_symlink_request_is_treated_as_present(self):
         self.hold_lock()
-        os.symlink(self.state / 'missing-target', self.state / ctl.DRAIN_REQUEST)
-        request = ctl.read_drain_request(self.state, self.lock)
+        os.symlink(self.state / 'missing-target', self.state / controller_activation.DRAIN_REQUEST)
+        request = controller_activation.read_drain_request(self.state, self.lock)
         self.assertIsNotNone(request, 'a dangling request is unreadable, not absent')
         self.assertIsNone(request['nonce'])
 
@@ -116,16 +117,16 @@ class SyncDrainReadyTests(DrainFixture):
     def test_no_request_writes_no_ready_file(self):
         w = self.worker()
         w.parked.set()
-        ctl.sync_drain_ready(self.state, [w], self.lock)
-        self.assertFalse((self.state / ctl.DRAIN_READY).exists())
+        controller_activation.sync_drain_ready(self.state, [w], self.lock)
+        self.assertFalse((self.state / controller_activation.DRAIN_READY).exists())
 
     def test_ready_is_written_with_nonce_when_every_worker_is_parked(self):
         a, b = self.worker('alpha'), self.worker('beta')
         a.parked.set()
         b.parked.set()
         self.request('nonce-42')
-        ctl.sync_drain_ready(self.state, [a, b], self.lock)
-        ready = self.state / ctl.DRAIN_READY
+        controller_activation.sync_drain_ready(self.state, [a, b], self.lock)
+        ready = self.state / controller_activation.DRAIN_READY
         doc = json.loads(ready.read_text(encoding='utf-8'))
         self.assertEqual(doc['nonce'], 'nonce-42')
         self.assertEqual(doc['pid'], os.getpid())
@@ -135,26 +136,26 @@ class SyncDrainReadyTests(DrainFixture):
         a, b = self.worker('alpha'), self.worker('beta')
         a.parked.set()
         self.request()
-        ctl.sync_drain_ready(self.state, [a, b], self.lock)
-        self.assertFalse((self.state / ctl.DRAIN_READY).exists())
+        controller_activation.sync_drain_ready(self.state, [a, b], self.lock)
+        self.assertFalse((self.state / controller_activation.DRAIN_READY).exists())
 
     def test_ready_is_removed_when_request_is_removed(self):
         w = self.worker()
         w.parked.set()
         self.request()
-        ctl.sync_drain_ready(self.state, [w], self.lock)
-        self.assertTrue((self.state / ctl.DRAIN_READY).exists())
-        (self.state / ctl.DRAIN_REQUEST).unlink()
-        ctl.sync_drain_ready(self.state, [w], self.lock)
-        self.assertFalse((self.state / ctl.DRAIN_READY).exists())
+        controller_activation.sync_drain_ready(self.state, [w], self.lock)
+        self.assertTrue((self.state / controller_activation.DRAIN_READY).exists())
+        (self.state / controller_activation.DRAIN_REQUEST).unlink()
+        controller_activation.sync_drain_ready(self.state, [w], self.lock)
+        self.assertFalse((self.state / controller_activation.DRAIN_READY).exists())
 
     def test_invalid_request_blocks_work_but_never_writes_ready(self):
         w = self.worker()
         w.parked.set()
         self.hold_lock()
-        (self.state / ctl.DRAIN_REQUEST).write_text('garbage', encoding='utf-8')
-        ctl.sync_drain_ready(self.state, [w], self.lock)
-        self.assertFalse((self.state / ctl.DRAIN_READY).exists())
+        (self.state / controller_activation.DRAIN_REQUEST).write_text('garbage', encoding='utf-8')
+        controller_activation.sync_drain_ready(self.state, [w], self.lock)
+        self.assertFalse((self.state / controller_activation.DRAIN_READY).exists())
 
 
 class WorkerParkingTests(DrainFixture):
@@ -192,7 +193,7 @@ class WorkerParkingTests(DrainFixture):
         w = self.worker()
         self.start(w)
         self.assertTrue(wait_until(w.parked.is_set))
-        (self.state / ctl.DRAIN_REQUEST).unlink()
+        (self.state / controller_activation.DRAIN_REQUEST).unlink()
         self.assertTrue(wait_until(lambda: w.calls >= 1), 'work resumes after the request is cleared')
         self.assertFalse(w.parked.is_set())
 
@@ -200,10 +201,10 @@ class WorkerParkingTests(DrainFixture):
         self.request('handshake')
         w = self.worker()
         self.start(w)
-        ready = self.state / ctl.DRAIN_READY
+        ready = self.state / controller_activation.DRAIN_READY
         self.assertFalse(ready.exists(), 'ready must not appear before the worker parks')
         self.assertTrue(wait_until(w.parked.is_set))
-        ctl.sync_drain_ready(self.state, [w], self.lock)
+        controller_activation.sync_drain_ready(self.state, [w], self.lock)
         self.assertEqual(json.loads(ready.read_text(encoding='utf-8'))['nonce'], 'handshake')
 
 

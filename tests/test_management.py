@@ -4325,6 +4325,11 @@ class GitHubManagementTests(unittest.TestCase):
         coord = self._feature_coord(candidate=None, qualification={'sha': 'qqq', 'run_id': 9})
         self.assertIsNone(mgmt._release_view(coord)['approval'])
 
+    def test_the_entry_point_is_loaded_once_per_process(self):
+        # #157: a second load after an update would pair a new entry point with the old controller_*.py parts.
+        with mock.patch.object(mgmt, '_CONTROLLER', None):
+            self.assertIs(mgmt._controller_module(), mgmt._controller_module())
+
     def test_the_backlog_attaches_the_task_only_to_the_matching_item(self):
         # S8: one checkpoint read; only the item whose Issue number matches the owned task carries `task`.
         root = self.root / 'install-backlog'

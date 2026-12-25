@@ -24,6 +24,7 @@ import storage  # noqa: E402
 import controller_db as cdb  # noqa: E402
 import e2e_github as eg  # noqa: E402  (loads autonomy-controller as eg.ctl)
 import e2e_opencode  # noqa: E402  (the fake's store format: _locked, _new_session)
+import controller_github  # noqa: E402
 
 ctl = eg.ctl
 AGENT = TESTS / 'e2e_agent.py'
@@ -461,5 +462,5 @@ class World:
     def transport(self):
         """Route the controller's gh/subprocess seams to the fake GitHub."""
         command_fn, run_fn = eg.patch_targets(self.gh)
-        with patch.object(ctl, 'command', new=command_fn), patch.object(ctl.subprocess, 'run', new=run_fn):
+        with patch.object(controller_github, 'command', new=command_fn), patch.object(ctl.subprocess, 'run', new=run_fn):
             yield

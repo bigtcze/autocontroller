@@ -14,6 +14,8 @@ import controller_db as cdb
 
 spec=importlib.util.spec_from_file_location('quality_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+import controller_github  # noqa: E402
+import controller_protocol  # noqa: E402
 SHA='a'*40
 MERGE='b'*40
 URL='https://github.com/org/demo/issues/11'
@@ -72,21 +74,21 @@ class Gates(unittest.TestCase):
         stack=ExitStack();self.addCleanup(stack.close)
         if not real_related:
             stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
-        stack.enter_context(patch.object(m,'pr_data',side_effect=lambda *a:dict(self.pr)))
+        stack.enter_context(patch.object(controller_github,'pr_data',side_effect=lambda *a:dict(self.pr)))
         # The PR's commit list (pulls/{n}/commits). Default: one commit, the current head (read at call time).
         def listed(path,**kw):
             if commits is not None: return list(commits)
             return [{'sha':self.pr['head']['sha'],'commit':{'message':'feat: change'}}]
-        stack.enter_context(patch.object(m,'gh_api_pages',side_effect=listed))
-        stack.enter_context(patch.object(m,'gh_json',side_effect=lambda *a,**kw:{'data':{'repository':{'pullRequest':{
+        stack.enter_context(patch.object(controller_github,'gh_api_pages',side_effect=listed))
+        stack.enter_context(patch.object(controller_github,'gh_json',side_effect=lambda *a,**kw:{'data':{'repository':{'pullRequest':{
             'viewerMergeBodyText':'Default body\n'}}}}))
         def fake_agent(prompt,kind,number,**kw):
             self.agent_calls.append((prompt,kw))
             return self.agent_output
         stack.enter_context(patch.object(self.w,'run_wrapper',side_effect=fake_agent))
         if not real_ci:
-            stack.enter_context(patch.object(m,'pr_ci_state',return_value=ci))
-        stack.enter_context(patch.object(m,'main_ci_state',return_value=main))
+            stack.enter_context(patch.object(controller_github,'pr_ci_state',return_value=ci))
+        stack.enter_context(patch.object(controller_github,'main_ci_state',return_value=main))
         def fake_command(argv,**kwargs):
             if argv[:3]==['gh','pr','merge']:
                 self.merge_calls.append(argv)
@@ -95,13 +97,13 @@ class Gates(unittest.TestCase):
                     self.merge_rejects(self.pr)
                 self.pr.update(state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha=MERGE)
             return ''
-        stack.enter_context(patch.object(m,'command',side_effect=fake_command))
+        stack.enter_context(patch.object(controller_github,'command',side_effect=fake_command))
         stack.enter_context(patch.object(self.w,'checkout_state',return_value=('main',False)))
         stack.enter_context(patch.object(self.w,'checkout_problem',return_value=''))
         stack.enter_context(patch.object(self.w,'cleanup_checkout'))
         stack.enter_context(patch.object(self.w.project,'set_status'))
         stack.enter_context(patch.object(self.w.project,'active_items',return_value=[self.item]))
-        stack.enter_context(patch.object(m,'issue_state',return_value='closed'))
+        stack.enter_context(patch.object(controller_github,'issue_state',return_value='closed'))
         stack.enter_context(patch.object(self.w,'review_evidence',side_effect=trusted_review_stub))
         return stack
 
@@ -172,7 +174,7 @@ class Gates(unittest.TestCase):
         self.assertEqual(self.merge_calls,[])
 
     def test_commit_list_at_the_250_limit_stops_a_squash_before_the_merge_call(self):
-        listed=[{'sha':f'{i:040x}','commit':{'message':'feat: x\n'}} for i in range(m.MERGE_COMMITS_LIMIT-1)]+[
+        listed=[{'sha':f'{i:040x}','commit':{'message':'feat: x\n'}} for i in range(controller_github.MERGE_COMMITS_LIMIT-1)]+[
             {'sha':SHA,'commit':{'message':'feat: head\n'}}]
         self.stage('merge',ready_sha=SHA);self.patches(commits=listed)
         with self.assertRaises(m.ControllerError):self.w._cycle('issue',11,URL,None)
@@ -227,7 +229,7 @@ class Gates(unittest.TestCase):
         self.w._cycle('issue',11,URL,None)  # code pass with legitimate verdict -> ci
         cp=cdb.read_checkpoint(self.w)
         self.w.save_checkpoint({**cp,'ci_assess_after':time.time()-1})
-        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+        with patch.object(controller_github,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
             self.w._cycle('issue',11,URL,None)  # the next hour routes again
         cp=cdb.read_checkpoint(self.w)
         self.assertEqual(cp['phase'],'code')
@@ -243,7 +245,7 @@ class Gates(unittest.TestCase):
             if argv[argv.index('--json')+1]=='name,bucket,workflow':  # the real pr_ci_state read
                 return 8,'[{"name":"required","bucket":"pass"},{"name":"renovate/stability-days","bucket":"pending"}]',''
             return 0,self.CHECK_ROWS,''
-        with patch.object(m,'gh_call',side_effect=fake_gh):
+        with patch.object(controller_github,'gh_call',side_effect=fake_gh):
             self.w._cycle('issue',11,URL,None)
         cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['ci_assessing']),('code',True))
@@ -299,7 +301,7 @@ class Gates(unittest.TestCase):
             selection.append(kind)
             return (0,'AUTOCONTROLLER_SELECT_ISSUE #11')
         with patch.object(self.w,'run_wrapper',side_effect=fake_selection), \
-             patch.object(m,'issue_state',return_value='open'), \
+             patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(self.w.project,'item',return_value=self.item), \
              patch.object(self.w,'selector_signature',return_value={}), \
              patch.object(self.w,'checkout_neutral',return_value=True), \
@@ -319,7 +321,7 @@ class Gates(unittest.TestCase):
         self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures'])
         self.w.save_checkpoint({**cdb.read_checkpoint(self.w),'ci_assess_after':time.time()-1})
         self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage still')
-        with patch.object(m,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
+        with patch.object(controller_github,'gh_call',return_value=(0,self.CHECK_ROWS,'')):
             self.w._cycle('issue',11,URL,None)  # ci -> code assessment
             self.w._cycle('issue',11,URL,None)  # code pass: blocked again -> hand-off
         self.assertEqual(self.w.retry_map()['issue:11']['failures'],first['failures']+1)
@@ -331,7 +333,7 @@ class Gates(unittest.TestCase):
             tx.finish_task('demo','ci-wait-blocked')
         for linked,phase in ((dict(self.pr),'ci'),({**self.pr,'number':30},'code'),(None,'code')):
             with patch.object(self.w,'related_pr',return_value=linked), \
-                 patch.object(m,'pr_data',return_value=dict(self.pr)):  # the handed-off PR itself is still open
+                 patch.object(controller_github,'pr_data',return_value=dict(self.pr)):  # the handed-off PR itself is still open
                 cp=self.w.new_task_checkpoint('issue',11,URL)
             self.assertEqual(cp['phase'],phase)
             self.assertEqual('ci_wait_sha' in cp,phase=='ci')
@@ -485,7 +487,7 @@ class Gates(unittest.TestCase):
         self.pr.update(state='closed',merged_at='now',merge_commit_sha=MERGE)
         self.patches()
         repair={'number':22,'state':'open','head':{'sha':SHA},'base':{'ref':'main'}}
-        with patch.object(m,'repair_pr',return_value=repair):
+        with patch.object(controller_github,'repair_pr',return_value=repair):
             self.w._cycle('issue',11,URL,None)
         cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',22))
@@ -505,9 +507,9 @@ class Gates(unittest.TestCase):
                                 'pr_number':21,'review_feedback':'Fix failing main CI','retry_same_task':True})
         self.patches(real_related=True)
         with self._linked_graph(nodes,reopened_at='2026-11-26T21:28:31Z'), \
-             patch.object(m,'issue_state',return_value='open'), \
-             patch.object(m,'repair_pr',return_value=repair), \
-             patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
+             patch.object(controller_github,'issue_state',return_value='open'), \
+             patch.object(controller_github,'repair_pr',return_value=repair), \
+             patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
             self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
         self.assertIn('Autocontroller-Repair-For: #21',self.agent_calls[0][0])
@@ -538,8 +540,8 @@ class Gates(unittest.TestCase):
         self.assertFalse(bool(cdb.read_checkpoint(self.w)))
 
     def test_terminal_project_status_is_not_candidate(self):
-        self.assertIn('done',m.TERMINAL_PROJECT_STATUSES)
-        self.assertIn('completed',m.TERMINAL_PROJECT_STATUSES)
+        self.assertIn('done',controller_github.TERMINAL_PROJECT_STATUSES)
+        self.assertIn('completed',controller_github.TERMINAL_PROJECT_STATUSES)
 
     def test_required_aggregate_check_cannot_be_substituted(self):
         class Result:
@@ -547,16 +549,16 @@ class Gates(unittest.TestCase):
         def run(rows):
             p=Result();p.stdout=json.dumps(rows);return p
         with patch.object(m.subprocess,'run',return_value=run([{'name':'other','bucket':'pass'}])):
-            self.assertEqual(m.pr_ci_state('org/demo',21),'pending')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',21),'pending')
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'fail'}])):
-            self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',21),'failed')
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'pass'}])):
-            self.assertEqual(m.pr_ci_state('org/demo',21),'passed')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',21),'passed')
         # A cancelled check is never green, whether it is the aggregate itself or any other check.
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'pass'},{'name':'lint','bucket':'cancel'}])):
-            self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',21),'failed')
         with patch.object(m.subprocess,'run',return_value=run([{'name':'required','bucket':'cancel'},{'name':'lint','bucket':'pass'}])):
-            self.assertEqual(m.pr_ci_state('org/demo',21),'failed')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',21),'failed')
 
     def test_merge_behind_base_returns_to_omo_reconciliation_not_retry_loop(self):
         self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='behind';self.patches()
@@ -703,7 +705,7 @@ class Gates(unittest.TestCase):
         self.w._cycle('issue',11,URL,None)  # CI pending on the new head: no merge
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
         self.assertEqual(self.merge_calls,[])
-        with patch.object(m,'pr_ci_state',return_value='passed'):
+        with patch.object(controller_github,'pr_ci_state',return_value='passed'):
             self.w._cycle('issue',11,URL,None)
             self.assertEqual(cdb.read_checkpoint(self.w)['ready_sha'],new)
             self.w._cycle('issue',11,URL,None)
@@ -718,8 +720,8 @@ class Gates(unittest.TestCase):
         self.w.save_checkpoint({'kind':'issue','number':11,'url':URL,'phase':'ci',
                                 'pr_number':22,'repairing':True,'retry_same_task':True})
         self.patches(real_related=True)
-        with patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
-            with patch.object(m,'linked_issue_pr',return_value={'number':21}):
+        with patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
+            with patch.object(controller_github,'linked_issue_pr',return_value={'number':21}):
                 self.w._cycle('issue',11,URL,None)  # ci: dirty repair PR -> code
                 self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
                 self.w._cycle('issue',11,URL,None)  # code: agent works the repair PR, not PR #21
@@ -737,8 +739,8 @@ class Gates(unittest.TestCase):
         self.w.save_checkpoint({'kind':'issue','number':11,'url':URL,'phase':'ci',
                                 'pr_number':22,'repairing':True,'retry_same_task':True})
         self.patches(real_related=True)
-        with patch.object(m,'pr_data',side_effect=lambda repo,n:dict(closed_repair if n==22 else self.pr)):
-            with patch.object(m,'linked_issue_pr',return_value={'number':21}):
+        with patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(closed_repair if n==22 else self.pr)):
+            with patch.object(controller_github,'linked_issue_pr',return_value={'number':21}):
                 self.w._cycle('issue',11,URL,None)  # ci: closed repair PR -> code, reopen feedback
                 cp=cdb.read_checkpoint(self.w)
                 self.assertEqual(cp['phase'],'code')
@@ -760,8 +762,8 @@ class Gates(unittest.TestCase):
                                 'pr_number':22,'repairing':True,'retry_same_task':True})
         self.patches(real_related=True)
         self.agent_output=(1,'boom')
-        with patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
-            with patch.object(m,'linked_issue_pr',return_value={'number':21}):
+        with patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(repair if n==22 else self.pr)):
+            with patch.object(controller_github,'linked_issue_pr',return_value={'number':21}):
                 self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
         cp=cdb.read_checkpoint(self.w)
@@ -784,7 +786,7 @@ class Gates(unittest.TestCase):
         self.w.save_checkpoint({'kind':'renovate','number':68,'url':self.RENOVATE_URL,'phase':phase,
                                 'pr_number':22,'repairing':True,'retry_same_task':True,**cp_extra})
         self.patches(ci=ci,real_related=True)
-        by_number=patch.object(m,'pr_data',side_effect=lambda repo,n:dict(self.original if int(n)==68 else self.pr))
+        by_number=patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(self.original if int(n)==68 else self.pr))
         by_number.start();self.addCleanup(by_number.stop)
 
     def renovate_cycle(self):
@@ -851,9 +853,9 @@ class Gates(unittest.TestCase):
         new_repair=dict(self.pr,number=33,state='open',merged_at=None,merge_commit_sha=None,
                         head={'sha':'f'*40,'repo':self.REPO},body='Autocontroller-Repair-For: #22')
         repair_store={68:self.original,22:merged_repair,33:new_repair}
-        by_number=patch.object(m,'pr_data',side_effect=lambda repo,n:dict(repair_store[int(n)]))
+        by_number=patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(repair_store[int(n)]))
         by_number.start();self.addCleanup(by_number.stop)
-        repair_lookup=patch.object(m,'repair_pr',return_value=new_repair)
+        repair_lookup=patch.object(controller_github,'repair_pr',return_value=new_repair)
         repair_lookup.start();self.addCleanup(repair_lookup.stop)
         self.renovate_cycle()  # identity guard passes on merged repair 22 + merged bot original 68; agent runs
         self.assertEqual(len(self.agent_calls),1)
@@ -884,7 +886,7 @@ class Gates(unittest.TestCase):
             timeline={'totalCount':1,'nodes':[{'createdAt':reopened_at}]}
         graph={'data':{'repository':{'issue':{'timelineItems':timeline,
                'closedByPullRequestsReferences':{'nodes':nodes,'pageInfo':{'hasNextPage':False}}}}}}
-        return patch.object(m,'gh_json',side_effect=lambda *a,**k: graph if 'graphql' in a else {})
+        return patch.object(controller_github,'gh_json',side_effect=lambda *a,**k: graph if 'graphql' in a else {})
 
     @staticmethod
     def _closing_node(number,state,merged_at=None):
@@ -898,7 +900,7 @@ class Gates(unittest.TestCase):
         nodes=[self._closing_node(26,'MERGED','2026-11-26T21:11:46Z')]
         self.patches(real_related=True)
         with self._linked_graph(nodes,reopened_at='2026-11-26T21:28:31Z'), \
-             patch.object(m,'issue_state',return_value='open'):
+             patch.object(controller_github,'issue_state',return_value='open'):
             self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
         # The fake agent opens no PR, so the ordinary post-agent check (not the historical merge error) applies.
@@ -912,8 +914,8 @@ class Gates(unittest.TestCase):
         nodes=[self._closing_node(26,'MERGED','2026-11-26T21:11:46Z'),self._closing_node(40,'OPEN')]
         self.patches(real_related=True)
         with self._linked_graph(nodes,reopened_at='2026-11-26T21:28:31Z'), \
-             patch.object(m,'issue_state',return_value='open'), \
-             patch.object(m,'pr_data',side_effect=lambda repo,n:dict(replacement if n==40 else self.pr)):
+             patch.object(controller_github,'issue_state',return_value='open'), \
+             patch.object(controller_github,'pr_data',side_effect=lambda repo,n:dict(replacement if n==40 else self.pr)):
             self.w._cycle('issue',11,URL,None)
         cp=cdb.read_checkpoint(self.w)
         self.assertEqual((cp['phase'],cp['pr_number']),('ci',40))
@@ -928,7 +930,7 @@ class Gates(unittest.TestCase):
         nodes=[self._closing_node(26,'MERGED','2026-11-26T21:11:46Z')]
         self.patches(real_related=True)
         with self._linked_graph(nodes,reopened_at='2026-11-26T21:28:31Z'), \
-             patch.object(m,'issue_state',return_value='open'):
+             patch.object(controller_github,'issue_state',return_value='open'):
             self.w._cycle('issue',11,URL,None)
         self.assertEqual(len(self.agent_calls),1)
         self.assertIn('No open linked PR',self.w.retry_map()['issue:11']['reason'])
@@ -957,7 +959,7 @@ class Gates(unittest.TestCase):
             raise m.ControllerError('merge rejected by GitHub')
         self.stage('merge',ready_sha=SHA);self.pr['mergeable_state']='clean'
         self.merge_rejects=reject;self.patches()
-        with patch.object(m,'pr_data',side_effect=m.ControllerError('re-read unavailable')):
+        with patch.object(controller_github,'pr_data',side_effect=m.ControllerError('re-read unavailable')):
             with self.assertRaises(m.ControllerError) as ctx:
                 self.w._cycle('issue',11,URL,None)
         self.assertIn('merge rejected by GitHub',str(ctx.exception))
@@ -985,27 +987,27 @@ class Gates(unittest.TestCase):
 
     def test_deferral_line_parser_accepts_only_one_valid_last_line(self):
         now=time.time()
-        self.assertEqual(m.task_deferral(f'done\n{self.DEFER_LINE}')[1],'waiting for the vendor cooldown')
-        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\nmore text'))  # not the last line
-        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\n{self.DEFER_LINE}'))  # duplicate
+        self.assertEqual(controller_protocol.task_deferral(f'done\n{self.DEFER_LINE}')[1],'waiting for the vendor cooldown')
+        self.assertIsNone(controller_protocol.task_deferral(f'{self.DEFER_LINE}\nmore text'))  # not the last line
+        self.assertIsNone(controller_protocol.task_deferral(f'{self.DEFER_LINE}\n{self.DEFER_LINE}'))  # duplicate
         nonce='PROJECT_RECOVERY_COMPLETE_'+'0'*24
-        self.assertEqual(m.task_deferral(f'{self.DEFER_LINE}\n{nonce}')[1],'waiting for the vendor cooldown')  # recovery turn
-        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\n{nonce}\ntrailing text'))  # anything after the nonce invalidates
+        self.assertEqual(controller_protocol.task_deferral(f'{self.DEFER_LINE}\n{nonce}')[1],'waiting for the vendor cooldown')  # recovery turn
+        self.assertIsNone(controller_protocol.task_deferral(f'{self.DEFER_LINE}\n{nonce}\ntrailing text'))  # anything after the nonce invalidates
         guard='[autonomy-guard] No active project sessions; starting settle period'
-        self.assertEqual(m.task_deferral(f'done\n{self.DEFER_LINE}\n{guard}\n[autonomy-guard] Normal completion verified')[1],
+        self.assertEqual(controller_protocol.task_deferral(f'done\n{self.DEFER_LINE}\n{guard}\n[autonomy-guard] Normal completion verified')[1],
                          'waiting for the vendor cooldown')  # a real normal-run log: guard lines after the deferral
-        self.assertEqual(m.task_deferral(f'done\n{self.DEFER_LINE}\n{nonce}\n{guard}\n[autonomy-guard] Recovered cycle completed')[1],
+        self.assertEqual(controller_protocol.task_deferral(f'done\n{self.DEFER_LINE}\n{nonce}\n{guard}\n[autonomy-guard] Recovered cycle completed')[1],
                          'waiting for the vendor cooldown')  # a real recovery log: nonce then guard lines
-        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\n{guard}\ntrailing text'))  # non-guard text after guard lines invalidates
-        self.assertIsNone(m.task_deferral(f'{self.DEFER_LINE}\nAUTONOMY-guard not prefixed'))  # only the exact prefix is skipped
-        self.assertIsNone(m.task_deferral(f'AUTOCONTROLLER_TASK_DEFERRED: until={self.DEFER_UNTIL}'))  # no reason
-        self.assertIsNone(m.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=2099-01-31T12:00:00 reason=naive'))
-        self.assertIsNone(m.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=soon reason=malformed'))
-        self.assertEqual(m.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=outage'),(None,'outage'))
+        self.assertIsNone(controller_protocol.task_deferral(f'{self.DEFER_LINE}\n{guard}\ntrailing text'))  # non-guard text after guard lines invalidates
+        self.assertIsNone(controller_protocol.task_deferral(f'{self.DEFER_LINE}\nAUTONOMY-guard not prefixed'))  # only the exact prefix is skipped
+        self.assertIsNone(controller_protocol.task_deferral(f'AUTOCONTROLLER_TASK_DEFERRED: until={self.DEFER_UNTIL}'))  # no reason
+        self.assertIsNone(controller_protocol.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=2099-01-31T12:00:00 reason=naive'))
+        self.assertIsNone(controller_protocol.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=soon reason=malformed'))
+        self.assertEqual(controller_protocol.task_deferral('AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=outage'),(None,'outage'))
         past='AUTOCONTROLLER_TASK_DEFERRED: until=2000-01-01T00:00:00Z reason=old'
-        self.assertEqual(m.task_deferral(past,now=now),(None,'old'))  # past deadline: periodic backoff, not a clamp
+        self.assertEqual(controller_protocol.task_deferral(past,now=now),(None,'old'))  # past deadline: periodic backoff, not a clamp
         far=f'AUTOCONTROLLER_TASK_DEFERRED: until={m.datetime.fromtimestamp(now+200*86400,m.timezone.utc):%Y-%m-%dT%H:%M:%SZ} reason=far'
-        self.assertEqual(m.task_deferral(far,now=now),(None,'far'))  # beyond DEFERRAL_MAX_SECONDS: unknown
+        self.assertEqual(controller_protocol.task_deferral(far,now=now),(None,'far'))  # beyond DEFERRAL_MAX_SECONDS: unknown
 
     def test_deferral_hands_off_clean_task_with_deadline_beyond_retry_cap(self):
         # The known deadline is used exactly, even when it is later than retry_max_seconds would ever allow.
@@ -1018,7 +1020,7 @@ class Gates(unittest.TestCase):
                              '[autonomy-guard] Normal completion verified; skipping reconciliation turn; '
                              'controller verifies phase evidence before release\n')
         self.patches()
-        with patch.object(m,'gh_json',return_value={}) as post, \
+        with patch.object(controller_github,'gh_json',return_value={}) as post, \
              patch.object(self.w,'checkout_state',return_value=('main',False)), \
              patch.object(self.w,'unpushed_work',return_value=False):
             self.w._cycle('issue',11,URL,None)
@@ -1043,7 +1045,7 @@ class Gates(unittest.TestCase):
         self.stage('code',review_feedback='x')
         observed={'state':'settled','evidence':[],'text':f'Waiting on the vendor cooldown.\n{self.DEFER_LINE}'}
         self.patches()
-        with patch.object(m,'gh_json',return_value={}) as post, \
+        with patch.object(controller_github,'gh_json',return_value={}) as post, \
              patch.object(self.w,'has_marker',return_value=False), \
              patch.object(self.w,'settled_pending',return_value=False), \
              patch.object(self.w,'unpushed_work',return_value=False), \
@@ -1068,7 +1070,7 @@ class Gates(unittest.TestCase):
                                  hold_settled=True,deferred=True)
                 self.patches()
                 # No review evidence: the settled text cannot complete the task.
-                with patch.object(m,'gh_json',return_value={}) as post, \
+                with patch.object(controller_github,'gh_json',return_value={}) as post, \
                      patch.object(self.w,'review_evidence',return_value=(None,'no review',None)), \
                      patch.object(self.w,'has_marker',return_value=False), \
                      patch.object(self.w,'settled_pending',return_value=False), \
@@ -1088,7 +1090,7 @@ class Gates(unittest.TestCase):
         self.agent_output=(0,'AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=vendor outage')
         self.patches()
         before=time.time()
-        with patch.object(m,'gh_json',return_value={}), \
+        with patch.object(controller_github,'gh_json',return_value={}), \
              patch.object(self.w,'checkout_state',return_value=('main',False)), \
              patch.object(self.w,'unpushed_work',return_value=False):
             self.w._cycle('issue',11,URL,None)
@@ -1102,7 +1104,7 @@ class Gates(unittest.TestCase):
         self.stage('code',repairing=True,review_feedback='Fix failing main CI')
         self.agent_output=(0,self.DEFER_LINE)
         self.patches()
-        with patch.object(m,'gh_json',return_value={}), \
+        with patch.object(controller_github,'gh_json',return_value={}), \
              patch.object(self.w,'checkout_state',return_value=('main',False)), \
              patch.object(self.w,'unpushed_work',return_value=False):
             self.w._cycle('issue',11,URL,None)
@@ -1133,7 +1135,7 @@ class Gates(unittest.TestCase):
         self.patches()
         # The resume stops at the first paid pass: the new-task transaction has already committed by then.
         with patch.object(self.w,'run_wrapper',side_effect=ResumedPaidRun) as run, \
-             patch.object(m,'gh_json',return_value={}), \
+             patch.object(controller_github,'gh_json',return_value={}), \
              patch.object(self.w,'checkout_state',return_value=('main',False)), \
              patch.object(self.w,'unpushed_work',return_value=False):
             with self.assertRaises(ResumedPaidRun):
@@ -1148,7 +1150,7 @@ class Gates(unittest.TestCase):
         self.stage('code',review_feedback='x',agent_completed_phase='code')
         self.agent_calls.clear()
         observed={'state':'settled','evidence':[],'text':f'Still waiting.\n{self.DEFER_LINE}'}
-        with patch.object(m,'gh_json',return_value={}) as post, \
+        with patch.object(controller_github,'gh_json',return_value={}) as post, \
              patch.object(self.w,'checkout_state',return_value=('main',False)), \
              patch.object(self.w,'unpushed_work',return_value=False), \
              patch.object(self.w,'project_retry_due',return_value=True):
@@ -1159,11 +1161,11 @@ class Gates(unittest.TestCase):
 
 class BranchDivergenceTests(unittest.TestCase):
     def test_only_explicit_behind_or_dirty_is_divergence(self):
-        self.assertEqual(m.branch_divergence({'mergeable_state':'behind'}),'behind')
-        self.assertEqual(m.branch_divergence({'mergeable_state':'DIRTY'}),'dirty')
+        self.assertEqual(controller_github.branch_divergence({'mergeable_state':'behind'}),'behind')
+        self.assertEqual(controller_github.branch_divergence({'mergeable_state':'DIRTY'}),'dirty')
         for state in (None,'unknown','blocked','unstable','clean','has_hooks','draft'):
             with self.subTest(state=state):
-                self.assertIsNone(m.branch_divergence({'mergeable_state':state}))
-        self.assertIsNone(m.branch_divergence({}))
+                self.assertIsNone(controller_github.branch_divergence({'mergeable_state':state}))
+        self.assertIsNone(controller_github.branch_divergence({}))
 
 if __name__=='__main__':unittest.main()

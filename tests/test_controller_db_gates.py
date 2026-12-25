@@ -31,6 +31,8 @@ import lifecycle_legacy  # noqa: E402
 import lifecycle_projects  # noqa: E402
 import storage  # noqa: E402
 from controller_db import ensure_db, read_quota, seed_budget  # noqa: E402
+import controller_base  # noqa: E402
+import controller_config  # noqa: E402
 
 MODEL = ("acme", "model-x", "default")
 
@@ -127,7 +129,7 @@ class CheckCreatesNoDatabaseTests(unittest.TestCase):
         with mock.patch.object(mod, "DEFAULT_STATE", state_dir), \
              mock.patch.object(mod, "INSTALL_ROOT", base), \
              mock.patch.object(sys, "argv", ["autonomy-controller.py", "--config", str(config_path), "--check"]), \
-             mock.patch.object(mod, "validate_config", lambda cfg: None), \
+             mock.patch.object(controller_config, "validate_config", lambda cfg: None), \
              mock.patch.object(mod, "activate_in_process", side_effect=AssertionError("--check must not activate")):
             rc = mod.main()
         self.assertEqual(rc, 0)
@@ -207,7 +209,7 @@ class LegacyHoldTests(unittest.TestCase):
              mock.patch.object(self.worker, "ensure_unsafe_group_gone"), \
              mock.patch.object(self.worker, "reconcile_legacy_workflow_issues"), \
              mock.patch.object(self.worker, "_cycle", side_effect=AssertionError("cycle ran for a held project")) as cycle:
-            self.assertEqual(self.worker.one_iteration(), self.ctl.QUOTA_POLL_SECONDS)
+            self.assertEqual(self.worker.one_iteration(), controller_base.QUOTA_POLL_SECONDS)
             self.assertTrue(self.worker.wrapper_failed(), "a held project defers; it is not a clean failure")
         cycle.assert_not_called()
         observe.assert_not_called()
@@ -371,10 +373,10 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
         good.close.assert_called_once_with()
 
     def test_quota_tick_busy_is_in_the_main_loop_catch_set(self):
-        # The main loop catches quota.tick failures with this exact tuple (autonomy-controller.py, quota_status).
+        # The main loop catches quota.tick failures with this exact tuple (controller_quota.shared_quota_step).
         # StorageBusy must be a member, or a busy database would raise out of the controller loop.
-        source = (ROOT / "autonomy-controller.py").read_text(encoding="utf-8")
-        self.assertIn("except (OSError,ValueError,ControllerError,storage.StorageError,sqlite3.Error):", source)
+        source = (ROOT / "controller_quota.py").read_text(encoding="utf-8")
+        self.assertIn("except (OSError,ValueError,controller_base.ControllerError,storage.StorageError,sqlite3.Error):", source)
         self.assertTrue(issubclass(storage.StorageBusy, storage.StorageError))
 
 

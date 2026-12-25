@@ -21,6 +21,8 @@ from opencode_probe import ProbeAdapter  # noqa: E402
 from ai_quota import paid_admission  # noqa: E402
 import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
+import controller_github  # noqa: E402
+import controller_quota  # noqa: E402
 
 MODEL = ('acme', 'model-x', 'default')
 LEGACY = {'until': 1, 'recorded_at': 10, 'failures': 2}
@@ -98,7 +100,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         w = m.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
         self.addCleanup(w.close)
         if resolver is not None:
-            w.quota = m.quota_coordinator(self.state, self.lock, legacy_model_resolver=resolver)
+            w.quota = controller_quota.quota_coordinator(self.state, self.lock, legacy_model_resolver=resolver)
             self.addCleanup(w.quota.close)
         w.pdir.mkdir(parents=True, exist_ok=True)
         return w
@@ -109,7 +111,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                        'evidence': [{
             'session_id': 'ses_1', 'turn_id': 'msg_1', 'provider_id': MODEL[0],
             'model_id': MODEL[1], 'variant': MODEL[2], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
-        with patch.object(m, 'command', return_value=json.dumps(observation)):
+        with patch.object(controller_github, 'command', return_value=json.dumps(observation)):
             w.observe_pending()
         state = db_state(self.path)
         self.assertFalse(state.get('legacy_blocked'), 'evidence attributes the legacy block')
@@ -146,7 +148,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             observation = {'state': 'unresolved', 'text': '', 'evidence': observed_rows,
                            'attempt_id': 'ses_root', 'complete': True,
                            'unresolved_identities': identities}
-            with patch.object(m, 'command', return_value=json.dumps(observation)):
+            with patch.object(controller_github, 'command', return_value=json.dumps(observation)):
                 w.observe_pending()
             w.quota.tick(adapter)
             if poll == 0:
@@ -226,7 +228,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps({'location': location, 'data': data}), '')
         # ProbeAdapter reads its private location; the state home must exist and be private.
         with patch('opencode_probe.subprocess.run', side_effect=fake_cli):
-            quota, _adapter = m.quota_gate(self.state, config, workers, self.lock)
+            quota, _adapter = controller_quota.quota_gate(self.state, config, workers, self.lock)
             self.assertIsNotNone(quota.legacy_model_resolver)
             adapter = FakeAdapter()
             self.assertEqual(quota.tick(adapter, allow_mutation=lambda: True), 'submitted')
