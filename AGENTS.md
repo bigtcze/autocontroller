@@ -51,10 +51,10 @@ for the real-runtime E2E suite (one-time `python3 managed_runtime.py runtime
 fetch --out DIR` and `runtime install --archives DIR`). The tests run offline.
 
 ```sh
-mise run ci                  # syntax + Ruff lint + full offline regression suite
-mise run lint                # Ruff only (pinned in mise.toml; dev/CI only, not a runtime dependency)
+mise run ci                  # syntax + lint + full offline regression suite
+mise run lint                # Ruff, ShellCheck and actionlint (pinned in mise.toml; dev/CI only, not runtime dependencies)
 mise run web                 # web GUI in web/: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, build (Node pinned in mise.toml; dev/CI only)
-# without mise: syntax and tests only; Ruff lint needs `mise run lint` or a pinned ruff.
+# without mise: syntax and tests only; Ruff, ShellCheck and actionlint need `mise run lint` or pinned tools.
 # The first mise tool install needs network; the offline guarantee applies to the test suite.
 bash scripts/check-syntax.sh
 bash scripts/offline-tests.sh
@@ -74,8 +74,8 @@ one `tests` job per group (together the full hermetic suite on every PR and
 clean Debian 12/13 and Ubuntu 24.04/26.04 containers. The containers are pinned
 to image digests that Renovate maintains. The aggregate check `required` must be
 green. Release qualification (`release.yml` → `regression.yml` with `full: true`)
-runs the full offline suite in all four containers. The Ruff lint runs as part of
-`mise run ci`; its config is `ruff.toml`. `mise run ci` also runs the web GUI checks (`mise run web`), which need
+runs the full offline suite in all four containers. The lint (Ruff, ShellCheck, actionlint) runs as part of
+`mise run ci`; the Ruff config is `ruff.toml`, actionlint's is `.github/actionlint.yaml`. `mise run ci` also runs the web GUI checks (`mise run web`), which need
 Node from `mise.toml` and network for the first `npm ci`; the test suite itself stays offline.
 
 ## Coding guidance

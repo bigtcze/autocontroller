@@ -144,7 +144,8 @@ jobs:
             fi
           done
           test -n "$first"
-          test "$(ls -d "$out_root"/*/ | wc -l)" = 4
+          builds=("$out_root"/*/)
+          test "${#builds[@]}" = 4
       - name: Export archive and GUI digests
         id: digest
         env:

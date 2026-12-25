@@ -6,6 +6,8 @@ umask 077
 if [[ $EUID == 0 ]]; then echo 'Run as your normal OpenCode user, not root.' >&2; exit 2; fi
 if [[ $# -gt 1 || ( $# == 1 && $1 != --install-only ) ]]; then echo 'Usage: bash install.sh [--install-only]' >&2; exit 2; fi
 MODE=${1:-}
+# /etc/os-release is a host file that is not part of this repository, so it cannot be checked here.
+# shellcheck source=/dev/null
 . /etc/os-release
 case "${ID:-}:${VERSION_ID:-}" in
  debian:12|debian:13|ubuntu:24.04|ubuntu:26.04) ;;
@@ -25,7 +27,7 @@ if [[ "$MODE" != --install-only ]]; then
  sudo -v
  sudo apt-get update
  sudo apt-get install -y --no-install-recommends ca-certificates curl git python3 python3-venv tar gzip extrepo
- if ! command -v gh >/dev/null || ! gh project link --help >/dev/null 2>&1 || ! gh pr checks --help | grep -q -- --json; then
+ if ! command -v gh >/dev/null || ! gh project link --help >/dev/null 2>&1 || ! grep -q -- --json <<<"$(gh pr checks --help)"; then
    tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
    curl --fail --silent --show-error --location --proto '=https' --max-time 60 https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$tmp"
    sudo install -d -m 755 /etc/apt/keyrings /etc/apt/sources.list.d

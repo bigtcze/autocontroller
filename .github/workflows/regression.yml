@@ -2,7 +2,8 @@
 # release.yml qualify (full: true). Holds no secrets and needs only read access.
 #
 # Every run: syntax; the offline suite split into static groups (scripts/test-groups.txt), one hosted runner
-# each, run in parallel; and `mise run lint` plus `mise run web`. The groups together are the full hermetic suite.
+# each, run in parallel; and `mise run lint` (Ruff, ShellCheck, actionlint) plus `mise run web`. The groups together
+# are the full hermetic suite.
 # Each distro container runs a lightweight compatibility smoke (imports, runtime and CLI/config checks), not the
 # full suite.
 # With `full: true` (release qualification only) each distro container runs the
@@ -146,7 +147,7 @@ jobs:
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install: true
-      - name: Ruff lint
+      - name: Lint (Ruff, ShellCheck, actionlint)
         run: mise run lint
       - name: Web GUI checks
         run: mise run web
