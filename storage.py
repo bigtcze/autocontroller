@@ -911,8 +911,6 @@ class Store:
         rid = row[0]
         # Only keys the controller set come back: an unset column is an absent key, never None (code tests "x" in coord).
         # The controller always writes number and tag (None until set); its other keys are optional.
-        # Typed: the literal below is checked against ReleaseCoordinator and the refusal against AttributionRefusal.
-        # Only keys the controller set come back: an unset column is an absent key, never None (code tests "x" in coord).
         coord: ReleaseCoordinator = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4],
                                     "tag": row[8], "revision": row[11]}
         if row[5] is not None:

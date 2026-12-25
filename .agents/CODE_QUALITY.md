@@ -34,12 +34,12 @@
   rules into style churn, without an Issue; do not reformat unrelated code.
 - Type checking: mypy (pinned in `mise.toml`, config in `mypy.ini`) runs via
   `mise run typecheck` and in `mise run ci`. It is incremental: the core typed
-  modules must stay fully annotated. Storage shapes (TypedDicts in `storage.py`) are
-  checked for signatures, consumers and four loaders; the Checkpoint and Marker loaders
-  and the legacy imports are not key-checked (see `docs/DEVELOPMENT.md`). Use
-  `cast` or `Any` only for truly dynamic data (sqlite rows, parsed JSON), and
-  every `# type: ignore` needs a specific error code and a reason. Route handlers
-  in `web_app.py` stay unannotated (FastAPI return annotations change
+  modules must stay fully annotated. Inside those modules, storage shapes (TypedDicts in
+  `storage.py`) are checked for signatures, consumers and four loaders; the Checkpoint and
+  Marker loaders and the legacy imports are not key-checked, and autonomy-controller.py's use
+  is not checked yet (see `docs/DEVELOPMENT.md`). Use `cast` or `Any` only for truly dynamic
+  data (sqlite rows, parsed JSON), and every `# type: ignore` needs a specific error code and
+  a reason. Route handlers in `web_app.py` stay unannotated (FastAPI return annotations change
   `web/openapi.json`). Unchecked modules are listed in `docs/DEVELOPMENT.md`.
 - Comments explain safety reasons and invariants, not history.
 

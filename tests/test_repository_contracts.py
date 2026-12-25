@@ -454,7 +454,7 @@ class RepositoryContractTests(unittest.TestCase):
         # mypy from mise.toml. Pin that scope in each workflow's mise-action step.
         for name, job_text in (('release.yml', workflow_text('release.yml')), ('vm-lifecycle.yml', block)):
             with self.subTest(workflow=name):
-                self.assertRegex(job_text, r'jdx/mise-action@[^\n]*\n\s+with:\n\s+install: true\n(?:[^\n]*\n)*?\s+install_args: node\n')
+                self.assertRegex(job_text, r'jdx/mise-action@[^\n]*\n\s+with:\n\s+install: true\n(?:\s+#[^\n]*\n)*\s+install_args: node\n')
 
     def test_vm_job_passes_the_packages_directory_to_the_run_step(self):
         block = self._vm_job_steps()
@@ -590,11 +590,9 @@ class RepositoryContractTests(unittest.TestCase):
         mypy_ini.read(ROOT / 'mypy.ini', encoding='utf-8')
         self.assertEqual(mypy_ini['mypy']['follow_imports'], 'silent')
         self.assertNotIn('ignore_missing_imports', mypy_ini['mypy'])
-        # The core check: the checked-file list and the strict section must name the same modules, and the
-        # section header is read as written. A module in one list only fails here; this does not check the
-        # annotations themselves, which mypy checks.
-        self.assertIn('check_untyped_defs', mypy_ini['mypy'])
-        self.assertTrue(mypy_ini.getboolean('mypy', 'check_untyped_defs'))
+        # The core check: the checked-file list and the strict section must name the same modules. A module in one
+        # list only fails here; this does not check the annotations themselves, which mypy checks.
+        self.assertTrue(mypy_ini.getboolean('mypy', 'check_untyped_defs', fallback=False))
         files = {Path(name.strip()).stem for name in mypy_ini['mypy']['files'].split(',')}
         strict = {module.strip() for section in mypy_ini.sections()
                   if section.startswith('mypy-') and mypy_ini.getboolean(section, 'disallow_untyped_defs', fallback=False)
