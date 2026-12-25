@@ -28,6 +28,7 @@ import controller_activation  # noqa: E402
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
 import controller_stall  # noqa: E402
+import controller_worker  # noqa: E402
 
 REPO = 'example-owner/alpha'
 NAME = 'alpha'
@@ -54,7 +55,7 @@ class RecoveryBase(unittest.TestCase):
         ]}), encoding='utf-8')
         cdb.assign_roles(cdb.register_project(self.state, NAME, REPO, self.checkout))
         cdb.register_project(self.state, 'beta', 'example-owner/beta', self.base / 'beta')
-        self.worker = m.ProjectWorker({'name': NAME, 'repo': REPO, 'directory': str(self.checkout),
+        self.worker = controller_worker.ProjectWorker({'name': NAME, 'repo': REPO, 'directory': str(self.checkout),
                                        'project_owner': 'example-owner', 'project_number': 1},
                                       {'state_dir': str(self.state), 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
@@ -383,7 +384,7 @@ class ProcessingTests(RecoveryBase):
     def test_isolation_other_project_marker_retries_and_request_untouched(self):
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': 7, 'started': self.started, 'phase': 'code',
                                           'url': ''})
-        beta = m.ProjectWorker({'name': 'beta', 'repo': 'example-owner/beta', 'directory': str(self.base / 'beta'),
+        beta = controller_worker.ProjectWorker({'name': 'beta', 'repo': 'example-owner/beta', 'directory': str(self.base / 'beta'),
                                 'project_owner': 'example-owner', 'project_number': 1},
                                {'state_dir': str(self.state), 'poll_seconds': 300, 'wrapper': '/tmp/guard',
                                 'opencode': '/tmp/opencode'}, threading.Event(), threading.Lock())

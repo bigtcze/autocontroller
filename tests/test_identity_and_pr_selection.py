@@ -16,6 +16,7 @@ import controller_db as cdb
 spec=importlib.util.spec_from_file_location('identity_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 REPO='own/repo'
 SHA='a'*40
@@ -42,7 +43,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         subprocess.run(['git','-C',str(checkout),'-c','user.name=offline-test','-c','user.email=offline-test@example.invalid','-c','commit.gpgsign=false',
                         'commit','-q','-m','init'],check=True)
         cfg={'name':'demo','repo':REPO,'directory':str(checkout),'project_owner':'own','project_number':1,'release':{'enabled':False}}
-        self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
+        self.w=controller_worker.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         self.w.workflow.reconcile_legacy_workflow_issues=lambda: None

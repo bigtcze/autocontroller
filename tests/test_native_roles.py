@@ -8,6 +8,7 @@ from unittest import mock
 
 spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+import native_agents  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_config  # noqa: E402
 import controller_protocol  # noqa: E402
@@ -117,7 +118,7 @@ class ReviewWorkflowContract(unittest.TestCase):
     def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
         # One source (native_agents.ORACLE_OUTCOME_CONTRACT): the oracle, the orchestrator delegation rule and the
         # final-review brief carry it verbatim, and no alternate verdict format is written anywhere.
-        na = mod.native_agents
+        na = native_agents
         contract = na.ORACLE_OUTCOME_CONTRACT
         self.assertIn(contract, na.PROMPTS['oracle'])
         self.assertIn(contract, na.PROMPTS['orchestrator'])

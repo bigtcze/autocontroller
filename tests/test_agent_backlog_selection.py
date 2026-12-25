@@ -25,6 +25,7 @@ import controller_state  # noqa: E402
 import controller_execution  # noqa: E402
 import controller_selection  # noqa: E402
 import controller_release_workflow  # noqa: E402
+import controller_worker  # noqa: E402
 
 
 NO_SNAPSHOT = {'cursor': 0, 'facts': {}}  # an offline selection snapshot for tests that are not about blocker wakes
@@ -40,7 +41,7 @@ class AgentBacklogSelection(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.worker=m.ProjectWorker({'name':'demo','repo':'org/repo',
+        self.worker=controller_worker.ProjectWorker({'name':'demo','repo':'org/repo',
                     'directory':'/home/example/repositories/repo','project_owner':'org',
                     'project_number':2,'release':{'enabled':False}},
                     {'state_dir':temp.name,'poll_seconds':300,
@@ -299,7 +300,7 @@ class HumanInputBlockers(unittest.TestCase):
 
     def new_worker(self):
         """A fresh worker on the same state directory: the stand-in for a controller restart."""
-        worker = m.ProjectWorker({'name': 'demo', 'repo': 'org/repo',
+        worker = controller_worker.ProjectWorker({'name': 'demo', 'repo': 'org/repo',
                                   'directory': '/home/example/repositories/repo', 'project_owner': 'org',
                                   'project_number': 2, 'release': {'enabled': False}},
                                  {'state_dir': self.state, 'poll_seconds': 300,
@@ -875,7 +876,7 @@ class OutsiderCommentWake(unittest.TestCase):
 
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
-        self.worker=m.ProjectWorker({'name':'demo','repo':'org/repo',
+        self.worker=controller_worker.ProjectWorker({'name':'demo','repo':'org/repo',
                     'directory':'/home/example/repositories/repo','project_owner':'org',
                     'project_number':2,'release':{'enabled':False}},
                     {'state_dir':temp.name,'poll_seconds':300,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
@@ -986,7 +987,7 @@ class OutsiderCommentWake(unittest.TestCase):
 class SelectionReconcile(unittest.TestCase):
     def setUp(self):
         temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
-        self.w=m.ProjectWorker({'name':'demo','repo':'org/repo',
+        self.w=controller_worker.ProjectWorker({'name':'demo','repo':'org/repo',
                 'directory':'/home/example/repositories/repo','project_owner':'org','project_number':2},
                 {'state_dir':temp.name,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                 threading.Event(),threading.Lock())

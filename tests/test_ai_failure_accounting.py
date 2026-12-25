@@ -19,6 +19,7 @@ from test_project_recovery import RecoveryBase, m, NOW, NAME
 import controller_db as cdb
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 ROOT_ID = "ses_root"
 MODEL_TUPLE = ("acme", "model-x", "default")
@@ -262,7 +263,7 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
     def test_two_projects_one_probe_and_third_project_refused(self):
         beta_dir = self.base / "beta"
         beta_dir.mkdir()
-        beta_worker = m.ProjectWorker({"name": "beta", "repo": "example-owner/beta", "directory": str(beta_dir),
+        beta_worker = controller_worker.ProjectWorker({"name": "beta", "repo": "example-owner/beta", "directory": str(beta_dir),
                                        "project_owner": "example-owner", "project_number": 2},
                                       {"state_dir": str(self.state), "poll_seconds": 300,
                                        "wrapper": "/tmp/guard", "opencode": "/tmp/opencode"},
@@ -270,7 +271,7 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
         self.addCleanup(beta_worker.close)
         gamma_dir = self.base / "gamma"
         gamma_dir.mkdir()
-        gamma_worker = m.ProjectWorker({"name": "gamma", "repo": "example-owner/gamma", "directory": str(gamma_dir),
+        gamma_worker = controller_worker.ProjectWorker({"name": "gamma", "repo": "example-owner/gamma", "directory": str(gamma_dir),
                                         "project_owner": "example-owner", "project_number": 3},
                                        {"state_dir": str(self.state), "poll_seconds": 300,
                                         "wrapper": "/tmp/guard", "opencode": "/tmp/opencode"},
@@ -395,7 +396,7 @@ class RunningProcessIsNotSignalled(AccountingBase):
         runner.start()
         self.assertTrue(loop_started.wait(30), "alpha's process is running inside run_wrapper's loop")
 
-        other = m.ProjectWorker({"name": "beta", "repo": "example-owner/beta", "directory": str(self.base / "beta"),
+        other = controller_worker.ProjectWorker({"name": "beta", "repo": "example-owner/beta", "directory": str(self.base / "beta"),
                                  "project_owner": "example-owner", "project_number": 2},
                                 {"state_dir": str(self.state), "poll_seconds": 300,
                                  "wrapper": "/tmp/guard", "opencode": "/tmp/opencode"},

@@ -25,6 +25,7 @@ import controller_db as cdb  # noqa: E402
 import e2e_github as eg  # noqa: E402  (loads autonomy-controller as eg.ctl)
 import e2e_opencode  # noqa: E402  (the fake's store format: _locked, _new_session)
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 ctl = eg.ctl
 AGENT = TESTS / 'e2e_agent.py'
@@ -437,7 +438,7 @@ class World:
         self.engram_backend = None
 
     def worker(self, name: str) -> 'ctl.ProjectWorker':
-        worker = ctl.ProjectWorker(dict(self.projects[name]), self.global_cfg(), self.stop, self.quota_lock)
+        worker = controller_worker.ProjectWorker(dict(self.projects[name]), self.global_cfg(), self.stop, self.quota_lock)
         # ProjectWorker.env() reads os.environ during an iteration, so every iteration of a worker
         # made here runs with the ambient controller/OpenCode/Engram variables removed. This covers
         # a test that sets such a leak in its body after setUp, as well as an inherited one.

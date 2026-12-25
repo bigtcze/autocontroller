@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import release_policy  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_db as cdb
 
@@ -13,6 +14,7 @@ m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
+import controller_worker  # noqa: E402
 
 
 def issue(n,status="Backlog",repo="example-owner/example-project"):
@@ -68,7 +70,7 @@ class SelectionTests(unittest.TestCase):
                      {"login":"renovate[bot]"}):                            # missing type/id
             with self.subTest(user=user):
                 self.assertFalse(controller_github.is_renovate({"user":user,**same_repo},repo))
-                self.assertFalse(m.releases.renovate_pr({"user":user,**same_repo},repo))
+                self.assertFalse(release_policy.renovate_pr({"user":user,**same_repo},repo))
         self.assertTrue(controller_github.is_renovate({"user":{"login":"Renovate[bot]","type":"Bot","id":29139614},**same_repo},repo))
 
     def test_fork_renovate_pr_from_genuine_bot_rejected(self):
@@ -77,7 +79,7 @@ class SelectionTests(unittest.TestCase):
               "head":{"ref":"renovate/pkg","repo":{"full_name":"attacker/example-project"}},
               "base":{"ref":"main","repo":{"full_name":repo}}}
         self.assertFalse(controller_github.is_renovate(fork,repo))
-        self.assertFalse(m.releases.renovate_pr(fork,repo))
+        self.assertFalse(release_policy.renovate_pr(fork,repo))
 
     def test_missing_head_repository_rejected(self):
         repo="example-owner/example-project"
@@ -87,8 +89,8 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(controller_github.is_renovate({"user":bot,"head":{"ref":"renovate/pkg"}},repo))
 
     def test_renovate_issue_filter_uses_identity_not_login_text(self):
-        self.assertTrue(m.releases.is_renovate_identity({"login":"renovate[bot]","type":"Bot","id":29139614}))
-        self.assertFalse(m.releases.is_renovate_identity({"login":"renovate","type":"User","id":29139614}))
+        self.assertTrue(release_policy.is_renovate_identity({"login":"renovate[bot]","type":"Bot","id":29139614}))
+        self.assertFalse(release_policy.is_renovate_identity({"login":"renovate","type":"User","id":29139614}))
     def test_ordinary_failure_text_is_not_quota_evidence(self):
         # Quota classification comes from owned native-turn observations, not prose.
         self.assertFalse(controller_parts.defines(m, 'QUOTA_ERROR'))
@@ -112,7 +114,7 @@ class SelectionTests(unittest.TestCase):
             if label is not None: rc["blocker_label"]=label
             return {"projects":[{"name":"demo","repo":repo,"directory":"/home/example/repositories/demo",
                                  "project_owner":"example-owner","project_number":1,"release":rc}],**top}
-        canonical=m.releases.RELEASE_BLOCKER_LABEL
+        canonical=release_policy.RELEASE_BLOCKER_LABEL
         with self.assertRaises(m.ControllerError):m.validate_config(cfg("bigtcze/autocontroller","ship-blocker"))
         with self.assertRaises(m.ControllerError):m.validate_config(cfg("BigTCZE/AutoController","ship-blocker"))
         m.validate_config(cfg("bigtcze/autocontroller",canonical))
@@ -143,7 +145,7 @@ class SelectionTests(unittest.TestCase):
                 m.validate_config({**base,"release_decision_agent":legacy,"release_decision_timeout_seconds":300})
         example=json.loads((Path(__file__).resolve().parents[1]/"config.example.json").read_text(encoding="utf-8"))
         self.assertNotIn("release_decision_agent",example,"the example config no longer ships the dead key")
-        self.assertEqual(list(m.releases.DECISION_AGENT_CONFIG["agents"]),[m.releases.DECISION_AGENT])
+        self.assertEqual(list(release_policy.DECISION_AGENT_CONFIG["agents"]),[release_policy.DECISION_AGENT])
 
     def test_project_list_fails_closed_on_truncation(self):
         gp=m.GitHubProject("example-owner/example-project","example-owner",1)
@@ -167,7 +169,7 @@ class WorkerTests(unittest.TestCase):
         cfg={"name":"example-project","repo":"example-owner/example-project","directory":"/home/example/repositories/example-project","project_owner":"example-owner","project_number":1,"release":{"enabled":False}}
         global_cfg={"state_dir":self.tmp.name,"wrapper":"/tmp/wrapper","opencode":"/tmp/opencode"}
         import threading
-        self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
+        self.w=controller_worker.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(Path(self.tmp.name),"example-project","example-owner/example-project",cfg["directory"]))
         self.addCleanup(self.w.close)
         self.checkout=patch.object(self.w.checkout,"checkout_neutral",return_value=True)
@@ -184,13 +186,13 @@ class WorkerTests(unittest.TestCase):
             wrapper.assert_not_called()
 
     def test_idle_polls_are_spread_by_a_stable_per_project_offset(self):
-        offset=m.idle_poll_offset("example-project",300)
+        offset=controller_worker.idle_poll_offset("example-project",300)
         self.assertTrue(0<=offset<30)
         self.assertEqual(self.w.idle_poll_seconds(),300+offset)
         # Stable across restarts, and different projects get different offsets (no lockstep polling).
-        self.assertEqual(m.idle_poll_offset("example-project",300),offset)
-        self.assertEqual({m.idle_poll_offset(n,300) for n in ("alpha","beta","gamma","delta","epsilon")}!={offset},True)
-        self.assertEqual(m.idle_poll_offset("example-project",9),0)     # small intervals get no offset
+        self.assertEqual(controller_worker.idle_poll_offset("example-project",300),offset)
+        self.assertEqual({controller_worker.idle_poll_offset(n,300) for n in ("alpha","beta","gamma","delta","epsilon")}!={offset},True)
+        self.assertEqual(controller_worker.idle_poll_offset("example-project",9),0)     # small intervals get no offset
 
     def test_only_idle_polls_get_the_offset_not_ci_or_post_cycle(self):
         # Post-cycle, CI and release delays keep their configured values: the offset is idle-only.
@@ -216,7 +218,7 @@ class WorkerTests(unittest.TestCase):
     def test_quota_observation_state_survives_restart(self):
         self.w.state.quota.report_failures('project:example-project', [
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
-        restarted=m.ProjectWorker(self.w.state.cfg, {'state_dir': self.tmp.name, 'wrapper':'/tmp/wrapper',
+        restarted=controller_worker.ProjectWorker(self.w.state.cfg, {'state_dir': self.tmp.name, 'wrapper':'/tmp/wrapper',
                                               'opencode':'/tmp/opencode'}, self.w.state.stop, self.w.state.quota.lock)
         self.addCleanup(restarted.close)
         self.assertTrue(restarted.state.quota_blocked())

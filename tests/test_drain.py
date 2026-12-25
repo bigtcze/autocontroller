@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location('controller_drain', DIR / 'autonom
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
 import controller_activation  # noqa: E402
+import controller_worker  # noqa: E402
 
 
 def wait_until(predicate, timeout=10.0):
@@ -60,7 +61,7 @@ class DrainFixture(unittest.TestCase):
 
     def worker(self, name='alpha', iteration=None):
         cfg = dict(self.cfg, name=name)
-        w = ctl.ProjectWorker(cfg, self.global_cfg, self.stop, threading.Lock())
+        w = controller_worker.ProjectWorker(cfg, self.global_cfg, self.stop, threading.Lock())
         self.addCleanup(w.close)
         w.state.lock_path = self.lock
         w.park_poll = 0.05  # S5: a parked worker wakes within 50ms, far inside wait_until's margin

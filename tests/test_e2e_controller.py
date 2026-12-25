@@ -23,6 +23,7 @@ import controller_github  # noqa: E402
 import controller_state  # noqa: E402
 import controller_release  # noqa: E402
 import controller_release_decision  # noqa: E402
+import controller_worker  # noqa: E402
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -1449,14 +1450,14 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertEqual(self.merges(), [])
 
     def test_change_before_the_merge_call_drops_the_stale_decision(self):
-        real_cycle = ew.ctl.ProjectWorker._cycle
+        real_cycle = controller_worker.ProjectWorker._cycle
         pr = self._original(self.GREEN)
 
         def run(change):
             def cycle(worker, *args, **kwargs):
                 change()  # after selection found it mergeable, before the merge phase reads it
                 return real_cycle(worker, *args, **kwargs)
-            with unittest.mock.patch.object(ew.ctl.ProjectWorker, '_cycle', cycle):
+            with unittest.mock.patch.object(controller_worker.ProjectWorker, '_cycle', cycle):
                 self.restart().one_iteration()
             self.assertIsNone(self.checkpoint())
             self.assertEqual((self.merges(), self.sessions()), ([], []))
@@ -1670,7 +1671,7 @@ class WorkerRunLoopOutageTests(E2EBase):
         gcfg = self.world.global_cfg()
         gcfg.update(retry_max_seconds=2, poll_seconds=1)
         stop = threading.Event()
-        worker = ew.ctl.ProjectWorker(cfg, gcfg, stop, self.world.quota_lock)
+        worker = controller_worker.ProjectWorker(cfg, gcfg, stop, self.world.quota_lock)
         self.world._workers.append(worker)  # closed by world.close_workers in cleanup
         # run() validates the checkout once before its first iteration. The E2E checkouts live in
         # the temp tree (outside DEFAULT_ROOT), so validation is skipped here on purpose and the

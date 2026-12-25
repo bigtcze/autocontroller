@@ -24,6 +24,8 @@ import e2e_github as eg
 import ai_quota
 import storage
 from controller_db import read_quota
+import managed_runtime  # noqa: E402
+import release_policy  # noqa: E402
 import controller_db as cdb
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
@@ -35,6 +37,7 @@ import controller_release_decision  # noqa: E402
 import controller_release_facts  # noqa: E402
 import controller_release_publication  # noqa: E402
 import controller_release_workflow  # noqa: E402
+import controller_worker  # noqa: E402
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -96,7 +99,7 @@ class CoordinatorHarness(unittest.TestCase):
         glob = {'state_dir': str(tmp / 'state'), 'wrapper': str(tmp / 'wrapper'),
                 'opencode': str(tmp / 'oc'), 'poll_seconds': 300, 'ci_poll_seconds': 90,
                 'update_repository': 'example-owner/controller'}
-        self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.worker = controller_worker.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         cdb.assign_roles(cdb.register_project(tmp / 'state', 'app', REPO, self.checkout))  # production activates controller.db first
         self.addCleanup(_close_worker, self.worker)
         self.worker.state.project.project_id = 'PVT_7'
@@ -131,7 +134,7 @@ class CoordinatorHarness(unittest.TestCase):
         `cfg` is the configuration the new worker reads; it defaults to the current worker's.
         """
         _close_worker(self.worker)
-        self.worker = ctl.ProjectWorker(self.worker.state.cfg if cfg is None else cfg, self.worker.state.global_cfg,
+        self.worker = controller_worker.ProjectWorker(self.worker.state.cfg if cfg is None else cfg, self.worker.state.global_cfg,
                                         threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, self.worker)
         self.worker.state.project.project_id = 'PVT_7'
@@ -323,7 +326,7 @@ class FirstReleaseScenario(CoordinatorHarness):
 
     def _restart_worker(self):
         cfg = self.worker.state.cfg
-        w = ctl.ProjectWorker(cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
+        w = controller_worker.ProjectWorker(cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, w)
         return w
 
@@ -631,7 +634,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
 
     @staticmethod
     def _agent(permissions, agent_id=None) -> dict:
-        return {'id': agent_id or ctl.releases.DECISION_AGENT, 'name': agent_id or ctl.releases.DECISION_AGENT,
+        return {'id': agent_id or release_policy.DECISION_AGENT, 'name': agent_id or release_policy.DECISION_AGENT,
                 'mode': 'primary', 'hidden': True, 'permissions': permissions}
 
     DENY_ALL = [{'action': '*', 'resource': '*', 'effect': 'allow'}, {'action': '*', 'resource': '*', 'effect': 'deny'}]
@@ -656,7 +659,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
         self.glob = {'state_dir': str(self.state), 'wrapper': str(tmp / 'wrapper'),
                      'opencode': str(self.fake), 'poll_seconds': 300, 'update_repository': 'example-owner/controller',
                      'release_decision_timeout_seconds': 30}
-        self.worker = ctl.ProjectWorker(self.cfg, self.glob, threading.Event(), threading.Lock())
+        self.worker = controller_worker.ProjectWorker(self.cfg, self.glob, threading.Event(), threading.Lock())
         cdb.assign_roles(cdb.register_project(self.state, 'app', REPO, self.cfg['directory']))  # production activates controller.db first
         self.addCleanup(_close_worker, self.worker)
         env = {'GH_TOKEN': 'ghp_secret', 'GITHUB_TOKEN': 'ghs_secret', 'GH_ENTERPRISE_TOKEN': 'x',
@@ -683,11 +686,11 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
         self.assertEqual(self._run().strip(), 'NO_RELEASE')
         rec = self._record()
         self.assertIn('--agent', rec['argv'])
-        self.assertEqual(rec['argv'][rec['argv'].index('--agent') + 1], ctl.releases.DECISION_AGENT)
+        self.assertEqual(rec['argv'][rec['argv'].index('--agent') + 1], release_policy.DECISION_AGENT)
         self.assertNotIn('--auto', rec['argv'], 'the call never auto-approves permissions')
         config = json.loads(rec['env']['OPENCODE_CONFIG_CONTENT'])
-        self.assertEqual(config, ctl.releases.DECISION_AGENT_CONFIG)
-        self.assertEqual(config['agents'][ctl.releases.DECISION_AGENT]['permissions'],
+        self.assertEqual(config, release_policy.DECISION_AGENT_CONFIG)
+        self.assertEqual(config['agents'][release_policy.DECISION_AGENT]['permissions'],
                          [{'action': '*', 'resource': '*', 'effect': 'deny'}])
 
     def test_the_call_attaches_to_a_private_standalone_server(self):
@@ -707,7 +710,7 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
         self.assertNotIn('OPENCODE_SESSION_ID', env)
         # Operator overrides must not widen the tool-less decision agent.
         self.assertNotIn('OPENCODE_PERMISSION', env)
-        self.assertEqual(env['OPENCODE_CONFIG_CONTENT'], json.dumps(ctl.releases.DECISION_AGENT_CONFIG, sort_keys=True),
+        self.assertEqual(env['OPENCODE_CONFIG_CONTENT'], json.dumps(release_policy.DECISION_AGENT_CONFIG, sort_keys=True),
                          'only the controller inline config is set')
         self.assertNotIn('OPENCODE_CONFIG', env)
         self.assertEqual(env['OPENAI_API_KEY'], 'provider-key', 'provider auth is kept')
@@ -1203,7 +1206,7 @@ class RenovateDecisionScenario(CoordinatorHarness):
         self.assertEqual(self.ai_count(), 1, 'the crossing itself is one decision; repeated polls add none')
 
     def _restart(self):
-        w = ctl.ProjectWorker(self.worker.state.cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
+        w = controller_worker.ProjectWorker(self.worker.state.cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, w)
         return w
 
@@ -1469,13 +1472,13 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.green_run(new_main)
         # The publish cycle is the only caller of compare_commit_shas; the survival check reads only the stored SHAs.
         attribution_calls = []
-        real = ctl.releases.compare_commit_shas
+        real = release_policy.compare_commit_shas
         def counted(*a, **kw):
             attribution_calls.append(a)
             return real(*a, **kw)
         self.ai_replies.extend(['NO_RELEASE'])
         ai_before = self.ai_count()
-        with mock.patch.object(ctl.releases, 'compare_commit_shas', side_effect=counted):
+        with mock.patch.object(release_policy, 'compare_commit_shas', side_effect=counted):
             self.run_release()                           # main moved: decision with the flag still applied
             after_move = self.ai_count()
             for _ in range(4):
@@ -1583,7 +1586,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.green_run(new_main)
         self.ai_replies.extend(['NO_RELEASE'])
         before = self.ai_count()
-        with mock.patch.object(ctl.releases, 'unattributed_commits',
+        with mock.patch.object(release_policy, 'unattributed_commits',
                                side_effect=ValueError('commit-to-PR lookup unreadable')):
             self.run_release()
         self.assertNotIn('attribution_refused', self.coord(), 'an unreadable re-check is not a kept refusal')
@@ -1664,12 +1667,12 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         n = self.merged_pr(title='feat: from a fork', renovate=False)
         self.store._txn(lambda d: d['repos'][REPO]['prs'][str(n)]['head'].__setitem__('repo', {'full_name': 'example-fork/app'}))
         self.attribute_main(OLD, MAIN_A, [n])
-        baseline = ctl.releases.latest_release(REPO, controller_github.gh_api_pages)
+        baseline = release_policy.latest_release(REPO, controller_github.gh_api_pages)
         facts = self.worker.facts.release_facts(baseline, OLD, MAIN_A)
         self.assertIsNotNone(facts, 'a merged fork PR must not make the facts unavailable')
         self.assertEqual(facts['non_renovate_total'], 1)
-        self.assertIsNotNone(ctl.releases.gate_decision('MAINTENANCE', facts), 'a fork PR blocks technical types')
-        self.assertIsNone(ctl.releases.gate_decision('FEATURE', facts), 'the FEATURE-only scope stays available')
+        self.assertIsNotNone(release_policy.gate_decision('MAINTENANCE', facts), 'a fork PR blocks technical types')
+        self.assertIsNone(release_policy.gate_decision('FEATURE', facts), 'the FEATURE-only scope stays available')
 
     def test_unchanged_pr_cache_is_not_rewritten_on_a_later_pass(self):
         # Item 3: fetch_unreleased_prs writes the per-PR cache only when its content changed.
@@ -1752,7 +1755,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
         self.assertEqual(self.coord()['type'], 'MAINTENANCE')
         # The race: the pass's refresh read is lagging (cache key unchanged, MAINTENANCE stands); the index catches
         # up before the publish gate's fresh read. The gate must see the feature and refuse the push.
-        real = ctl.releases.merged_pr_numbers
+        real = release_policy.merged_pr_numbers
         reads = {'n': 0}
 
         def racing(repo, base, published_at, gh):
@@ -1760,7 +1763,7 @@ class TechnicalReleaseScenario(CoordinatorHarness):
             self.store.set_search_lag(REPO, feature, reads['n'] == 1)
             return real(repo, base, published_at, gh)
 
-        with mock.patch.object(ctl.releases, 'merged_pr_numbers', side_effect=racing):
+        with mock.patch.object(release_policy, 'merged_pr_numbers', side_effect=racing):
             self.run_release()
         self.assertGreaterEqual(reads['n'], 2, 'the publish gate performed its own fresh read')
         self.assertIsNone(self.store.tag(REPO, 'v1.2.5'), 'the publish gate refuses to push the stale MAINTENANCE')
@@ -1934,9 +1937,9 @@ class PendingFeatureCriticalScenario(CoordinatorHarness):
                  'commits_ahead': 1, 'unfinished_work': 0, 'pending_feature': True, 'non_renovate_total': 0,
                  'unattributed_commits': False,
                  'security': [{'severity': 'critical', 'source': 'github-advisory'}]}
-        self.assertIn('pending', ctl.releases.gate_decision('HOTFIX', facts))
+        self.assertIn('pending', release_policy.gate_decision('HOTFIX', facts))
         facts['pending_feature'] = False
-        self.assertIsNone(ctl.releases.gate_decision('HOTFIX', facts), 'the same facts pass once nothing is pending')
+        self.assertIsNone(release_policy.gate_decision('HOTFIX', facts), 'the same facts pass once nothing is pending')
 
 
 class FailClosedDecisionScenario(CoordinatorHarness):
@@ -2141,7 +2144,7 @@ class QualificationRepairScenario(CoordinatorHarness):
 
     def test_default_qualification_is_the_vm_workflow_only_for_the_controller_repo(self):
         self.worker.state.update_repository = REPO
-        self.assertEqual(self.worker.publication.qualification_config()[0], ctl.releases.VM_LIFECYCLE_WORKFLOW)
+        self.assertEqual(self.worker.publication.qualification_config()[0], release_policy.VM_LIFECYCLE_WORKFLOW)
         self.worker.state.update_repository = 'example-owner/controller'
         self.assertIsNone(self.worker.publication.qualification_config(), 'other repositories get no product qualification')
 
@@ -2286,7 +2289,7 @@ class QualificationRepairScenario(CoordinatorHarness):
             seen.append(path)
             return real_pages(path, *a, **kw)
         with mock.patch.object(controller_github, 'gh_api_pages', side_effect=recording_pages):
-            self.worker.workflow.ensure_repair_issue(viewer, MAIN_A, 9003, ctl.releases.VM_LIFECYCLE_WORKFLOW)
+            self.worker.workflow.ensure_repair_issue(viewer, MAIN_A, 9003, release_policy.VM_LIFECYCLE_WORKFLOW)
         searches = [p for p in seen if '/issues?state=all' in p and 'creator=' in p]
         self.assertEqual(len(searches), 1, 'the repair search runs once')
         self.assertIn('labels=ship-blocker', searches[0], 'the repair search uses the configured label')
@@ -2309,12 +2312,12 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.store.lose_response_for('repos/example-owner/app/issues')
         viewer = controller_github.viewer()
         with self.assertRaises(ctl.ControllerError):
-            self.worker.workflow.ensure_repair_issue(viewer, MAIN_A, 9002, ctl.releases.VM_LIFECYCLE_WORKFLOW)
+            self.worker.workflow.ensure_repair_issue(viewer, MAIN_A, 9002, release_policy.VM_LIFECYCLE_WORKFLOW)
         def repair_posts():
             return [a for a in self.mutations_to('repos/example-owner/app/issues')
                     if 'title=Release qualification failed' in a]
         self.assertEqual(len(repair_posts()), 1, 'the first call committed one repair Issue')
-        self.worker.workflow.ensure_repair_issue(viewer, MAIN_A, 9002, ctl.releases.VM_LIFECYCLE_WORKFLOW)
+        self.worker.workflow.ensure_repair_issue(viewer, MAIN_A, 9002, release_policy.VM_LIFECYCLE_WORKFLOW)
         self.assertEqual(len(repair_posts()), 1, 'the retry must adopt by marker, not POST again')
         repairs = [i for i in self.store.read()['repos'][REPO]['issues'].values()
                    if 'autocontroller-release-qualification' in i['body']]
@@ -2326,7 +2329,7 @@ class QualificationJobMismatchScenario(CoordinatorHarness):
     CONFIGURED = VM_JOBS + ('upgrade sources',)
 
     def _to_qualify(self):
-        self.worker.state.release_cfg.update(qualification_workflow=ctl.releases.VM_LIFECYCLE_WORKFLOW,
+        self.worker.state.release_cfg.update(qualification_workflow=release_policy.VM_LIFECYCLE_WORKFLOW,
                                        qualification_jobs=list(self.CONFIGURED))
         self.set_baseline()
         self.set_main(MAIN_A)
@@ -2368,7 +2371,7 @@ class QualificationJobMismatchScenario(CoordinatorHarness):
         corrected = copy.deepcopy(self.worker.state.cfg)
         corrected['release']['qualification_jobs'] = list(VM_JOBS)
         self._restart_configured(corrected)
-        self.assertEqual(self.worker.publication.qualification_config(), (ctl.releases.VM_LIFECYCLE_WORKFLOW, VM_JOBS))
+        self.assertEqual(self.worker.publication.qualification_config(), (release_policy.VM_LIFECYCLE_WORKFLOW, VM_JOBS))
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'approval')
         self.assertEqual(self.coord()['qualification']['run_id'], 9102)
@@ -2566,7 +2569,7 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
 
     def _restart_worker(self):
         _close_worker(self.worker)
-        self.worker = ctl.ProjectWorker(self.worker.state.cfg, self.worker.state.global_cfg,
+        self.worker = controller_worker.ProjectWorker(self.worker.state.cfg, self.worker.state.global_cfg,
                                         threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, self.worker)
         self._stub_gates()
@@ -2753,8 +2756,8 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
                 return {'data': messages}
             return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)}}}
         with mock.patch.object(controller_release_decision.ReleaseDecision, '_decision_api', side_effect=api):
-            got = controller_release_decision.ReleaseDecision._decision_native_quota(
-                self.worker, scratch, 'ses_1', 'provider.rate-limit', 'acme/model-x')
+            got = self.worker.decision._decision_native_quota(
+                scratch, 'ses_1', 'provider.rate-limit', 'acme/model-x')
         self.assertIsNotNone(got)
         provider, model, variant, _terminal = got
         self.assertEqual((provider, model, variant), ('acme', 'model-x', 'high'))
@@ -2792,11 +2795,11 @@ class ReleaseAiModelAndRoleGate(DecisionCallIsToolless):
 
     def _no_managed_model(self):
         # The managed config a fresh install writes has no default model (default_config_doc).
-        return mock.patch.object(ctl.managed_runtime, 'read_managed_config',
+        return mock.patch.object(managed_runtime, 'read_managed_config',
                                  return_value=(None, {'mcp': {'servers': {}}}))
 
     def _managed_model(self, model):
-        return mock.patch.object(ctl.managed_runtime, 'read_managed_config', return_value=(None, {'model': model}))
+        return mock.patch.object(managed_runtime, 'read_managed_config', return_value=(None, {'model': model}))
 
     def test_release_decision_model_is_passed_when_configured(self):
         self.glob['release_decision_model'] = 'acme/decider'
@@ -2914,7 +2917,7 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         self.db = self.state / storage.DB_NAME
         cdb.ensure_db(self.db)
-        self.managed = mock.patch.object(ctl.managed_runtime, 'read_managed_config',
+        self.managed = mock.patch.object(managed_runtime, 'read_managed_config',
                                          return_value=(None, {'mcp': {'servers': {}}}))
         self.managed_mock = self.managed.start()
         self.addCleanup(self.managed.stop)
@@ -2952,7 +2955,7 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
 
     def test_unreadable_managed_config_stays_blocked(self):
         cdb.clear_roles(self.db)
-        self.managed_mock.side_effect = ctl.managed_runtime.ManagedRuntimeError('managed config cannot be read')
+        self.managed_mock.side_effect = managed_runtime.ManagedRuntimeError('managed config cannot be read')
         self.assertIsNone(self._resolve({}))
 
     def test_unreadable_database_stays_blocked(self):
@@ -3052,7 +3055,7 @@ class DecisionAgentMode(unittest.TestCase):
     """The decision agent is run with `opencode run --agent`, so it must be a primary agent, hidden from pickers."""
 
     def test_the_decision_agent_is_a_hidden_primary_agent(self):
-        agent = ctl.releases.DECISION_AGENT_CONFIG['agents'][ctl.releases.DECISION_AGENT]
+        agent = release_policy.DECISION_AGENT_CONFIG['agents'][release_policy.DECISION_AGENT]
         self.assertEqual(agent['mode'], 'primary')
         self.assertIs(agent['hidden'], True)
 
@@ -3610,7 +3613,7 @@ class ReleaseDefaultAndValidation(CoordinatorHarness):
             cfg.pop('release', None)
         else:
             cfg['release'] = release
-        w = ctl.ProjectWorker(cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
+        w = controller_worker.ProjectWorker(cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, w)
         return w
 
@@ -3677,7 +3680,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag is pushed')
 
     def _restart_worker(self):
-        w = ctl.ProjectWorker(self.worker.state.cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
+        w = controller_worker.ProjectWorker(self.worker.state.cfg, self.worker.state.global_cfg, threading.Event(), threading.Lock())
         self.addCleanup(_close_worker, w)
         return w
 
@@ -4684,8 +4687,8 @@ class ReleaseNotesScenario(CoordinatorHarness):
         self.assertIsNone(self.store.tag(REPO, 'v1.3.0'), 'no tag while backing off')
         self._expire_backoff()
         # An oversized reply is refused by the structural check first; the link check must not run on it at all.
-        with mock.patch.object(ctl.releases, 'notes_link_errors', side_effect=AssertionError('link check ran')):
-            self.notes_replies.append('Intro for this release.\n\n' + 'x' * (ctl.releases.NOTES_MAX_CHARS + 1) + '\n')
+        with mock.patch.object(release_policy, 'notes_link_errors', side_effect=AssertionError('link check ran')):
+            self.notes_replies.append('Intro for this release.\n\n' + 'x' * (release_policy.NOTES_MAX_CHARS + 1) + '\n')
             self.run_release()
         self.assertNotIn('notes', self.coord(), 'an oversized reply is not persisted')
         self._expire_backoff()

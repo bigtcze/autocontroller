@@ -17,6 +17,7 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
 import controller_selection  # noqa: E402
+import controller_worker  # noqa: E402
 SHA='a'*40
 MERGE='b'*40
 URL='https://github.com/org/demo/issues/11'
@@ -46,7 +47,7 @@ class Gates(unittest.TestCase):
         subprocess.run(['git','init','-q',str(root/'checkout')],check=True)
         subprocess.run(['git','-C',str(root/'checkout'),'config','user.name','Example Operator'],check=True)
         subprocess.run(['git','-C',str(root/'checkout'),'config','user.email','operator@example.invalid'],check=True)
-        self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
+        self.w=controller_worker.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'checkout'))
         self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())

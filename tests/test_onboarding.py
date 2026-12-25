@@ -10,6 +10,7 @@ import bootstrap_policy as b
 import project_board_lookup
 import controller_db as cdb
 import controller_github
+import controller_worker  # noqa: E402
 import management
 
 # The authenticated account onboarding runs as (the shape authorize() returns).
@@ -320,7 +321,7 @@ class OnboardingTests(unittest.TestCase):
         import threading
         with tempfile.TemporaryDirectory() as tmp:
             cfg={'name':'demo','repo':'org/demo','directory':'/tmp/demo','project_owner':'org','project_number':1,'bootstrap_issue':42,'standard_version':'1'}
-            w=o.c.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
+            w=controller_worker.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
             self.addCleanup(w.close)
             cdb.register_project(Path(tmp),'demo','org/demo','/tmp/demo')  # production activates controller.db first
             w.workflow.reconcile_legacy_workflow_issues=lambda: None  # one-time legacy reconciliation: see test_release_coordinator.py

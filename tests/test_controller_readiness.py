@@ -36,6 +36,7 @@ ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
 import controller_activation  # noqa: E402
 import controller_config  # noqa: E402
+import controller_worker  # noqa: E402
 
 HEALTHY_STATE = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 4242, 'NRestarts': 0}
 
@@ -220,7 +221,7 @@ class WorkerStartupTest(DrainFixture):
         return super().start(worker)
 
     def make(self, iteration):
-        w = ctl.ProjectWorker(dict(self.cfg), self.global_cfg, self.stop, threading.Lock())
+        w = controller_worker.ProjectWorker(dict(self.cfg), self.global_cfg, self.stop, threading.Lock())
         w.state.lock_path = self.lock
         w.park_poll = 0.05
         w.validate = lambda ignore_conflicts=False: None
@@ -376,7 +377,7 @@ class MainReadinessTest(unittest.TestCase):
                    mock.patch.object(ctl, 'INSTALL_ROOT', install),
                    mock.patch.object(controller_activation, 'INSTALL_ROOT_LOCK', install / 'lifecycle.lock'),
                    mock.patch.object(ctl.learning, 'Runtime', MainReadinessTest.FakeRuntime),
-                   mock.patch.object(ctl, 'ProjectWorker', MainReadinessTest.FakeWorker),
+                   mock.patch.object(controller_worker, 'ProjectWorker', MainReadinessTest.FakeWorker),
                    mock.patch.object(ctl.threading, 'Event', NoWaitEvent),
                    # A fresh controller.db here would import the developer's OMO roles and restart the runtime unit (B1).
                    mock.patch.object(controller_config, 'omo_config_path', lambda: base / 'no-omo' / 'oh-my-opencode-slim.json'),

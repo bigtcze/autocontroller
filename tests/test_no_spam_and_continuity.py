@@ -14,6 +14,7 @@ m=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 
 class Continuity(unittest.TestCase):
@@ -29,7 +30,7 @@ class Continuity(unittest.TestCase):
         self.w=self.make_worker()
 
     def make_worker(self):
-        w=m.ProjectWorker(self.cfg,self.gl,threading.Event(),threading.Lock())
+        w=controller_worker.ProjectWorker(self.cfg,self.gl,threading.Event(),threading.Lock())
         self.addCleanup(lambda: w.close())
         w.state.pdir.mkdir(parents=True,exist_ok=True)
         # Preserve old retry tests without actual network access. The new

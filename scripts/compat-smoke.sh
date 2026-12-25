@@ -64,7 +64,7 @@ for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle_base
              'controller_recovery', 'controller_recovery_request', 'controller_execution',
              'controller_gates', 'controller_tasks', 'controller_selection',
              'controller_release_decision', 'controller_release_facts', 'controller_release_workflow',
-             'controller_release_ticket', 'controller_release_publication', 'controller_release'):
+             'controller_release_ticket', 'controller_release_publication', 'controller_release', 'controller_worker'):
     __import__(name)
     print('import ok:', name)
 for file, name in (('autonomy-controller.py', 'autonomy_controller_smoke'), ('onboarding.py', 'onboarding_smoke')):

@@ -25,7 +25,7 @@ import real_runtime as rr
 from llm_fixture import QUOTA_BODY
 import ai_quota
 import controller_db as cdb
-import e2e_github
+import controller_worker  # noqa: E402
 import management as mgmt
 import memory
 import managed_runtime
@@ -772,7 +772,7 @@ class QuotaGateTests(_Base):
         self.assertEqual(evidence[0]['session_id'], root['id'])
 
         # The controller's production recording of that observation closes the shared gate.
-        worker = e2e_github.ctl.ProjectWorker(
+        worker = controller_worker.ProjectWorker(
             {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.rt.repo),
              'project_owner': 'example-owner', 'project_number': 1},
             {'state_dir': str(self.rt.base), 'wrapper': str(rr.WRAPPER), 'opencode': str(rr.LAUNCHER),

@@ -6,6 +6,7 @@ unmodified. The gate reads only the session structure and the single final ORACL
 the review's depth and content are not inspected. The listing candidates below are native OpenCode
 metadata only.
 """
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -23,6 +24,7 @@ spec = importlib.util.spec_from_file_location('review_gate_controller', str(Path
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 SHA = 'a' * 40          # reviewed PR head
 NEW = 'b' * 40          # later head (fixer correction)
@@ -52,7 +54,7 @@ class ReviewGate(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.w = m.ProjectWorker({'name': 'demo', 'repo': 'org/demo', 'directory': str(root / 'repo'),
+        self.w = controller_worker.ProjectWorker({'name': 'demo', 'repo': 'org/demo', 'directory': str(root / 'repo'),
                                   'project_owner': 'org', 'project_number': 2},
                                  {'state_dir': str(root / 'state'), 'opencode': 'oc', 'wrapper': 'wrapper'},
                                  threading.Event(), threading.Lock())
@@ -310,7 +312,7 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('changes', session='ses_neg', idle=2)]
         self.checkpoint('ci')
         self.cycle()  # negative observed with body A
-        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest())
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'original').hexdigest())
         self.pr['body'] = 'corrected description B'
         self.w.state.clear_retry('issue:68')
         # Back at ci with the negative bookkeeping intact (only the phase moves, as the real loop does).
@@ -319,7 +321,7 @@ class ReviewGate(unittest.TestCase):
         self.w.state.save_checkpoint(cp)
         self.cycle()  # ses_neg is still the newest session on the same tree
         cp = self.cp()
-        self.assertEqual(cp['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+        self.assertEqual(cp['review_negative_body'], hashlib.sha256(b'original').hexdigest(),
                          'the binding stays at the first observed body, not the corrected one')
         self.assertEqual(cp['phase'], 'code')
         self.assertIn('NEW `oracle` review', cp['review_feedback'])
@@ -360,7 +362,7 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                            'the repeat must wait an hour, not the flat 600 s')
-        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'original').hexdigest(),
                          'the binding stays at the first observed body A')
         # A new approve on the same tree now merges, because the description changed since the negative (A != B).
         self.w.state.clear_retry('issue:68')
@@ -393,7 +395,7 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('review-negative:issue:68', self.w.state.db.load_notices(self.w.state.name), 'a new session reviewing the correction is not a repeat')
         self.assertLess(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000, 'routes at the short retry')
         self.assertEqual(self.cp()['review_negative_session'], 'ses2')
-        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'corrected description B').hexdigest(),
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'corrected description B').hexdigest(),
                          'a new session binds the body it reviewed')
         self.candidates = [cand('changes', session='ses2', idle=9), cand('changes', session='ses3', idle=12)]
         cp = self.cp()

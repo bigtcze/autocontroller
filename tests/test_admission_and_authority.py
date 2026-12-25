@@ -17,6 +17,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+import bootstrap_policy  # noqa: E402
+import release_policy  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_db as cdb
 
@@ -30,8 +32,9 @@ m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 import controller_github  # noqa: E402
 import controller_selection  # noqa: E402
-releases = m.releases
-bootstrap_policy = m.bootstrap
+import controller_worker  # noqa: E402
+releases = release_policy
+bootstrap_policy = bootstrap_policy
 REAL_RENOVATE_PRS = controller_github.renovate_prs
 
 REPO = 'org/repo'
@@ -126,7 +129,7 @@ class ControllerCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / 'checkout').mkdir()
-        self.w = m.ProjectWorker(onboarded_cfg(self.root / 'checkout'),
+        self.w = controller_worker.ProjectWorker(onboarded_cfg(self.root / 'checkout'),
                                  {'state_dir': str(self.root / 'state'), 'poll_seconds': 300,
                                   'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                  threading.Event(), threading.Lock())

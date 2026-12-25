@@ -877,9 +877,14 @@ class ControllerModuleContractTests(unittest.TestCase):
                     self.assertIsInstance(node, ast.Import, f'{name}:{node.lineno} uses from-import on a part')
                     self.assertIn(node, tree.body, f'{name}:{node.lineno} imports a part inside a block')
 
-    def test_the_entry_point_imports_every_part(self):
+    def test_loading_the_entry_point_loads_every_part(self):
         # Eager: a part first imported after an update would come from the new release into the old process.
-        eager = set().union(*(self.imported(node) for node in self.entry.body))
+        # Only module-level imports count, followed from the entry point through the parts.
+        eager, queue = set(), [self.entry]
+        while queue:
+            found = set().union(*(self.imported(node) for node in queue.pop().body)) & set(self.parts) - eager
+            eager |= found
+            queue += [self.parts[name] for name in found]
         self.assertEqual(set(self.parts) - eager, set())
 
     def test_parts_ship_in_import_order_and_before_the_entry_point(self):

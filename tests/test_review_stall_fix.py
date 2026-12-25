@@ -14,6 +14,7 @@ import storage
 spec=importlib.util.spec_from_file_location('legacy_review_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 SHA='a'*40
 NEW='b'*40
 URL='https://github.com/org/demo/issues/68'
@@ -22,7 +23,7 @@ class ReviewTransition(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
-        self.w=m.ProjectWorker({'name':'demo','repo':'org/demo','directory':str(root/'repo'),
+        self.w=controller_worker.ProjectWorker({'name':'demo','repo':'org/demo','directory':str(root/'repo'),
                                 'project_owner':'org','project_number':2},
                                {'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())

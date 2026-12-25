@@ -1,6 +1,7 @@
 """Offline tests for the Engram policy and lifecycle; upstream binary not mocked as real."""
 import hashlib
 import controller_db as cdb
+import controller_worker  # noqa: E402
 import importlib.util
 import json
 import os
@@ -562,7 +563,7 @@ class ControllerIntegrationTests(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('memory_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py')); mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as tmp:
             runtime=Mock();runtime.verify.side_effect=m.MemoryError('offline');runtime.failed=Path(tmp)/'failure'
-            w=mod.ProjectWorker({'name':'alpha','repo':'own/alpha','directory':tmp,'project_owner':'own','project_number':1},{'state_dir':tmp,'wrapper':'/bin/true','opencode':'/bin/true','_memory_runtime':runtime},threading.Event(),threading.Lock())
+            w=controller_worker.ProjectWorker({'name':'alpha','repo':'own/alpha','directory':tmp,'project_owner':'own','project_number':1},{'state_dir':tmp,'wrapper':'/bin/true','opencode':'/bin/true','_memory_runtime':runtime},threading.Event(),threading.Lock())
             with patch.object(w.execution,'ensure_unsafe_group_gone') as guard:
                 with self.assertRaises(m.MemoryError):w.one_iteration()
                 guard.assert_not_called()

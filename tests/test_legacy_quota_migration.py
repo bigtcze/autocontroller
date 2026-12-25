@@ -23,6 +23,7 @@ import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
 import controller_github  # noqa: E402
 import controller_quota  # noqa: E402
+import controller_worker  # noqa: E402
 
 MODEL = ('acme', 'model-x', 'default')
 LEGACY = {'until': 1, 'recorded_at': 10, 'failures': 2}
@@ -97,7 +98,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.assertEqual(db_state(self.path)['legacy'], {'until': 1, 'failures': 2, 'recorded_at': 10})
 
     def worker(self, *, resolver=None):
-        w = m.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
+        w = controller_worker.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
         self.addCleanup(w.close)
         if resolver is not None:
             w.state.quota = controller_quota.quota_coordinator(self.state, self.lock, legacy_model_resolver=resolver)

@@ -27,6 +27,7 @@ import storage  # noqa: E402
 import test_controller_readiness as readiness  # noqa: E402
 import controller_activation  # noqa: E402
 import controller_config  # noqa: E402
+import controller_worker  # noqa: E402
 
 ctl = readiness.ctl
 FIXTURE = TESTS / "fixtures" / "state_v1_0_0"
@@ -210,7 +211,7 @@ class CandidateTest(unittest.TestCase):
                    mock.patch.object(ctl, "INSTALL_ROOT", install),
                    mock.patch.object(controller_activation, "INSTALL_ROOT_LOCK", install / "lifecycle.lock"),
                    mock.patch.object(ctl.learning, "Runtime", H.FakeRuntime),
-                   mock.patch.object(ctl, "ProjectWorker", counting),
+                   mock.patch.object(controller_worker, "ProjectWorker", counting),
                    mock.patch.object(ctl.threading, "Event", readiness.NoWaitEvent),
                    # A fresh controller.db would import the developer's OMO roles and restart the runtime unit (B1).
                    mock.patch.object(controller_config, "omo_config_path", lambda: install / "no-omo" / "oh-my-opencode-slim.json"),

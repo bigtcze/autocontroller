@@ -23,8 +23,10 @@ sys.path.insert(0, str(ROOT))
 
 import github_api as gapi  # noqa: E402
 import lifecycle_projects  # noqa: E402
+import release_policy  # noqa: E402
 import controller_db as cdb  # noqa: E402
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 import storage  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("autonomy_controller_gh", ROOT / "autonomy-controller.py")
@@ -1017,7 +1019,7 @@ class ReleaseReadThrottleTests(unittest.TestCase):
                "project_owner": "example-owner", "project_number": 7, "release": {"workflow": "required.yml"}}
         glob = {"state_dir": str(tmp / "state"), "wrapper": str(tmp / "wrapper"),
                 "opencode": str(tmp / "oc"), "poll_seconds": 300}
-        worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        worker = controller_worker.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         worker.state.pdir.mkdir(parents=True, exist_ok=True)
         cdb.register_project(tmp / "state", "app", "example-owner/app", tmp / "checkout")
         self.addCleanup(worker.close)
@@ -1028,7 +1030,7 @@ class ReleaseReadThrottleTests(unittest.TestCase):
              mock.patch.object(worker.publication, "main_ci_state_or_wait", return_value="passed"), \
              mock.patch.object(worker.publication, "qualification_config", return_value=("required.yml", ("check",))), \
              mock.patch.object(worker.ticket, "save_release_state", side_effect=lambda s: saved.append(dict(s))), \
-             mock.patch.object(ctl.releases, "qualification_run", side_effect=throttle):
+             mock.patch.object(release_policy, "qualification_run", side_effect=throttle):
             with self.assertRaises(ctl.GitHubRateLimited):
                 worker.publication.publish_rechecks_pass(state, {}, None, "a" * 40)
         self.assertEqual(state["coordinator"]["phase"], "publish")
@@ -1042,7 +1044,7 @@ class WorkerRateLimitTests(unittest.TestCase):
                "project_owner": "example-owner", "project_number": 7}
         glob = {"state_dir": str(self.tmp / "state"), "wrapper": str(self.tmp / "wrapper"),
                 "opencode": str(self.tmp / "oc"), "poll_seconds": 300}
-        self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
+        self.worker = controller_worker.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         self.worker.state.pdir.mkdir(parents=True, exist_ok=True)
         # Production activates controller.db before any worker runs; a worker never starts without it.
         cdb.register_project(self.tmp / "state", "app", "example-owner/app", self.tmp / "checkout")

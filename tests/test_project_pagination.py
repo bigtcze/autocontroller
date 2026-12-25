@@ -19,6 +19,7 @@ SPEC = importlib.util.spec_from_file_location('pagination_controller', str(ROOT 
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 OWNER, NUMBER, REPO = 'org', 2, 'org/repo'
 PAGE = 100
@@ -525,7 +526,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
         self.addCleanup(setattr, m.GitHubProject, 'filter_supported', self.saved)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.worker = m.ProjectWorker({'name': 'demo', 'repo': REPO, 'directory': '/home/example/repositories/repo',
+        self.worker = controller_worker.ProjectWorker({'name': 'demo', 'repo': REPO, 'directory': '/home/example/repositories/repo',
                                        'project_owner': OWNER, 'project_number': NUMBER, 'release': {'enabled': True}},
                                       {'state_dir': temp.name, 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},

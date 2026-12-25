@@ -26,6 +26,7 @@ SPEC.loader.exec_module(m)
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
 import controller_tasks  # noqa: E402
+import controller_worker  # noqa: E402
 
 SHA = 'a' * 40
 REPO = 'example-owner/alpha'
@@ -54,7 +55,7 @@ class UnifiedRecoveryBase(unittest.TestCase):
         self.config = {'projects': [{'name': 'alpha', 'repo': REPO, 'directory': checkout,
                                      'project_owner': 'example-owner', 'project_number': 1}]}
         self.db_path = cdb.assign_roles(cdb.register_project(Path(temp.name), 'alpha', REPO, checkout))
-        self.worker = m.ProjectWorker({'name': 'alpha', 'repo': REPO, 'directory': checkout,
+        self.worker = controller_worker.ProjectWorker({'name': 'alpha', 'repo': REPO, 'directory': checkout,
                                        'project_owner': 'example-owner', 'project_number': 1},
                                       {'state_dir': temp.name, 'poll_seconds': 300,
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
@@ -214,7 +215,7 @@ class FocusedRecoveryTests(UnifiedRecoveryBase):
                 tx.conn.execute('UPDATE projects SET removed_at = ? WHERE name = ?', (1.0, 'alpha'))
         finally:
             store.close()
-        worker = m.ProjectWorker(dict(self.worker.state.cfg), self.worker.state.global_cfg, threading.Event(), threading.Lock())
+        worker = controller_worker.ProjectWorker(dict(self.worker.state.cfg), self.worker.state.global_cfg, threading.Event(), threading.Lock())
         self.addCleanup(worker.close)
         with self.assertRaises(m.ControllerError) as raised:
             _ = worker.state.db
@@ -391,7 +392,7 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
     def worker(self, name):
         cfg = {'name': name, 'repo': f'example-owner/{name}', 'directory': str(self.checkouts[name]),
                'project_owner': 'example-owner', 'project_number': 1}
-        w = m.ProjectWorker(cfg, {'state_dir': str(self.state), 'poll_seconds': 300,
+        w = controller_worker.ProjectWorker(cfg, {'state_dir': str(self.state), 'poll_seconds': 300,
                                   'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                             threading.Event(), threading.Lock())
         self.addCleanup(lambda: w.state._db and w.state._db.close())

@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import dco  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_db as cdb
 import json
@@ -18,6 +19,7 @@ import controller_base  # noqa: E402
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
 import controller_execution  # noqa: E402
+import controller_worker  # noqa: E402
 
 
 def issue(n,status='Backlog'):
@@ -46,7 +48,7 @@ class Regressions(unittest.TestCase):
         subprocess.run(['git','init','-q','-b','main',str(self.repo)],check=True)
         cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),'opencode':str(Path(self.tmp.name)/'opencode')}
-        self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
+        self.w=controller_worker.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
         self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
         self.w.state.pdir.mkdir(parents=True)
@@ -219,12 +221,12 @@ class FreshRootFlagTests(unittest.TestCase):
             self.events.append('hook')
             return 'current'
         for name,stub in (('operator_identity',identity),('install_commit_hook',install)):
-            patcher=patch.object(m.dco,name,side_effect=stub);patcher.start();self.addCleanup(patcher.stop)
+            patcher=patch.object(dco,name,side_effect=stub);patcher.start();self.addCleanup(patcher.stop)
         cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),
                     'opencode':str(Path(self.tmp.name)/'opencode'),'cycle_timeout_seconds':1}
         self.stop=threading.Event()
-        self.w=m.ProjectWorker(cfg,global_cfg,self.stop,threading.Lock())
+        self.w=controller_worker.ProjectWorker(cfg,global_cfg,self.stop,threading.Lock())
         cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
         self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':'https://github.com/own/repo/issues/1'})
@@ -329,7 +331,7 @@ class FreshRootFlagTests(unittest.TestCase):
         self.assertEqual(self.events[:3], ['identity', 'hook', 'agent'], self.events)
 
     def test_missing_identity_stops_the_run_before_any_agent_starts(self):
-        with patch.object(m.dco,'operator_identity',side_effect=m.dco.DcoError('no identity')):
+        with patch.object(dco,'operator_identity',side_effect=dco.DcoError('no identity')):
             with self.assertRaises(m.ControllerError):
                 self._run_recording_agent()
         self.assertNotIn('agent', self.events, 'no agent process may start without the operator identity')
@@ -377,7 +379,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
 
     def worker(self):
         """A new ProjectWorker over the same state directory (a process restart); its database handle is closed on cleanup."""
-        worker=m.ProjectWorker(self.cfg,self.global_cfg,threading.Event(),threading.Lock())
+        worker=controller_worker.ProjectWorker(self.cfg,self.global_cfg,threading.Event(),threading.Lock())
         self.addCleanup(lambda: worker.state._db and worker.state._db.close())
         return worker
 
