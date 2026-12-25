@@ -6,6 +6,7 @@ offline runner exports, so the results do not depend on the developer's or the r
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -74,6 +75,13 @@ class SignoffExtraction(RepoCase):
 
     def test_spacing_variants_do_not_lose_a_contributor(self):
         self.assertEqual(dco.signoffs('x\n\nSigned-off-by: A <a@x> \nSigned-off-by:B <b@x>\r\n'), ['A <a@x>', 'B <b@x>'])
+
+    def test_long_whitespace_run_is_scanned_without_backtracking(self):
+        # In a child process with a timeout: a backtracking pattern would hold the GIL here for hours.
+        code = "import dco; print(dco.signoffs('Signed-off-by:' + ' ' * 50000 + 'x'))"
+        proc = subprocess.run([sys.executable, '-c', code], cwd=Path(dco.__file__).parent, text=True,
+                              capture_output=True, timeout=20, check=True)
+        self.assertEqual(proc.stdout, '[]\n')
 
     def test_message_without_trailers_has_none(self):
         self.assertEqual(dco.signoffs('just a title\n'), [])

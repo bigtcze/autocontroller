@@ -68,7 +68,8 @@ def operator_identity(checkout: Path) -> str:
 
 
 # Spacing after the colon and at the end of the line varies in real commits; Git's trailer parser accepts it too.
-_SIGNOFF = re.compile(r"^Signed-off-by:[ \t]*(?P<who>[^<>\n]*?)[ \t]*<(?P<email>[^<>\s]+@[^<>\s]+)>[ \t]*$", re.IGNORECASE)
+# Commit messages are untrusted: no two adjacent parts may match the same characters, or a long line backtracks for hours.
+_SIGNOFF = re.compile(r"^Signed-off-by:(?P<who>[^<>\n]*)<(?P<email>[^<>\s@]+@[^<>\s@]+)>[ \t]*$", re.IGNORECASE)
 
 
 def signoffs(message: str) -> list[str]:
@@ -125,19 +126,19 @@ def install_commit_hook(checkout: Path) -> str:
     """Write or refresh the managed prepare-commit-msg hook. Returns "installed", "refreshed", "current" or a
     "skipped: ..." reason. A foreign hook or core.hooksPath is never overwritten or chained."""
     if _run(checkout, ["config", "--get", "core.hooksPath"]).returncode == 0:
-        return "skipped: core.hooksPath is configured; sign-off relies on `git commit -s` and the merge commit"
+        return "skipped: core.hooksPath is configured; sign-off relies on `git commit -s` and a squash or merge commit"
     hooks = (checkout / _git(checkout, ["rev-parse", "--git-path", "hooks"]).strip()).resolve()
     path = hooks / HOOK_NAME
     try:
         if path.is_symlink() or path.exists():
             if path.is_symlink() or not path.is_file():
-                return "skipped: a foreign prepare-commit-msg exists; sign-off relies on `git commit -s` and the merge commit"
+                return "skipped: a foreign prepare-commit-msg exists; sign-off relies on `git commit -s` and a squash or merge commit"
             try:
                 current = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 current = ""
             if current.splitlines()[1:2] != [HOOK_MARKER]:
-                return "skipped: a foreign prepare-commit-msg exists; sign-off relies on `git commit -s` and the merge commit"
+                return "skipped: a foreign prepare-commit-msg exists; sign-off relies on `git commit -s` and a squash or merge commit"
             if current == _HOOK and os.stat(path).st_mode & 0o777 == 0o755:
                 return "current"
             status = "refreshed"
