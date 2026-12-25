@@ -19,6 +19,7 @@ from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_a
 from test_e2e_controller import R, SHA_ISSUE
 import controller_github  # noqa: E402
 import controller_state  # noqa: E402
+import controller_gates  # noqa: E402
 
 ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head',
                   'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}
@@ -160,7 +161,7 @@ class ReconciliationFallbackTests(SettledBase):
         self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[{}])
         self.drive('alpha', 1)  # selection
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        related_pr = ew.ctl.ProjectWorker.related_pr
+        related_pr = controller_gates.Gates.related_pr
         calls = 0
 
         def throttle_after_wrapper(worker, *args, **kwargs):
@@ -170,7 +171,7 @@ class ReconciliationFallbackTests(SettledBase):
                 raise throttle
             return related_pr(worker, *args, **kwargs)
 
-        with patch.object(ew.ctl.ProjectWorker, 'related_pr', throttle_after_wrapper):
+        with patch.object(controller_gates.Gates, 'related_pr', throttle_after_wrapper):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
                 self.drive('alpha', 1)  # pre-wrapper lookup succeeds; settled evidence lookup throttles
         self.assertEqual(calls, 2)
@@ -425,24 +426,24 @@ class RejectionReasonTests(SettledBase):
             return patch.object(controller_github, 'command', run)
         for names in (('rev-list',), ('rev-list', 'for-each-ref')):  # a synced branch whose check cannot be read
             with self.subTest(names=names), failing(*names), self.assertRaises(ew.ctl.ControllerError):
-                worker.code_evidence_complete('issue', 1, pr)
-            self.assertEqual(worker.phase_rejection, '')
+                worker.gates.code_evidence_complete('issue', 1, pr)
+            self.assertEqual(worker.gates.phase_rejection, '')
         git('commit', '-q', '--allow-empty', '-m', 'local only')
-        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
-        self.assertIn('commits that are not pushed', worker.phase_rejection)
+        self.assertFalse(worker.gates.code_evidence_complete('issue', 1, pr))
+        self.assertIn('commits that are not pushed', worker.gates.phase_rejection)
         git('update-ref', '-d', 'refs/remotes/origin/main')
-        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
-        self.assertIn('branch main has no usable upstream', worker.phase_rejection)
+        self.assertFalse(worker.gates.code_evidence_complete('issue', 1, pr))
+        self.assertIn('branch main has no usable upstream', worker.gates.phase_rejection)
 
     def test_reason_quoting_an_undecodable_file_name_can_be_stored_and_sent(self):
         from unittest.mock import patch
 
         worker = self.world.worker('alpha')
         pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
-        with patch.object(worker, 'review_evidence', return_value=(None, 'file x\udcff\ndiffers', None)):
-            self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
-        self.assertIn('file x? differs', worker.phase_rejection)
-        worker.phase_rejection.encode('utf-8')
+        with patch.object(worker.gates, 'review_evidence', return_value=(None, 'file x\udcff\ndiffers', None)):
+            self.assertFalse(worker.gates.code_evidence_complete('issue', 1, pr))
+        self.assertIn('file x? differs', worker.gates.phase_rejection)
+        worker.gates.phase_rejection.encode('utf-8')
 
     def test_unavailable_review_listing_starts_no_recovery_turn(self):
         from unittest.mock import patch
@@ -450,7 +451,7 @@ class RejectionReasonTests(SettledBase):
         issue = self.add_backlog('Feature infrastructure')
         self.selection_then_code(issue, self.finish_pr_code(issue, descendants=[]), resume_plans=[{}])
         self.drive('alpha', 2)  # selection; coding (settled, no oracle review)
-        with patch.object(ew.ctl.ProjectWorker, 'review_evidence',
+        with patch.object(controller_gates.Gates, 'review_evidence',
                           side_effect=ew.ctl.ControllerError('OpenCode review listing unavailable')):
             with self.assertRaises(ew.ctl.ControllerError):
                 self.drive('alpha', 1)
@@ -1002,7 +1003,7 @@ class EvidenceFaultTests(SettledBase):
         from unittest.mock import patch
 
         def fault():
-            return patch.object(ew.ctl.ProjectWorker, 'review_evidence',
+            return patch.object(controller_gates.Gates, 'review_evidence',
                                 side_effect=ew.ctl.ControllerError('GitHub commit read failed'))
         r = self._evidence_fault_pass(patch_target=fault)
         self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
@@ -1022,7 +1023,7 @@ class EvidenceFaultTests(SettledBase):
         sessions_before = len(self.sessions())
         resumes_before = len([r for r in self.log_rows() if r.get('kind') == 'resume'])
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        with patch.object(ew.ctl.ProjectWorker, 'review_evidence', side_effect=throttle):
+        with patch.object(controller_gates.Gates, 'review_evidence', side_effect=throttle):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
                 self.drive('alpha', 1)
         self.assertEqual(len(self.sessions()), sessions_before + 1, 'one wrapper run completed')

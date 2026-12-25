@@ -34,7 +34,7 @@ class Continuity(unittest.TestCase):
         w.state.pdir.mkdir(parents=True,exist_ok=True)
         # Preserve old retry tests without actual network access. The new
         # independent PR verification is covered in test_quality_gates.py.
-        w.related_pr=lambda *args: None
+        w.gates.related_pr=lambda *args: None
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         w.reconcile_legacy_workflow_issues=lambda: None
         return w
@@ -113,7 +113,7 @@ class Continuity(unittest.TestCase):
              patch.object(self.w.state.project,'active_items',return_value=[
                   {'number':19,'status':'In Progress','url':url,'item_id':'X'},
                   {'number':20,'status':'Backlog','url':'https://github.com/org/app/issues/20','item_id':'Y'}]), \
-             patch.object(self.w,'select_next_issue') as select:
+             patch.object(self.w.selection,'select_next_issue') as select:
             self.w.one_iteration()
             select.assert_called_once()
             self.assertEqual([x['number'] for x in select.call_args.args[0]],[20])
@@ -160,7 +160,7 @@ class Continuity(unittest.TestCase):
         url='https://github.com/org/app/issues/23'
         pr={'number':99,'state':'open','merged_at':None,'base':{'ref':'main'},'draft':False}
         with patch.object(self.w.checkout,'checkout_neutral',return_value=True), \
-             patch.object(self.w,'related_pr',return_value=pr), \
+             patch.object(self.w.gates,'related_pr',return_value=pr), \
              patch.object(self.w.execution,'run_wrapper',return_value=(0,'HTTP 429 Too Many Requests. Rate limit exceeded in OAuth regression test.')), \
              patch.object(self.w.execution,'observe_pending',return_value={'state':'settled','evidence':[], 'text':'HTTP 429 Too Many Requests. Rate limit exceeded in OAuth regression test.'}) as observe:
             self.w._cycle('issue',23,url,None)

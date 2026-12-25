@@ -31,7 +31,6 @@ from datetime import datetime, timezone
 import ai_quota
 import lifecycle
 import managed_runtime
-import native_agents
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
@@ -49,6 +48,9 @@ import controller_stall
 import controller_recovery
 import controller_recovery_request
 import controller_execution
+import controller_gates
+import controller_tasks
+import controller_selection
 
 # The interface other programs load from this file by path (onboarding.py, lifecycle_release.py, management.py).
 # The controller itself calls the owning module, so patching one of these names does not change the controller.
@@ -116,14 +118,6 @@ def _interrupt_at_failed_boot(worker) -> None:
         controller_base.LOG.critical("%s: interruption at failed boot raised; checkpoint retained", worker.state.name, exc_info=True)
 
 
-# A PR check wait longer than this is diagnosed by one code pass; it is a diagnostic interval, never a deadline.
-CI_WAIT_ASSESS_SECONDS = 3600
-CI_WAIT_FINDINGS_CAP = 1500
-# Outcome of an AI-free Renovate merge task given back to selection before any agent ran on it (issue #230).
-RENOVATE_REQUEUED = "renovate-requeued"
-# Renovate's own configuration PRs (onboarding, config migration) are not dependency updates.
-RENOVATE_CONFIG_BRANCHES = ("configure", "migrate-config")
-CI_WAIT_KEYS = ("ci_wait_sha", "ci_wait_since", "ci_assess_after", "ci_assessing", "ci_wait_findings")
 # The decision prompt carries at most this many unreleased rows; counts and the gate use every row.
 RELEASE_FACTS_ROW_LIMIT = 100
 # Without a coordinator, the baseline release, its tag target and the merged-PR search are reused for at most this long.
@@ -134,16 +128,6 @@ RELEASE_RECHECK_SECONDS = 1800
 ATTRIBUTION_REFUSAL_SHA_LIMIT = 20
 # `opencode debug agents --standalone` starts a private server; bounded, and killed with its whole process group.
 PREFLIGHT_TIMEOUT_SECONDS = 120
-
-
-def remember_agent_completion(checkpoint: dict, phase: str):
-    """Persist that a phase's agent pass completed, so a throttled GitHub read resumes without relaunching it."""
-    checkpoint["agent_completed_phase"] = phase
-
-
-def clear_agent_completion(checkpoint: dict):
-    """Drop the throttle-retry marker when normal phase evidence requires same-root reconciliation."""
-    checkpoint.pop("agent_completed_phase", None)
 
 
 def idle_poll_offset(name: str, interval: int) -> int:
@@ -164,11 +148,12 @@ class ProjectWorker:
         self.mailbox=controller_recovery_request.RecoveryMailbox(self.state)
         self.execution=controller_execution.Execution(self.state,self.checkout,self.stall,self.budget,self.mailbox)
         self.requests=controller_recovery_request.RecoveryRequests(self.state,self.mailbox,self.execution)
+        self.gates=controller_gates.Gates(self.state,self.checkout)
+        self.tasks=controller_tasks.Tasks(self.state,self.checkout,self.execution,self.gates)
+        self.selection=controller_selection.Selection(self.state,self.checkout,self.execution,self.tasks)
         self.park_poll=controller_activation.PARK_POLL_SECONDS
         self.interval=int(global_cfg.get("poll_seconds",300))
         self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan during a quota block (issue #230)
-        # Why the current pass rejected the phase result; set by code_evidence_complete (issue #256).
-        self.phase_rejection=""
         self.release_ci_wait=False  # set by a pass that is waiting on CI or native publication (issue #166)
         # Set only while this worker is idle because of a drain request (never inside an iteration).
         self.parked=threading.Event()
@@ -201,485 +186,6 @@ class ProjectWorker:
                     raise controller_base.ControllerError(f"{self.state.name}: unresolved legacy checkpoint {path}; do not duplicate in-flight work")
         self.state.project.ensure_metadata()
 
-    def defer_task(self, key: str, checkpoint: dict, deferral: tuple[float | None, str]) -> None:
-        """Park a task for a reported external dependency (issue #185).
-
-        The system comment is posted first: a GitHub failure raises, keeps the checkpoint and retries the same
-        deterministic step without a paid run. The task is handed off only when that is safe; otherwise its
-        checkpoint stays owned and the retry entry alone blocks AI until the deadline.
-        """
-        until, reason = deferral
-        old = self.state.retry_map().get(key, {})
-        if old.get("deferred") and float(old.get("until", 0)) > time.time():
-            return  # already deferred and not yet due: the settled text is the same, so no second comment or hand-off
-        when = (f"at {datetime.fromtimestamp(until, timezone.utc):%Y-%m-%dT%H:%MZ}" if until is not None
-                else "time is unknown: the controller re-checks with periodic backoff")
-        body = "\n".join([
-            "<!-- autocontroller:task-deferred -->",
-            "AutoController deferred this task: an external dependency is blocking progress, so the agent run ended "
-            "and the task is parked until it can resume.",
-            "",
-            f"Reason: `{reason.replace('`', '')}`",
-            f"Work resumes {when}.",
-        ])
-        # The Issue, or the Renovate PR itself: both are addressed by ``number``.
-        controller_github.gh_json("api","--method","POST",f"repos/{self.state.repo}/issues/{int(checkpoint['number'])}/comments","-f",f"body={body}")
-        self.state.notice(f"task-deferred:{key}", f"{key} deferred for an external dependency; work resumes {when}", warning=False)
-        retry_kwargs = dict(until=until, deferred=True, reason=f"deferred: {reason}")
-        branch, dirty = self.checkout.checkout_state()
-        safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.checkout.unpushed_work()
-                and not (self.state.has_marker() and not self.execution.settled_pending()))
-        if safe and self.execution.settled_pending():
-            safe = self.execution.release_settled()
-        if safe:
-            try:
-                self.checkout.cleanup_checkout()
-            except controller_base.ControllerError as exc:
-                self.state.notice(f"task-deferred-keep:{key}", f"{key} deferred; checkout not handed off: {str(exc)[:200]}")
-                safe = False
-        if not safe:
-            # Keep ownership (repair obligation, marker or dirty/unpushed work); the retry still blocks AI until due.
-            clear_agent_completion(checkpoint)
-            checkpoint.pop("ci_assessing", None)
-            self.state.save_checkpoint(checkpoint)
-            # hold_settled: a kept settled marker must not re-enter _cycle (and its GitHub reads) every interval.
-            self.state.retry(key, **retry_kwargs, hold_settled=True)
-            return
-        self.state.retry(key, **retry_kwargs, finish_outcome="deferred")
-
-    def load_selector_idle(self) -> dict:
-        """The orchestrator no-action idle state ``{signature, review_after}``, or {} when none."""
-        runtime = self.state.db.load_runtime(self.state.name)
-        if not runtime.get("selector_signature") and not runtime.get("selector_review_after"):
-            return {}
-        return {"signature": json.loads(runtime["selector_signature"]) if runtime.get("selector_signature") else None,
-                "review_after": runtime.get("selector_review_after")}
-
-    def set_selector_idle(self, signature, review_after):
-        """Store (signature, review_after) for the idle selector; (None, None) clears it."""
-        with self.state.db.write() as tx:
-            tx.set_runtime(self.state.name, {
-                "selector_signature": None if signature is None else json.dumps(signature, sort_keys=True),
-                "selector_review_after": review_after})
-
-    def selector_signature(self, board: list[dict]) -> dict:
-        """Snapshot of the Project board and admitted Issues, using only GitHub, no AI.
-
-        Comments (by anyone), updated_at and comment counts are never included, so
-        an outsider comment cannot wake a new paid selection. Board rows carry body
-        digests; Issue facts are comment-independent digests. Decide with selector_wake.
-
-        Known limitation: only the 100 most recently updated issues are read. A board
-        Issue outside that window when NO_ACTION was recorded is merged silently when
-        it reappears. Its label, state, milestone or dependency changes then wake
-        triage only at the daily review_after recheck. Board-row changes (title,
-        status, priority, body) are still caught through the board digest.
-        """
-        rows = sorted((i["number"],i.get("title",""),i.get("status",""),
-                       i.get("priority",""),i.get("item_id",""),i.get("body_sha256","")) for i in board)
-        activity = controller_github.gh_json("api", f"repos/{self.state.repo}/issues?state=all&per_page=100&sort=updated&direction=desc")
-        if not isinstance(activity,list):
-            raise controller_base.ControllerError("GitHub issue activity response is not a list")
-        ids={i["number"] for i in board}
-        issues={str(int(i["number"])):controller_protocol.issue_content_digest(i) for i in activity
-                if isinstance(i,dict) and i.get("number") in ids and "pull_request" not in i}
-        return {"board":controller_protocol.sha256_json(rows),"issues":issues}
-
-    def selection_snapshot(self, board: list[dict]) -> dict:
-        """Snapshot taken before a selector run (issue #150): the newest repo comment ID and each board Issue's facts.
-
-        The cursor is read first. Comment IDs increase repo-wide, so a reply made after this read has a larger ID; a reply
-        made before it is already covered by the cursor. The open-Issue list is one page (100 most recent); a board Issue
-        missing from it gets one exact read. Malformed answers raise and no AI call happens.
-        """
-        newest = controller_github.gh_json("api", f"repos/{self.state.repo}/issues/comments?sort=created&direction=desc&per_page=1")
-        if not isinstance(newest, list) or any(not isinstance(c, dict) or not isinstance(c.get("id"), int)
-                                               or isinstance(c.get("id"), bool) for c in newest):
-            raise controller_base.ControllerError("GitHub issue comment response is not a list of comments with integer ids")
-        cursor = newest[0]["id"] if newest else 0
-        listed = controller_github.gh_json("api", f"repos/{self.state.repo}/issues?state=open&per_page=100")
-        if not isinstance(listed, list) or any(not isinstance(i, dict) for i in listed):
-            raise controller_base.ControllerError("GitHub open issue list response is not a list of objects")
-        by_number = {int(i["number"]): i for i in listed if "number" in i}
-        facts = {}
-        for card in board:
-            number = int(card["number"])
-            issue = by_number.get(number)
-            if issue is None:  # outside the first page or closed since the list: one exact read
-                issue = controller_github.gh_json("api", f"repos/{self.state.repo}/issues/{number}")
-            if not isinstance(issue, dict):
-                raise controller_base.ControllerError("GitHub Issue response is not an object")
-            facts[str(number)] = controller_protocol.blocker_facts(card, issue)
-        return {"cursor": cursor, "facts": facts}
-
-    def select_next_issue(self, board: list[dict], *, checkpoint: dict | None = None,
-                          observed: dict | None = None):
-        """One orchestrator triage session, with durable recovery before any model call.
-
-        A selected Issue is validated against the LIVE Project and Issue state;
-        Python never chooses between two eligible Issues.
-        """
-        if not checkpoint:
-            checkpoint={"kind":"selection","number":0,
-                        "url":f"https://github.com/{self.state.repo}",
-                        "phase":"selection","started":time.time()}
-            self.state.save_checkpoint(checkpoint)
-        key="selection:0"
-        retries=self.state.retry_map()
-        retry_due=float(retries.get(key,{}).get("until",0))<=time.time()
-        if not retry_due and not (observed and observed["state"]=="settled"):
-            return
-        # On resume use the current board (not a stale pre-reboot snapshot).
-        if not self.state.has_marker() and not self.checkout.checkout_neutral():
-            raise controller_base.ControllerError("Cannot select a new task with a dirty/non-main checkout")
-        if "decision" not in checkpoint:
-            tail=self.observed_answer(observed,lambda text: self.selection_evidence_complete(
-                text,checkpoint.get("selection_head")))
-            final_text=tail  # an observed answer is already the agent's final message
-            if tail is None:
-                if self.state.quota_blocked() or not retry_due:
-                    return
-                prompt=controller_protocol.selection_prompt(self.state.repo,self.actionable_issues(board))
-                previous=str(retries.get(key,{}).get("reason") or "").strip()
-                if previous:
-                    prompt += ("\nPrevious selection attempt could not be applied: "
-                               + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
-                # F/D2: a paused selection stores no selection_head, so the stored checkpoint is unchanged on a pause.
-                if self.state.roles_unassigned_reason():
-                    return
-                if not self.state.has_marker() and not self.actionable_issues(board):
-                    # Only Issues awaiting human input and no owned session: no AI call. Finish the lingering selection
-                    # so later passes reach Renovate, release and blocker polling normally (issue #150).
-                    self.state.finish_checkpoint("selection-no-actionable", retry_key=key)
-                    return
-                if not self.state.has_marker():
-                    # The snapshot must exist before the selector runs. A read failure raises here, so the worker's
-                    # transient backoff applies and no AI call happens (issue #150).
-                    checkpoint["selection_head"]=self.checkout.checkout_head()
-                    checkpoint["selection_snapshot"]=json.dumps(self.selection_snapshot(self.actionable_issues(board)),sort_keys=True)
-                    self.state.save_checkpoint(checkpoint)
-                rc,tail=self.execution.run_wrapper(prompt,"selection",0,phase="selection",
-                                         timeout_seconds=int(self.state.global_cfg.get("selection_timeout_seconds",900)))
-                if rc:
-                    if rc==managed_runtime.PAUSE_EXIT:
-                        return  # #127 F3: a role or model pause is never a failure, backoff or budget
-                    if not self.state.stop.is_set() and not self.execution.wrapper_failed():
-                        self.state.retry(key,f"orchestrator selection exited {rc}",min_seconds=900)
-                    return
-            if self.state.has_marker() and (not self.execution.settled_pending() or not self.selection_evidence_complete(
-                    tail,checkpoint.get("selection_head"))):
-                if not (self.execution.settled_pending() and self.state.resume_attempts()):
-                    return  # the next pass can reconcile the same root
-                # A recovery turn already ran and settled. Go on to the decision check, so a missing decision takes the
-                # retry backoff below instead of buying another recovery turn on every pass.
-            # `tail` is the run log, which also carries tool output (outsider text can echo a blocker line there). A blocker
-            # line in the log is never posted: it only decides whether a missing final message needs a retry (issue #249).
-            log_blocker=any(controller_protocol.selection_blockers(tail))
-            if final_text is None and log_blocker and self.state.has_marker():
-                # Blocker lines count only in the agent's final message (issue #150).
-                try:
-                    final_text=self.observed_answer(self.execution.observe_pending(),lambda _text: True)
-                except controller_base.GitHubRateLimited:
-                    raise
-                except controller_base.ControllerError as exc:
-                    self.state.notice("selection-final-message",f"selection final message not verified; rechecking on the next pass: {str(exc)[:200]}")
-                if final_text is None:
-                    return  # nothing saved: the next pass reconciles the same root
-            if final_text is not None and log_blocker and not any(controller_protocol.selection_blockers(final_text)):
-                self.state.notice("selection-blocker-unconfirmed","selection log has a blocker line that its settled final message does not repeat; blocker ignored")
-            if final_text is None and log_blocker:
-                # No marker, so there is no trusted final message to read blockers from.
-                self.state.notice("selection-no-final-message","selection log has a blocker line but no settled final message; blocker ignored")
-            try:
-                if final_text is None and log_blocker and controller_protocol.selection_verdict(tail) is None:
-                    # NO_ACTION after an unsettled run: retry with the normal backoff, never the 24-hour idle state (issue #249).
-                    raise controller_base.ControllerError("the final message could not be verified, so its blocker line is unconfirmed; "
-                                          "repeat any real blocker line in your final message")
-                self.save_selection_decision(checkpoint,tail,board,final_text or "")
-            except controller_base.ControllerError as exc:
-                self.state.retry(key,str(exc),min_seconds=900)
-                if self.state.has_marker():
-                    # A settled session that gave no valid decision is not resumed again: the next attempt is a fresh selection.
-                    self.execution.release_settled(reconciling=False)
-                return
-        # Post or adopt the blocker comments once the decision is durable and before it is applied (issue #150).
-        self.publish_pending_blockers(board)
-        if self.state.has_marker() and not self.execution.release_settled():
-            return
-        if checkpoint["decision"]=="none":
-            signature=self.selector_signature(self.actionable_issues(board))
-            with self.state.db.write() as tx:
-                # Idle selection, its retry and the finished selection task commit together (Issue §3).
-                tx.set_runtime(self.state.name,{"selector_signature":json.dumps(signature,sort_keys=True),
-                                          "selector_review_after":time.time()+86400})
-                kind,_,number=key.partition(":")
-                tx.clear_retry(self.state.name,kind,int(number))
-                if self.state.load_checkpoint():
-                    tx.clear_recovery(self.state.name)
-                    tx.finish_task(self.state.name,"selection-no-action")
-            self.state.notice("triage-no-action","orchestrator reviewed backlog: no actionable Issue; monitoring GitHub changes",warning=False)
-            return
-        if checkpoint["decision"]!="issue" or not isinstance(checkpoint.get("chosen_issue"),int):
-            raise controller_base.ControllerError("Invalid persisted agent selection decision")
-        chosen=checkpoint["chosen_issue"]
-        selected=self.state.project.item(chosen)
-        if (selected is None or selected["status"].lower() in controller_github.TERMINAL_PROJECT_STATUSES or
-            controller_github.issue_state(self.state.repo,chosen)!="open" or
-            f"issue:{chosen}" in self.state.parked_keys() or
-            self.state.db.load_blockers(self.state.name).get(chosen,{}).get("awaiting") or
-            float(self.state.retry_map().get(f"issue:{chosen}",{}).get("until",0))>time.time()):
-            checkpoint.pop("chosen_issue",None)
-            checkpoint.pop("decision",None)
-            self.state.save_checkpoint(checkpoint)
-            self.state.retry(key,f"orchestrator selected unavailable/out-of-scope Issue #{chosen}",min_seconds=900)
-            return
-        self.set_selector_idle(None,None)
-        self.state.clear_retry(key)
-        # Persist the ownership transition BEFORE starting any new coding call.
-        issue_checkpoint=self.new_task_checkpoint("issue",chosen,selected["url"])
-        # Keep the model decision persisted until the GitHub status update
-        # succeeds. A crash between Project update and checkpoint promotion
-        # simply re-applies the same idempotent selected Issue (no AI replay).
-        if selected["status"].lower() not in ("in progress","review"):
-            self.state.project.set_status(selected,"In Progress")
-        self.state.save_checkpoint(issue_checkpoint)
-        self.state.notice("triage-selected",f"orchestrator selected Issue #{chosen}: {selected.get('title','')[:110]}",warning=False)
-
-    def save_selection_decision(self, checkpoint: dict, tail: str, board: list[dict], final_text: str):
-        """Persist the decision and its human-input blockers in ONE transaction (issue #150).
-
-        The decision comes from the log `tail`; blocker lines come only from `final_text`, the agent's final message,
-        because the log also carries tool output that an outsider could have printed. A blocker for an Issue already
-        awaiting input leaves its row alone, also when that Issue is selected (select_next_issue rejects it). A blocker
-        for an Issue that is not on the board, or for an Issue also selected, is ignored with a notice, never commented.
-        """
-        chosen=controller_protocol.selection_verdict(tail)
-        checkpoint["decision"]=("none" if chosen is None else "issue")
-        if chosen is not None:
-            checkpoint["chosen_issue"]=chosen
-        listed={int(i["number"]) for i in board}
-        blockers=self.state.db.load_blockers(self.state.name)
-        # The snapshot was taken before the selector ran: a reply or edit made during the run is after it and wakes the row.
-        # Without one (a selection already running across the upgrade), facts are empty and the cursor is 0: the first
-        # poll frees the row at most once, and nothing is lost.
-        snapshot=json.loads(checkpoint["selection_snapshot"]) if checkpoint.get("selection_snapshot") else {}
-        fresh={}
-        reports,malformed=controller_protocol.selection_blockers(final_text)
-        for line in malformed:
-            self.state.notice("blocker-malformed",f"ignored a malformed orchestrator blocker line: {line}",warning=False)
-        for number,report in reports.items():
-            if number==chosen:
-                self.state.notice(f"blocker-selected:{number}",f"orchestrator both selected and blocked Issue #{number}; the blocker is ignored",warning=False)
-            elif number not in listed:
-                self.state.notice(f"blocker-unlisted:{number}",f"orchestrator reported a blocker for Issue #{number}, which is not a listed candidate; ignored",warning=False)
-            elif not blockers.get(number,{}).get("awaiting"):
-                fresh[number]={**report,"awaiting":1,"nonce":os.urandom(12).hex(),"published":None,
-                               "facts":snapshot.get("facts",{}).get(str(number),""),
-                               "cursor":int(snapshot.get("cursor",0))}
-        with self.state.db.write() as tx:
-            for number,row in fresh.items():
-                tx.save_blocker(self.state.name,number,row)
-            if chosen is not None and not blockers.get(chosen,{}).get("awaiting"):
-                tx.clear_blocker(self.state.name,chosen)
-            # Make release of the wrapper marker and reapplication of this decision restart-safe.
-            tx.save_checkpoint(self.state.name,{k:v for k,v in checkpoint.items() if k!="revision"})
-
-    def actionable_issues(self, board: list[dict]) -> list[dict]:
-        """Board Issues not awaiting human input (issue #150). Only these can start a selection."""
-        blockers = self.state.db.load_blockers(self.state.name)
-        return [i for i in board if not blockers.get(int(i["number"]), {}).get("awaiting")]
-
-    def publish_pending_blockers(self, board: list[dict]) -> None:
-        """Post, or adopt by nonce, the controller comment of every awaiting blocker not recorded yet (issue #150).
-
-        Recording the comment only: replies are never processed here, so a crash cannot swallow a wake-up.
-        A failure is a notice and is retried on a later pass; GitHubRateLimited propagates.
-        """
-        cards = {int(i["number"]): i for i in board}
-        pending = [n for n, row in self.state.db.load_blockers(self.state.name).items()
-                   if row["awaiting"] and row["published"] != row["nonce"] and n in cards]
-        if not pending:
-            return
-        try:
-            viewer = controller_github.viewer()
-        except controller_base.GitHubRateLimited:
-            raise
-        except controller_base.ControllerError as exc:
-            self.state.notice("blocker-viewer", f"blocker comments not published yet; retrying: {str(exc)[:200]}")
-            return
-        for number in pending:
-            try:
-                self.publish_blocker(number, viewer)
-            except controller_base.GitHubRateLimited:
-                raise
-            except controller_base.ControllerError as exc:
-                self.state.notice(f"blocker-post:{number}", f"blocker comment for Issue #{number} not published; retrying: {str(exc)[:200]}")
-
-    def publish_blocker(self, number: int, viewer: dict) -> None:
-        row = self.state.db.load_blockers(self.state.name)[number]
-        nonce = row["nonce"]
-        first = f"{controller_protocol.BLOCKER_COMMENT_PREFIX}{nonce} -->"
-        comments = controller_github.gh_api_pages(f"repos/{self.state.repo}/issues/{number}/comments?per_page=100")
-        adopted = next((c for c in comments if controller_protocol.comment_author_id(c) == viewer["id"]
-                        and str(c.get("body") or "").splitlines()[:1] == [first]), None)
-        if adopted is None:  # the POST may have succeeded before a state save: adoption above prevents a duplicate
-            body = "\n".join([
-                first,
-                "AutoController paused this Issue: the orchestrator found a blocker that autonomous work cannot resolve, "
-                "so human input is needed. Other backlog work continues.",
-                "",
-                f"Blocker: {controller_protocol.blocker_code(row['blocker'])}",
-                f"Needed: {controller_protocol.blocker_code(row['needed'])}",
-                "",
-                "To continue, reply with a new comment as a user with write access to this repository, or edit the Issue "
-                "to resolve the blocker.",
-            ])
-            adopted = controller_github.gh_json("api", "--method", "POST", f"repos/{self.state.repo}/issues/{number}/comments", "-f", f"body={body}")
-        cid = adopted.get("id") if isinstance(adopted, dict) else None
-        if not isinstance(cid, int) or isinstance(cid, bool):
-            raise controller_base.ControllerError("blocker comment response has no comment id")
-        with self.state.db.write() as tx:
-            tx.save_blocker(self.state.name, number, {"published": nonce, "comment_ids": sorted({*row["comment_ids"], cid})})
-
-    def reply_authorised(self, comment: dict, cache: dict) -> bool | None:
-        """True for a user with write or higher; False when definitively not; None when verification is unavailable.
-
-        One permission lookup per author per pass (``cache``). Only a 404 is definitive; any other failure is unavailable.
-        """
-        uid = controller_protocol.comment_author_id(comment)
-        user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
-        login = user.get("login")
-        if uid is None or user.get("type") != "User" or not isinstance(login, str) or not login:
-            return False
-        if uid not in cache:
-            try:
-                data = controller_github.gh_json("api", f"repos/{self.state.repo}/collaborators/{login}/permission")
-            except controller_base.GitHubRateLimited:
-                raise
-            except controller_base.ControllerError as exc:
-                cache[uid] = False if controller_github._is_gone(exc) else None
-            else:
-                grant = data.get("permission") if isinstance(data, dict) else None
-                subject = data.get("user") if isinstance(data, dict) else None
-                if not isinstance(grant, str) or not isinstance(subject, dict) or subject.get("id") != uid:
-                    cache[uid] = None  # malformed or about another account: unavailable, fail closed
-                else:
-                    cache[uid] = grant in ("admin", "write")
-        return cache[uid]
-
-    def poll_blockers(self, board: list[dict]) -> None:
-        """AI-free pass over awaiting blockers (issue #150). Frees a row on a relevant Issue change or an authorised reply."""
-        cards = {int(i["number"]): i for i in board}
-        if self.state.db.load_blockers(self.state.name):
-            with self.state.db.write() as tx:
-                tx.prune_blockers(self.state.name, sorted(cards))
-        self.publish_pending_blockers(board)
-        rows = self.state.db.load_blockers(self.state.name)
-        cache: dict = {}
-        for number, row in rows.items():
-            if not row["awaiting"] or number not in cards:
-                continue
-            try:
-                self.check_blocker(number, cards[number], row, cache)
-            except controller_base.GitHubRateLimited:
-                raise
-            except controller_base.ControllerError as exc:
-                self.state.notice(f"blocker-check:{number}", f"blocker check for Issue #{number} deferred: {str(exc)[:200]}")
-
-    def check_blocker(self, number: int, card: dict, row: dict, cache: dict) -> None:
-        issue = controller_github.gh_json("api", f"repos/{self.state.repo}/issues/{number}")
-        if not isinstance(issue, dict):
-            raise controller_base.ControllerError("GitHub Issue response is not an object")
-        facts = controller_protocol.blocker_facts(card, issue)
-        freed = facts != row["facts"]
-        cursor = last = int(row["cursor"])
-        # Comments are read only for a published row. Before the controller's comment is recorded, a posted but unrecorded
-        # comment from the controller's own account could count as a reply, so comments are never examined then.
-        if not freed and row["published"] == row["nonce"]:
-            known = set(row["comment_ids"])
-            comments = controller_github.gh_api_pages(f"repos/{self.state.repo}/issues/{number}/comments?per_page=100")
-            new = sorted((c for c in comments if isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
-                          and c["id"] > cursor and c["id"] not in known), key=lambda c: c["id"])
-            unavailable = False
-            for comment in new:
-                verdict = self.reply_authorised(comment, cache)
-                if verdict is None:
-                    unavailable = True  # keep examining: a later authorised reply still frees the row
-                    continue
-                if verdict:
-                    freed = True
-                    break
-                if not unavailable:
-                    last = comment["id"]  # definitively unauthorised, and nothing unavailable before it
-        if freed:
-            # The cursor stays: a re-block gets its cursor from the selection snapshot that reported it (issue #150).
-            with self.state.db.write() as tx:
-                tx.save_blocker(self.state.name, number, {"awaiting": 0, "facts": facts})
-                # A freed Issue is actionable again: drop the idle signature so the next pass selects (issue #150).
-                tx.set_runtime(self.state.name, {"selector_signature": None, "selector_review_after": None})
-            self.state.notice(f"blocker-freed:{number}", f"Issue #{number} changed or has a reply from an authorised user; re-evaluating", warning=False)
-        elif last > cursor:
-            with self.state.db.write() as tx:
-                tx.save_blocker(self.state.name, number, {"cursor": last})
-
-    @staticmethod
-    def observed_answer(observed: dict | None, complete) -> str | None:
-        if observed and observed["state"]=="settled" and not observed["evidence"]:
-            text=observed.get("text","")
-            if complete(text):
-                return text
-        return None
-
-    def selection_evidence_complete(self, tail: str, head_before: str | None) -> bool:
-        """Read-only selection: a valid decision, a neutral checkout and an unchanged HEAD."""
-        try:
-            controller_protocol.selection_verdict(tail)
-        except controller_base.ControllerError:
-            return False
-        return head_before is not None and self.checkout.checkout_neutral() and self.checkout.checkout_head()==head_before
-
-    @staticmethod
-    def record_rejection(checkpoint: dict, reason: str):
-        """Put the current rejection first in review_feedback. It replaces an earlier rejection and keeps other findings."""
-        rest=str(checkpoint.get("review_feedback") or "")
-        if rest.startswith(controller_protocol.REJECTION_PREFIX):
-            rest=rest.partition("\n")[2]
-        checkpoint["review_feedback"]=f"{controller_protocol.REJECTION_PREFIX}{reason}\n{rest}".strip()
-
-    def code_evidence_complete(self, kind: str, number: int, pr: dict | None, observed: dict | None = None) -> bool:
-        """Clean checkout with no unpushed work, plus an approve oracle review of a non-draft open PR.
-
-        This only decides whether a paid same-root reconciliation turn is needed. The later `review_gate`
-        lookup is deliberate, AI-free and remains authoritative (including B4); a False here only means
-        "reconcile", never "merge". An agent's own wording is never evidence of completion.
-
-        A False leaves the reason in `phase_rejection` for the next recovery prompt (issue #256). An unreadable
-        check raises instead: an infrastructure failure is never handed to the agent. `observed` is this pass's
-        wrapper observation, which carries the wrapper's own checkout finding.
-        """
-        self.phase_rejection=""
-        branch,dirty=self.checkout.checkout_state()
-        problems=self.checkout.checkout_problems(branch,dirty,str((observed or {}).get("repository_problem") or ""))
-        if branch and self.checkout.unpushed_work():
-            problems.append(self.checkout.push_problem(branch))
-        if not pr or pr.get("state")!="open":
-            problems.append("no open linked PR exists for this phase")
-        elif pr.get("draft"):
-            problems.append(f"PR #{pr.get('number')} is still a draft; complete the required local verification and the "
-                            "independent `oracle` review, then mark it ready")
-        if not problems:
-            head=str((pr.get("head") or {}).get("sha") or "")
-            evidence,reason,_clarify=self.review_evidence(kind,number,head)
-            if evidence and evidence.get("outcome")=="approve":
-                return True
-            if evidence:
-                reason=(f"oracle session {evidence.get('session')} requested changes for PR head {head[:12]}; "
-                        "address its findings, then run a NEW `oracle` review")
-            problems.append(f"independent `oracle` review evidence was not accepted: {reason}")
-        # One bounded line. A reason may quote a file name that is not valid UTF-8 (a lone surrogate).
-        self.phase_rejection=" ".join("; ".join(problems).split())[:1500].encode("utf-8","replace").decode()
-        return False
-
     def stopped_root_complete(self, observed: dict | None, kind: str, number: int, pr: dict | None) -> bool:
         """A stopped (not settled) root whose phase evidence is already complete needs no paid turn.
 
@@ -691,7 +197,7 @@ class ProjectWorker:
         # Quota evidence needs the availability check first; a generic AI failure does not keep a complete phase paid.
         if any(row.get("error_type") in ai_quota.QUOTA_ERROR_TYPES for row in observed["evidence"]):
             return False
-        if not self.code_evidence_complete(kind, number, pr, observed):
+        if not self.gates.code_evidence_complete(kind, number, pr, observed):
             return False
         try:
             self.execution.retire_root()
@@ -699,90 +205,6 @@ class ProjectWorker:
             self.state.notice(f"stopped-root:{kind}:{number}", f"stopped root not retired; recovery continues: {str(exc)[:200]}")
             return False
         return True
-
-    LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
-
-    def migrate_legacy_release(self, checkpoint: dict | None) -> dict | None:
-        """Drop pre-upgrade release checkpoints that never pushed a tag; refuse one that may have.
-
-        A `maintenance` checkpoint, or a manual issue checkpoint in `release-approval` or `release-publish`, never
-        pushed a tag. The activation import (storage.import_legacy) already drops these before the worker sees them,
-        and reports each drop in the import summary's notes. This method is the worker's backstop for a checkpoint
-        that reaches it anyway: it drops it with a worker notice and clears its retry key. A `release-verify`
-        checkpoint may have pushed a tag, so the import holds it (legacy_hold_reason) and this method refuses it:
-        the worker stops until someone inspects GitHub manually.
-        """
-        if not checkpoint:
-            return checkpoint
-        kind = checkpoint.get("kind")
-        phase = checkpoint.get("phase")
-        # The importer holds a legacy release-verify checkpoint (a tag may exist) with legacy_hold_reason.
-        held = bool(checkpoint.get("legacy_hold_reason"))
-        if not held and kind != "maintenance" and phase not in self.LEGACY_RELEASE_PHASES:
-            return checkpoint
-        if held or phase == "release-verify":
-            raise controller_base.ControllerError(
-                f"{self.state.name}: legacy release checkpoint in release-verify for {kind} "
-                f"{checkpoint.get('number')}; a tag may already exist. Inspect the repository and "
-                "release manually. The unfinished task is recorded in controller.db; `autocontroller status` shows "
-                "its phase from the database.")
-        self.state.notice(f"legacy-release:{kind}:{checkpoint.get('number')}",
-                    f"dropping legacy release checkpoint {kind}:{checkpoint.get('number')} in phase {phase}; no tag was pushed")
-        self.state.finish_checkpoint("legacy-release-dropped",retry_key=f"{kind}:{checkpoint.get('number')}")
-        return None
-
-    def migrate_legacy_review(self, checkpoint: dict | None) -> dict | None:
-        """Resume pre-upgrade review checkpoints with agent-led review.
-
-        Never trust a former standalone review as equivalent to the new
-        orchestrator's internal review. A pending wrapper session may still be
-        the *old reviewer*: drain it first, then run a fresh coding session.
-        Preserve all other task/release state and unrelated retry entries.
-        """
-        checkpoint=self.migrate_legacy_release(checkpoint)
-        if not checkpoint or checkpoint.get("phase") != "review":
-            return checkpoint
-        cp=dict(checkpoint)
-        cp["phase"]="code"
-        cp["retry_same_task"]=True
-        cp["legacy_review_resume"]=self.state.has_marker()
-        old_feedback=str(cp.get("review_feedback") or "").strip()
-        note=("Migrated from the former standalone review stage. Reconcile the "
-              "current PR and any previous reviewer findings in its history/"
-              "session logs. Complete required local verification, then perform a fresh independent `oracle` review "
-              "inside the main orchestrator workflow, resolving real blockers "
-              "through `fixer` before returning.")
-        cp["review_feedback"]=(old_feedback+"\n"+note).strip()[-6000:]
-        self.state.save_checkpoint(cp)
-        key=f"{cp['kind']}:{cp['number']}"
-        retry=self.state.retry_map().get(key) or {}
-        if str(retry.get("reason","")).startswith("Independent review"):
-            self.state.clear_retry(key)
-        self.state.notice("migrated-review:"+key,
-                    f"legacy review checkpoint {key} -> agent-led code/review",
-                    warning=False)
-        return cp
-
-    def restore_parked(self):
-        """Promote one imported parked task to the owned slot, once the checkout is neutral and nothing else owns it.
-
-        Mirrors the removed migrate_legacy_blockers gating: no owned checkpoint, no pending marker, neutral checkout.
-        The promotion and its ``legacy_restored`` flag are one transaction; the restored task is checked against GitHub
-        before any agent pass (see _cycle). Parked subjects stay excluded from selection until then.
-        """
-        if self.state.load_checkpoint() or self.state.has_marker() or not self.state.db.parked_subjects(self.state.name):
-            return None
-        if not self.checkout.checkout_neutral():
-            return None
-        with self.state.db.write() as tx:
-            promoted = tx.promote_parked(self.state.name)
-            if promoted is None:
-                return None
-            promoted.pop("revision", None)  # read-only in the checkpoint dict, rejected by tx.save_checkpoint
-            tx.save_checkpoint(self.state.name, {**promoted, "legacy_restored": True})
-        key = f"{promoted['kind']}:{promoted['number']}"
-        self.state.notice(f"legacy-hold:{key}", f"{key}: legacy blocker hold reconciled into unified recovery", warning=False)
-        return promoted
 
     def release_enabled(self) -> bool:
         # Enabled by default; only an explicit boolean false opts out.
@@ -2620,53 +2042,9 @@ class ProjectWorker:
         self.state.notice("release-workflow-read",f"release workflow readiness unknown ({reason}); release waits")
         return False
 
-    def related_pr(self, kind: str, number: int, checkpoint: dict) -> dict | None:
-        # After discovery, lock the quality gate to the exact PR (including
-        # additional post-merge repair PRs), not whichever PR appears newest.
-        # "repair" pins the already-merged failing PR (pr_number) so a reopened
-        # Issue's historical merge is not mistaken for a missing linkage.
-        if checkpoint.get("phase") in ("repair", "ci", "merge", "postmerge") and checkpoint.get("pr_number"):
-            return controller_github.pr_data(self.state.repo, int(checkpoint["pr_number"]))
-        # A red-main repair must stay on its repair PR in every phase; the
-        # original Issue linkage points at the already-merged, failing PR.
-        if checkpoint.get("repairing") and checkpoint.get("pr_number"):
-            return controller_github.pr_data(self.state.repo, int(checkpoint["pr_number"]))
-        if kind == "renovate":
-            return controller_github.pr_data(self.state.repo, number)
-        # A repair PR may supersede an earlier one; always use live linkage.
-        linked = controller_github.linked_issue_pr(self.state.repo, number)
-        return controller_github.pr_data(self.state.repo, int(linked["number"])) if linked else None
-
-    def verified_repair_pr(self, number: int, checkpoint: dict, pr: dict | None) -> bool:
-        """Identity of a repairing Renovate checkpoint: `pr` is the agent-authored repair PR, not the bot PR.
-
-        The original Renovate PR must be a verified bot PR that is merged; the pinned repair PR must be a
-        distinct, same-repository PR with the checkpoint's number.
-        """
-        if not pr or not checkpoint.get("pr_number"):
-            return False
-        original = controller_github.pr_data(self.state.repo, number)
-        if not (controller_github.is_renovate(original, self.state.repo) and original.get("merged_at")):
-            return False
-        return (int(pr.get("number") or 0) == int(checkpoint["pr_number"]) and int(checkpoint["pr_number"]) != number
-                and releases.same_repository_pr(pr, self.state.repo))
-
-    def is_bootstrap(self, kind, number):
-        return bool(self.state.bootstrap_issue and kind == "issue" and number == self.state.bootstrap_issue
-                    and not self.bootstrap_is_complete())
-
-    def bootstrap_is_complete(self):
-        if not self.state.bootstrap_issue: return True
-        runtime=self.state.db.load_runtime(self.state.name)
-        proof={"issue":runtime.get("bootstrap_issue"),"version":runtime.get("bootstrap_version"),
-               "commit":runtime.get("bootstrap_commit")}
-        return (proof["issue"] == self.state.bootstrap_issue and
-                proof["version"] == self.state.standard_version and
-                bool(re.fullmatch(r"[a-fA-F0-9]{40}",str(proof["commit"] or ""))))
-
     def bootstrap_gate(self):
         """A dedicated first task, not a model-selected issue. No bypass on failure."""
-        if self.bootstrap_is_complete(): return False
+        if self.tasks.bootstrap_is_complete(): return False
         number=self.state.bootstrap_issue
         item=self.state.project.item(number)
         if not item or controller_github.issue_state(self.state.repo,number)!="open" or item["status"].lower() in controller_github.TERMINAL_PROJECT_STATUSES:
@@ -2675,462 +2053,6 @@ class ProjectWorker:
         if float(self.state.retry_map().get(f"issue:{number}",{}).get("until",0))<=time.time():
             self._cycle("issue",number,item["url"],item)
         return True
-
-    def complete_checkpoint(self, kind: str, number: int, item: dict | None):
-        self.execution.memory_gate()
-        if self.is_bootstrap(kind,number):
-            # This function is called only after green merged-base CI and checkout cleanup.
-            checkpoint=self.state.load_checkpoint()
-            sha=checkpoint.get("merge_commit")
-            if not re.fullmatch(r"[a-fA-F0-9]{40}",str(sha or "")):
-                raise controller_base.ControllerError("Bootstrap missing exact merged commit proof")
-            errors=bootstrap.remote_errors(controller_github.gh_json,self.state.repo,sha,self.state.standard_version)
-            if errors: raise controller_base.ControllerError("Merged bootstrap missing standards: "+", ".join(errors))
-            with self.state.db.write() as tx:
-                tx.set_runtime(self.state.name,{"bootstrap_issue":number,"bootstrap_version":self.state.standard_version,
-                                          "bootstrap_commit":sha})
-        if kind == "issue":
-            if controller_github.issue_state(self.state.repo,number) != "closed":
-                controller_github.command(["gh", "issue", "close", str(number), "--repo", self.state.repo,
-                         "--reason", "completed"], timeout=90)
-            if item is None:
-                item = self.state.project.item(number)
-            if item is not None and item["status"].lower() != "done":
-                self.state.project.set_status(item,"Done")
-        # Retry clear, recovery reset and task finish commit together (Issue §3 task-finish transition).
-        self.state.finish_checkpoint("completed",retry_key=f"{kind}:{number}")
-        self.state.notice(f"delivered:{kind}:{number}",
-                    f"{kind} #{number} delivered: PR merged with required CI green on resulting main",
-                    warning=False)
-
-    @staticmethod
-    def prior_review_note(checkpoint: dict) -> str:
-        """Reference to the stored approve (read before its evidence is popped) for incremental re-review."""
-        ev = checkpoint.get("review_evidence") or {}
-        if ev.get("outcome") == "approve" and re.fullmatch(r"[a-fA-F0-9]{40}", str(ev.get("sha") or "")):
-            tree = str(ev.get("tree") or "")
-            tree_note = f", tree {tree[:12]}" if tree else ""
-            return (f"The previous independent oracle review approved reviewed head {ev['sha'][:12]} "
-                    f"(session {ev.get('session')}{tree_note}). A NEW `oracle` review may be "
-                    f"incremental over `git diff {ev['sha'][:12]}..HEAD` only where that review was complete and relevant; "
-                    "otherwise review the full PR diff.")
-        return ("The controller holds no stored approve for this PR. Determine any prior oracle review of an earlier head "
-                "from native session evidence and use it for an incremental re-review only if it was complete and relevant; "
-                "otherwise review the full PR diff.")
-
-    def route_new_head(self, checkpoint: dict):
-        # A new commit invalidates the orchestrator-led review and old CI
-        # verification; ask the orchestrator to review it again.
-        note = self.prior_review_note(checkpoint)
-        checkpoint.update(phase="code",review_feedback=(
-            "PR head changed after the last agent-led review and CI. "
-            f"{note} Reconcile the new diff, obtain a NEW independent `oracle` "
-            "review of the new tree and return only after fixing blockers."))
-        checkpoint.pop("ready_sha",None)
-        checkpoint.pop("review_evidence",None)
-        self.state.save_checkpoint(checkpoint)
-
-    def route_divergence(self, checkpoint: dict, pr: dict, key: str) -> bool:
-        """Return an outdated or conflicting PR to the agent to reconcile.
-
-        GitHub refuses the merge of a branch that is behind a strict base or
-        conflicts with it, and that refusal persists until the branch changes.
-        Re-running the same merge, or waiting on CI that never starts, cannot
-        succeed, so the existing PR branch must be reconciled by the agent.
-        """
-        state=controller_github.branch_divergence(pr)
-        if not state:
-            return False
-        number=pr["number"]
-        head=str((pr.get("head") or {}).get("sha") or "")
-        base=self.state.base_branch
-        reason=("behind the base branch (strict branch protection)" if state=="behind"
-                else "in a merge conflict with the base branch")
-        note=self.prior_review_note(checkpoint)
-        checkpoint.update(phase="code",review_feedback=(
-            f"PR #{number} is {reason}; GitHub refuses to merge head {head[:12]} "
-            f"into {base}. Reconcile the EXISTING PR branch with current origin/{base} "
-            f"using ordinary Git and GitHub CLI: `git fetch origin`, then merge "
-            f"origin/{base} into the PR branch locally, resolve conflicts preserving legitimate work, run the tests "
-            "and push normally. Never force-push, admin-merge, disable protection or create a "
-            f"duplicate PR. {note} The new head needs a NEW independent `oracle` review. If a "
-            "conflict cannot be resolved safely, keep or mark the PR draft and report the "
-            "conflicting files as an explicit blocker."))
-        checkpoint.pop("ready_sha",None)
-        checkpoint.pop("review_evidence",None)
-        repeated=bool(head) and checkpoint.get("diverged_head")==head
-        checkpoint["diverged_head"]=head
-        self.state.save_checkpoint(checkpoint)
-        if repeated:
-            self.state.notice(f"diverged-unresolved:{key}",
-                        f"BLOCKER: PR #{number} is still {state} at {head[:12]} after an agent pass; "
-                        f"divergence unresolved. Actionable: reconcile origin/{base} into the PR branch "
-                        "without force-push or admin merge; retrying in one hour",warning=True)
-            self.state.retry(key,f"PR #{number} still {state} at {head[:12]} after agent pass",min_seconds=3600)
-        else:
-            self.state.notice(f"diverged:{key}",
-                        f"PR #{number} is {state} relative to {base}; returning to the agent to reconcile",
-                        warning=True)
-        return True
-
-    def review_evidence(self, kind: str, number: int, head_sha: str) -> tuple[dict | None, str, dict | None]:
-        """Return (evidence, reason, clarify). Evidence proves a completed native oracle reviewed the head TREE.
-
-        `clarify` ({session, tree}) is set only for a format-only defect of the newest covering session (see
-        format-only below). It is a routing hint for review_gate and is never evidence: evidence is None with it.
-
-        A snapshot tree counts as the head tree when it equals it or the wrapper verified it `equivalent`
-        (differs only by files the head tree's committed .gitignore files ignore). The newest oracle session covering the head tree decides,
-        whatever its status (B3). It must be completed, idle, inactive, with a complete snapshot, and its
-        single ORACLE_REVIEW_OUTCOME line (the last non-empty line, finish stop) must name the head tree. A
-        newer candidate with an `unverifiable` snapshot tree blocks, since it may be a review of this head.
-        `changes` returns negative evidence even from a continued session; `approve` is accepted only from a
-        session whose snapshots all count as the head tree. Anything else returns None with a reason.
-        Infrastructure failures raise (backoff, checkpoint kept); only absence or mismatch returns None.
-        """
-        if not re.fullmatch(r"[a-fA-F0-9]{40}", head_sha or ""):
-            raise controller_base.ControllerError("Cannot verify review evidence for an invalid PR head SHA")
-        commit = controller_github.gh_json("api", f"repos/{self.state.repo}/git/commits/{head_sha}")
-        tree = str((commit.get("tree") or {}).get("sha") or "") if isinstance(commit, dict) else ""
-        if not re.fullmatch(r"[a-fA-F0-9]{40}", tree):
-            raise controller_base.ControllerError(f"Cannot read git tree of PR head {head_sha[:12]}")
-        try:
-            proc = subprocess.run([sys.executable, self.state.wrapper, "--oracle-reviews", kind, str(number), tree],
-                                  cwd=self.state.directory, env=self.state.env(), capture_output=True, text=True,
-                                  timeout=240, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise controller_base.ControllerError(f"OpenCode review listing failed: {exc}") from exc
-        if proc.returncode:
-            raise controller_base.ControllerError("OpenCode review listing unavailable: " + (proc.stderr or proc.stdout).strip()[:300])
-        try:
-            listing = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise controller_base.ControllerError("OpenCode review listing is not valid JSON") from exc
-        candidates = listing.get("candidates") if isinstance(listing, dict) else None
-        if not isinstance(candidates, list):
-            raise controller_base.ControllerError("OpenCode review listing has no candidates list")
-
-        def number_of(value) -> float:
-            return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
-
-        # B3: the newest oracle session that covers the head tree decides, whatever its status. A newer session
-        # that does not qualify (failed, still active, continued across trees) must not lose to an older approve.
-        # Active or not-idle sessions rank as newest; otherwise order by idle, then created.
-        def tree_check(c: dict, other) -> tuple[str, str]:
-            """(result, reason) the wrapper gave a non-head snapshot tree. Missing or malformed is 'malformed': not equivalent."""
-            checks = c.get("tree_checks")
-            check = checks.get(other) if isinstance(checks, dict) and isinstance(other, str) else None
-            if not isinstance(check, dict) or check.get("result") not in ("equivalent", "different", "unverifiable"):
-                return "malformed", "tree check missing or malformed"
-            return check["result"], str(check.get("reason") or check["result"])[:160]
-
-        def normalized_trees(c: dict) -> set:
-            """Snapshot trees with verified-equivalent ones counted as the head tree."""
-            return {tree if other == tree or tree_check(c, other)[0] == "equivalent" else str(other)
-                    for other in c["trees"]}
-
-        def non_head_checks(c: dict):
-            """(result, reason) for each snapshot tree of the candidate other than the head tree."""
-            return [tree_check(c, other) for other in c["trees"] if other != tree]
-
-        def rank(c: dict) -> tuple:
-            still_running = c.get("active") is not False or number_of(c.get("idle")) <= 0
-            return (1 if still_running else 0, number_of(c.get("idle")), number_of(c.get("created")))
-
-        listed = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("trees"), list)]
-        normalized = {id(c): normalized_trees(c) for c in listed}
-        covering = [c for c in listed if tree in normalized[id(c)]
-                    and isinstance(c.get("session"), str) and isinstance(c.get("root"), str)]
-        if not covering:
-            problems = [f"session {c.get('session')}: {reason}" for c in listed
-                        for result, reason in non_head_checks(c) if result != "equivalent"]
-            detail = ("; " + "; ".join(problems[:2])) if problems else ""
-            return None, (f"no oracle session covers head tree {tree[:12]} "
-                          f"({len(candidates)} candidate(s) inspected){detail}"), None
-
-        latest = max(covering, key=rank)
-        # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
-        # silently outranked by an older approve. Its reason routes the task back for a fresh review.
-        for c in listed:
-            if c is latest or rank(c) < rank(latest):
-                continue
-            for result, reason in non_head_checks(c):
-                if result == "unverifiable":
-                    return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
-                                  f"({reason}); not a qualifying review"), None
-        session, root = latest["session"], latest["root"]
-        if latest.get("active") is not False or number_of(latest.get("idle")) <= 0:
-            return None, (f"newer oracle session {session} on head tree {tree[:12]} is still running; "
-                          "not a final review"), None
-        if latest.get("outcome") != "succeeded":
-            return None, (f"newer oracle session {session} on head tree {tree[:12]} has outcome "
-                          f"{latest.get('outcome') or 'none'}; not a qualifying review"), None
-        if latest.get("snapshot_complete") is not True:
-            return None, f"newer oracle session {session} has an incomplete snapshot; not a qualifying review", None
-        def outcome_of(c: dict) -> tuple[str | None, str | None]:
-            """(problem, verdict). verdict is 'approve' or 'changes' only when the final line is valid."""
-            lines = c.get("outcome_lines")
-            if not isinstance(lines, list):
-                return f"oracle session {c['session']} has no readable outcome lines", None
-            if len(lines) != 1:
-                return (f"oracle session {c['session']} has {len(lines)} ORACLE_REVIEW_OUTCOME lines; "
-                        "exactly one is required"), None
-            match = controller_protocol.OUTCOME_LINE.fullmatch(lines[0]) if isinstance(lines[0], str) else None
-            if not match:
-                return f"oracle session {c['session']} has a malformed ORACLE_REVIEW_OUTCOME line", None
-            if match.group(2) != tree:
-                return (f"oracle session {c['session']} reviewed tree {match.group(2)[:12]}, "
-                        f"not head tree {tree[:12]}"), None
-            if c.get("final_finish") != "stop":
-                return f"oracle session {c['session']} did not finish with stop; its outcome is not final", None
-            # The outcome line must be the last non-empty line of the final message (the contract says "ends with").
-            if c.get("last_line") != lines[0]:
-                return (f"oracle session {c['session']} has an ORACLE_REVIEW_OUTCOME line that is not its "
-                        "last line"), None
-            return None, match.group(1)
-
-        def format_only(c: dict) -> dict | None:
-            """{session, tree} when the newest session's only defect is its outcome line's FORMAT (issue #171).
-
-            Reached only for a completed, succeeded, snapshot-complete session whose snapshots all equal the head
-            tree. Missing, malformed, other-tree-valued or not-last lines qualify (zero or one line). Duplicate
-            lines, unreadable lines and a non-stop finish fail closed.
-            """
-            lines = c.get("outcome_lines")
-            if c.get("final_finish") != "stop" or not isinstance(lines, list) or len(lines) > 1:
-                return None
-            return {"session": c["session"], "tree": tree}
-
-        problem, verdict = outcome_of(latest)
-        if problem is None and verdict == "changes":
-            # A negative result stands even when the session also saw other trees (findings still route to fixer).
-            return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes"}, "", None
-        # An approve is accepted only from a fresh session whose every snapshot is the head tree.
-        if normalized[id(latest)] != {tree}:
-            others = len(normalized[id(latest)] - {tree})
-            blocking = next((reason for result, reason in non_head_checks(latest) if result != "equivalent"), None)
-            detail = f"; {blocking}" if blocking else ""
-            return None, (f"oracle session {session} was continued across trees (it also saw {others} "
-                          f"other tree(s){detail}); start a new oracle session on head tree {tree[:12]}"), None
-        if problem is not None:
-            return None, problem, format_only(latest)
-        return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "approve"}, "", None
-
-    def route_missing_review(self, checkpoint: dict, key: str, head: str, reason: str, note: str = ""):
-        """Return the task to the agent until a completed oracle review of this exact tree exists.
-
-        A repeat at the same head is a BLOCKER with an hourly retry. A red-main repair returns to the agent
-        on its exact repair PR (related_pr pins it), like any other task. `note` adds caller-specific guidance.
-        """
-        repeated = bool(head) and checkpoint.get("review_missing_head") == head
-        contract = native_agents.ORACLE_OUTCOME_CONTRACT
-        feedback = (
-            f"A completed native `oracle` review of this exact tree is required before merge. Independent "
-            f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
-            "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
-            "The final review must be a NEW `oracle` session started after the last commit; a continued or "
-            "resumed session that also saw an earlier tree does not count. The oracle's final message follows the "
-            f"{contract} The controller never writes that line itself. Route findings to `fixer`. "
-            + (note + " " if note else "")).rstrip()
-        checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
-        checkpoint.pop("ready_sha", None)
-        checkpoint.pop("review_evidence", None)
-        self.state.save_checkpoint(checkpoint)
-        if repeated:
-            self.state.notice(f"review-missing:{key}",
-                        f"BLOCKER: {key} still has no independent oracle review evidence for head {head[:12]} "
-                        f"after an agent pass ({reason}). Actionable: run a NEW oracle review session on the exact "
-                        "pushed head; retrying in one hour", warning=True)
-            self.state.retry(key, f"No independent oracle review evidence for head {head[:12]} after agent pass",
-                       min_seconds=3600)
-        else:
-            self.state.retry(key, f"Independent oracle review evidence missing for head {head[:12]} ({reason})", min_seconds=600)
-
-    def review_gate(self, kind: str, number: int, checkpoint: dict, key: str, pr: dict) -> bool:
-        """Before CI and before ready_sha: stored evidence for this head is trusted; else look it up.
-
-        Returns True when the task was routed back to the agent (caller must return).
-        """
-        head = str((pr.get("head") or {}).get("sha") or "")
-        # B4: the description is bound to a negative review by its hash. Only the PR body text is hashed.
-        body_hash = hashlib.sha256(str(pr.get("body") or "").encode("utf-8")).hexdigest()
-        stored = checkpoint.get("review_evidence") or {}
-        if head and stored.get("sha") == head and stored.get("outcome") == "approve":
-            return False
-        evidence, reason, clarify = self.review_evidence(kind, number, head)
-        if clarify and not evidence:
-            # Format-only defect of a completed review (issue #171). The first missing-evidence observation at this head
-            # offers one targeted clarification of that same session; a repeat at this head is the normal hourly path.
-            # review_missing_head is set by every missing-evidence route, so "first" means first at this head by any cause.
-            if checkpoint.get("review_missing_head") != head:
-                note = self.clarification_note(head, clarify)
-            else:
-                note = ("A format-only clarification is offered only on the first missing-evidence observation at a head; "
-                        "this head already had one, so a NEW `oracle` session is required, not a clarification.")
-            self.route_missing_review(checkpoint, key, head, reason, note=note)
-            return True
-        if evidence and evidence.get("outcome") == "approve":
-            # B4: an approve on the same tree as a negative review is refused while the description is unchanged.
-            # A changed tree or a changed body hash clears the binding. A checkpoint without a stored body hash is
-            # treated as bound (fail closed); the next negative route stores the hash.
-            if (checkpoint.get("review_negative_tree") == evidence.get("tree")
-                    and checkpoint.get("review_negative_body", body_hash) == body_hash):
-                self.route_missing_review(checkpoint, key, head,
-                                          "approve after a negative review of the same tree with no code or "
-                                          "description change",
-                                          note="The earlier negative review's findings must be addressed by a code or "
-                                                "PR description change before a new oracle review; a re-approval of the "
-                                                "unchanged tree and description is not accepted.")
-                return True
-            checkpoint["review_evidence"] = evidence
-            checkpoint.pop("review_missing_head", None)
-            checkpoint.pop("review_negative_tree", None)
-            checkpoint.pop("review_negative_session", None)
-            checkpoint.pop("review_negative_body", None)
-            checkpoint.pop("review_negative_seen_body", None)
-            self.state.save_checkpoint(checkpoint)
-            return False
-        if evidence and evidence.get("outcome") == "changes":
-            self.route_negative_review(checkpoint, key, head, evidence, body_hash)
-            return True
-        self.route_missing_review(checkpoint, key, head, reason)
-        return True
-
-    @staticmethod
-    def clarification_note(head: str, clarify: dict) -> str:
-        """Feedback for the first format-only defect at a head. Zero outcome lines may also be a consultation or a partial
-        review, which must emit none, so the restatement is allowed only for a session briefed as the final review."""
-        session, tree = clarify["session"], clarify["tree"]
-        return (
-            f"Format-only clarification (not a finding). Oracle session {session} on head {head[:12]} (tree {tree[:12]}) "
-            f"has no valid final outcome line. Continue oracle session {session} with the `subagent` tool, passing its "
-            "sessionID, on the unchanged tree, ONLY IF that session was briefed as the FINAL review of this exact tree and "
-            "completed it: ask only for its own existing verdict restated as the final outcome line in the output contract. "
-            "Do not ask it to re-review, implement, test, commit or run CI, and do not dispatch `fixer`. If it was a "
-            "consultation or did not complete a full final review of this tree, do not ask it to restate anything: a NEW "
-            "`oracle` session is required. Do not write or dictate the verdict yourself; PR comments are never approval.")
-
-    def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
-        """The latest independent oracle review of this tree requested changes (a negative result, not missing).
-
-        Returns to the agent (fixer) on the task's exact PR (a repair PR for a red-main repair). A repeat of the
-        same negative over unchanged evidence is a BLOCKER with a one-hour retry.
-
-        State (all four `review_negative_*` fields are per tree; the checkpoint is popped on approve):
-          review_negative_tree         tree of the last negative observed.
-          review_negative_session      oracle session of the last negative observed.
-          review_negative_body         PR body hash at the last REVIEW that was negative (B4 approve refusal;
-                                       a new session's negative sets it to the body it reviewed).
-          review_negative_seen_body    PR body hash at the last SIGHTING of any negative on this tree (B6/B7).
-
-        Classification, using the body the previous review or sighting covered:
-          unchanged        same tree and the body equals the body of the previous review (for a different session)
-                           or of its last sighting (for the same session). Nothing changed, so the hourly BLOCKER.
-          described_changed same tree and session, body differs from the last sighting. Route with 600 s and ask for a
-                           NEW oracle review of the corrected description. No BLOCKER.
-          new              a new tree, or a first observation. Route with 600 s; the binding is set.
-
-        A B4 refusal reads only `review_negative_body`, so a new session's negative binds the body it reviewed.
-        """
-        tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
-        same_tree = checkpoint.get("review_negative_tree") == tree
-        same = same_tree and checkpoint.get("review_negative_session") == session
-        # B7: the body to compare against is the one the previous REVIEW covered for a different session, and the
-        # last SIGHTING for the same session. Computed before the fields below are overwritten.
-        prior_reviewed = checkpoint.get("review_negative_seen_body") if same else checkpoint.get("review_negative_body")
-        unchanged = same_tree and prior_reviewed == body_hash
-        described_changed = same and not unchanged and checkpoint.get("review_negative_seen_body") not in (None, body_hash)
-        if not same or "review_negative_body" not in checkpoint:
-            # A new session (or first observation) reviewed the current body, so the binding is that body. A repeat
-            # of the same session never moves it (B5), so a description edit after the negative stays a change.
-            checkpoint["review_negative_body"] = body_hash
-        checkpoint["review_negative_seen_body"] = body_hash
-        feedback = (
-            f"The latest independent oracle review of head {head[:12]} (tree {tree[:12]}, session {session}) requested changes. "
-            "Route the findings to `fixer`: address all legitimate blocking findings together, then a fresh verifier checks the corrections. "
-            "After a code fix, run a NEW `oracle` session on the new head, giving it session "
-            f"{session}, reviewed head {head[:12]}, the findings' resolution evidence and the correction diff "
-            f"(`git diff {head[:12]}..HEAD`). If the findings concerned only the PR description, correct the description "
-            "and run a NEW oracle review of the same tree, with no artificial commit. Do not request another review of an "
-            "unchanged tree whose findings were not addressed.")
-        if described_changed:
-            feedback = (
-                f"The PR description changed after the oracle review of tree {tree[:12]} (session {session}) requested "
-                "changes. A NEW `oracle` review of the same tree is now needed; the old session does not cover the "
-                "corrected description. Start a new `oracle` session on the same head.")
-        checkpoint.update(review_negative_tree=tree, review_negative_session=session)
-        checkpoint.pop("review_evidence", None)
-        checkpoint.pop("ready_sha", None)
-        checkpoint.update(phase="code", review_feedback=feedback)
-        self.state.save_checkpoint(checkpoint)
-        if unchanged:
-            self.state.notice(f"review-negative:{key}",
-                        f"BLOCKER: {key} oracle session {session} requested changes for tree {tree[:12]} and neither the "
-                        "tree nor the description changed since the previous negative review; retrying in one hour. "
-                        "Actionable: fixer addresses the findings, or the head or description changes before a new "
-                        "oracle review.", warning=True)
-            self.state.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}; unchanged", min_seconds=3600)
-        else:
-            self.state.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
-
-    def new_task_checkpoint(self, kind: str, number: int, url: str) -> dict:
-        """A fresh task checkpoint. After a CI-wait hand-off, the same subject resumes in ci with its wait state.
-
-        Only the newest finished row of the subject is considered, so a later task with another outcome never revives
-        a stale wait. The ci phase's own gates (closed, draft, divergence, review, CI) decide everything else.
-        """
-        handed_off = self.state.db.load_latest_finished_checkpoint(self.state.name, kind, number)
-        if handed_off.get("outcome") == "ci-wait-blocked" and handed_off.get("pr_number"):
-            # Resolve the PR exactly as a fresh task would (live Issue linkage, raising on ambiguity): resume in ci only
-            # when that is still the handed-off, open PR; a superseded or relinked PR starts a normal code task.
-            live = self.related_pr(kind, number, {"phase": "code"})
-            if (not live or live.get("number") != int(handed_off["pr_number"]) or live.get("state") != "open"
-                    or live.get("merged_at")):
-                return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
-            checkpoint = {"kind": kind, "number": number, "url": url, "phase": "ci", "started": time.time(),
-                          "pr_number": int(handed_off["pr_number"]), "retry_same_task": True}
-            checkpoint.update({k: handed_off[k] for k in CI_WAIT_KEYS if k in handed_off and k != "ci_assessing"})
-            return checkpoint
-        if handed_off.get("outcome") == "deferred":
-            # The dependency's deadline has passed (the retry was due). Resume the standard workflow on the same PR/branch.
-            return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time(),
-                    "review_feedback": (
-                        "This task was deferred for an external dependency and is eligible again. Re-check that dependency, "
-                        "then continue the standard workflow on the existing PR and branch. If the dependency is resolved and "
-                        "the tree is unchanged, a NEW `oracle` review of the same tree is valid; no artificial code or PR "
-                        "description change is needed. If it is still unresolved, defer again with the controller's contract line.")}
-        return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}
-
-    def renovate_route(self, number: int, pr: dict) -> str:
-        """Where an open Renovate PR goes, decided from GitHub alone (issue #230): "merge", "wait" or "agent".
-
-        Only the original dependency candidate, a ready PR with exactly the one commit the Renovate App created and no
-        earlier agent task, may merge or wait without an agent. Everything else keeps the normal review workflow.
-        """
-        history = self.state.db.load_latest_finished_checkpoint(self.state.name, "renovate", number)
-        head = pr.get("head") or {}
-        # A retry entry also proves earlier agent work: tasks handed off by v1.0.0 were imported without a finished row.
-        if (history and history.get("outcome") != RENOVATE_REQUEUED or f"renovate:{number}" in self.state.retry_map()
-                or pr.get("state") != "open" or pr.get("draft") is not False or not controller_github.is_renovate(pr, self.state.repo)
-                or (pr.get("base") or {}).get("ref") != self.state.base_branch
-                or str(head.get("ref") or "").rpartition("/")[2] in RENOVATE_CONFIG_BRANCHES
-                or controller_github.branch_divergence(pr) == "dirty"):  # CI does not start on a conflicting PR: never wait for it
-            return "agent"
-        sha = str(head.get("sha") or "")
-        if not re.fullmatch(r"[a-f0-9]{40}", sha) or not releases.original_renovate_commit(
-                controller_github.gh_api_pages(f"repos/{self.state.repo}/pulls/{number}/commits?per_page=100"), sha):
-            return "agent"
-        ci = controller_github.pr_ci_state(self.state.repo, number, self.state.cfg.get("required_check", "required"))
-        if ci == "failed" or (ci == "passed" and controller_github.branch_divergence(pr)):
-            return "agent"
-        state = controller_github.mergeable_state(pr)
-        if ci == "passed" and state in controller_github.MERGE_PERMITTED_STATES:
-            return "merge"
-        self.state.notice(f"renovate-wait:{number}", f"Renovate PR #{number} waits without AI: " + (
-            "checks are pending or the required check is missing" if ci != "passed"
-            else "repository protection does not permit the merge yet" if state == "blocked"
-            else "GitHub has not confirmed that it can be merged"), warning=False)
-        return "wait"
 
     def run_renovate(self, prs: list[dict], *, ai_allowed: bool = True) -> bool:
         """Cycle the first due Renovate PR that has work now. A waiting PR never takes task ownership.
@@ -3144,7 +2066,7 @@ class ProjectWorker:
             if float(retries.get(key, {}).get("until", 0)) > time.time() or key in parked:
                 continue
             pr = controller_github.pr_data(self.state.repo, number)
-            route = self.renovate_route(number, pr)
+            route = self.gates.renovate_route(number, pr)
             if route == "wait" or (route == "agent" and not ai_allowed):
                 continue
             if route == "merge":
@@ -3158,67 +2080,15 @@ class ProjectWorker:
             return True
         return False
 
-    @staticmethod
-    def ai_free_renovate(kind: str, number: int, checkpoint: dict) -> bool:
-        """A merge checkpoint written by `run_renovate`: no agent has worked on this task.
-
-        Every agent pass sets `retry_same_task` (and a red-main repair sets `repairing`) before the task can reach merge.
-        """
-        return (kind == "renovate" and checkpoint.get("phase") == "merge" and checkpoint.get("pr_number") == number
-                and not any(checkpoint.get(k) for k in ("retry_same_task", "repairing", "review_evidence")))
-
-    def ci_wait_due(self, checkpoint: dict, key: str, pr: dict) -> bool:
-        """Keep the pending-CI clock for this head; True when a wait assessment was routed to the code phase.
-
-        The clock restarts only on a new head SHA. A quota block defers the routing and the hourly check continues
-        to poll on the normal cadence. A routed task that is then quota-blocked in code, or a blocked hand-off waiting
-        for its retry, defers the CI poll until that gate clears.
-        """
-        head = str((pr.get("head") or {}).get("sha") or "")
-        now = time.time()
-        if checkpoint.get("ci_wait_sha") != head:
-            checkpoint.update(ci_wait_sha=head, ci_wait_since=now, ci_assess_after=now + CI_WAIT_ASSESS_SECONDS,
-                              ci_wait_findings="")
-            self.state.save_checkpoint(checkpoint)
-        if now < float(checkpoint.get("ci_assess_after") or 0) or self.state.quota_blocked():
-            return False
-        since = float(checkpoint["ci_wait_since"])
-        feedback = controller_protocol.ci_wait_feedback(pr, since, now, controller_github.pr_check_summary(self.state.repo, pr["number"]),
-                                    str(checkpoint.get("ci_wait_findings") or ""))
-        checkpoint.update(phase="code", ci_assessing=True, review_feedback=feedback)
-        self.state.save_checkpoint(checkpoint)
-        self.state.notice(f"ci-wait-assess:{key}", f"PR #{pr['number']} required CI pending since "
-                    f"{datetime.fromtimestamp(since, timezone.utc):%Y-%m-%dT%H:%MZ}; assessing the wait",
-                    warning=False)
-        return True
-
-    def record_ci_wait(self, checkpoint: dict, key: str, pr: dict, tail: str) -> str | None:
-        """Store one assessment's verdict as a bounded finding and reschedule. Returns the evidence when blocked."""
-        now = time.time()
-        verdict = controller_protocol.ci_wait_verdict(tail)
-        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
-        note = "no valid AUTOCONTROLLER_CI_WAIT verdict (missing or ambiguous; not approval)" if verdict is None \
-            else f"{verdict[0]}: {verdict[1]}"
-        findings = " | ".join(part for part in (str(checkpoint.get("ci_wait_findings") or ""), f"{stamp} {note}") if part)
-        checkpoint.update(ci_wait_findings=findings[-CI_WAIT_FINDINGS_CAP:], ci_assess_after=now + CI_WAIT_ASSESS_SECONDS)
-        if verdict is None:
-            self.state.notice(f"ci-wait-verdict:{key}", f"PR #{pr['number']} CI wait assessment gave no valid verdict; "
-                        "it is not approval, so the next assessment is in one hour", warning=True)
-            return None
-        if verdict[0] == "blocked":
-            self.state.notice(f"ci-wait-blocked:{key}", f"PR #{pr['number']} CI wait blocked: {verdict[1]}", warning=True)
-            return verdict[1] or "blocked"
-        return None
-
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self.execution.memory_gate()
-        self.phase_rejection=""
+        self.gates.phase_rejection=""
         key=f"{kind}:{number}"
-        checkpoint=self.migrate_legacy_review(self.state.load_checkpoint() or None)
+        checkpoint=self.tasks.migrate_legacy_review(self.state.load_checkpoint() or None)
         if checkpoint and (checkpoint.get("kind"),checkpoint.get("number")) != (kind,number):
             raise controller_base.ControllerError(f"{self.state.name}: cannot start unrelated task with checkpoint present")
         if not checkpoint:
-            checkpoint=self.new_task_checkpoint(kind,number,url)
+            checkpoint=self.tasks.new_task_checkpoint(kind,number,url)
             # A new task never inherits another task's recovery count: the reset and the new task commit together.
             # A resumed deferral is consumed here too: its entry stays (failures and until keep the backoff growing) but
             # is no longer deferred, so a new root's own settled deferral is judged fresh, not as replayed text (B2).
@@ -3238,7 +2108,7 @@ class ProjectWorker:
         if (self.state.quota_blocked() and (not observed or observed["state"]!="settled")
                 and phase not in QUOTA_RECONCILED_PHASES):
             return
-        pr=self.related_pr(kind,number,checkpoint)
+        pr=self.gates.related_pr(kind,number,checkpoint)
         if pr and pr.get("base",{}).get("ref") != self.state.base_branch:
             raise controller_base.ControllerError(f"{self.state.name} PR #{pr['number']} targets wrong base branch")
         if pr and pr.get("state") == "closed" and not pr.get("merged_at"):
@@ -3269,7 +2139,7 @@ class ProjectWorker:
         # the agent-authored repair PR, so it is verified against the original PR.
         if kind=="renovate" and phase in ("code","repair"):
             if checkpoint.get("repairing"):
-                verified=self.verified_repair_pr(number,checkpoint,pr)
+                verified=self.gates.verified_repair_pr(number,checkpoint,pr)
             else:
                 verified=bool(pr and controller_github.is_renovate(pr,self.state.repo))
             if not verified:
@@ -3344,14 +2214,14 @@ class ProjectWorker:
             # A checkout the wrapper refuses to release needs the agent, not another release attempt (issue #256).
             if resuming_agent and observed and (observed["state"] in {"stopped", "unstarted"}
                                                 or observed.get("repository_problem")):
-                clear_agent_completion(checkpoint)
+                controller_tasks.clear_agent_completion(checkpoint)
                 self.state.save_checkpoint(checkpoint)
                 resuming_agent = False
             if resuming_agent:
                 # Recover the accepted CI assessment verdict from the same settled root.
                 tail=observed.get("text", "") if observed and observed["state"]=="settled" else ""
             else:
-                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,pr,observed))
+                tail=self.selection.observed_answer(observed,lambda _text: self.gates.code_evidence_complete(kind,number,pr,observed))
                 if (tail is None and not checkpoint.get("ci_assessing") and observed and observed["state"]=="settled"
                         and not observed["evidence"] and not self.state.deferral_served(key)
                         and controller_protocol.task_deferral(observed.get("text",""))):
@@ -3369,22 +2239,22 @@ class ProjectWorker:
             if tail is None:
                 if self.state.quota_blocked() or (observed and not self.state.project_retry_due(key)):
                     return
-                if self.phase_rejection:
-                    self.record_rejection(checkpoint,self.phase_rejection)
+                if self.gates.phase_rejection:
+                    self.gates.record_rejection(checkpoint,self.gates.phase_rejection)
                 prompt=controller_protocol.work_prompt(self.state.repo,kind,number,url,checkpoint.get("review_feedback",""),
                                    project_owner=self.state.project.owner,project_number=self.state.project.number,
                                    blocker_label=str(self.state.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
                                    resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
-                if self.is_bootstrap(kind,number):
+                if self.tasks.is_bootstrap(kind,number):
                     prompt+=bootstrap.prompt(self.state.base_branch,self.state.standard_version)
                 # #127 F/D2: a paused dispatch changes nothing. The roles check runs before the evidence is popped, so a
                 # refused run keeps the stored Oracle evidence; run_wrapper repeats the check as its backstop.
                 if self.state.roles_unassigned_reason():
                     return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
-                if checkpoint.pop("review_evidence",None) is not None or self.phase_rejection:
+                if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase_rejection=self.phase_rejection)
+                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase_rejection=self.gates.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
@@ -3407,42 +2277,42 @@ class ProjectWorker:
                             warning=False)
                 return
             if not resuming_agent:
-                remember_agent_completion(checkpoint,"code")
+                controller_tasks.remember_agent_completion(checkpoint,"code")
                 self.state.save_checkpoint(checkpoint)
-            pr=self.related_pr(kind,number,checkpoint)
+            pr=self.gates.related_pr(kind,number,checkpoint)
             # A replayed settled text of an already-served deferral is stale: only a fresh pass's text is new evidence.
             replayed=resuming_agent and self.state.deferral_served(key)
             deferral=None if checkpoint.get("ci_assessing") or replayed else controller_protocol.task_deferral(tail)
             if deferral is not None:
-                self.defer_task(key,checkpoint,deferral)
+                self.tasks.defer_task(key,checkpoint,deferral)
                 return
             if self.state.has_marker():
                 # Release the settled marker before the CI checkpoint is saved, so a crash in between cannot leave a
                 # completed, verified pass that would be re-run.
-                complete=self.execution.settled_pending() and self.code_evidence_complete(kind,number,pr)
+                complete=self.execution.settled_pending() and self.gates.code_evidence_complete(kind,number,pr)
                 if not complete:
                     if self.execution.settled_pending():
                         # Settled but unproven: drop the completion so the same root reconciles on the next pass.
-                        clear_agent_completion(checkpoint)
+                        controller_tasks.clear_agent_completion(checkpoint)
                         self.state.save_checkpoint(checkpoint)
                     return
                 if not self.execution.release_settled():
                     return  # retry the deterministic release, not the completed agent pass
             if not pr or pr.get("state") != "open":
-                clear_agent_completion(checkpoint)
+                controller_tasks.clear_agent_completion(checkpoint)
                 checkpoint.pop("ci_assessing",None)
                 # A repair checkpoint carries the main-is-red obligation: never discard it. Otherwise the generic
                 # retry entry alone holds the Issue; selection re-picks it when the backoff ends, as on main.
                 handoff=not checkpoint.get("repairing") and not self.state.has_marker() and self.checkout.checkout_neutral()
                 if not handoff:
-                    self.record_rejection(checkpoint,"no open linked PR exists for this phase")
+                    self.gates.record_rejection(checkpoint,"no open linked PR exists for this phase")
                 self.state.retry(key,"No open linked PR ready for verification (closing an Issue alone is insufficient)",
                            min_seconds=600,finish_outcome="no-open-pr" if handoff else None)
                 if not handoff:
                     self.state.save_checkpoint(checkpoint)
                 return
             if pr.get("draft"):
-                clear_agent_completion(checkpoint)
+                controller_tasks.clear_agent_completion(checkpoint)
                 checkpoint.pop("ci_assessing",None)
                 checkpoint["review_feedback"]=(
                     "The PR remains draft: continue the same task. Finish implementation and complete required local "
@@ -3451,9 +2321,9 @@ class ProjectWorker:
                 self.state.save_checkpoint(checkpoint)
                 self.state.retry(key,"PR is draft / review not complete",min_seconds=600)
                 return
-            clear_agent_completion(checkpoint)
+            controller_tasks.clear_agent_completion(checkpoint)
             assessed=bool(checkpoint.pop("ci_assessing",False))
-            blocked=self.record_ci_wait(checkpoint,key,pr,tail) if assessed else None
+            blocked=self.gates.record_ci_wait(checkpoint,key,pr,tail) if assessed else None
             checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
             checkpoint.pop("review_feedback",None)
             self.state.save_checkpoint(checkpoint)
@@ -3463,7 +2333,7 @@ class ProjectWorker:
                 return
             # Objectively blocked: the verdict only schedules. Hand off independent work when it is safe, else keep ownership.
             handoff=not checkpoint.get("repairing") and not self.state.has_marker() and self.checkout.checkout_neutral()
-            self.state.retry(key,f"CI wait blocked: {blocked}",min_seconds=CI_WAIT_ASSESS_SECONDS,
+            self.state.retry(key,f"CI wait blocked: {blocked}",min_seconds=controller_gates.CI_WAIT_ASSESS_SECONDS,
                        finish_outcome="ci-wait-blocked" if handoff else None)
             return
 
@@ -3489,7 +2359,7 @@ class ProjectWorker:
                 self.state.save_checkpoint(checkpoint)
                 self.state.retry(key,"PR is draft / review not complete",min_seconds=600)
                 return
-            if self.route_divergence(checkpoint,pr,key):
+            if self.gates.route_divergence(checkpoint,pr,key):
                 return
             branch,dirty=self.checkout.checkout_state()
             # Issue #258: an unfinished Git operation on a clean attached branch is not visible to checkout_state.
@@ -3500,9 +2370,9 @@ class ProjectWorker:
                 self.state.save_checkpoint(checkpoint)
                 self.state.retry(key,"Dirty checkout before CI verification",min_seconds=600)
                 return
-            if self.review_gate(kind,number,checkpoint,key,pr):
+            if self.gates.review_gate(kind,number,checkpoint,key,pr):
                 return
-            if self.is_bootstrap(kind,number):
+            if self.tasks.is_bootstrap(kind,number):
                 candidate_sha=str((pr.get("head") or {}).get("sha") or "")
                 if not re.fullmatch(r"[a-fA-F0-9]{40}",candidate_sha):
                     raise controller_base.ControllerError("Bootstrap candidate has no valid SHA")
@@ -3513,7 +2383,7 @@ class ProjectWorker:
                     self.state.save_checkpoint(checkpoint)
                     self.state.retry(key,"Bootstrap standard incomplete",min_seconds=600)
                     return
-            if self.is_bootstrap(kind,number):
+            if self.tasks.is_bootstrap(kind,number):
                 sha_wait=str((pr.get("head") or {}).get("sha") or "")
                 if checkpoint.get("bootstrap_ci_sha")!=sha_wait:
                     checkpoint.update(bootstrap_ci_sha=sha_wait,bootstrap_ci_since=time.time())
@@ -3523,11 +2393,11 @@ class ProjectWorker:
             else:
                 ci=controller_github.pr_ci_state(self.state.repo,pr["number"],self.state.cfg.get("required_check","required"))
             if ci == "pending":
-                if self.ci_wait_due(checkpoint,key,pr):
+                if self.gates.ci_wait_due(checkpoint,key,pr):
                     return
                 self.state.notice(f"ci-pending:{key}",f"waiting for PR #{pr['number']} required CI",warning=False)
                 return
-            for wait_key in CI_WAIT_KEYS:
+            for wait_key in controller_tasks.CI_WAIT_KEYS:
                 checkpoint.pop(wait_key,None)
             if ci == "failed":
                 checkpoint.update(phase="code",review_feedback=(
@@ -3545,12 +2415,12 @@ class ProjectWorker:
         if phase == "merge":
             sha=(pr.get("head") or {}).get("sha")
             ready=checkpoint.get("ready_sha")
-            ai_free=self.ai_free_renovate(kind,number,checkpoint)
+            ai_free=self.gates.ai_free_renovate(kind,number,checkpoint)
             if ai_free:
                 # Issue #230: no Oracle evidence exists or is claimed. The untouched candidate is proven again here, on
                 # the head about to merge. Any change gives the task back to selection, which decides from scratch.
-                if sha != ready or self.renovate_route(number,pr) != "merge":
-                    self.state.finish_checkpoint(RENOVATE_REQUEUED)
+                if sha != ready or self.gates.renovate_route(number,pr) != "merge":
+                    self.state.finish_checkpoint(controller_gates.RENOVATE_REQUEUED)
                     return
             else:
                 if pr.get("draft"):
@@ -3561,15 +2431,15 @@ class ProjectWorker:
                 if not re.fullmatch(r"[a-fA-F0-9]{40}",str(ready or "")):
                     raise controller_base.ControllerError("No verified ready-to-merge PR SHA")
                 if sha != ready:
-                    self.route_new_head(checkpoint)
+                    self.gates.route_new_head(checkpoint)
                     return
                 # Cheap, no-AI assertion: the merge may only use evidence stored for this exact ready SHA.
                 # Covers legacy checkpoints that reached merge before review evidence existed.
                 stored_review = checkpoint.get("review_evidence") or {}
                 if stored_review.get("sha") != ready or stored_review.get("outcome") != "approve":
-                    self.route_missing_review(checkpoint,key,ready,"no stored approve review evidence for the ready SHA")
+                    self.gates.route_missing_review(checkpoint,key,ready,"no stored approve review evidence for the ready SHA")
                     return
-                if self.is_bootstrap(kind,number):
+                if self.tasks.is_bootstrap(kind,number):
                     candidate_sha=str((pr.get("head") or {}).get("sha") or "")
                     if not re.fullmatch(r"[a-fA-F0-9]{40}",candidate_sha):
                         raise controller_base.ControllerError("Bootstrap candidate has no valid SHA")
@@ -3580,9 +2450,9 @@ class ProjectWorker:
                         self.state.save_checkpoint(checkpoint)
                         self.state.retry(key,"Bootstrap standard incomplete",min_seconds=600)
                         return
-                if self.route_divergence(checkpoint,pr,key):
+                if self.gates.route_divergence(checkpoint,pr,key):
                     return
-                if self.is_bootstrap(kind,number):
+                if self.tasks.is_bootstrap(kind,number):
                     sha_wait=str((pr.get("head") or {}).get("sha") or "")
                     if checkpoint.get("bootstrap_ci_sha")!=sha_wait:
                         checkpoint.update(bootstrap_ci_sha=sha_wait,bootstrap_ci_since=time.time())
@@ -3633,12 +2503,12 @@ class ProjectWorker:
                 if not live.get("merged_at"):
                     if ai_free and (str((live.get("head") or {}).get("sha") or "") != sha or controller_github.branch_divergence(live)
                                     or controller_github.mergeable_state(live)=="blocked"):
-                        self.state.finish_checkpoint(RENOVATE_REQUEUED)
+                        self.state.finish_checkpoint(controller_gates.RENOVATE_REQUEUED)
                         return
                     if str((live.get("head") or {}).get("sha") or "") != sha:
-                        self.route_new_head(checkpoint)
+                        self.gates.route_new_head(checkpoint)
                         return
-                    if self.route_divergence(checkpoint,live,key):
+                    if self.gates.route_divergence(checkpoint,live,key):
                         return
                     if live.get("state")=="open" and controller_github.mergeable_state(live)=="blocked":
                         # GitHub, not the controller, decides when protection (reviews or rules) is satisfied.
@@ -3661,7 +2531,7 @@ class ProjectWorker:
             sha=checkpoint.get("merge_commit") or pr.get("merge_commit_sha")
             if sha!=pr.get("merge_commit_sha"):
                 raise controller_base.ControllerError("Merge commit changed unexpectedly")
-            if self.is_bootstrap(kind,number):
+            if self.tasks.is_bootstrap(kind,number):
                 if checkpoint.get("bootstrap_main_sha")!=sha:
                     checkpoint.update(bootstrap_main_sha=sha,bootstrap_main_since=time.time())
                     self.state.save_checkpoint(checkpoint)
@@ -3682,7 +2552,7 @@ class ProjectWorker:
                 self.state.retry(key,"Merged main CI failed; repair required",min_seconds=900)
                 return
             self.checkout.cleanup_checkout()
-            self.complete_checkpoint(kind,number,item)
+            self.tasks.complete_checkpoint(kind,number,item)
             return
 
         if phase == "repair":
@@ -3692,7 +2562,7 @@ class ProjectWorker:
             # A checkout the wrapper refuses to release needs the agent, not another release attempt (issue #256).
             if resuming_agent and observed and (observed["state"] in {"stopped", "unstarted"}
                                                 or observed.get("repository_problem")):
-                clear_agent_completion(checkpoint)
+                controller_tasks.clear_agent_completion(checkpoint)
                 self.state.save_checkpoint(checkpoint)
                 resuming_agent = False
             repair_candidate=None
@@ -3703,25 +2573,25 @@ class ProjectWorker:
             else:
                 if observed and observed["state"] in ("settled","stopped"):
                     repair_candidate=self.open_repair_candidate(checkpoint)
-                tail=self.observed_answer(observed,lambda _text: self.code_evidence_complete(kind,number,repair_candidate,observed))
+                tail=self.selection.observed_answer(observed,lambda _text: self.gates.code_evidence_complete(kind,number,repair_candidate,observed))
                 if tail is None and self.stopped_root_complete(observed,kind,number,repair_candidate):
                     tail=""  # evidence complete without a paid turn; the stopped root is already retired
             if tail is None:
                 if self.state.quota_blocked() or (observed and not self.state.project_retry_due(key)):
                     return
-                if self.phase_rejection:
-                    self.record_rejection(checkpoint,self.phase_rejection)
+                if self.gates.phase_rejection:
+                    self.gates.record_rejection(checkpoint,self.gates.phase_rejection)
                 prompt=controller_protocol.work_prompt(self.state.repo,kind,number,url,checkpoint.get("review_feedback",""),repair_for=checkpoint.get("pr_number"),
                                    project_owner=self.state.project.owner,project_number=self.state.project.number,
                                    blocker_label=str(self.state.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
-                if self.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.state.base_branch,self.state.standard_version)
+                if self.tasks.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.state.base_branch,self.state.standard_version)
                 # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions. F/D2: a paused
                 # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
                 if self.state.roles_unassigned_reason():
                     return
-                if checkpoint.pop("review_evidence",None) is not None or self.phase_rejection:
+                if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase="repair",phase_rejection=self.phase_rejection)
+                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase="repair",phase_rejection=self.gates.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
@@ -3730,30 +2600,30 @@ class ProjectWorker:
                         self.state.retry(key,f"Main CI repair exited {rc}",min_seconds=900)
                     return
                 # Persist the completed pass before the GitHub reads below, so a throttle resumes without relaunching.
-                remember_agent_completion(checkpoint,"repair")
+                controller_tasks.remember_agent_completion(checkpoint,"repair")
                 self.state.save_checkpoint(checkpoint)
                 repair_candidate=self.open_repair_candidate(checkpoint)
             elif not resuming_agent:
-                remember_agent_completion(checkpoint,"repair")
+                controller_tasks.remember_agent_completion(checkpoint,"repair")
                 self.state.save_checkpoint(checkpoint)
             if self.state.has_marker():
-                complete=self.execution.settled_pending() and self.code_evidence_complete(kind,number,repair_candidate)
+                complete=self.execution.settled_pending() and self.gates.code_evidence_complete(kind,number,repair_candidate)
                 if not complete:
                     if self.execution.settled_pending():
-                        clear_agent_completion(checkpoint)
+                        controller_tasks.clear_agent_completion(checkpoint)
                         self.state.save_checkpoint(checkpoint)
                     return
                 # Release before the CI checkpoint is saved (crash window), as in the code phase.
                 if not self.execution.release_settled():
                     return  # retry the deterministic release, not the completed agent pass
             if not repair_candidate:
-                clear_agent_completion(checkpoint)
+                controller_tasks.clear_agent_completion(checkpoint)
                 # The repair checkpoint and its main-is-red obligation are kept for the next run.
-                self.record_rejection(checkpoint,"no new open linked repair PR exists for this phase")
+                self.gates.record_rejection(checkpoint,"no new open linked repair PR exists for this phase")
                 self.state.retry(key,"No new linked repair PR was found; continue the same repair and try an alternative authorized approach",min_seconds=900)
                 self.state.save_checkpoint(checkpoint)
                 return
-            clear_agent_completion(checkpoint)
+            controller_tasks.clear_agent_completion(checkpoint)
             checkpoint.update(phase="ci",pr_number=repair_candidate["number"],repairing=True)
             checkpoint.pop("review_feedback",None)
             checkpoint.pop("ready_sha",None)
@@ -3799,8 +2669,8 @@ class ProjectWorker:
             if Path(path).expanduser().exists():
                 self.state.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
                 return self.interval
-        self.restore_parked()
-        checkpoint=self.migrate_legacy_review(self.state.load_checkpoint() or None)
+        self.tasks.restore_parked()
+        checkpoint=self.tasks.migrate_legacy_review(self.state.load_checkpoint() or None)
         observed=None
         if not self.state.has_marker():
             self.stall.stall_close()  # no owned execution: the model-stall stream must not outlive its marker (issue #162)
@@ -3821,7 +2691,7 @@ class ProjectWorker:
                 pass
             else:
                 # AI-free Renovate merges go on (issue #230), at the normal poll interval instead of the quota poll.
-                if not checkpoint and time.monotonic()>=self._renovate_scan_after and self.bootstrap_is_complete():
+                if not checkpoint and time.monotonic()>=self._renovate_scan_after and self.tasks.bootstrap_is_complete():
                     self._renovate_scan_after=time.monotonic()+self.interval
                     prs=controller_github.renovate_prs(self.state.repo)
                     if prs and self.checkout.checkout_neutral() and self.run_renovate(prs,ai_allowed=False):
@@ -3854,7 +2724,7 @@ class ProjectWorker:
                       and i["number"]!=self.coordinator_number()
                       and float(self.state.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
                       and f"issue:{i['number']}" not in parked]
-            self.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
+            self.selection.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
             return controller_base.QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
             kind,number=checkpoint["kind"],int(checkpoint["number"])
@@ -3913,21 +2783,21 @@ class ProjectWorker:
             release_before,release_ran=self.release_phase(),True
             self.release_verify_pass(project_items)
         # Issues awaiting human input are polled without AI; only a relevant change or an authorised reply frees them (#150).
-        self.poll_blockers([i for i in project_items if i["status"].lower() not in controller_github.TERMINAL_PROJECT_STATUSES])
-        actionable=self.actionable_issues(eligible)
+        self.selection.poll_blockers([i for i in project_items if i["status"].lower() not in controller_github.TERMINAL_PROJECT_STATUSES])
+        actionable=self.selection.actionable_issues(eligible)
         if eligible and not actionable:
             self.state.notice("triage-awaiting-input","every listed Issue awaits human input; no orchestrator call",warning=False)
         if actionable:
-            idle=self.load_selector_idle()
+            idle=self.selection.load_selector_idle()
             if idle and float(idle.get("review_after",0))>time.time():
-                signature=self.selector_signature(actionable)
+                signature=self.selection.selector_signature(actionable)
                 changed,merged=controller_protocol.selector_wake(idle.get("signature"),signature)
                 if not changed:
                     if merged != idle.get("signature"):
-                        self.set_selector_idle(merged,float(idle["review_after"]))
+                        self.selection.set_selector_idle(merged,float(idle["review_after"]))
                     self.state.notice("triage-idle","backlog unchanged after orchestrator no-action decision; polling GitHub only",warning=False)
                     return self.idle_poll_seconds()
-            self.select_next_issue(eligible)
+            self.selection.select_next_issue(eligible)
             return self.next_cycle_delay()
         if release_ran:
             delay=self.release_poll_delay(release_before)

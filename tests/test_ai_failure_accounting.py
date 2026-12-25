@@ -432,13 +432,13 @@ class StoppedRootEvidence(AccountingBase):
                 "text": "", "attempt_id": ROOT_ID}
 
     def test_generic_evidence_retires_when_the_phase_is_complete(self):
-        with patch.object(self.worker, "code_evidence_complete", return_value=True), \
+        with patch.object(self.worker.gates, "code_evidence_complete", return_value=True), \
              patch.object(self.worker.execution, "retire_root") as retire:
             self.assertTrue(self.worker.stopped_root_complete(self.observed_stopped("provider.auth"), "issue", 7, None))
             retire.assert_called_once()
 
     def test_quota_evidence_refuses_and_keeps_the_root(self):
-        with patch.object(self.worker, "code_evidence_complete", return_value=True), \
+        with patch.object(self.worker.gates, "code_evidence_complete", return_value=True), \
              patch.object(self.worker.execution, "retire_root") as retire:
             self.assertFalse(self.worker.stopped_root_complete(self.observed_stopped("provider.rate-limit"),
                                                                "issue", 7, None))

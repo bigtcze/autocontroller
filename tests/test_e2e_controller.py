@@ -1346,7 +1346,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         return pr
 
     def _route(self, pr: int) -> str:
-        return self.restart().renovate_route(pr, controller_github.gh_json('api', f'repos/{R}/pulls/{pr}'))
+        return self.restart().gates.renovate_route(pr, controller_github.gh_json('api', f'repos/{R}/pulls/{pr}'))
 
     def _blocked(self):
         return unittest.mock.patch.object(controller_state.WorkerState, 'quota_blocked', return_value=True)

@@ -53,7 +53,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         # The live PR is a fork PR authored by the genuine bot: identity holds, repository does not.
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':URL,'phase':'code','started':0})
-        with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w.execution,'run_wrapper') as run, \
+        with patch.object(self.w.gates,'related_pr',return_value=fork),patch.object(self.w.execution,'run_wrapper') as run, \
              patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
@@ -66,7 +66,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         checkpoint={'kind':'renovate','number':8,'url':URL,'phase':'repair','pr_number':8,'started':0}
         cdb.seed_checkpoint(self.w,checkpoint)
-        with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w.execution,'run_wrapper') as run:
+        with patch.object(self.w.gates,'related_pr',return_value=fork),patch.object(self.w.execution,'run_wrapper') as run:
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
         self.assertEqual({k:v for k,v in cdb.read_checkpoint(self.w).items() if k!='revision'},checkpoint)  # revision is DB bookkeeping
@@ -77,7 +77,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         checkpoint={'kind':'renovate','number':8,'url':URL,'phase':'code','started':0}
         cdb.seed_checkpoint(self.w,checkpoint)
         cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w.execution,'run_wrapper') as run:
+        with patch.object(self.w.gates,'related_pr',return_value=fork),patch.object(self.w.execution,'run_wrapper') as run:
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
         self.assertEqual({k:v for k,v in cdb.read_checkpoint(self.w).items() if k!='revision'},checkpoint)  # revision is DB bookkeeping
@@ -98,13 +98,13 @@ class RenovateCycleRefusalTests(unittest.TestCase):
 
     def test_branch_prefix_only_pr_refused_without_agent_call(self):
         spoofed=renovate_pr(9,user={'login':'attacker','type':'User','id':7})
-        with patch.object(self.w,'related_pr',return_value=spoofed),patch.object(self.w.execution,'run_wrapper') as run:
+        with patch.object(self.w.gates,'related_pr',return_value=spoofed),patch.object(self.w.execution,'run_wrapper') as run:
             self.w._cycle('renovate',9,URL,None)
         run.assert_not_called()
         self.assertFalse(cdb.read_checkpoint(self.w))
 
     def test_verified_renovate_pr_still_reaches_agent_phase(self):
-        with patch.object(self.w,'related_pr',return_value=renovate_pr(8)),patch.object(self.w.execution,'run_wrapper',return_value=(0,'')) as run, \
+        with patch.object(self.w.gates,'related_pr',return_value=renovate_pr(8)),patch.object(self.w.execution,'run_wrapper',return_value=(0,'')) as run, \
              patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_called_once()
@@ -112,7 +112,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
 
     def test_renovate_refusal_respects_backoff_no_retry_storm(self):
         spoofed=renovate_pr(9,user={'login':'attacker','type':'User','id':7})
-        with patch.object(self.w,'related_pr',return_value=spoofed),patch.object(self.w.execution,'run_wrapper') as run:
+        with patch.object(self.w.gates,'related_pr',return_value=spoofed),patch.object(self.w.execution,'run_wrapper') as run:
             self.w._cycle('renovate',9,URL,None)
         run.assert_not_called()
         # Backoff is in force: the selector must not pick it again.

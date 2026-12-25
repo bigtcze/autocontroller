@@ -74,7 +74,7 @@ class ReviewGate(unittest.TestCase):
         self.on_agent = lambda: None
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.related_pr_stub = patch.object(self.w, 'related_pr', side_effect=lambda *a: dict(self.pr))
+        self.related_pr_stub = patch.object(self.w.gates, 'related_pr', side_effect=lambda *a: dict(self.pr))
         self.related_pr_stub.start()
         self.related_pr_active = True
         self.addCleanup(self.stop_related_pr_stub)

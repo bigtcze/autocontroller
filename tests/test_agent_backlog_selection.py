@@ -23,6 +23,7 @@ import controller_protocol  # noqa: E402
 import controller_checkout  # noqa: E402
 import controller_state  # noqa: E402
 import controller_execution  # noqa: E402
+import controller_selection  # noqa: E402
 
 
 NO_SNAPSHOT = {'cursor': 0, 'facts': {}}  # an offline selection snapshot for tests that are not about blocker wakes
@@ -57,7 +58,7 @@ class AgentBacklogSelection(unittest.TestCase):
         mock=patch.object(m.GitHubProject,'item',new=project_board_lookup.item_from_active)
         mock.start();self.addCleanup(mock.stop)
         # The selection snapshot is a GitHub read taken before each selector run; these tests stub it offline (issue #150).
-        mock=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT)
+        mock=patch.object(controller_selection.Selection,'selection_snapshot',return_value=NO_SNAPSHOT)
         mock.start();self.addCleanup(mock.stop)
 
     def run_one(self,cards):
@@ -91,7 +92,7 @@ class AgentBacklogSelection(unittest.TestCase):
              patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.state.project,'set_status'):
             self.run_one([issue(80)])
-        with patch.object(w,'_cycle') as cycle,patch.object(w,'select_next_issue') as selector:
+        with patch.object(w,'_cycle') as cycle,patch.object(w.selection,'select_next_issue') as selector:
             self.run_one([issue(10),issue(80)])
         cycle.assert_called_once_with('issue',80,issue(80)['url'],None)
         selector.assert_not_called()
@@ -117,10 +118,10 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_no_action_returns_to_idle_without_model_poll_spam(self):
         w=self.worker
         with patch.object(w.execution,'run_wrapper',return_value=(0,'Nothing ready\nAUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w,'selector_signature',return_value='unchanged') as signature:
+             patch.object(w.selection,'selector_signature',return_value='unchanged') as signature:
             self.run_one([issue(10)])
             self.assertEqual(cdb.read_checkpoint(w),{})
-            self.assertEqual(w.load_selector_idle()['signature'],'unchanged')
+            self.assertEqual(w.selection.load_selector_idle()['signature'],'unchanged')
             self.assertEqual(self.run_one([issue(10)]),w.idle_poll_seconds())
         run.assert_called_once()
         self.assertEqual(signature.call_count,2)
@@ -139,7 +140,7 @@ class AgentBacklogSelection(unittest.TestCase):
         cdb.seed_checkpoint(w,{'kind':'selection','number':0,'phase':'selection',
                                'url':'https://github.com/org/repo'})
         cdb.seed_marker(w.state.state_home,w.state.name,{'status':'resuming','session_id':'ses-demo'})
-        with patch.object(w,'select_next_issue') as select,patch.object(controller_github,'renovate_prs') as prs, \
+        with patch.object(w.selection,'select_next_issue') as select,patch.object(controller_github,'renovate_prs') as prs, \
              patch.object(w.execution,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
              patch.object(w.state.project,'active_items',return_value=[issue(77)]):
             self.assertEqual(w.one_iteration(),controller_base.QUOTA_POLL_SECONDS)
@@ -168,8 +169,8 @@ class AgentBacklogSelection(unittest.TestCase):
         cdb.seed_parked(w,{'kind':'issue','number':12,'url':'https://github.com/org/repo/issues/12',
                            'phase':'code','started':1.0})
         cards=[issue(12),issue(13)]
-        with patch.object(w,'restore_parked',return_value=None), \
-             patch.object(w,'select_next_issue') as select:
+        with patch.object(w.tasks,'restore_parked',return_value=None), \
+             patch.object(w.selection,'select_next_issue') as select:
             self.run_one(cards)
         offered=[i['number'] for i in select.call_args[0][0]]
         self.assertEqual(offered,[13],'the parked Issue must not be offered to the selector')
@@ -186,7 +187,7 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         with patch.object(w.checkout,'checkout_neutral',return_value=False),patch.object(w.execution,'run_wrapper') as run:
             with self.assertRaises(m.ControllerError):
-                w.select_next_issue([issue(10)])
+                w.selection.select_next_issue([issue(10)])
         run.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
 
@@ -211,8 +212,8 @@ class AgentBacklogSelection(unittest.TestCase):
         first=[{'number':15,'updated_at':'2026-11-25T08:00:00Z','state':'open','labels':[]}]
         second=[{'number':15,'updated_at':'2026-11-25T12:00:00Z','state':'open','labels':[{'name':'bug'}]}]
         with patch.object(controller_github,'gh_json',side_effect=[first,second]):
-            before=w.selector_signature(board)
-            after=w.selector_signature(board)
+            before=w.selection.selector_signature(board)
+            after=w.selection.selector_signature(board)
         self.assertTrue(controller_protocol.selector_wake(before,after)[0])
 
     def test_project_custom_status_options_are_allowed(self):
@@ -335,7 +336,7 @@ class HumanInputBlockers(unittest.TestCase):
             self.run_one()
             # A new worker (controller restart) and an expired 24h review window still make no AI call.
             restarted = self.new_worker()
-            restarted.set_selector_idle('stale-signature', 0.0)
+            restarted.selection.set_selector_idle('stale-signature', 0.0)
             self.run_one(worker=restarted)
         run.assert_called_once()
         self.assertEqual(len(self.gh.posts), 1)
@@ -381,7 +382,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(self.gh.posts, [])
         self.assertFalse(w.state.db.load_blockers('demo')[80]['published'])
         # Publish alone, not a full pass: the selected Issue would otherwise start its own coding cycle here.
-        w.publish_pending_blockers(self.cards)
+        w.selection.publish_pending_blockers(self.cards)
         self.assertEqual(len(self.gh.posts), 1)
 
     def block_issue_80(self):
@@ -461,7 +462,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(len(self.gh.posts), 1)
         self.assertIsNone(self.worker.state.db.load_blockers('demo')[80]['published'])
         restarted = self.new_worker()
-        restarted.publish_pending_blockers(self.cards)
+        restarted.selection.publish_pending_blockers(self.cards)
         self.assertEqual(len(self.gh.posts), 1, 'the same nonce must be adopted, never posted again')
         row = restarted.state.db.load_blockers('demo')[80]
         self.assertEqual(row['published'], row['nonce'])
@@ -591,10 +592,10 @@ class HumanInputBlockers(unittest.TestCase):
         cdb.seed_marker(self.worker.state.state_home, 'demo', {'status': 'settled', 'session_id': 'ses-demo'})
         restarted = self.new_worker()
         observed = {'state': 'settled', 'evidence': [], 'text': BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION'}
-        with patch.object(restarted, 'selection_snapshot') as fresh, \
+        with patch.object(restarted.selection, 'selection_snapshot') as fresh, \
              patch.object(restarted.checkout, 'checkout_head', return_value='head-a'), \
              patch.object(restarted.execution, 'release_settled', return_value=True):
-            restarted.select_next_issue(self.cards, checkpoint=cdb.read_checkpoint(restarted), observed=observed)
+            restarted.selection.select_next_issue(self.cards, checkpoint=cdb.read_checkpoint(restarted), observed=observed)
         fresh.assert_not_called()  # a marked selection keeps its stored snapshot, never a new one
         row = restarted.state.db.load_blockers('demo')[80]
         self.assertEqual((row['cursor'], row['facts']), (4000, 'stored-facts'))
@@ -634,7 +635,7 @@ class HumanInputBlockers(unittest.TestCase):
                                           'url': 'https://github.com/org/repo'})
         cdb.seed_marker(self.worker.state.state_home, 'demo', {'status': 'resuming', 'session_id': 'ses-demo'})
         with patch.object(self.worker.execution, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as run:
-            self.worker.select_next_issue([issue(80)], checkpoint=cdb.read_checkpoint(self.worker),
+            self.worker.selection.select_next_issue([issue(80)], checkpoint=cdb.read_checkpoint(self.worker),
                                           observed={'state': 'active', 'evidence': [], 'text': ''})
         run.assert_called_once()  # the owned session is reconciled, not finished by the no-actionable guard
         self.assertTrue(self.worker.state.has_marker(), 'an owned session must not be dropped by the no-actionable guard')
@@ -745,7 +746,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertIn('"number": 81', prompt)
         self.assertNotIn('"number": 80', prompt)
         self.assertNotIn('awaiting_input', prompt)
-        w.set_selector_idle('stale-signature', 0.0)  # a new selection, as if the backlog changed
+        w.selection.set_selector_idle('stale-signature', 0.0)  # a new selection, as if the backlog changed
         with self.selector_run('AUTOCONTROLLER_SELECT_ISSUE #80') as named, \
              patch.object(w.state.project, 'set_status') as status:
             self.run_one()
@@ -885,7 +886,7 @@ class OutsiderCommentWake(unittest.TestCase):
         for owner,name in ((w.execution,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w,'reconcile_legacy_workflow_issues')):
             p=patch.object(owner,name,return_value=True);p.start();self.addCleanup(p.stop)
         p=patch.object(w.state,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
-        p=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT);p.start();self.addCleanup(p.stop)  # offline (#150)
+        p=patch.object(controller_selection.Selection,'selection_snapshot',return_value=NO_SNAPSHOT);p.start();self.addCleanup(p.stop)  # offline (#150)
         p=patch.object(controller_github,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
 
     def board(self,body='a'*64,status='Backlog'):
@@ -912,14 +913,14 @@ class OutsiderCommentWake(unittest.TestCase):
         # re-selection. The snapshot is then stored as a dict and outsider
         # comments no longer wake anything.
         w=self.worker
-        w.set_selector_idle('legacy-string',time.time()+86400)
+        w.selection.set_selector_idle('legacy-string',time.time()+86400)
         with patch.object(w.execution,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
              patch.object(w.state.project,'active_items',return_value=self.board()):
             self.run_with_activity([activity_row(10,updated='2026-11-26T08:00:00Z')],None)
             self.assertEqual(run.call_count,1)
             self.run_with_activity([activity_row(10,updated='2026-11-26T09:00:00Z',comments=3)],None)
         self.assertEqual(run.call_count,1)
-        self.assertIsInstance(w.load_selector_idle()['signature'],dict)
+        self.assertIsInstance(w.selection.load_selector_idle()['signature'],dict)
 
     def test_body_edit_wakes_after_no_action(self):
         w=self.worker
@@ -958,7 +959,7 @@ class OutsiderCommentWake(unittest.TestCase):
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z'),
                                     activity_row(11,updated='2026-11-26T09:00:00Z',comments=4)],None)
         self.assertEqual(run.call_count,1)
-        stored=w.load_selector_idle()['signature']
+        stored=w.selection.load_selector_idle()['signature']
         self.assertIn('11',stored['issues'])
 
     def test_released_board_membership_change_still_wakes(self):
@@ -990,7 +991,7 @@ class SelectionReconcile(unittest.TestCase):
                 threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
         self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
-        mock=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT)  # offline (issue #150)
+        mock=patch.object(controller_selection.Selection,'selection_snapshot',return_value=NO_SNAPSHOT)  # offline (issue #150)
         mock.start();self.addCleanup(mock.stop)
 
     def test_selected_issue_retries_github_without_new_ai_call(self):
@@ -1001,11 +1002,11 @@ class SelectionReconcile(unittest.TestCase):
              patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.state.project,'set_status'):
             with self.assertRaises(RuntimeError):
-                w.select_next_issue([issue(18)])
+                w.selection.select_next_issue([issue(18)])
             checkpoint=cdb.read_checkpoint(w)
             self.assertEqual(checkpoint['decision'],'issue')
             self.assertEqual(checkpoint['chosen_issue'],18)
-            w.select_next_issue([issue(18)],checkpoint=checkpoint)
+            w.selection.select_next_issue([issue(18)],checkpoint=checkpoint)
         model.assert_called_once()
         self.assertEqual(cdb.read_checkpoint(w)['number'],18)
 
@@ -1024,7 +1025,7 @@ class SelectionReconcile(unittest.TestCase):
              patch.object(w.state.project,'item',return_value=issue(18)), \
              patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(w.state.project,'set_status') as status:
-            w.select_next_issue([issue(18)])
+            w.selection.select_next_issue([issue(18)])
         status.assert_not_called()
         # The unavailable selection is retried under the selection key (selection:0), like any other rejected choice.
         self.assertIsNotNone(w.state.retry_map().get('selection:0'),'the unavailable selection enters the retry path')
@@ -1036,12 +1037,12 @@ class SelectionReconcile(unittest.TestCase):
         w=self.w
         with patch.object(w.checkout,'checkout_neutral',return_value=True), \
              patch.object(w.execution,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as model, \
-             patch.object(w,'selector_signature',side_effect=[RuntimeError('api failed'), 'signature']):
+             patch.object(w.selection,'selector_signature',side_effect=[RuntimeError('api failed'), 'signature']):
             with self.assertRaises(RuntimeError):
-                w.select_next_issue([issue(18)])
+                w.selection.select_next_issue([issue(18)])
             cp=cdb.read_checkpoint(w)
             self.assertEqual(cp['decision'],'none')
-            w.select_next_issue([issue(18)],checkpoint=cp)
+            w.selection.select_next_issue([issue(18)],checkpoint=cp)
         model.assert_called_once()
         self.assertEqual(cdb.read_checkpoint(w),{})
-        self.assertEqual(w.load_selector_idle()['signature'],'signature')
+        self.assertEqual(w.selection.load_selector_idle()['signature'],'signature')

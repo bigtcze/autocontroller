@@ -69,7 +69,7 @@ class Regressions(unittest.TestCase):
         with patch.object(self.w.state,'quota_blocked',return_value=False), \
              patch.object(controller_github,'renovate_prs',return_value=[]), \
              patch.object(self.w.state.project,'active_items',return_value=[issue(1)]), \
-             patch.object(self.w,'select_next_issue') as select:
+             patch.object(self.w.selection,'select_next_issue') as select:
             self.w.one_iteration()
             select.assert_not_called()
 
@@ -119,7 +119,7 @@ class Regressions(unittest.TestCase):
 
     def test_closed_unmerged_pr_is_dismissed_not_successfully_merged(self):
         pr=renovate_pr(8,state='closed')
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w.execution,'run_wrapper') as run, \
+        with patch.object(self.w.gates,'related_pr',return_value=pr),patch.object(self.w.execution,'run_wrapper') as run, \
              self.assertLogs('autonomous-dev',level='INFO') as logs:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertIn('WITHOUT merge',' '.join(logs.output))
@@ -128,7 +128,7 @@ class Regressions(unittest.TestCase):
 
     def test_open_pr_proceeds_to_review_but_not_done(self):
         pr=renovate_pr(8)
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w.execution,'run_wrapper',return_value=(0,'')), \
+        with patch.object(self.w.gates,'related_pr',return_value=pr),patch.object(self.w.execution,'run_wrapper',return_value=(0,'')), \
              patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
@@ -138,7 +138,7 @@ class Regressions(unittest.TestCase):
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
                                           'phase':'postmerge','pr_number':8,'merge_commit':'b'*40})
         (self.repo/'temp.txt').write_text('uncommitted')
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='passed'), \
+        with patch.object(self.w.gates,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='passed'), \
              patch.object(self.w.state.project,'set_status') as status:
             with self.assertRaises(m.ControllerError):
                 self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
@@ -148,7 +148,7 @@ class Regressions(unittest.TestCase):
     def test_nonquota_error_preserves_pending_and_defers_retry(self):
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':5,'url':'https://github.com/own/repo/pull/5','phase':'code'})
         cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'related_pr',return_value=renovate_pr(5)), \
+        with patch.object(self.w.gates,'related_pr',return_value=renovate_pr(5)), \
              patch.object(self.w.execution,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
              patch.object(self.w.execution,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
             self.w._cycle('renovate',5,'https://github.com/own/repo/pull/5',None)
@@ -157,7 +157,7 @@ class Regressions(unittest.TestCase):
             self.assertFalse(self.w.state.quota_blocked())
 
     def test_quota_text_without_native_observation_does_not_block(self):
-        with patch.object(self.w,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w.execution,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w.checkout,'checkout_neutral',return_value=True):
+        with patch.object(self.w.gates,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w.execution,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w.checkout,'checkout_neutral',return_value=True):
             self.w._cycle('issue',9,issue(9)['url'],None)
             self.assertFalse(self.w.state.quota_blocked())
 
@@ -173,7 +173,7 @@ class Regressions(unittest.TestCase):
         pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
                                           'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'ready_sha':'a'*40})
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='pending') as ci, \
+        with patch.object(self.w.gates,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='pending') as ci, \
              patch.object(self.w.state.project,'set_status') as status:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         ci.assert_called_with('own/repo','b'*40,'ci.yml')
@@ -604,8 +604,8 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 cdb.release_marker(self.w.state.state_home,self.w.state.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
-        with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w,'related_pr',return_value=pr), \
-             patch.object(self.w,'code_evidence_complete',return_value=True),patch.object(self.w.execution,'run_wrapper') as run, \
+        with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w.gates,'related_pr',return_value=pr), \
+             patch.object(self.w.gates,'code_evidence_complete',return_value=True),patch.object(self.w.execution,'run_wrapper') as run, \
              patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('issue',1,self.url,None,observed={'state':'stopped','evidence':[],'text':''})
         run.assert_not_called()

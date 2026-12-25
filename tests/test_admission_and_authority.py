@@ -29,6 +29,7 @@ SPEC = importlib.util.spec_from_file_location('admission_controller', str(ROOT /
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 import controller_github  # noqa: E402
+import controller_selection  # noqa: E402
 releases = m.releases
 bootstrap_policy = m.bootstrap
 REAL_RENOVATE_PRS = controller_github.renovate_prs
@@ -153,7 +154,7 @@ class ControllerCase(unittest.TestCase):
         # Offline guard: any GitHub read not explicitly fixture-backed by a test
         # fails loudly instead of reaching the real gh binary.
         self.gh_json = self.p(controller_github, 'gh_json', side_effect=self.unfixtured_gh)
-        self.p(m.ProjectWorker, 'selection_snapshot', return_value={'cursor': 0, 'facts': {}})  # offline (issue #150)
+        self.p(controller_selection.Selection, 'selection_snapshot', return_value={'cursor': 0, 'facts': {}})  # offline (issue #150)
         self.mark_bootstrap_complete()
 
     @staticmethod
@@ -226,11 +227,11 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
     def test_failed_bootstrap_pr_ci_blocks_ordinary_work_without_ai(self):
         # Real _cycle: the CI gate itself must block, not a mock.
         self.stage('ci')
-        self.p(self.w, 'related_pr', return_value=bootstrap_pr(merged=False))
+        self.p(self.w.gates, 'related_pr', return_value=bootstrap_pr(merged=False))
         self.p(controller_github, 'pr_ci_state', return_value='failed')
         self.gh_json.side_effect = self.bootstrap_tree_fixture()
         # This test is about the CI gate; the review gate is given a trusted candidate for the head.
-        self.p(self.w, 'review_evidence', return_value=({'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve',
+        self.p(self.w.gates, 'review_evidence', return_value=({'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve',
                                                          'session': 'ses_oracle', 'root': 'ses_root'}, '', None))
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.agent.assert_not_called()
@@ -245,7 +246,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
 
     def test_failed_merged_main_ci_blocks_ordinary_work_without_ai(self):
         self.stage('postmerge', merge_commit=MERGE, ready_sha=SHA, bootstrap_main_since=time.time())
-        self.p(self.w, 'related_pr', return_value=bootstrap_pr(merged=True))
+        self.p(self.w.gates, 'related_pr', return_value=bootstrap_pr(merged=True))
         self.p(controller_github, 'main_ci_state', return_value='failed')
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'], 'repair')
@@ -258,8 +259,8 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.stage('postmerge', merge_commit=MERGE, retry_same_task=False)
         with patch.object(bootstrap_policy, 'remote_errors', return_value=['README.md']):
             with self.assertRaises(m.ControllerError):
-                self.w.complete_checkpoint('issue', BOOT, None)
-        self.assertFalse(self.w.bootstrap_is_complete())
+                self.w.tasks.complete_checkpoint('issue', BOOT, None)
+        self.assertFalse(self.w.tasks.bootstrap_is_complete())
         self.assertFalse(cdb.read_runtime(self.w).get('bootstrap_issue'))
         cycle = self.p(self.w, '_cycle')
         self.w.one_iteration()
@@ -294,8 +295,8 @@ class WrapperPauseIsNotAFailure(ControllerCase):
         super().setUp()
         self.handoffs = self.p(self.w.state, 'retry', side_effect=AssertionError('a pause was counted as a failure'))
         self.items.return_value = [board_item(OTHER)]
-        self.p(self.w, 'related_pr', return_value=None)
-        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+        self.p(self.w.gates, 'related_pr', return_value=None)
+        self.p(self.w.gates, 'review_evidence', return_value=(None, 'no trusted evidence', None))
 
     def test_a_code_pause_with_exit_76_counts_nothing_and_writes_nothing_to_github(self):
         self.w.state.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
@@ -346,8 +347,8 @@ class NativeRolePauseKeepsEvidence(ControllerCase):
     def test_a_paused_code_cycle_keeps_the_stored_review_evidence(self):
         evidence = self.stage()
         # The code phase's GitHub reads are stubbed (as the bootstrap tests do); the evidence pop and the refusal are real.
-        self.p(self.w, 'related_pr', return_value=None)
-        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+        self.p(self.w.gates, 'related_pr', return_value=None)
+        self.p(self.w.gates, 'review_evidence', return_value=(None, 'no trusted evidence', None))
         self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
         self.agent.assert_not_called()  # on the current code the cycle reaches run_wrapper; its backstop refuses
         self.assertEqual(cdb.read_checkpoint(self.w).get('review_evidence'), evidence,
@@ -364,9 +365,9 @@ class NativeRolePauseOnRepair(NativeRolePauseKeepsEvidence):
                                 'review_evidence': evidence})
         pr = {'number': 21, 'state': 'open', 'merged_at': None, 'draft': False,
               'head': {'sha': SHA, 'repo': {'full_name': REPO}}, 'base': {'ref': 'main'}, 'merge_commit_sha': None}
-        self.p(self.w, 'related_pr', return_value=pr)
+        self.p(self.w.gates, 'related_pr', return_value=pr)
         self.p(controller_github, 'pr_ci_state', return_value='failed')
-        self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
+        self.p(self.w.gates, 'review_evidence', return_value=(None, 'no trusted evidence', None))
         self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
         self.agent.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(self.w).get('review_evidence'), evidence,
@@ -380,7 +381,7 @@ class NativeRolePauseOnSelection(NativeRolePauseKeepsEvidence):
         # Real select_next_issue with one eligible item: the dispatch the idle poll would reach. Roles are unassigned.
         self.p(self.w.checkout, 'checkout_head', return_value='b' * 40)
         self.gh_json.side_effect = self.activity_only_fixture  # the selector's recent-activity read, nothing else
-        self.w.select_next_issue([board_item(OTHER)])
+        self.w.selection.select_next_issue([board_item(OTHER)])
         self.agent.assert_not_called()
         self.assertNotIn('selection_head', cdb.read_checkpoint(self.w) or {},
                          'a paused selection stores no selection_head')
@@ -598,7 +599,7 @@ class NoAutoAdmission(ControllerCase):
 
     def test_no_cycle_invokes_project_item_add_at_runtime(self):
         gh = self.p(controller_github, 'gh_json', return_value={})
-        self.p(self.w, 'related_pr', return_value=None)
+        self.p(self.w.gates, 'related_pr', return_value=None)
         self.items.return_value = [board_item(OTHER)]
         self.agent.return_value = (1, 'failed')
         self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))

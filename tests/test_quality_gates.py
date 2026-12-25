@@ -16,6 +16,7 @@ spec=importlib.util.spec_from_file_location('quality_controller',str(Path(__file
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
+import controller_selection  # noqa: E402
 SHA='a'*40
 MERGE='b'*40
 URL='https://github.com/org/demo/issues/11'
@@ -49,7 +50,7 @@ class Gates(unittest.TestCase):
                                threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'checkout'))
         self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
-        snapshot=patch.object(m.ProjectWorker,'selection_snapshot',return_value={'cursor':0,'facts':{}})  # offline (#150)
+        snapshot=patch.object(controller_selection.Selection,'selection_snapshot',return_value={'cursor':0,'facts':{}})  # offline (#150)
         snapshot.start();self.addCleanup(snapshot.stop)
         self.pr={'number':21,'state':'open','merged_at':None,'draft':False,
                  'head':{'sha':SHA,'repo':{'full_name':'org/demo'}},
@@ -73,7 +74,7 @@ class Gates(unittest.TestCase):
     def patches(self,ci='passed',main='passed',real_related=False,real_ci=False,commits=None):
         stack=ExitStack();self.addCleanup(stack.close)
         if not real_related:
-            stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
+            stack.enter_context(patch.object(self.w.gates,'related_pr',side_effect=lambda *a:dict(self.pr)))
         stack.enter_context(patch.object(controller_github,'pr_data',side_effect=lambda *a:dict(self.pr)))
         # The PR's commit list (pulls/{n}/commits). Default: one commit, the current head (read at call time).
         def listed(path,**kw):
@@ -104,7 +105,7 @@ class Gates(unittest.TestCase):
         stack.enter_context(patch.object(self.w.state.project,'set_status'))
         stack.enter_context(patch.object(self.w.state.project,'active_items',return_value=[self.item]))
         stack.enter_context(patch.object(controller_github,'issue_state',return_value='closed'))
-        stack.enter_context(patch.object(self.w,'review_evidence',side_effect=trusted_review_stub))
+        stack.enter_context(patch.object(self.w.gates,'review_evidence',side_effect=trusted_review_stub))
         return stack
 
     def test_full_flow_one_omo_session_and_real_github_gates(self):
@@ -288,7 +289,7 @@ class Gates(unittest.TestCase):
         self.agent_output=(0,'AUTOCONTROLLER_CI_WAIT: blocked vendor outage')
         self.patches(ci='pending')
         with patch.object(self.w.checkout,'checkout_neutral',return_value=True), \
-             patch.object(self.w,'code_evidence_complete',return_value=True):
+             patch.object(self.w.gates,'code_evidence_complete',return_value=True):
             self.w._cycle('issue',11,URL,None)
         first=self.w.state.retry_map()['issue:11']
         self.assertFalse(bool(cdb.read_checkpoint(self.w)))
@@ -303,11 +304,11 @@ class Gates(unittest.TestCase):
         with patch.object(self.w.execution,'run_wrapper',side_effect=fake_selection), \
              patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(self.w.state.project,'item',return_value=self.item), \
-             patch.object(self.w,'selector_signature',return_value={}), \
+             patch.object(self.w.selection,'selector_signature',return_value={}), \
              patch.object(self.w.checkout,'checkout_neutral',return_value=True), \
-             patch.object(self.w,'code_evidence_complete',return_value=True), \
+             patch.object(self.w.gates,'code_evidence_complete',return_value=True), \
              patch.object(self.w.state,'quota_blocked',return_value=False):
-            self.w.select_next_issue([self.item])
+            self.w.selection.select_next_issue([self.item])
             self.w._cycle('issue',11,URL,self.item)
         cp=cdb.read_checkpoint(self.w)
         self.assertEqual(selection,['selection'])
@@ -332,9 +333,9 @@ class Gates(unittest.TestCase):
         with self.w.state.db.write() as tx:
             tx.finish_task('demo','ci-wait-blocked')
         for linked,phase in ((dict(self.pr),'ci'),({**self.pr,'number':30},'code'),(None,'code')):
-            with patch.object(self.w,'related_pr',return_value=linked), \
+            with patch.object(self.w.gates,'related_pr',return_value=linked), \
                  patch.object(controller_github,'pr_data',return_value=dict(self.pr)):  # the handed-off PR itself is still open
-                cp=self.w.new_task_checkpoint('issue',11,URL)
+                cp=self.w.tasks.new_task_checkpoint('issue',11,URL)
             self.assertEqual(cp['phase'],phase)
             self.assertEqual('ci_wait_sha' in cp,phase=='ci')
 
@@ -535,7 +536,7 @@ class Gates(unittest.TestCase):
                        head={'ref':'renovate/pkg-21','sha':SHA,'repo':{'full_name':'org/demo'}},
                        base={'ref':'main','repo':{'full_name':'org/demo'}})
         self.patches()
-        with patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)):
+        with patch.object(self.w.gates,'related_pr',side_effect=lambda *a:dict(self.pr)):
             self.w._cycle('renovate',21,'https://github.com/org/demo/pull/21',None)
         self.assertFalse(bool(cdb.read_checkpoint(self.w)))
 
@@ -579,7 +580,7 @@ class Gates(unittest.TestCase):
         # A CI wait clock on the same head must not short-circuit a divergence route back to code (no silent loop).
         self.stage('ci',ci_wait_sha=SHA,ci_wait_since=time.time()-2*3600,ci_assess_after=time.time()+3600)
         self.pr['mergeable_state']='behind';self.patches(ci='pending')
-        with patch.object(self.w,'code_evidence_complete',return_value=True):  # the reviewer's loop precondition
+        with patch.object(self.w.gates,'code_evidence_complete',return_value=True):  # the reviewer's loop precondition
             self.w._cycle('issue',11,URL,None)  # ci -> code with feedback
             self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'code')
             self.w._cycle('issue',11,URL,None)  # code must now run the agent, not bounce back to ci
@@ -1071,7 +1072,7 @@ class Gates(unittest.TestCase):
                 self.patches()
                 # No review evidence: the settled text cannot complete the task.
                 with patch.object(controller_github,'gh_json',return_value={}) as post, \
-                     patch.object(self.w,'review_evidence',return_value=(None,'no review',None)), \
+                     patch.object(self.w.gates,'review_evidence',return_value=(None,'no review',None)), \
                      patch.object(self.w.state,'has_marker',return_value=False), \
                      patch.object(self.w.execution,'settled_pending',return_value=False), \
                      patch.object(self.w.checkout,'unpushed_work',return_value=False), \
@@ -1117,7 +1118,7 @@ class Gates(unittest.TestCase):
         self.stage('code')
         with self.w.state.db.write() as tx:
             tx.finish_task('demo','deferred')
-        cp=self.w.new_task_checkpoint('issue',11,URL)
+        cp=self.w.tasks.new_task_checkpoint('issue',11,URL)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('eligible again',cp['review_feedback'])
         self.assertIn('NEW `oracle` review',cp['review_feedback'])

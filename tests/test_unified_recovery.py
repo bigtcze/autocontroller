@@ -25,6 +25,7 @@ m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
+import controller_tasks  # noqa: E402
 
 SHA = 'a' * 40
 REPO = 'example-owner/alpha'
@@ -88,7 +89,7 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
     def test_parked_record_is_restored_as_the_cycle_checkpoint_with_its_pr_linkage(self):
         self.import_legacy(retries={'issue:12': legacy_parked()})
         self.assertIsNone(self.checkpoint(), 'an imported parked task is not the owned checkpoint until restored')
-        self.assertEqual(self.worker.restore_parked()['number'], 12)
+        self.assertEqual(self.worker.tasks.restore_parked()['number'], 12)
         cp = self.checkpoint()
         self.assertEqual((cp['kind'], cp['number'], cp['pr_number'], cp['phase']), ('issue', 12, PR, 'code'))
         self.assertIn('obstacle', cp['review_feedback'])
@@ -102,20 +103,20 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
 
     def test_second_restore_is_a_no_op(self):
         self.import_legacy(retries={'issue:12': legacy_parked()})
-        self.worker.restore_parked()
+        self.worker.tasks.restore_parked()
         first_cp = self.checkpoint()
         first_retries = self.retries()
-        self.assertIsNone(self.worker.restore_parked())
+        self.assertIsNone(self.worker.tasks.restore_parked())
         self.assertEqual(self.checkpoint(), first_cp)
         self.assertEqual(self.retries(), first_retries)
 
     def test_restore_never_replaces_an_already_restored_checkpoint(self):
         """The owned checkpoint is durable before a restore: the next pass must not replace it with the parked copy."""
         self.import_legacy(retries={'issue:12': legacy_parked()})
-        self.assertEqual(self.worker.restore_parked()['number'], 12)
+        self.assertEqual(self.worker.tasks.restore_parked()['number'], 12)
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': 12, 'url': URL, 'phase': 'code', 'pr_number': PR,
                                           'review_feedback': 'restored earlier'})
-        self.assertIsNone(self.worker.restore_parked(), 'an owned checkpoint blocks any second restore')
+        self.assertIsNone(self.worker.tasks.restore_parked(), 'an owned checkpoint blocks any second restore')
         cp = self.checkpoint()
         self.assertEqual(cp['review_feedback'], 'restored earlier', 'the already-durable checkpoint is not replaced')
         self.assertEqual(cp['pr_number'], PR)
@@ -131,7 +132,7 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
         other = {'kind': 'issue', 'number': 99, 'url': 'https://github.com/example-owner/alpha/issues/99',
                  'phase': 'code', 'started': 3.0}
         self.import_legacy(retries={'issue:12': legacy_parked()}, cycle=other)
-        self.assertIsNone(self.worker.restore_parked(), 'the other task keeps the checkout')
+        self.assertIsNone(self.worker.tasks.restore_parked(), 'the other task keeps the checkout')
         self.assertEqual(self.checkpoint()['number'], 99)
         self.assertIn('issue:12', self.worker.state.parked_keys(),
                       'the parked copy is excluded from selection until it can be restored')
@@ -160,10 +161,10 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
         """Finding 4: a restore needs a neutral checkout, as parking did. Otherwise the record is kept, not restored."""
         self.import_legacy(retries={'issue:12': legacy_parked()})
         with patch.object(self.worker.checkout, 'checkout_neutral', return_value=False):
-            self.assertIsNone(self.worker.restore_parked())
+            self.assertIsNone(self.worker.tasks.restore_parked())
         self.assertIsNone(self.checkpoint(), 'no checkpoint is created on a dirty or non-base checkout')
         self.assertIn('issue:12', self.worker.state.parked_keys(), 'the parked copy is kept for a later neutral pass')
-        self.assertEqual(self.worker.restore_parked()['number'], 12)
+        self.assertEqual(self.worker.tasks.restore_parked()['number'], 12)
 
     def test_blocked_only_record_is_made_due_and_keeps_the_rest(self):
         self.import_legacy(retries={'issue:12': {'failures': 2, 'until': 9e12, 'reason': 'blocked: x',
@@ -186,7 +187,7 @@ class LegacyParkedMigrationTests(UnifiedRecoveryBase):
         with patch.object(controller_github, 'gh_json', side_effect=AssertionError('no network')), \
                 patch.object(controller_github, 'gh_api_pages', side_effect=AssertionError('no network')):
             self.import_legacy(retries={'issue:12': legacy_parked()})
-            self.worker.restore_parked()
+            self.worker.tasks.restore_parked()
         self.assertEqual(self.checkpoint()['number'], 12)
 
 
@@ -200,7 +201,7 @@ class FocusedRecoveryTests(UnifiedRecoveryBase):
         held = self.checkpoint()
         self.assertEqual(held['legacy_hold_reason'], 'release-verify')
         with self.assertRaises(m.ControllerError) as raised:
-            self.worker.migrate_legacy_release(dict(held))
+            self.worker.tasks.migrate_legacy_release(dict(held))
         self.assertIn('a tag may already exist', str(raised.exception))
         self.assertEqual(self.checkpoint()['legacy_hold_reason'], 'release-verify',
                          'the refusal must leave the held checkpoint in place')
@@ -244,10 +245,10 @@ class FocusedRecoveryTests(UnifiedRecoveryBase):
     def test_restore_parked_is_idempotent_and_needs_a_neutral_checkout(self):
         self.import_legacy(retries={'issue:12': legacy_parked()})
         with patch.object(self.worker.checkout, 'checkout_neutral', return_value=False):
-            self.assertIsNone(self.worker.restore_parked(), 'a non-neutral checkout restores nothing')
+            self.assertIsNone(self.worker.tasks.restore_parked(), 'a non-neutral checkout restores nothing')
         self.assertIsNone(self.checkpoint())
-        self.assertEqual(self.worker.restore_parked()['number'], 12)
-        self.assertIsNone(self.worker.restore_parked(), 'a second restore is a no-op')
+        self.assertEqual(self.worker.tasks.restore_parked()['number'], 12)
+        self.assertIsNone(self.worker.tasks.restore_parked(), 'a second restore is a no-op')
         self.assertEqual(self.checkpoint()['number'], 12)
         self.assertTrue(self.checkpoint().get('legacy_restored'))
 
@@ -261,7 +262,7 @@ class LegacyRestoredCheckpointTests(UnifiedRecoveryBase):
 
     def restore_and_cycle(self, *, issue_state='open', linked=None, pr=None, gh_error=None):
         self.import_legacy(retries={'issue:12': legacy_parked()})
-        self.assertEqual(self.worker.restore_parked()['number'], 12)
+        self.assertEqual(self.worker.tasks.restore_parked()['number'], 12)
         seen = []
 
         def record_then_stop(*args, **kwargs):
@@ -322,10 +323,10 @@ class AgentObstacleNeverTerminalTests(UnifiedRecoveryBase):
 
     def test_agent_completion_marker_no_longer_carries_an_obstacle_reason(self):
         checkpoint = {'kind': 'issue', 'number': 12, 'phase': 'code'}
-        m.remember_agent_completion(checkpoint, 'code')
+        controller_tasks.remember_agent_completion(checkpoint, 'code')
         self.assertEqual(checkpoint['agent_completed_phase'], 'code')
         self.assertNotIn('agent_blocked_reason', checkpoint)
-        m.clear_agent_completion(checkpoint)
+        controller_tasks.clear_agent_completion(checkpoint)
         self.assertNotIn('agent_completed_phase', checkpoint)
 
     def test_removed_blocker_surface_is_gone_from_the_controller(self):
@@ -333,8 +334,8 @@ class AgentObstacleNeverTerminalTests(UnifiedRecoveryBase):
                      'record_settled_blocker', 'recheck_blockers', 'restore_parked', 'drop_parked',
                      'prune_closed_holds', 'blocker_conditions', 'blockers_of'):
             self.assertFalse(controller_parts.defines(m, name), f'{name} must be removed')
-        self.assertTrue(hasattr(m, 'remember_agent_completion'))
-        self.assertTrue(hasattr(m, 'clear_agent_completion'))
+        self.assertTrue(hasattr(controller_tasks, 'remember_agent_completion'))
+        self.assertTrue(hasattr(controller_tasks, 'clear_agent_completion'))
         self.assertTrue(hasattr(controller_github, '_is_gone'))
         self.assertTrue(hasattr(controller_github, 'repo_readable'))
 
@@ -417,7 +418,7 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
         code_cp = cdb.read_checkpoint(code_worker)
         self.assertEqual(code_cp['phase'], 'code')
         self.assertNotIn('legacy_hold_reason', code_cp)
-        self.assertEqual(code_worker.migrate_legacy_release(dict(code_cp)), code_cp,
+        self.assertEqual(code_worker.tasks.migrate_legacy_release(dict(code_cp)), code_cp,
                          'a pending code checkpoint is not a release checkpoint: it passes through unchanged')
         self.assertEqual(cdb.read_checkpoint(code_worker), code_cp, 'and it is still stored unchanged')
 
@@ -425,7 +426,7 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
         self.assertIsNone(cdb.read_checkpoint(approval_worker) or None,
                           'a release-approval checkpoint is dropped by the import, not resumed')
         self.assertNotIn('issue:12', approval_worker.state.retry_map(), 'its retry key is cleared with it')
-        self.assertIsNone(approval_worker.migrate_legacy_release(None))
+        self.assertIsNone(approval_worker.tasks.migrate_legacy_release(None))
         # #127: the drop is reported once, through the activation's import summary, naming the project
         # and what was dropped. The summary is persisted in meta.import_summary, and only the approval project drops.
         with store.read() as conn:
@@ -444,7 +445,7 @@ class V11PendingWorkAcceptanceTests(unittest.TestCase):
         held = cdb.read_checkpoint(verify_worker)
         self.assertEqual(held['legacy_hold_reason'], 'release-verify')
         with self.assertRaises(m.ControllerError) as refused:
-            verify_worker.migrate_legacy_release(dict(held))
+            verify_worker.tasks.migrate_legacy_release(dict(held))
         self.assertIn('a tag may already exist', str(refused.exception))
         self.assertEqual(cdb.read_checkpoint(verify_worker)['legacy_hold_reason'], 'release-verify',
                          'the refusal leaves the held checkpoint in place')

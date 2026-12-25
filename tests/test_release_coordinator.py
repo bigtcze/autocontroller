@@ -30,6 +30,7 @@ import controller_github  # noqa: E402
 import controller_quota  # noqa: E402
 import controller_state  # noqa: E402
 import controller_execution  # noqa: E402
+import controller_selection  # noqa: E402
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -2095,14 +2096,14 @@ class LegacyCheckpointMigration(CoordinatorHarness):
         self.assertIsNone(cdb.read_checkpoint(self.worker) or None,
                           'a legacy checkpoint before verify is dropped, not resumed')
         self.assertNotIn('issue:12', self.worker.state.retry_map(), 'its retry key is cleared with it')
-        self.assertIsNone(self.worker.migrate_legacy_release(None), 'nothing is left for the runtime to migrate')
+        self.assertIsNone(self.worker.tasks.migrate_legacy_release(None), 'nothing is left for the runtime to migrate')
 
     def test_imported_release_verify_checkpoint_is_held_and_the_worker_refuses_it(self):
         self._import_legacy_cycle(self._checkpoint('release-verify'))
         held = cdb.read_checkpoint(self.worker)
         self.assertEqual(held['legacy_hold_reason'], 'release-verify')
         with self.assertRaises(ctl.ControllerError):
-            self.worker.migrate_legacy_release(held)
+            self.worker.tasks.migrate_legacy_release(held)
 
     def test_legacy_release_keys_the_importer_does_not_know_are_refused_not_silently_dropped(self):
         cycle = dict(self._checkpoint('release-approval'), release_tag='v1.3.0', release_sha=MAIN_A)
@@ -2117,7 +2118,7 @@ class LegacyCheckpointMigration(CoordinatorHarness):
     def test_modern_task_checkpoint_passes_through_untouched(self):
         modern = {'kind': 'issue', 'number': 12, 'url': f'https://github.com/{REPO}/issues/12',
                   'phase': 'code', 'started': 0}
-        self.assertEqual(self.worker.migrate_legacy_release(modern), modern)
+        self.assertEqual(self.worker.tasks.migrate_legacy_release(modern), modern)
 
 
 class QualificationRepairScenario(CoordinatorHarness):
@@ -2576,7 +2577,7 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
                             (self.worker, 'bootstrap_gate', False),
                             (self.worker.execution, 'memory_gate', None),
                             (self.worker.execution, 'ensure_unsafe_group_gone', None),
-                            (self.worker, 'select_next_issue', None)):
+                            (self.worker.selection, 'select_next_issue', None)):
             patcher = mock.patch.object(owner, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -3062,7 +3063,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
                             (self.worker, 'bootstrap_gate', False),
                             (self.worker.execution, 'memory_gate', None),
                             (self.worker.execution, 'ensure_unsafe_group_gone', None),
-                            (self.worker, 'select_next_issue', None)):
+                            (self.worker.selection, 'select_next_issue', None)):
             patcher = mock.patch.object(owner, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -4140,7 +4141,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             return real_pages(path, *a, **k)
         runs = []
         with mock.patch.object(controller_github, 'gh_api_pages', side_effect=listing), \
-                mock.patch.object(ctl.ProjectWorker, 'select_next_issue', side_effect=AssertionError('no selection')), \
+                mock.patch.object(controller_selection.Selection, 'select_next_issue', side_effect=AssertionError('no selection')), \
                 mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             with self.assertRaises(ctl.ControllerError):

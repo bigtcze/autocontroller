@@ -57,7 +57,7 @@ class ReviewTransition(unittest.TestCase):
 
     def patches(self):
         stack=ExitStack();self.addCleanup(stack.close)
-        stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
+        stack.enter_context(patch.object(self.w.gates,'related_pr',side_effect=lambda *a:dict(self.pr)))
         stack.enter_context(patch.object(controller_github,'pr_data',side_effect=lambda *a:dict(self.pr)))
         stack.enter_context(patch.object(self.w.checkout,'checkout_state',return_value=('main',False)))
         stack.enter_context(patch.object(controller_github,'command',return_value=''))
@@ -90,7 +90,7 @@ class ReviewTransition(unittest.TestCase):
 
     def test_migration_preserves_non_review_retries(self):
         self.checkpoint(retries={'issue:68':{'failures':2,'until':9999999999,'reason':'OpenCode exit 75'}})
-        self.w.migrate_legacy_review(cdb.read_checkpoint(self.w))
+        self.w.tasks.migrate_legacy_review(cdb.read_checkpoint(self.w))
         self.assertIn('issue:68',self.w.state.retry_map())
 
     def test_legacy_pending_review_is_drained_before_new_agent_work(self):
@@ -131,8 +131,8 @@ class ReviewTransition(unittest.TestCase):
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
 
     def test_migration_idempotent(self):
-        self.checkpoint();first=self.w.migrate_legacy_review(cdb.read_checkpoint(self.w))
-        second=self.w.migrate_legacy_review(cdb.read_checkpoint(self.w))
+        self.checkpoint();first=self.w.tasks.migrate_legacy_review(cdb.read_checkpoint(self.w))
+        second=self.w.tasks.migrate_legacy_review(cdb.read_checkpoint(self.w))
         self.assertEqual(first,second)
 
     def test_no_custom_verdict_token_survives(self):

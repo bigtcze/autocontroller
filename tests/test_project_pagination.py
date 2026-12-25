@@ -549,7 +549,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                      patch.object(controller_github, 'renovate_prs', return_value=[]), \
                      patch.object(self.worker, '_cycle') as cycle, \
                      patch.object(self.worker, 'release_step') as release, \
-                     patch.object(self.worker, 'select_next_issue') as select:
+                     patch.object(self.worker.selection, 'select_next_issue') as select:
                     with self.assertRaises(m.ControllerError):
                         self.worker.one_iteration()
                 cycle.assert_not_called()
@@ -581,7 +581,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
              patch.object(controller_github, 'renovate_prs', side_effect=renovate), \
              patch.object(m.GitHubProject, 'active_items', autospec=True, side_effect=active), \
              patch.object(self.worker, 'release_step', side_effect=lambda *a, **k: order.append('release')), \
-             patch.object(self.worker, 'select_next_issue', side_effect=lambda *a, **k: order.append('select')):
+             patch.object(self.worker.selection, 'select_next_issue', side_effect=lambda *a, **k: order.append('select')):
             self.worker.one_iteration()
         self.assertLess(order.index('renovate'), order.index('board'))
         self.assertLess(order.index('board'), min(order.index(x) for x in ('release', 'select') if x in order))

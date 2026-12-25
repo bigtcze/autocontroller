@@ -221,17 +221,17 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(restarted.close)
         self.assertTrue(restarted.state.quota_blocked())
     def test_run_cycle_no_auto_done_if_issue_remains_open(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper",return_value=(0,"")),patch.object(controller_github,"issue_state",return_value="open"),patch.object(self.w.state,"retry") as retry:
+        with patch.object(self.w.gates,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper",return_value=(0,"")),patch.object(controller_github,"issue_state",return_value="open"),patch.object(self.w.state,"retry") as retry:
             self.w._cycle("issue",7,"https://github.com/example-owner/example-project/issues/7",None)
             retry.assert_called_once()
     def test_closed_issue_without_verified_pr_never_sets_done(self):
         item=issue(7,"In Progress")
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper") as run,patch.object(controller_github,"issue_state",return_value="closed"),patch.object(self.w.state.project,"set_status") as setter,patch.object(self.w.checkout,"checkout_neutral",return_value=True):
+        with patch.object(self.w.gates,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper") as run,patch.object(controller_github,"issue_state",return_value="closed"),patch.object(self.w.state.project,"set_status") as setter,patch.object(self.w.checkout,"checkout_neutral",return_value=True):
             self.w._cycle("issue",7,item["url"],item)
             run.assert_not_called()
             setter.assert_not_called()
     def test_ordinary_failure_text_does_not_create_quota_block(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(controller_github,"issue_state",return_value="open"):
+        with patch.object(self.w.gates,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(controller_github,"issue_state",return_value="open"):
             self.w._cycle("issue",7,"url",None)
         self.assertFalse(self.w.state.quota_blocked())
 
