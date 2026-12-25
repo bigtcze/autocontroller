@@ -168,7 +168,7 @@ class ControllerReadyTest(unittest.TestCase):
 
 
 class SyncControllerReadyTest(unittest.TestCase):
-    """autonomy-controller.sync_controller_ready: publish only when every worker is initialized."""
+    """controller_activation.sync_controller_ready: publish only when every worker is initialized."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='sync-ready-')

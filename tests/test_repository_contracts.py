@@ -900,11 +900,18 @@ class ControllerModuleContractTests(unittest.TestCase):
     def test_no_test_patches_a_moved_name_on_the_entry_point(self):
         # The controller calls the owning module, so such a patch would change nothing. onboarding.py does call through
         # the entry point (`o.c`), and so does lifecycle_release.controller(); those handles are not listed here.
-        moved = {t.id for node in self.entry.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute)
-                 and isinstance(node.value.value, ast.Name) and node.value.value.id in self.parts for t in node.targets
-                 if isinstance(t, ast.Name) and t.id == node.value.attr}
+        # Handles are matched by name, so a test that loads the entry point must call it one of these.
+        def names(tree, reexports):
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    yield node.name
+                elif isinstance(node, ast.Assign) and (reexports or not (
+                        isinstance(node.value, ast.Attribute) and ast.unparse(node.value.value) in self.parts)):
+                    yield from (t.id for t in node.targets if isinstance(t, ast.Name))
+        moved = {name for tree in self.parts.values() for name in names(tree, True)} - set(names(self.entry, False))
         handles = {'m', 'mod', 'ctl', 'controller'}
-        self.assertIn('gh_json', moved)
+        self.assertLessEqual({'gh_json', 'issue_state', 'ProjectWorker'}, moved)
+        self.assertNotIn('INSTALL_ROOT', moved)
         for path in (ROOT / 'tests').glob('*.py'):
             for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
                 # patch.object(m, 'x'), a helper such as self.p(m, 'x'), setattr, or a (m, 'x', ...) table row.
