@@ -631,6 +631,7 @@ def connect(path: str | os.PathLike[str], *, readonly: bool = False) -> sqlite3.
 # use of them is not checked yet. Rows read from sqlite are dynamic: the loaders that assemble a
 # shape from a column map cast once, at that boundary, and say so in their docstring.
 TaskPhase = Literal["selection", "code", "repair", "ci", "merge", "postmerge"]
+TaskKind = Literal["selection", "issue", "renovate", "maintenance"]
 ReleasePhase = Literal["create", "prepare", "qualify", "approval", "publish", "verify"]
 ReleaseType = Literal["FEATURE", "HOTFIX", "MAINTENANCE"]
 ExecutionStatus = Literal["starting", "running", "resuming", "adopted-active", "settled", "stopped", "unstarted"]
@@ -650,7 +651,7 @@ class Checkpoint(TypedDict, total=False):
     The identity keys kind, number, url and phase are required by the write path at runtime, not by this type,
     because an empty checkpoint (no owned task) is a valid read result.
     """
-    kind: str
+    kind: TaskKind
     number: int
     url: str
     phase: TaskPhase
@@ -718,16 +719,22 @@ class Backoff(TypedDict):
 
 
 class Marker(TypedDict, total=False):
-    """The wrapper's pending marker (the cycle.pending shape). Absent keys are NULL columns."""
+    """The wrapper's pending marker (the cycle.pending shape). Absent keys are NULL columns.
+
+    Types follow the wrapper's writes (opencode-project-safe.py). session_id is None on the create path before
+    OpenCode allocates a session, and boot_id is None when /proc/sys/kernel/random/boot_id cannot be read. The wrapper
+    never writes None to any other key. checkpointed_legacy is the exception to its bool type: the wrapper stores a
+    timestamp there, and storage stores it as 1 (MARKER_BOOLEANS).
+    """
     title: str
     requested_title: str
-    session_id: str
+    session_id: str | None
     session_allocated: bool
     status: ExecutionStatus
     agent: str
     model: str
     pid: int
-    boot_id: str
+    boot_id: str | None
     head_before: str
     resume_attempts: int
     last_resume: float
@@ -2115,7 +2122,10 @@ def _import_release(project: str, pdir: Path, tx: "Tx", summary: dict) -> None:
     if request is not None and (not isinstance(request, dict) or not isinstance(request.get("created_at"), str)):
         raise ImportRefused(path, "request needs created_at as ISO text")
     body = {k: v for k, v in coord.items() if k != "version_scope"}
-    tx.save_release(project, cast(ReleaseCoordinator, body), scope=scope)  # keys and required fields checked above
+    # Checked above: known keys only; type, phase and a non-empty nonce; number null or a positive integer; version_scope;
+    # request (when present) with created_at text. Not checked: tag and the other optional keys. An absent tag or number
+    # is stored as NULL, although ReleaseCoordinator declares tag and number Required.
+    tx.save_release(project, cast(ReleaseCoordinator, body), scope=scope)
     summary["releases"] = summary.get("releases", 0) + 1
 
 

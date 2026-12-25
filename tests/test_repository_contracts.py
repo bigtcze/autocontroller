@@ -585,13 +585,20 @@ class RepositoryContractTests(unittest.TestCase):
         mypy_ini.read(ROOT / 'mypy.ini', encoding='utf-8')
         self.assertEqual(mypy_ini['mypy']['follow_imports'], 'silent')
         self.assertNotIn('ignore_missing_imports', mypy_ini['mypy'])
-        self.assertIn('storage.py', mypy_ini['mypy']['files'])
-        self.assertIn('disallow_untyped_defs', mypy_ini['mypy-storage,github_api,ai_quota,release_policy,native_agents,'
-                                                       'state_copy,dco,bootstrap_policy'])
+        files = [name.strip() for name in mypy_ini['mypy']['files'].split(',')]
+        self.assertIn('storage.py', files)
+        # Every checked module must sit in a strict section (disallow_untyped_defs = true), whatever the header lists.
+        strict = {module.strip() for section in mypy_ini.sections()
+                  if section.startswith('mypy-') and mypy_ini.getboolean(section, 'disallow_untyped_defs', fallback=False)
+                  for module in section[len('mypy-'):].split(',')}
+        for name in files:
+            with self.subTest(module=name):
+                self.assertIn(Path(name).stem, strict)
         # The workflow's checks job must verify the web venv before the typecheck step needs it.
         text = workflow_text('regression.yml')
         checks = text[text.index('\n  checks:'):]
         self.assertIn('run: mise run typecheck', checks)
+        self.assertIn('web-env verify', checks)
         self.assertLess(checks.index('web-env verify'), checks.index('run: mise run typecheck'))
         # ShellCheck must run before actionlint: actionlint skips its ShellCheck integration when shellcheck is absent.
         self.assertEqual([command.split()[0] for command in mise['tasks']['lint']['run']],

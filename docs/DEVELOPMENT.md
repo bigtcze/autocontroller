@@ -52,9 +52,11 @@ Type checking does not cover the modules below. Imports from them are followed s
 
 To move a module into the checked set:
 
-1. Run mypy on it (`mypy MODULE.py`) and fix the errors it reports.
-2. Annotate its functions.
-3. Add it to `files` in `mypy.ini` and to the `disallow_untyped_defs` section.
+1. List what it still needs: `mise exec -- mypy --disallow-untyped-defs MODULE.py`. Plain `mypy MODULE.py` is not
+   enough: it does not report unannotated functions, so it exits 0 on a module that is not yet typed.
+2. Annotate the functions that step 1 lists and fix the type errors it reports. Repeat step 1 until it exits 0.
+3. Add it to `files` in `mypy.ini` and to the strict `[mypy-...]` section header (the one with
+   `disallow_untyped_defs = True`). The contract test fails if a module is in `files` but not in that section.
 4. Remove it from the unchecked list above.
 
 Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`, `release_artifacts.py`, `opencode_probe.py`), then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`, and last `autonomy-controller.py`, which adopts the storage shapes at its call sites.
