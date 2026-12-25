@@ -18,9 +18,11 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import storage
 
@@ -113,7 +115,7 @@ def parse_debug(stderr: str) -> tuple[list[dict], str]:
     """Extract response headers and CLI error text, excluding HTTP request and response bodies."""
     lines = stderr.splitlines()
     blocks: list[dict] = []
-    cur = None
+    cur: dict | None = None
     in_trace = False
     in_headers = False
     errors: list[str] = []
@@ -156,14 +158,15 @@ def _iso(stamp: float) -> str:
 
 
 class Budget:
-    def __init__(self, *, clock=time.time, runner=None):
+    def __init__(self, *, clock: Callable[[], float] = time.time,
+                 runner: Callable[..., subprocess.CompletedProcess[str]] | None = None) -> None:
         self.clock = clock
         self._runner = runner  # test seam; None means subprocess.run, looked up at call time
         self._cv = threading.Condition(threading.Lock())
         self._queue: deque[object] = deque()
         self._in_flight = 0
         self._stop: threading.Event | None = None
-        self._admission = None
+        self._admission: Callable[[], bool] | None = None
         self._store: storage.Store | None = None
         self._saved_at: float | None = None
         self._dirty = False  # set under _cv by _save; _flush writes outside _cv
@@ -175,7 +178,8 @@ class Budget:
         self.failures: dict[str, int] = {}
         self.counters: dict[str, dict] = {}
 
-    def configure(self, store: storage.Store | None, *, stop: threading.Event, admission=None):
+    def configure(self, store: storage.Store | None, *, stop: threading.Event,
+                  admission: Callable[[], bool] | None = None) -> None:
         """Persist budget state in ``store`` (controller.db) and install stop/drain admission checks.
 
         ``store=None`` keeps the budget in memory only (no persistence, no reads).
@@ -197,17 +201,17 @@ class Budget:
             # Malformed or unreadable budget state is ignored (never trusted); it is a cache, not evidence.
             LOG.warning("Ignoring unreadable GitHub API state in controller.db: %s", exc)
 
-    def bind_project(self, name: str | None):
+    def bind_project(self, name: str | None) -> None:
         """Attribute this thread's gh invocations to a project (counters only, never a budget partition)."""
         self._tls.project = name
 
-    def add_points(self, points: int):
+    def add_points(self, points: int) -> None:
         """GraphQL points reported by GitHub (rateLimit.cost) for a controller query."""
         with self._cv:
             self._count("points", int(points))
 
-    def run(self, argv: list[str], *, cwd: Path | None = None, timeout=120,
-            env: dict | None = None, input: str | None = None) -> tuple[int, str, str]:
+    def run(self, argv: list[str], *, cwd: Path | None = None, timeout: float = 120,
+            env: dict[str, str] | None = None, input: str | None = None) -> tuple[int, str, str]:
         """(rc, stdout, gh error text). Raises RateLimited before a call or on a throttled response."""
         scope = scope_for(argv)
         try:
@@ -252,7 +256,7 @@ class Budget:
             self._flush()
 
     @contextmanager
-    def _slot(self):
+    def _slot(self) -> Iterator[None]:
         """A bounded in-flight slot, granted in FIFO order; gives up promptly when the controller stops."""
         ticket = object()
         with self._cv:
@@ -276,7 +280,8 @@ class Budget:
                 self._in_flight -= 1
                 self._cv.notify_all()
 
-    def _exec(self, argv, cwd, timeout, env, input=None) -> tuple[int, str, str]:
+    def _exec(self, argv: list[str], cwd: Path | None, timeout: float, env: dict[str, str] | None,
+              input: str | None = None) -> tuple[int, str, str]:
         if len(argv) > 1 and argv[1] in DEBUG_SUBCOMMANDS:
             env = {**(os.environ if env is None else env), "GH_DEBUG": "api"}
         run = self._runner or subprocess.run
@@ -292,13 +297,13 @@ class Budget:
     def _draining(self) -> bool:
         return self._admission is not None and self._admission()
 
-    def _check_admission(self):
+    def _check_admission(self) -> None:
         if self._stop is not None and self._stop.is_set():
             raise Stopped("controller stopping; GitHub call not started")
         if self._draining():
             raise Stopped("controller draining; GitHub call not started")
 
-    def _gate(self, scope: str):
+    def _gate(self, scope: str) -> None:
         now = self.clock()
         with self._cv:
             active = []
@@ -333,8 +338,9 @@ class Budget:
             return len(argv) > 2 and argv[2] in {"create", "delete", "edit", "upload", "view"}
         return argv[1] in {"project", "pr", "issue", "label"}
 
-    def _observe(self, scope: str, rc: int, error: str, blocks: list[dict], graphql_error: bool,
-                 *, count_cli: bool = True, allow_probe: bool = False, count_no_headers: bool = True):
+    def _observe(self, scope: str, rc: int, error: str, blocks: list[dict[str, Any]], graphql_error: bool,
+                 *, count_cli: bool = True, allow_probe: bool = False,
+                 count_no_headers: bool = True) -> tuple[RateLimited | None, bool]:
         """Publish observations and any cooldown under the slot; return (throttle, probe needed)."""
         now = self.clock()
         headered = [b for b in blocks if "remaining" in b]
@@ -420,7 +426,7 @@ class Budget:
         except (CommandError, ValueError, Stopped):
             return False
 
-    def _record_observation(self, name: str, entry: dict, observed_at: float):
+    def _record_observation(self, name: str, entry: dict[str, Any], observed_at: float) -> None:
         """Keep the newest window, never erasing known exhaustion within an active window."""
         reset = entry.get("reset")
         previous = self.obs.get(name)
@@ -453,18 +459,18 @@ class Budget:
         self._save(force=True)
         return RateLimited(name, until, reason)
 
-    def _count_probe_cli(self):
+    def _count_probe_cli(self) -> None:
         with self._cv:
             self._count("cli")
 
-    def _count(self, field: str, n: int = 1):  # caller holds _cv
+    def _count(self, field: str, n: int = 1) -> None:  # caller holds _cv
         hour = int(self.clock() // HOUR)
         project = getattr(self._tls, "project", None) or "(unbound)"
         bucket = self.counters.setdefault(project, {}).setdefault(
             str(hour), {"cli": 0, "http": 0, "no_headers": 0})
         bucket[field] = bucket.get(field, 0) + n  # "points" appears only once GitHub reported a cost
 
-    def _save(self, force: bool = False):  # caller holds _cv; the write happens later in _flush
+    def _save(self, force: bool = False) -> None:  # caller holds _cv; the write happens later in _flush
         now = self.clock()
         hour = int(now // HOUR)
         # Only the current and previous hour are kept, in memory as well as on disk.
@@ -481,18 +487,21 @@ class Budget:
         self._saved_at = now
         self._dirty = True
 
-    def _flush(self):
+    def _flush(self) -> None:
         """Write the newest snapshot outside _cv, so no lock is held during fsync/IO."""
         with self._io:
             with self._cv:
-                if not self._dirty:
+                # _dirty is set only by _save, which runs only with a store (see _save). A store is never cleared
+                # back to None after configure(store), so the store read here is the one _save saw.
+                store = self._store
+                if not self._dirty or store is None:
                     return
                 self._dirty = False
                 snapshot = copy.deepcopy({"saved_at": self.clock(), "resources": self.obs,
                                           "cooldowns": self.cooldowns, "failures": self.failures,
                                           "counters": self.counters})
             try:
-                with self._store.write() as tx:
+                with store.write() as tx:
                     tx.save_budget(snapshot)
             except (storage.StorageError, sqlite3.Error, ValueError, OSError) as exc:
                 # The budget is advisory: a failed write is warned about and never raised. The next _save marks it dirty again.

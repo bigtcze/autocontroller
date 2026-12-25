@@ -1,7 +1,9 @@
 """Versioned repository onboarding contract, separate from runtime state."""
 from __future__ import annotations
 import base64
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 VERSION = '1'
 ROOT = Path(__file__).resolve().parent
@@ -33,7 +35,7 @@ def missing(paths: set[str]) -> list[str]:
     return result
 
 
-def remote_errors(gh_json, repo: str, sha: str, version: str) -> list[str]:
+def remote_errors(gh_json: Callable[..., Any], repo: str, sha: str, version: str) -> list[str]:
     # GitHub contents at the exact candidate commit; no mutable branch lookup.
     tree = gh_json('api', f'repos/{repo}/git/trees/{sha}?recursive=1')
     if tree.get('truncated') or not isinstance(tree.get('tree'), list):

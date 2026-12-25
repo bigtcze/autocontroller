@@ -3,8 +3,9 @@
 ## Commands
 
 ```sh
-mise run ci                       # = syntax + lint (pinned) + test
+mise run ci                       # = syntax + lint (pinned) + typecheck + test + web
 mise run lint                     # ruff check, shellcheck (shell files), actionlint (workflows)
+mise run typecheck                # incremental mypy: core typed modules (mypy.ini) and web_app.py (web venv); dev/CI only
 bash scripts/check-syntax.sh      # py_compile all Python, bash -n, JSON validation
 bash scripts/offline-tests.sh     # full unittest suite, hermetic
 bash scripts/offline-tests.sh settled  # one static group (scripts/test-groups.txt), same environment
@@ -53,11 +54,13 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   (no `pull_request_target`, no secrets, pinned actions, aggregate `required`),
   `config.example.json` globals matching the controller's defaults, CI/release
   images digest-pinned with a Renovate docker manager, and `mise.toml` pinning
-  ruff, ShellCheck and actionlint with `ci` running lint, every tracked sh/bash entry point
-  covered by ShellCheck, and absence of personal paths/tokens.
+  ruff, ShellCheck, actionlint, mypy and uv (uv installs mypy through the pipx backend), with `ci` running
+  lint and typecheck, and `mypy.ini` compared exactly (its options; its checked-file list equals its single
+  strict section), every tracked sh/bash entry point covered by ShellCheck, and absence of personal
+  paths/tokens.
 - **CI matrix**: `.github/workflows/regression.yml` runs syntax checks, one `tests` job per
   group in `scripts/test-groups.txt` (together the full hermetic suite on every PR and `main` push),
-  and `mise run lint` (Ruff, ShellCheck, actionlint) plus `mise run web`. Each
+  and `mise run lint` (Ruff, ShellCheck, actionlint), `mise run typecheck` (mypy; its job first installs and verifies the web venv) plus `mise run web`. Each
   of `debian:12`, `debian:13`, `ubuntu:24.04`, `ubuntu:26.04` containers
   (digest-pinned; Renovate maintains the digests) runs the lightweight
   compatibility smoke `scripts/compat-smoke.sh` as an unprivileged user. Release

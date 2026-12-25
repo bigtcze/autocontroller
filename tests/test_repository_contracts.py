@@ -4,6 +4,7 @@ Deliberately simple: workflows are checked by text patterns rather than a YAML
 parser so the suite stays dependency-free.
 """
 import ast
+import configparser
 import json
 import os
 from pathlib import Path
@@ -449,6 +450,11 @@ class RepositoryContractTests(unittest.TestCase):
         vm_refs = {ref for ref in USES.findall(block) if ref.startswith('jdx/mise-action@')}
         self.assertEqual(vm_refs, {pin})
         self.assertIn('npm ci --no-audit --no-fund --ignore-scripts', block)
+        # Both jobs build the GUI and need only Node: a default mise-action install would also install uv and
+        # mypy from mise.toml. Pin that scope in each workflow's mise-action step.
+        for name, job_text in (('release.yml', workflow_text('release.yml')), ('vm-lifecycle.yml', block)):
+            with self.subTest(workflow=name):
+                self.assertRegex(job_text, r'jdx/mise-action@[^\n]*\n\s+with:\n\s+install: true\n(?:\s+#[^\n]*\n)*\s+install_args: node\n')
 
     def test_vm_job_passes_the_packages_directory_to_the_run_step(self):
         block = self._vm_job_steps()
@@ -569,10 +575,35 @@ class RepositoryContractTests(unittest.TestCase):
 
     def test_mise_pins_lint_tools_exactly_and_ci_runs_lint_syntax_and_test(self):
         mise = tomllib.loads((ROOT / 'mise.toml').read_text(encoding='utf-8'))
-        for tool in ('ruff', 'shellcheck', 'actionlint'):
+        for tool in ('ruff', 'shellcheck', 'actionlint', 'uv', 'pipx:mypy'):
             with self.subTest(tool=tool):
                 self.assertRegex(mise['tools'][tool], r'^\d+\.\d+\.\d+$')
-        self.assertTrue({'lint', 'syntax', 'test', 'web'} <= set(mise['tasks']['ci']['depends']))
+        self.assertTrue({'lint', 'syntax', 'typecheck', 'test', 'web'} <= set(mise['tasks']['ci']['depends']))
+        # Type checking (issue #153) is dev/CI only: its tools are pinned here, and the core invocation is driven by
+        # mypy.ini, whose checked-file list and strictness must not drift silently.
+        typecheck = mise['tasks']['typecheck']['run']
+        self.assertEqual(typecheck[0], 'mypy')
+        self.assertIn('python3 management.py web-env verify', typecheck)
+        self.assertTrue(any(command.startswith('mypy --python-executable') and command.endswith('web_app.py')
+                            for command in typecheck))
+        mypy_ini = configparser.ConfigParser()
+        mypy_ini.read(ROOT / 'mypy.ini', encoding='utf-8')
+        # Exact comparison: every option of [mypy] and every section is compared, so a relaxing option (ignore_errors,
+        # exclude, disable_error_code) or an extra per-module section fails here. Dropping a module from both the
+        # files list and the strict header is not detected.
+        config = {name: dict(mypy_ini[name]) for name in mypy_ini.sections()}
+        core = config.pop('mypy')
+        files = [name.strip().removesuffix('.py') for name in core.pop('files').split(',')]
+        self.assertIn('storage', files)
+        self.assertEqual(core, {'python_version': '3.11', 'follow_imports': 'silent', 'check_untyped_defs': 'True',
+                                'warn_unused_ignores': 'True', 'warn_redundant_casts': 'True'})
+        self.assertEqual(config, {'mypy-' + ','.join(files): {'disallow_untyped_defs': 'True'}})
+        # The workflow's checks job must verify the web venv before the typecheck step needs it.
+        text = workflow_text('regression.yml')
+        checks = text[text.index('\n  checks:'):]
+        self.assertIn('run: mise run typecheck', checks)
+        self.assertIn('web-env verify', checks)
+        self.assertLess(checks.index('web-env verify'), checks.index('run: mise run typecheck'))
         # ShellCheck must run before actionlint: actionlint skips its ShellCheck integration when shellcheck is absent.
         self.assertEqual([command.split()[0] for command in mise['tasks']['lint']['run']],
                          ['ruff', 'shellcheck', 'actionlint'])

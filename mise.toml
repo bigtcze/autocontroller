@@ -4,12 +4,16 @@
 # distribution python3 (>= 3.11) that the supported OS images provide, and the
 # offline runner refuses anything older. Do not add a [tools] python entry.
 # ruff, ShellCheck and actionlint are dev/CI-only lint tools, pinned exactly; they are never runtime dependencies.
+# mypy is a dev/CI-only type checker (`mise run typecheck`), pinned exactly and never a runtime dependency. The
+# pipx backend needs uv to install it; uv exists only to install mypy here and is not used by the product.
 min_version = "2026.1.0"
 
 [tools]
 ruff = "0.17.8"
 shellcheck = "0.12.0"
 actionlint = "1.7.12"
+uv = "0.14.0"
+"pipx:mypy" = "2.5.0"
 # Node is dev/CI/build-only tooling for the web GUI (web/). It is never a runtime dependency of the controller or
 # the web service; the release output is static files in web/dist.
 node = "26.15.1"
@@ -41,6 +45,14 @@ description = "Web GUI: npm ci (lockfile), npm ls (installed tree matches manife
 dir = "web"
 run = ["npm ci --no-audit --no-fund", "npm ls --all", "npm run api:check", "npm run typecheck", "npm test", "npm run build"]
 
+[tasks.typecheck]
+description = "Incremental mypy: the core typed modules (mypy.ini) and web_app.py against the private web venv (dev/CI only)"
+run = [
+  "mypy",
+  "python3 management.py web-env verify",
+  "mypy --python-executable \"$(python3 -c 'import pathlib, management as m; print(m.python_of(m.web_venv_dir(pathlib.Path(\".\").resolve())))')\" web_app.py",
+]
+
 [tasks.ci]
 description = "Everything the required PR check runs"
-depends = ["syntax", "lint", "test", "web"]
+depends = ["syntax", "lint", "typecheck", "test", "web"]

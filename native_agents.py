@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
+from typing import Any
 
 ROLES = ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')
 SUBAGENT_ROLES = ('fixer', 'oracle', 'designer', 'explorer')
@@ -199,7 +201,7 @@ _MODEL_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+')
 _VARIANT_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
 
 
-def unassigned_roles(role_models: dict, managed_doc: dict) -> list:
+def unassigned_roles(role_models: dict, managed_doc: dict) -> list[str]:
     """The native roles that have no model: the ones a session would start without one.
 
     A non-empty top-level `model` in the managed config is the default every role falls back to, so nothing is
@@ -217,8 +219,8 @@ def derived_agents(role_models: dict) -> dict:
     A role without a row gets no `model`/`variant` key, so the managed config's default model applies.
     Unknown role keys are ignored here; the storage layer refuses them.
     """
-    agents = {'build': {'disable': True}, 'general': {'disable': True},
-              'explore': {'disable': True}, 'plan': {'disable': True}}
+    agents: dict[str, dict[str, object]] = {'build': {'disable': True}, 'general': {'disable': True},
+                                            'explore': {'disable': True}, 'plan': {'disable': True}}
     for role in ROLES:
         entry = {
             'mode': MODES[role],
@@ -242,7 +244,7 @@ def derived_agents(role_models: dict) -> dict:
     return agents
 
 
-def role_mismatches(role: str, got, want: dict) -> list[str]:
+def role_mismatches(role: str, got: Any, want: dict) -> list[str]:
     """Differences between one `/api/agent/<role>` payload (`got`, None when absent) and its derived definition."""
     if not isinstance(got, dict):
         return [f'{role}: not resolved on the server']
@@ -270,7 +272,9 @@ READY_POLL_SECONDS = 0.5
 READY_DEADLINE_SECONDS = 10.0
 
 
-def poll_ready(read, path: str, check, *, sleep=time.sleep, clock=time.monotonic, deadline=None) -> list[str]:
+def poll_ready(read: Callable[[str], Any], path: str, check: Callable[[Any], list[str]], *,
+               sleep: Callable[[float], object] = time.sleep, clock: Callable[[], float] = time.monotonic,
+               deadline: float | None = None) -> list[str]:
     """`check(got)` mismatches for one `read(path)`, polling only while the answer is cold (None, i.e. 404/empty).
 
     `check` is called on every present answer, so a wrong value returns its mismatches immediately.
@@ -284,7 +288,13 @@ def poll_ready(read, path: str, check, *, sleep=time.sleep, clock=time.monotonic
         sleep(READY_POLL_SECONDS)
 
 
-def verify_agents(read, location_query: str, expected: dict, *, sleep=time.sleep, clock=time.monotonic) -> list[str]:
+def _role_check(role: str, want: dict) -> Callable[[Any], list[str]]:
+    """The poll check for one role: its live payload must match its derived definition."""
+    return lambda got: role_mismatches(role, got, want)
+
+
+def verify_agents(read: Callable[[str], Any], location_query: str, expected: dict, *,
+                  sleep: Callable[[float], object] = time.sleep, clock: Callable[[], float] = time.monotonic) -> list[str]:
     """Mismatches between the live server's five roles at one location and `expected` (from derived_agents).
 
     `read(path)` returns the parsed `data` of an OpenCode API GET, or None when the server answers 404 or empty.
@@ -296,6 +306,6 @@ def verify_agents(read, location_query: str, expected: dict, *, sleep=time.sleep
     problems = []
     for role in ROLES:
         path = f'/api/agent/{role}{location_query}'
-        problems.extend(poll_ready(read, path, lambda got, role=role: role_mismatches(role, got, expected[role]),
-                                   sleep=sleep, clock=clock, deadline=deadline))
+        check = _role_check(role, expected[role])
+        problems.extend(poll_ready(read, path, check, sleep=sleep, clock=clock, deadline=deadline))
     return problems

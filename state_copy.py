@@ -29,6 +29,7 @@ import re
 import shutil
 import sqlite3
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -195,7 +196,7 @@ def required_space(entries: list[Entry]) -> tuple[int, int]:
     return total + total * SPACE_MARGIN_PERCENT // 100 + SPACE_MARGIN_BYTES, total
 
 
-def ensure_space(root: Path, entries: list[Entry], free_bytes=None) -> None:
+def ensure_space(root: Path, entries: list[Entry], free_bytes: Callable[[Path], int] | None = None) -> None:
     """Refuse before any stop when the install-root filesystem cannot hold the copy (decision 3).
 
     free_bytes(path) -> int is injectable so tests never fill a disk.

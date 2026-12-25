@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import os
 import secrets
 import sqlite3
 import threading
@@ -46,7 +47,7 @@ import time
 import weakref
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
 
 import storage
 
@@ -70,7 +71,7 @@ def variant_of(ref: Mapping) -> str | None:
     return variant if isinstance(variant, str) and variant.strip() else None
 
 
-def ref_identity(ref) -> Model | None:
+def ref_identity(ref: object) -> Model | None:
     """(provider_id, model_id, variant) of an OpenCode model ref, or None when absent or malformed."""
     if not isinstance(ref, Mapping):
         return None
@@ -88,7 +89,7 @@ def _lock_path(db_path: Path) -> Path:
     return Path(db_path).with_name(QUOTA_LOCK_NAME)
 
 
-def _db_state(db_path) -> dict | None:
+def _db_state(db_path: str | os.PathLike[str]) -> dict[str, Any] | None:
     """Quota state read-only from controller.db, or None when the database is missing or unreadable.
 
     Callers fail closed on None. A database with empty quota tables is a valid open state.
@@ -101,12 +102,11 @@ def _db_state(db_path) -> dict | None:
 
 
 @contextmanager
-def _file_lock(db_path):
+def _file_lock(db_path: str | os.PathLike[str]) -> Iterator[None]:
     lock_path = _lock_path(Path(db_path))
     lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with lock_path.open("a", encoding="utf-8") as stream:
         try:
-            import os
             os.chmod(lock_path, 0o600)
         except OSError:
             pass
@@ -118,7 +118,9 @@ def _file_lock(db_path):
 
 
 @contextmanager
-def paid_admission(db_path, *, project_source=None, attempt_id=None, evidence=None):
+def paid_admission(db_path: str | os.PathLike[str], *, project_source: str | None = None,
+                  attempt_id: str | None = None,
+                  evidence: Mapping[str, Iterable[str] | None] | None = None) -> Iterator[bool]:
     """Yield whether a new paid CLI turn is allowed, under the shared lock.
 
     Optional project evidence is checked under this same lock before recovery.
@@ -142,7 +144,8 @@ def paid_admission(db_path, *, project_source=None, attempt_id=None, evidence=No
         yield allowed
 
 
-def project_attribution(db_path, source_id: str, attempt_id: str, identities) -> dict:
+def project_attribution(db_path: str | os.PathLike[str], source_id: str, attempt_id: str,
+                        identities: Iterable[str]) -> dict[str, tuple[str, ...]]:
     """Return the gate's explicit model attribution for this attempt's identities (read-only, locked)."""
     with _file_lock(db_path):
         raw = _db_state(db_path)
@@ -312,6 +315,15 @@ def _parse_model(key: str) -> Model:
     return parsed[0], parsed[1], parsed[2]
 
 
+class QuotaAdapter(Protocol):
+    """The per-tick adapter that ``QuotaCoordinator.tick`` drives (duck-typed; checked by mypy, not a base class)."""
+
+    def reconcile(self, model: Model, session_id: str, turn_id: str) -> Any: ...
+    def ensure_session(self, model: Model, session_id: str) -> Any: ...
+    def preflight(self, model: Model, session_id: str, turn_id: str) -> Any: ...
+    def submit(self, model: Model, session_id: str, turn_id: str) -> Any: ...
+
+
 class QuotaCoordinator:
     """Persistent model quota reports plus one serialized native probe turn."""
 
@@ -321,12 +333,12 @@ class QuotaCoordinator:
     # last entry applies to every later failure). Counted once on entry to a wait phase; reset on success.
     RETRY_DELAYS = (60.0, 120.0, 240.0, 480.0, 600.0)
 
-    def __init__(self, db_path, lock: threading.Lock,
+    def __init__(self, db_path: str | os.PathLike[str], lock: threading.Lock,
                  *, clock: Callable[[], float] = time.time,
                  session_id_factory: Callable[[], str] | None = None,
                  turn_id_factory: Callable[[], str] | None = None,
                  legacy_model_resolver: Callable[[], Model | None] | None = None,
-                 release_model_resolver: Callable[[], Model | None] | None = None):
+                 release_model_resolver: Callable[[], Model | None] | None = None) -> None:
         self.path = Path(db_path)
         self.lock = lock
         # Opened on first use, so constructing a coordinator (for example in --check) never creates or opens the DB.
@@ -370,7 +382,7 @@ class QuotaCoordinator:
         return _validate_state(self._db().load_quota())
 
     @contextmanager
-    def _rmw(self):
+    def _rmw(self) -> Iterator[tuple[dict[str, Any], Callable[[], None]]]:
         """Yield ``(state, mark)`` for an in-place update; the state is saved only when ``mark()`` was called.
 
         The load and the save share one BEGIN IMMEDIATE transaction, so no other writer can interleave between
@@ -386,7 +398,7 @@ class QuotaCoordinator:
                 tx.save_quota(state)
 
     @staticmethod
-    def _normalize_reports(reports) -> list[dict]:
+    def _normalize_reports(reports: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         """Canonicalize latest terminal identities for one stable source slot."""
         normalized = {}
         for entry in reports:
@@ -399,7 +411,8 @@ class QuotaCoordinator:
             normalized[identity] = {"model": list(model), "terminal_id": terminal_id}
         return [normalized[k] for k in sorted(normalized)]
 
-    def report_failures(self, source_id: str, reports, *, resolves_legacy: bool = False) -> bool:
+    def report_failures(self, source_id: str, reports: Iterable[dict[str, Any]], *,
+                        resolves_legacy: bool = False) -> bool:
         """Merge a latest source snapshot; return whether new evidence was added.
 
         ``source_id`` is a stable bounded slot (for example one project worker or
@@ -438,7 +451,7 @@ class QuotaCoordinator:
             mark()
             return bool(new_rows)
 
-    def report_unresolved(self, source_id: str, attempt_id: str, identities) -> bool:
+    def report_unresolved(self, source_id: str, attempt_id: str, identities: str | Iterable[str]) -> bool:
         """Record a release caller's unresolved identities for one attempt, without eviction.
 
         Identities are retained per attempt exactly like project observations: a new
@@ -474,8 +487,9 @@ class QuotaCoordinator:
             mark()
             return True
 
-    def report_project_observation(self, source_id: str, attempt_id: str, reports,
-                                   unresolved, *, malformed=(), resolves_legacy=False) -> bool:
+    def report_project_observation(self, source_id: str, attempt_id: str, reports: Iterable[dict[str, Any]],
+                                   unresolved: Iterable[str], *, malformed: Iterable[str] = (),
+                                   resolves_legacy: bool = False) -> bool:
         """Merge complete quota evidence for the wrapper-owned current attempt.
 
         ``malformed`` identities (a present but invalid variant) are kept as a fail-closed marker
@@ -577,7 +591,7 @@ class QuotaCoordinator:
                     if _pending(record)]
 
     @staticmethod
-    def _resolve_model(resolver) -> Model | None:
+    def _resolve_model(resolver: Callable[[], Model | None] | None) -> Model | None:
         """Ask an injected resolver; any failure or malformed identity means no model."""
         if not resolver:
             return None
@@ -651,7 +665,7 @@ class QuotaCoordinator:
         with self.lock, _file_lock(self.path):
             return self._read()
 
-    def evidence_sources(self, model) -> list[str] | None:
+    def evidence_sources(self, model: Any) -> list[str] | None:  # untrusted caller input; malformed -> None below
         """Return source slots for this model's pending generation, not historical evidence.
 
         ``None`` means unknown scope and requires the caller's all-enabled-project fallback;
@@ -691,7 +705,7 @@ class QuotaCoordinator:
         except (TypeError, ValueError, KeyError):
             return None
 
-    def tick(self, adapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
+    def tick(self, adapter: QuotaAdapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
         """Perform one bounded step; return fixed non-sensitive status tokens only."""
         self._resolve_legacy()
         with self.lock, _file_lock(self.path), self._rmw() as (state, mark):

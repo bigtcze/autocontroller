@@ -84,7 +84,10 @@ jobs:
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install: true
-          # Node comes from mise.toml (pinned); the web build is dev/CI tooling only, never a runtime dependency.
+          # Install only Node here. This job builds web/dist; the default install would also install uv and mypy
+          # (mise.toml [tools]), which this job does not use. Node comes from mise.toml (pinned); the web build is
+          # dev/CI tooling only, never a runtime dependency.
+          install_args: node
       - name: Build the compiled GUI once (read-only input for every container)
         # The same mise-pinned Node and the committed lockfile as `mise run web`. The archive's web/dist is this
         # output; each container mounts it read-only. The publish job gets it as web-dist and checks its digest.
