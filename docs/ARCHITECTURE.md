@@ -242,7 +242,25 @@ Foreground work is not visible in the SSE state after a reconnect, a first conne
 
 ## State storage
 
-All controller state lives in one SQLite database, `state/controller.db` (mode 0600; `state/` is 0700). `storage.py` is the only module that runs SQL. Callers use typed operations: reads go through `Store`, and writes go through `with store.write() as tx:`, which runs one `BEGIN IMMEDIATE` transaction per call. Connections are per thread and use `foreign_keys=ON`, `synchronous=FULL`, `busy_timeout=5000` and `journal_mode=WAL`. Read-only opens (`status`, `doctor`, `remove` checks) use a `mode=ro` URI and never migrate or write. *Enforced.*
+All controller state lives in one SQLite database, `state/controller.db` (mode 0600; `state/` is 0700). `storage.py` is its public interface and callers import only that module (see [Storage modules](#storage-modules)). Callers use typed operations: reads go through `Store`, and writes go through `with store.write() as tx:`, which runs one `BEGIN IMMEDIATE` transaction per call. Connections are per thread and use `foreign_keys=ON`, `synchronous=FULL`, `busy_timeout=5000` and `journal_mode=WAL`. Read-only opens (`status`, `doctor`, `remove` checks) use a `mode=ro` URI and never migrate or write. *Enforced.*
+
+### Storage modules
+
+| Module | Responsibility |
+| --- | --- |
+| `storage.py` | Public interface: `SCHEMA_READ_WRITE` and the version gate (`connect`), `Store` (per-thread connections and the one write transaction), create, migrate, activate and dry run, the transition gate. Re-exports the public names of the parts |
+| `storage_connection.py` | Storage errors, database location, connection pragmas, and the `Reads` and `Writes` bases |
+| `storage_schema.py` | Closed value sets, the DDL of every schema version, `SCHEMA_VERSION` and the migration runner |
+| `storage_projects.py` | Projects, notices, worker backoff, runtime flags, memory grants and counters |
+| `storage_tasks.py` | Checkpoints and review evidence, parked tasks, retries, Issue blockers, recovery |
+| `storage_executions.py` | Executions and the wrapper's pending marker |
+| `storage_releases.py` | Release coordinator, evidence and scope, decision, release caches |
+| `storage_quota.py` | AI quota state and GitHub budget snapshots |
+| `storage_models.py` | Role models and the model catalog |
+| `storage_transaction.py` | `Tx`: the write operations of every domain on one connection, and pruning across domains |
+| `storage_import.py` | Import of the v1.0.0 / main JSON files into an open `Tx`, and their retirement |
+
+Imports go one way: `storage.py` imports the parts, and no part imports `storage.py`. The domain modules do not import each other. They hold operations, not transactions: `Store` inherits every domain's reads and `Tx` every domain's writes, so one `with store.write() as tx:` still covers changes to several domains atomically. *Enforced* (`tests/test_repository_contracts.py`). `SCHEMA_READ_WRITE` must stay a literal in `storage.py`, because `lifecycle.py` reads it from a target release's file without importing it. In the program list the parts come before `storage.py`, so an interrupted copy never leaves a new `storage.py` without them.
 
 The schema version (currently 6, which added `issue_blockers`) is recorded in `PRAGMA user_version`. Migrations are an ordered list, each applied in its own transaction together with its `user_version` bump. A database whose version is not in `SCHEMA_READ_WRITE` is refused, never recreated or cleared.
 

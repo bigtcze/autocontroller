@@ -139,7 +139,7 @@ class InterruptedSwapCrashSafetyTest(Base):
         import tempfile as tf
         with tf.TemporaryDirectory(prefix='crash-tree-') as tmp:
             tree = Path(tmp)
-            for name in ('lifecycle.py', 'storage.py', 'release_artifacts.py', 'release_policy.py', 'github_api.py',
+            for name in ('lifecycle.py', *(p.name for p in ROOT.glob('storage*.py')), 'release_artifacts.py', 'release_policy.py', 'github_api.py',
                          'ai_quota.py'):
                 (tree / name).write_bytes((ROOT / name).read_bytes())
             self.assertFalse((tree / 'state_copy.py').exists())

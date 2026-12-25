@@ -732,7 +732,8 @@ class CandidateFixtureTests(TempDirTest):
         _git(self.repo, 'init', '-q', '-b', 'main')
         # The real release_artifacts.py and its full import closure (github_api -> storage; release_policy);
         # the committed PROGRAM lists declare the web dir.
-        for name in ('release_artifacts.py', 'release_policy.py', 'github_api.py', 'storage.py'):
+        for name in ('release_artifacts.py', 'release_policy.py', 'github_api.py',
+                     *(p.name for p in ROOT.glob('storage*.py'))):
             (self.repo / name).write_text((ROOT / name).read_text(encoding='utf-8'), encoding='utf-8')
         (self.repo / 'web-requirements.txt').write_text('fastapi==0.168.3 \\\n    --hash=sha256:' + 'a' * 64 + '\n',
                                                         encoding='utf-8')
