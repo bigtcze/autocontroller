@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_service  # noqa: E402
 
 
 class UnitModel:
@@ -48,7 +49,7 @@ class UnitStateParseTest(unittest.TestCase):
         def run(argv, **kwargs):
             assert argv[:3] == ['systemctl', '--user', 'show'], argv
             return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr='')
-        with mock.patch.object(lc.subprocess, 'run', side_effect=run):
+        with mock.patch.object(subprocess, 'run', side_effect=run):
             return lc.unit_state()
 
     def test_parses_all_four_properties(self):
@@ -82,7 +83,7 @@ class UnitStateParseTest(unittest.TestCase):
             self.read('ActiveState=active\nActiveState=active\nSubState=running\nMainPID=7\nNRestarts=0\n')
 
     def test_systemctl_that_cannot_run_raises(self):
-        with mock.patch.object(lc.subprocess, 'run', side_effect=OSError('no systemctl')):
+        with mock.patch.object(subprocess, 'run', side_effect=OSError('no systemctl')):
             with self.assertRaisesRegex(lc.LifecycleError, 'show failed'):
                 lc.unit_state()
 
@@ -95,13 +96,13 @@ class PredicateTest(unittest.TestCase):
         # N1 problem 2: an auto-restart wait is needs_stop (stop it) but never can_drain (no 3600s wait).
         auto = self.state('activating', 'auto-restart', pid=0)
         self.assertTrue(lc.needs_stop(auto))
-        self.assertFalse(lc.can_drain(auto))
+        self.assertFalse(lifecycle_service.can_drain(auto))
 
     def test_only_active_running_with_a_pid_is_drained(self):
-        self.assertTrue(lc.can_drain(self.state('active', 'running', pid=9)))
-        self.assertFalse(lc.can_drain(self.state('active', 'running', pid=0)))
-        self.assertFalse(lc.can_drain(self.state('active', 'exited', pid=9)))
-        self.assertFalse(lc.can_drain(self.state('reloading', 'reload', pid=9)))
+        self.assertTrue(lifecycle_service.can_drain(self.state('active', 'running', pid=9)))
+        self.assertFalse(lifecycle_service.can_drain(self.state('active', 'running', pid=0)))
+        self.assertFalse(lifecycle_service.can_drain(self.state('active', 'exited', pid=9)))
+        self.assertFalse(lifecycle_service.can_drain(self.state('reloading', 'reload', pid=9)))
 
     def test_inactive_and_failed_need_no_stop_but_still_stop_is_issued_by_callers(self):
         self.assertFalse(lc.needs_stop(self.state('inactive', 'dead', pid=0)))
@@ -115,9 +116,10 @@ class DrainDecisionTest(unittest.TestCase):
     def setUp(self):
         self.calls: list[str] = []
         self.drain_entered = 0
-        self.saved = {n: getattr(lc, n) for n in ('stop_service', 'drain')}
-        self.addCleanup(lambda: [setattr(lc, n, v) for n, v in self.saved.items()])
-        lc.stop_service = lambda units=None: self.calls.append('stop')
+        # _stop_after_drain (lifecycle_service) reads stop_service and drain as its own globals: patch the owner.
+        self.saved = {n: getattr(lifecycle_service, n) for n in ('stop_service', 'drain')}
+        self.addCleanup(lambda: [setattr(lifecycle_service, n, v) for n, v in self.saved.items()])
+        lifecycle_service.stop_service = lambda units=None: self.calls.append('stop')
 
         class FakeDrain:
             def __init__(outer, *a, **k):
@@ -130,10 +132,10 @@ class DrainDecisionTest(unittest.TestCase):
             def __exit__(outer, *exc):
                 return False
 
-        lc.drain = FakeDrain
+        lifecycle_service.drain = FakeDrain
 
     def run_stop(self, model: UnitModel):
-        with mock.patch.object(lc.subprocess, 'run', side_effect=model.run):
+        with mock.patch.object(subprocess, 'run', side_effect=model.run):
             return lc._stop_after_drain(Path('/nonexistent-install'), 3600, sleep=lambda s: None)
 
     def test_running_unit_is_drained_then_stopped_and_reported_active(self):
@@ -151,7 +153,7 @@ class DrainDecisionTest(unittest.TestCase):
         self.assertEqual(self.calls, ['stop'])
 
     def test_unreadable_state_refuses_before_any_stop(self):
-        with mock.patch.object(lc.subprocess, 'run', side_effect=OSError('no systemctl')):
+        with mock.patch.object(subprocess, 'run', side_effect=OSError('no systemctl')):
             with self.assertRaisesRegex(lc.LifecycleError, 'show failed'):
                 lc._stop_after_drain(Path('/nonexistent-install'), 3600, sleep=lambda s: None)
         self.assertEqual(self.calls, [])
@@ -162,8 +164,8 @@ class HealthWindowTest(unittest.TestCase):
 
     def healthy(self, model: UnitModel, seconds=3):
         # Readiness is covered by tests/test_controller_readiness.py; this class pins the N1 window only.
-        with mock.patch.object(lc.subprocess, 'run', side_effect=model.run):
-            return lc.healthy(check=lambda: True, seconds=seconds, sleep=lambda s: None,
+        with mock.patch.object(subprocess, 'run', side_effect=model.run):
+            return lifecycle_service.healthy(check=lambda: True, seconds=seconds, sleep=lambda s: None,
                               clock=_FakeClock().now, ready=lambda pid: True)
 
     def test_stable_process_stays_healthy_for_the_whole_window(self):
@@ -214,8 +216,8 @@ class HealthWindowTest(unittest.TestCase):
                 m.fields = {'bogus': 'x'}
         model.fields = dict(model.fields)
         model.on_poll = garbage
-        with mock.patch.object(lc.subprocess, 'run', side_effect=model.run):
-            self.assertFalse(lc.healthy(check=lambda: True, seconds=3, sleep=lambda s: None, clock=_FakeClock().now,
+        with mock.patch.object(subprocess, 'run', side_effect=model.run):
+            self.assertFalse(lifecycle_service.healthy(check=lambda: True, seconds=3, sleep=lambda s: None, clock=_FakeClock().now,
                                         ready=lambda pid: True))
 
 

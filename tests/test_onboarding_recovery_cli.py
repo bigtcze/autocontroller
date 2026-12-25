@@ -19,6 +19,9 @@ TESTS = ROOT / 'tests'
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
 import storage  # noqa: E402
 import onboarding  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
@@ -156,9 +159,9 @@ class EndToEndInstallRootTest(Base):
         # A bare v1.0.0 incoming (no record): the install holds v1.0.0 and incoming holds the v1.1.0 snapshot.
         install = self.world.install
         previous = install / 'rollback' / 'previous'
-        prev_program, prev_absent = lc.snapshot_program(previous)
-        lc.snapshot(install, self.incoming, lc.installed_program(install))
-        lc.install_program_files(previous, install, prev_program, prev_absent)
+        prev_program, prev_absent = lifecycle_snapshot.snapshot_program(previous)
+        lifecycle_snapshot.snapshot(install, self.incoming, lc.installed_program(install))
+        lifecycle_program.install_program_files(previous, install, prev_program, prev_absent)
         self.assertEqual(self.world.tag(), 'v1.0.0')
         real = lc.recover
 
@@ -197,7 +200,7 @@ class InterruptedUpdateRouteTest(Base):
         self.service.verbs.clear()
 
     def die_just_after_copy_of(self, name: str):
-        real = lc._copy
+        real = lifecycle_base._copy
         armed = {'on': True}
 
         def copy(source, dest, mode):
@@ -205,7 +208,7 @@ class InterruptedUpdateRouteTest(Base):
             if armed['on'] and Path(dest).parent.resolve() == self.install.resolve() and Path(dest).name == name:
                 armed['on'] = False
                 raise Interrupted(f'process died just after {name} was copied')
-        return mock.patch.object(lc, '_copy', side_effect=copy)
+        return mock.patch.object(lifecycle_base, '_copy', side_effect=copy)
 
     def interrupted_update(self, name: str):
         with self.die_just_after_copy_of(name):

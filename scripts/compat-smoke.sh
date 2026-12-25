@@ -55,7 +55,10 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 sys.path.insert(0, str(ROOT))  # onboarding.py imports its sibling modules by name
-for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle', 'release_artifacts', 'memory'):
+for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle_base', 'lifecycle_liveness',
+             'lifecycle_database', 'lifecycle_program', 'lifecycle_projects', 'lifecycle_release', 'lifecycle_service',
+             'lifecycle_snapshot', 'lifecycle_legacy', 'lifecycle_project_recovery', 'lifecycle_engram', 'lifecycle_units',
+             'lifecycle_diagnostics', 'lifecycle_removal', 'lifecycle_transition', 'lifecycle', 'release_artifacts', 'memory'):
     __import__(name)
     print('import ok:', name)
 for file, name in (('autonomy-controller.py', 'autonomy_controller_smoke'), ('onboarding.py', 'onboarding_smoke')):

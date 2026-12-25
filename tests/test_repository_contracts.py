@@ -763,6 +763,52 @@ class GuardModuleContractTests(unittest.TestCase):
                 self.assertLess(shipped.index(f'{other}.py'), shipped.index(f'{name}.py'), name)
 
 
+class LifecycleModuleContractTests(unittest.TestCase):
+    """lifecycle.py is a facade over the lifecycle_*.py parts (#158): the parts ship first, import in order, and never
+    import the facade back."""
+
+    def test_no_part_imports_the_facade_and_parts_are_imported_only_at_module_level(self):
+        parts = {p.stem: p for p in ROOT.glob('lifecycle_*.py')}
+        self.assertTrue(parts)
+        for name, path in parts.items():
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = {alias.name for alias in node.names}
+                elif isinstance(node, ast.ImportFrom):
+                    names = {node.module or ''}
+                else:
+                    continue
+                self.assertNotIn('lifecycle', names, f'{name} imports the facade')
+            # The eager imports are at module level. The lazy ones (state_copy, native_agents,
+            # management, memory, managed_runtime: each loads a module that imports lifecycle or is costly) are the only
+            # nested imports allowed, and only by their exact module name.
+            lazy_allowed = {'state_copy', 'native_agents', 'management', 'memory', 'managed_runtime'}
+            nested = [node for node in ast.walk(tree)
+                      if isinstance(node, (ast.Import, ast.ImportFrom)) and node not in tree.body]
+            for node in nested:
+                modules = {alias.name.split('.')[0] for alias in node.names} if isinstance(node, ast.Import) else {node.module or ''}
+                self.assertTrue(modules <= lazy_allowed,
+                                f'{name}:{node.lineno} imports {sorted(modules)} inside a block; only the lazy imports are allowed')
+
+    def test_parts_ship_before_the_facade_and_onboarding_and_each_part_imports_ship_first(self):
+        shipped = list(release_artifacts.EXECUTABLE_PROGRAM_FILES)
+        parts = {p.stem: p for p in ROOT.glob('lifecycle_*.py')}
+        self.assertTrue(parts)
+        for name, path in parts.items():
+            self.assertIn(f'{name}.py', shipped)
+            self.assertLess(shipped.index(f'{name}.py'), shipped.index('lifecycle.py'))
+            self.assertLess(shipped.index(f'{name}.py'), shipped.index('onboarding.py'))
+            imported = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported.add(node.module)
+            for other in imported & set(parts):
+                self.assertLess(shipped.index(f'{other}.py'), shipped.index(f'{name}.py'), name)
+
+
 class V1_1_1FixtureContractTests(unittest.TestCase):
     """tests/fixtures/release_v1_1_1 must be the v1.1.1 updater, byte for byte (#127 slice 1, old-updater evidence)."""
     FILES = ('lifecycle.py', 'release_artifacts.py', 'release_policy.py', 'storage.py', 'ai_quota.py', 'github_api.py')

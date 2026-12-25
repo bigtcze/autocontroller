@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
 import onboarding  # noqa: E402
 
 
@@ -41,8 +42,8 @@ class DrainTimeoutFlagTest(unittest.TestCase):
         # The lifecycle agent guard reads os.environ. Scrub the markers so the test runs the same
         # from an agent shell as from a terminal; the guard itself is tested in test_lifecycle_core.
         clean = {k: v for k, v in os.environ.items()
-                 if k != lc.AGENT_SESSION_VAR and not k.startswith(lc.AGENT_ENV_PREFIX)
-                 and k not in lc.AGENT_ENV_NAMES}
+                 if k != lifecycle_base.AGENT_SESSION_VAR and not k.startswith(lifecycle_base.AGENT_ENV_PREFIX)
+                 and k not in lifecycle_base.AGENT_ENV_NAMES}
         patches.append(mock.patch.dict(os.environ, clean, clear=True))
         for p in patches:
             p.start()

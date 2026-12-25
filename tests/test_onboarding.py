@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
 import onboarding as o
+import lifecycle_base
 import bootstrap_policy as b
 import project_board_lookup
 import controller_db as cdb
@@ -639,7 +640,7 @@ class EnsureRequiredCheckTests(unittest.TestCase):
             return list(rules)
         proc=Mock(returncode=post_rc,stderr='plan does not support rulesets')
         # The consent path is an interactive terminal path; clear any agent markers the test host sets.
-        clean={k:v for k,v in o.os.environ.items() if k not in o.lifecycle.agent_markers(o.os.environ)}
+        clean={k:v for k,v in o.os.environ.items() if k not in lifecycle_base.agent_markers(o.os.environ)}
         with patch.object(o,'gh',side_effect=gh), patch.object(o.c,'gh_api_pages',side_effect=pages), \
              patch.object(o.subprocess,'run',return_value=proc) as run, patch.dict(o.os.environ,clean,clear=True):
             try:

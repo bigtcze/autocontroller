@@ -9,7 +9,7 @@ This page describes how AutoController is put together and which behaviours are 
 - **Onboarding (`onboarding.py`).** Interactive setup of GitHub authorization, the repository, the dedicated Project, the required-check gate, the bootstrap Issue and the config.
 - **Web service (`management.py`, `web_app.py`, `autocontroller-web.service`).** An optional local HTTP API for status, diagnostics, recovery requests, logs, settings, native roles and `apply`. `management.py` is stdlib-only and holds the logic; `web_app.py` is a FastAPI adapter in a private hash-pinned venv. It reuses the lifecycle locks and helpers, and the controller does not depend on it. See [WEB.md](WEB.md).
 - **Repository contract (`bootstrap_policy.py`).** Defines the versioned repository contract that the bootstrap task must satisfy. It requires the agent contract files under `.agents/` and `AGENTS.md`, the `required.yml` and `release.yml` workflows, a mise configuration, a Renovate configuration, and a `.agents/STANDARD_VERSION` marker that matches the controller's version. The controller checks this only for the bootstrap task: on the bootstrap PR's head SHA during the `ci` and `merge` phases, and on `merge_commit` when the bootstrap task completes. Release qualification does not run this check. The contract follows the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md).
-- **Lifecycle (`lifecycle.py`).** Managed `update`, `rollback`, `remove`, `uninstall`, `status` and `doctor`.
+- **Lifecycle (`lifecycle.py`, `lifecycle_*.py`).** Managed `update`, `rollback`, `remove`, `uninstall`, `status` and `doctor`. `lifecycle.py` is the only module callers import; the parts hold the concerns (see "Lifecycle modules").
 - **Controller state copy (`state_copy.py`).** Plans, writes, reads and restores the copy of controller state that an update or rollback takes before it installs, so a failed qualification or a rollback can put the state back. Called only by `lifecycle.py`, which holds the lock and sequences the stops. See [OPERATIONS.md](OPERATIONS.md).
 - **DCO sign-off (`dco.py`).** Adds `Signed-off-by` trailers to AutoController-managed commits and merges, from the checkout's configured Git identity, and installs the commit hook that does the same for agent commits. See [DCO sign-off](#dco-sign-off).
 - **GitHub API budget (`github_api.py`).** Every controller-owned `gh` call passes through one process-wide budget: at most four calls in flight, cooldowns from GitHub rate-limit headers, and per-project call counters persisted in `state/controller.db` (the `github_*` tables). During idle polling, release baseline metadata, the tag target, and merged-PR search results can be reused for up to 30 minutes. Before creating a release coordinator, the controller rechecks the baseline and decision inputs against fresh GitHub data. Coordinator, publish, verify and attribution paths also read fresh. Creating or finishing a coordinator, pushing a tag, or editing a release invalidates the idle cache.
@@ -259,6 +259,30 @@ All controller state lives in one SQLite database, `state/controller.db` (mode 0
 | `guard_recovery.py` | The same-root recovery turn, its nonce, and the cycle that may resume |
 | `guard_pending.py` | Pending lifecycle: checkpoint, guard check, clearing, interrupting owned sessions, retiring, release |
 | `guard_reviews.py` | Oracle review evidence for `--oracle-reviews`: every oracle child of the exact root, with a per-tree result; the controller decides |
+
+### Lifecycle modules
+
+`lifecycle.py` is the only module callers import. It keeps the managed `update` and `rollback` entry points and their locked bodies, and re-exports the names outside callers use. The `lifecycle_*.py` parts hold the rest, one concern each. Parts call each other module-qualified (`lifecycle_service.stop_service(...)`), never with `from lifecycle_x import`, and no part imports `lifecycle`, so the graph has no cycles. Each part's own imports are shipped before it, and `lifecycle.py` and `onboarding.py` ship after every part. The parts import eagerly at module level, so an update that replaces the program files never leaves a half-loaded set. *Enforced* (`LifecycleModuleContractTests` in `tests/test_repository_contracts.py`).
+
+| Module | Responsibility |
+| --- | --- |
+| `lifecycle_base.py` | Agent guard, confirmation, checkout refusal, the lock helpers (`locked`, `operation`: lifecycle.lock and onboarding.lock together), the pending-transition refusal and atomic, private file writes |
+| `lifecycle_liveness.py` | Guard liveness and process ownership reads (read-only `/proc` scans) |
+| `lifecycle_database.py` | Opening the controller store for read, the non-blocking lock check, and the fresh database build |
+| `lifecycle_program.py` | Program-file install and prune, limited to the names of a validated program set |
+| `lifecycle_projects.py` | Read-only project and store views; canonical repository names |
+| `lifecycle_release.py` | Release acquisition and checks: GitHub download, archive verification and extraction, staging, runtime package install and prune, the web venv; the install root (`ROOT`) and `controller()`. Stages only; it does not switch the live program files |
+| `lifecycle_service.py` | The runtime and controller units: systemctl wrappers, the drain handshake, health checks and readiness |
+| `lifecycle_snapshot.py` | The rollback snapshot: taking it, committing the swap, and aborting it |
+| `lifecycle_legacy.py` | Legacy V1.1 session retirement requests and their marker |
+| `lifecycle_project_recovery.py` | Project recovery submission and its request files |
+| `lifecycle_engram.py` | Engram backend diagnostics |
+| `lifecycle_units.py` | Unit links, the web unit, daemon reload and unit retirement |
+| `lifecycle_diagnostics.py` | The `status` and `doctor` reports |
+| `lifecycle_removal.py` | `remove` and `uninstall` |
+| `lifecycle_transition.py` | The transition record, the update and rollback sequences, and recovery |
+
+Locks: `operation` is the only blocking taker of lifecycle.lock together with onboarding.lock. The parts that read the lock take no lock themselves.
 
 ### Storage modules
 

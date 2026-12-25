@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 from test_lifecycle_update import Base, git, program_state  # noqa: E402
 
@@ -124,8 +126,8 @@ class ProgramSetTest(Base):
         dest = self.world.install / 'rollback' / 'probe'
         (self.world.install / 'standards' / 'marker.txt').unlink()
         (self.world.install / 'README.md').unlink()
-        lc.snapshot(self.world.install, dest, lc.current_program())
-        program, absent = lc.snapshot_program(dest)
+        lifecycle_snapshot.snapshot(self.world.install, dest, lifecycle_program.current_program())
+        program, absent = lifecycle_snapshot.snapshot_program(dest)
         self.assertIn('README.md', absent)
         self.assertIn('standards', program['dirs'])
         self.assertFalse((dest / 'README.md').exists())
@@ -163,7 +165,7 @@ class ProgramSetTest(Base):
         self.rollback()
         self.assertEqual(self.world.tag(), 'v1.0.0')
         self.assertEqual((self.world.install / 'PROGRAM.json').read_bytes(), original)
-        self.assertEqual(lc.manifest_problems(self.world.install), [])
+        self.assertEqual(lifecycle_program.manifest_problems(self.world.install), [])
 
     def test_rolled_back_install_keeps_program_json_and_reads_the_same_set_from_it(self):
         # After rollback the restored PROGRAM.json is present and gives the installed set. (The ast fallback
@@ -194,8 +196,8 @@ class ProgramSetTest(Base):
         shutil.rmtree(previous / 'STATE')
         (previous / 'SNAPSHOT.json').write_text(json.dumps(doc))
         self.assertFalse((previous / 'STATE').exists())
-        self.assertFalse(lc.snapshot_state(previous)['state_copy'])
-        program, _absent = lc.snapshot_program(previous)  # the old form still reads as a program set
+        self.assertFalse(lifecycle_snapshot.snapshot_state(previous)['state_copy'])
+        program, _absent = lifecycle_snapshot.snapshot_program(previous)  # the old form still reads as a program set
         self.assertEqual(set(program), {'executable', 'data', 'dirs'})
         self.assertIn('lifecycle.py', program['executable'])
 

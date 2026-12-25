@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import lifecycle_service  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location('controller', ROOT / 'autonomy-controller.py')
 ctl = importlib.util.module_from_spec(SPEC)
@@ -49,77 +50,77 @@ class DrainTest(unittest.TestCase):
         def sleep(seconds):
             self.clock.sleep(seconds)
             if len(self.clock.sleeps) == polls:
-                nonce = json.loads((self.state / lc.DRAIN_REQUEST).read_text())['nonce']
-                (self.state / lc.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': pid, 'at': 1}))
+                nonce = json.loads((self.state / lifecycle_service.DRAIN_REQUEST).read_text())['nonce']
+                (self.state / lifecycle_service.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': pid, 'at': 1}))
         return sleep
 
     def kwargs(self, **extra):
         return {'timeout': 60, 'alive': lambda pid: True, 'clock': self.clock, **extra}
 
     def test_constants_match_controller(self):
-        self.assertEqual(lc.DRAIN_REQUEST, ctl.DRAIN_REQUEST)
-        self.assertEqual(lc.DRAIN_READY, ctl.DRAIN_READY)
-        self.assertEqual(lc.CONTROLLER_READY, ctl.CONTROLLER_READY)
+        self.assertEqual(lifecycle_service.DRAIN_REQUEST, ctl.DRAIN_REQUEST)
+        self.assertEqual(lifecycle_service.DRAIN_READY, ctl.DRAIN_READY)
+        self.assertEqual(lifecycle_service.CONTROLLER_READY, ctl.CONTROLLER_READY)
 
     def test_request_visible_during_body_and_withdrawn_after(self):
-        with lc.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(2))) as nonce:
-            request = json.loads((self.state / lc.DRAIN_REQUEST).read_text())
+        with lifecycle_service.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(2))) as nonce:
+            request = json.loads((self.state / lifecycle_service.DRAIN_REQUEST).read_text())
             self.assertEqual(request['nonce'], nonce)
             self.assertEqual(len(nonce), 32)
-        self.assertFalse((self.state / lc.DRAIN_REQUEST).exists())
-        self.assertFalse((self.state / lc.DRAIN_READY).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_REQUEST).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_READY).exists())
 
     def test_polls_once_per_second(self):
-        with lc.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(3))):
+        with lifecycle_service.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(3))):
             pass
         self.assertEqual(self.clock.sleeps, [1.0, 1.0, 1.0])
 
     def test_stale_ready_from_earlier_drain_never_counts(self):
-        (self.state / lc.DRAIN_READY).write_text(json.dumps({'nonce': 'old', 'pid': 4242}))
+        (self.state / lifecycle_service.DRAIN_READY).write_text(json.dumps({'nonce': 'old', 'pid': 4242}))
         with self.assertRaisesRegex(lc.LifecycleError, 'did not drain'):
-            with lc.drain(self.state, **self.kwargs(timeout=3, sleep=self.clock.sleep)):
+            with lifecycle_service.drain(self.state, **self.kwargs(timeout=3, sleep=self.clock.sleep)):
                 self.fail('body must not run without a drained controller')
-        self.assertFalse((self.state / lc.DRAIN_REQUEST).exists())
-        self.assertFalse((self.state / lc.DRAIN_READY).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_REQUEST).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_READY).exists())
 
     def test_timeout_withdraws_request_and_never_enters_body(self):
         entered = []
         with self.assertRaisesRegex(lc.LifecycleError, 'service left running'):
-            with lc.drain(self.state, **self.kwargs(timeout=5, sleep=self.clock.sleep)):
+            with lifecycle_service.drain(self.state, **self.kwargs(timeout=5, sleep=self.clock.sleep)):
                 entered.append(True)
         self.assertEqual(entered, [])
-        self.assertFalse((self.state / lc.DRAIN_REQUEST).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_REQUEST).exists())
 
     def test_default_timeout_is_one_hour(self):
         self.assertEqual(lc.DEFAULT_DRAIN_TIMEOUT, 3600)
 
     def test_error_in_body_still_withdraws_request(self):
         with self.assertRaises(RuntimeError):
-            with lc.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(1))):
+            with lifecycle_service.drain(self.state, **self.kwargs(sleep=self.controller_answers_after(1))):
                 raise RuntimeError('swap failed')
-        self.assertFalse((self.state / lc.DRAIN_REQUEST).exists())
-        self.assertFalse((self.state / lc.DRAIN_READY).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_REQUEST).exists())
+        self.assertFalse((self.state / lifecycle_service.DRAIN_READY).exists())
 
     def test_dead_controller_pid_is_not_drained(self):
-        (self.state / lc.DRAIN_READY).parent.mkdir(parents=True, exist_ok=True)
+        (self.state / lifecycle_service.DRAIN_READY).parent.mkdir(parents=True, exist_ok=True)
         nonce = 'n' * 32
-        (self.state / lc.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': 4242}))
-        self.assertFalse(lc.drain_ready(self.state, nonce, alive=lambda pid: False))
-        self.assertTrue(lc.drain_ready(self.state, nonce, alive=lambda pid: True))
+        (self.state / lifecycle_service.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': 4242}))
+        self.assertFalse(lifecycle_service.drain_ready(self.state, nonce, alive=lambda pid: False))
+        self.assertTrue(lifecycle_service.drain_ready(self.state, nonce, alive=lambda pid: True))
 
     def test_invalid_pid_values_are_rejected(self):
         nonce = 'n' * 32
         for pid in (0, -1, '4242', True, None, 4.2):
             with self.subTest(pid=pid):
-                (self.state / lc.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': pid}))
-                self.assertFalse(lc.drain_ready(self.state, nonce, alive=lambda p: True))
+                (self.state / lifecycle_service.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': pid}))
+                self.assertFalse(lifecycle_service.drain_ready(self.state, nonce, alive=lambda p: True))
 
     def test_unreadable_ready_file_is_not_drained(self):
-        (self.state / lc.DRAIN_READY).write_text('{garbage')
-        self.assertFalse(lc.drain_ready(self.state, 'n' * 32, alive=lambda p: True))
+        (self.state / lifecycle_service.DRAIN_READY).write_text('{garbage')
+        self.assertFalse(lifecycle_service.drain_ready(self.state, 'n' * 32, alive=lambda p: True))
 
     def test_pid_alive_sees_this_process(self):
-        self.assertTrue(lc.pid_alive(os.getpid()))
+        self.assertTrue(lifecycle_service.pid_alive(os.getpid()))
 
 
 class ControllerDrainContractTest(unittest.TestCase):
@@ -142,7 +143,7 @@ class ControllerDrainContractTest(unittest.TestCase):
                     self.parked = type('E', (), {'is_set': lambda s: True})()
 
             ctl.sync_drain_ready(state, [Parked()], lock)
-            self.assertTrue(lc.drain_ready(state, nonce, alive=lambda pid: pid == os.getpid()))
+            self.assertTrue(lifecycle_service.drain_ready(state, nonce, alive=lambda pid: pid == os.getpid()))
 
 
 class UpdateRepositoryConfigTest(unittest.TestCase):

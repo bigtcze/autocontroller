@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_units  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 from test_lifecycle_update import World, FakeService  # noqa: E402
 
@@ -29,19 +31,22 @@ class UninstallBase(unittest.TestCase):
         self.bin_dir = bases / 'bin'
         self.unit_dir.mkdir()
         self.bin_dir.mkdir()
-        saved = {n: getattr(lc, n) for n in ('systemctl', '_daemon_reload', 'service_active', 'unit_state',
-                                             'stop_service')}
-        self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
+        # The service-state names are read by lifecycle_service's own functions; _daemon_reload by lifecycle_units.
+        # Patch the owners the uninstall path reads (lifecycle_removal calls lifecycle_service/lifecycle_units).
+        saved = {(lifecycle_service, n): getattr(lifecycle_service, n)
+                 for n in ('systemctl', 'service_active', 'unit_state', 'stop_service')}
+        saved[(lifecycle_units, '_daemon_reload')] = lifecycle_units._daemon_reload
+        self.addCleanup(lambda: [setattr(owner, n, v) for (owner, n), v in saved.items()])
         self.service = FakeService(self.world.install)
-        lc.service_active = self.service.is_active
-        lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
-        lc.stop_service = self.service.stop
-        lc.systemctl = self.fake_systemctl
-        lc._daemon_reload = lambda: self.calls.append(('daemon-reload',))
+        lifecycle_service.service_active = self.service.is_active
+        lifecycle_service.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
+        lifecycle_service.stop_service = self.service.stop
+        lifecycle_service.systemctl = self.fake_systemctl
+        lifecycle_units._daemon_reload = lambda: self.calls.append(('daemon-reload',))
         self.exit_codes: dict[str, int] = {}  # unit -> exit code of systemctl for that unit (default 0)
         self.runtime_link_present_at_stop: bool | None = None
 
-    def fake_systemctl(self, *verb, timeout=120, unit=lc.UNIT):
+    def fake_systemctl(self, *verb, timeout=120, unit=lifecycle_service.UNIT):
         if unit == lc.RUNTIME_UNIT:
             self.runtime_link_present_at_stop = (self.unit_dir / lc.RUNTIME_UNIT).is_symlink()
         self.calls.append(('systemctl', unit) + verb)
@@ -120,7 +125,7 @@ class UninstallEffectsTest(UninstallBase):
 
     def test_service_stopped_and_disabled_then_daemon_reloaded(self):
         self.uninstall(yes=True)
-        self.assertEqual(self.calls, [('systemctl', lc.UNIT, 'disable'), ('daemon-reload',)])
+        self.assertEqual(self.calls, [('systemctl', lifecycle_service.UNIT, 'disable'), ('daemon-reload',)])
 
     def test_inactive_service_is_still_stopped_before_files_are_removed(self):
         # S4: stop is always issued, so a unit that reads inactive (e.g. mid-start) is still stopped.
@@ -130,9 +135,9 @@ class UninstallEffectsTest(UninstallBase):
 
     def test_stop_failure_refuses_and_leaves_program_files_in_place(self):
         # The fake service's stop succeeds; a failing systemctl stop must refuse before any removal.
-        saved = lc.stop_service
-        lc.stop_service = lambda units=None: (_ for _ in ()).throw(lc.LifecycleError('systemctl stop failed'))
-        self.addCleanup(setattr, lc, 'stop_service', saved)
+        saved = lifecycle_service.stop_service
+        lifecycle_service.stop_service = lambda units=None: (_ for _ in ()).throw(lc.LifecycleError('systemctl stop failed'))
+        self.addCleanup(setattr, lifecycle_service, 'stop_service', saved)
         self.service.active = True
         with self.assertRaisesRegex(lc.LifecycleError, 'systemctl stop failed'):
             self.uninstall(yes=True)
@@ -140,7 +145,7 @@ class UninstallEffectsTest(UninstallBase):
         self.assertEqual(self.calls, [])
 
     def test_failed_disable_leaves_program_files_in_place(self):
-        self.exit_codes[lc.UNIT] = 1
+        self.exit_codes[lifecycle_service.UNIT] = 1
         with self.assertRaisesRegex(lc.LifecycleError, 'disable failed'):
             self.uninstall(yes=True)
         self.assertTrue((self.world.install / 'autonomy-controller.py').exists())
@@ -148,7 +153,7 @@ class UninstallEffectsTest(UninstallBase):
 
 class OwnedLinkTest(UninstallBase):
     def test_links_into_install_root_are_removed(self):
-        unit = self.unit_dir / lc.UNIT
+        unit = self.unit_dir / lifecycle_service.UNIT
         cli = self.bin_dir / 'autocontroller'
         unit.symlink_to(self.world.install / 'autocontroller.service')
         cli.symlink_to(self.world.install / 'onboarding.py')

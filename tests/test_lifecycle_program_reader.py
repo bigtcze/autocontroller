@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import lifecycle_program  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 
 
@@ -39,19 +40,19 @@ class Tree(unittest.TestCase):
 class StagedReaderTest(Tree):
     def test_missing_program_json_is_refused(self):
         with self.assertRaisesRegex(lc.LifecycleError, 'no PROGRAM.json'):
-            lc.staged_program(self.tree)
+            lifecycle_program.staged_program(self.tree)
 
     def test_invalid_json_is_refused(self):
         self.write('PROGRAM.json', '{not json')
         with self.assertRaisesRegex(lc.LifecycleError, 'unreadable'):
-            lc.staged_program(self.tree)
+            lifecycle_program.staged_program(self.tree)
 
     def test_schema_2_is_accepted_and_reads_the_same_three_lists(self):
         # #127 V2: release_artifacts writes schema 2 with the same lists. Schema 1 (v1.0.0 to v1.1.1) stays accepted.
         for schema in (1, 2):
             with self.subTest(schema=schema):
                 self.write('PROGRAM.json', release_json(schema=schema))
-                program = lc.staged_program(self.tree)
+                program = lifecycle_program.staged_program(self.tree)
                 self.assertEqual(program['executable'], ra.EXECUTABLE_PROGRAM_FILES)
                 self.assertEqual(program['data'], ra.DATA_PROGRAM_FILES)
                 self.assertEqual(program['dirs'], ra.DATA_PROGRAM_DIRS)
@@ -62,18 +63,18 @@ class StagedReaderTest(Tree):
             with self.subTest(text=text[:40]):
                 self.write('PROGRAM.json', text)
                 with self.assertRaisesRegex(lc.LifecycleError, 'schema 1 or 2'):
-                    lc.staged_program(self.tree)
+                    lifecycle_program.staged_program(self.tree)
 
     def test_a_program_json_with_a_foreign_shape_is_refused_as_a_staged_release(self):
         # The snapshot record is SNAPSHOT.json and never reaches this reader; any other shape is refused here.
         self.write('PROGRAM.json', json.dumps({'absent': [], 'program': {'executable': [], 'data': [], 'dirs': []}}))
         with self.assertRaisesRegex(lc.LifecycleError, 'schema 1 or 2'):
-            lc.staged_program(self.tree)
+            lifecycle_program.staged_program(self.tree)
 
     def test_valid_release_json_is_read_with_json_and_nothing_is_imported(self):
         self.write('PROGRAM.json', release_json())
         self.write('release_artifacts.py', 'raise SystemExit("must never be executed")\n')
-        program = lc.staged_program(self.tree)
+        program = lifecycle_program.staged_program(self.tree)
         self.assertEqual(program['executable'], ra.EXECUTABLE_PROGRAM_FILES)
         self.assertNotIn('program_set_', ' '.join(sys.modules))
 
@@ -83,18 +84,18 @@ class NameSafetyTest(Tree):
         for bad in ('sub/file.py', '/abs.py', 'a\\b.py'):
             with self.subTest(name=bad):
                 with self.assertRaisesRegex(lc.LifecycleError, 'unsafe'):
-                    lc._safe_program_name(bad)
+                    lifecycle_program._safe_program_name(bad)
 
     def test_traversal_and_protected_names_are_refused(self):
         for bad in ('..', '.', '', 'config.json', 'state'):
             with self.subTest(name=bad):
                 with self.assertRaises(lc.LifecycleError):
-                    lc._safe_program_name(bad)
+                    lifecycle_program._safe_program_name(bad)
 
     def test_a_program_json_naming_a_nested_path_is_refused(self):
         self.write('PROGRAM.json', release_json(data=['docs/README.md']))
         with self.assertRaisesRegex(lc.LifecycleError, 'unsafe'):
-            lc.staged_program(self.tree)
+            lifecycle_program.staged_program(self.tree)
 
 
 class InstalledReaderTest(Tree):

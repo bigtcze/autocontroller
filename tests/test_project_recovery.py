@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import controller_db as cdb
 import lifecycle as lc
+import lifecycle_project_recovery
 import onboarding
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +69,7 @@ class RecoveryBase(unittest.TestCase):
         return lc.submit_project_recovery(self.target, NAME, now=now)
 
     def request_path(self):
-        return self.state / 'projects' / NAME / lc.RECOVERY_REQUEST
+        return self.state / 'projects' / NAME / lifecycle_project_recovery.RECOVERY_REQUEST
 
     def result(self):
         return lc.read_recovery_result(self.state, NAME)
@@ -391,7 +392,7 @@ class ProcessingTests(RecoveryBase):
         self.submit()
         self.run_request()
         self.assertEqual((cdb.read_marker(self.state, 'beta'), cdb.read_retries(beta)), before_beta)
-        self.assertFalse((self.state / 'projects' / 'beta' / lc.RECOVERY_REQUEST).exists())
+        self.assertFalse((self.state / 'projects' / 'beta' / lifecycle_project_recovery.RECOVERY_REQUEST).exists())
 
 
 class PendingDeadlineUnitTests(RecoveryBase):

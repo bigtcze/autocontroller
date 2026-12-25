@@ -18,6 +18,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
+import lifecycle_database  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
+import shutil  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
 
@@ -57,7 +62,7 @@ class StateBase(Base):
         conn.close()
 
     def db_version(self) -> int:
-        return lc.current_schema_version(self.world.install)
+        return lifecycle_database.current_schema_version(self.world.install)
 
     def previous(self) -> Path:
         return self.world.install / 'rollback' / 'previous'
@@ -95,7 +100,7 @@ class TransitionGuardsTest(StateBase):
 
 
 class FailedQualificationRestoresStateTest(StateBase):
-    """Decision 4: a failed qualification restores the state from the complete copy before the restore verification."""
+    """A failed qualification restores the state from the complete copy before the restore verification."""
 
     def test_failed_health_restores_state_before_restore_verification(self):
         seen = {}
@@ -120,7 +125,7 @@ class FailedQualificationRestoresStateTest(StateBase):
 
 
 class UnrestorableCopyTest(StateBase):
-    """Verifier T2: an unrestorable copy after a failed qualification leaves the service stopped and the record kept."""
+    """An unrestorable copy after a failed qualification leaves the service stopped and the record kept."""
 
     def test_incomplete_copy_after_failed_qualification_keeps_record_and_stops_service(self):
         def check():
@@ -168,7 +173,7 @@ class UnrestorableCopyTest(StateBase):
 
 
 class FailedUpdateRemovesCreatedDatabaseTest(StateBase):
-    """Verifier H1: a database the failed new release created after the copy is removed by the restore."""
+    """A database the failed new release created after the copy is removed by the restore."""
 
     def test_failed_update_removes_a_database_the_new_release_created(self):
         created = self.world.install / 'state' / 'created-by-new-release.db'
@@ -186,7 +191,7 @@ class FailedUpdateRemovesCreatedDatabaseTest(StateBase):
 
 
 class SameSchemaRollbackTest(StateBase):
-    """Decision 6: a previous release that reads the current schema swaps the program files only; state is kept."""
+    """A previous release that reads the current schema swaps the program files only; state is kept."""
 
     def test_same_schema_rollback_keeps_current_state(self):
         self.update()
@@ -198,7 +203,7 @@ class SameSchemaRollbackTest(StateBase):
 
 
 class CrossSchemaRollbackTest(StateBase):
-    """Decision 6: a previous release that cannot read the current schema is refused unless --restore-state is given."""
+    """A previous release that cannot read the current schema is refused unless --restore-state is given."""
 
     def setUp(self):
         super().setUp()
@@ -211,12 +216,12 @@ class CrossSchemaRollbackTest(StateBase):
 
     def test_a_refused_rollback_keeps_a_leftover_legacy_request(self):
         # #127 V2 2d item 6: the request is removed only once the rollback passes its refusals, so a refusal keeps it.
-        import lifecycle as lc2
-        lc2.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [
+        import lifecycle_legacy
+        lifecycle_legacy.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [
             {'name': 'alpha', 'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}])
         with self.assertRaisesRegex(lc.LifecycleError, 'rollback refused: controller.db schema 2'):
             self.rollback()
-        self.assertTrue((self.world.state_dir / lc2.LEGACY_RETIRE_REQUEST).exists(),
+        self.assertTrue((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists(),
                         'a refused rollback must leave the request in place')
 
     def test_refused_without_flag_and_the_message_names_the_flag(self):
@@ -256,7 +261,7 @@ class CrossSchemaRollbackTest(StateBase):
 
 
 class FailedRollbackRestoresCurrentStateTest(StateBase):
-    """Decision 6: a rollback --restore-state whose restored release fails its check gets the current state back."""
+    """A rollback --restore-state whose restored release fails its check gets the current state back."""
 
     def test_failed_restore_state_rollback_restores_the_current_state(self):
         self.set_schema(1)
@@ -271,7 +276,7 @@ class FailedRollbackRestoresCurrentStateTest(StateBase):
 
 
 class RecoverStateRulesTest(StateBase):
-    """Decision 7: a staged transition restores a complete copy with the program files; an incomplete one is refused
+    """A staged transition restores a complete copy with the program files; an incomplete one is refused
     (#127 R1), never discarded."""
 
     def setUp(self):
@@ -284,10 +289,10 @@ class RecoverStateRulesTest(StateBase):
     def interrupt_rollback_after_install(self):
         """Crash after the copy and the install: incoming holds v1.1.0 and its state copy; the install has v1.0.0."""
         install = self.world.install
-        prev_program, prev_absent = lc.snapshot_program(self.previous())
-        sc = lc._state_copy_module()
-        lc.snapshot(install, self.incoming, lc.installed_program(install), state_entries=sc.plan(install))
-        lc.install_program_files(self.previous(), install, prev_program, prev_absent)
+        prev_program, prev_absent = lifecycle_snapshot.snapshot_program(self.previous())
+        sc = lifecycle_snapshot._state_copy_module()
+        lifecycle_snapshot.snapshot(install, self.incoming, lc.installed_program(install), state_entries=sc.plan(install))
+        lifecycle_program.install_program_files(self.previous(), install, prev_program, prev_absent)
         self.record.parent.mkdir(mode=0o700, exist_ok=True)
         self.record.write_text(json.dumps({'id': 'x', 'action': 'rollback', 'from': 'v1.1.0', 'to': 'v1.0.0',
                                            'service_active': True, 'phase': 'staged', 'created_at': 1}))
@@ -368,7 +373,7 @@ class RecoverStateRulesTest(StateBase):
         self.set_schema(1)
         self.interrupt_rollback_after_install()
         copy = self.incoming / 'STATE'
-        manifest_path = copy / lc._state_copy_module().MANIFEST
+        manifest_path = copy / lifecycle_snapshot._state_copy_module().MANIFEST
         doc = json.loads(manifest_path.read_text(encoding='utf-8'))
         doc['files'] = [rec for rec in doc['files'] if rec['path'] != 'controller.db']
         doc['dbs'] = [name for name in doc['dbs'] if name != 'controller.db']
@@ -382,10 +387,10 @@ class RecoverStateRulesTest(StateBase):
 
     def test_bare_incoming_without_a_record_restores_program_files_only(self):
         # M2: no transition record: the leftover incoming is program files only. Its state copy is never restored.
-        prev_program, prev_absent = lc.snapshot_program(self.previous())
-        lc.snapshot(self.world.install, self.incoming, lc.installed_program(self.world.install),
-                    state_entries=lc._state_copy_module().plan(self.world.install))
-        lc.install_program_files(self.previous(), self.world.install, prev_program, prev_absent)
+        prev_program, prev_absent = lifecycle_snapshot.snapshot_program(self.previous())
+        lifecycle_snapshot.snapshot(self.world.install, self.incoming, lc.installed_program(self.world.install),
+                    state_entries=lifecycle_snapshot._state_copy_module().plan(self.world.install))
+        lifecycle_program.install_program_files(self.previous(), self.world.install, prev_program, prev_absent)
         (self.world.install / 'state' / 'marker.json').write_text('{"half_written": true}\n', encoding='utf-8')
         self.assertIn('recovered', self.recover())
         self.assertEqual(self.marker(), '{"half_written": true}\n', 'a bare incoming never restores state')
@@ -626,14 +631,14 @@ class ReadOnlyDirectoryRemovalTest(StateBase):
         done = self.world.install / 'rollback' / 'incoming.done'
         done.mkdir(parents=True)
         (done / 'leftover').write_text('x', encoding='utf-8')
-        real_remove = lc._remove
+        real_remove = lifecycle_base._remove
 
         def failing_remove(path):
             if Path(path) == done:
                 raise OSError(16, 'device busy', str(path))
             return real_remove(path)
 
-        with unittest.mock.patch.object(lc, '_remove', side_effect=failing_remove):
+        with unittest.mock.patch.object(lifecycle_base, '_remove', side_effect=failing_remove):
             text = self.rollback()
         self.assertIn('rolled back', text)
         self.assertIn('warning: rollback/incoming.done could not be deleted (', text)
@@ -649,7 +654,7 @@ class ReadOnlyDirectoryRemovalTest(StateBase):
         done = self.world.install / 'rollback' / 'incoming.done'
         done.mkdir(parents=True)
         (done / 'leftover').write_text('x', encoding='utf-8')
-        real_remove = lc._remove
+        real_remove = lifecycle_base._remove
         calls = []
 
         def failing_discard_only(path):
@@ -660,7 +665,7 @@ class ReadOnlyDirectoryRemovalTest(StateBase):
                 raise OSError(16, 'device busy', str(path))
             return real_remove(path)
 
-        with unittest.mock.patch.object(lc, '_remove', side_effect=failing_discard_only):
+        with unittest.mock.patch.object(lifecycle_base, '_remove', side_effect=failing_discard_only):
             text = self.recover()
         self.assertEqual(len(calls), 1, 'the discard was the call that failed')
         self.assertIn('recovered the interrupted transition', text)
@@ -694,7 +699,7 @@ class IncomingDeletionCrashTest(StateBase):
     def failed_restore_state_rollback_crashing_in_deletion(self, damage):
         """rollback --restore-state whose restored release fails its check. The restore runs, then abort_swap's
         deletion of incoming.done crashes after `damage` has removed something from it (crash injected)."""
-        real_rmtree = lc.shutil.rmtree
+        real_rmtree = shutil.rmtree
 
         def rmtree(path, *args, **kwargs):
             if Path(path).name == 'incoming.done':
@@ -705,7 +710,7 @@ class IncomingDeletionCrashTest(StateBase):
         def check():
             return self.world.tag() != 'v1.0.0'  # the rolled-back release fails its check
 
-        with unittest.mock.patch.object(lc.shutil, 'rmtree', side_effect=rmtree):
+        with unittest.mock.patch.object(shutil, 'rmtree', side_effect=rmtree):
             with self.assertRaises(OSError):
                 self.rollback(restore_state=True, check=check)
         self.assertTrue(self.record.exists(), 'the record is kept by the crash')

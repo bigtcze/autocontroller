@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 from vmtest import gh_releases  # noqa: E402
 
 import lifecycle  # noqa: E402
+import lifecycle_release  # noqa: E402
 import github_api  # noqa: E402
 
 REPO = gh_releases.REPO
@@ -380,7 +381,7 @@ class ProductContractTests(StandInTestBase):
             self.assertEqual(gh.tag_target(REPO, 'v2.0.1'), COMMIT)
             self.assertIsNone(gh.tag_target(REPO, 'v2.0.2'))
             staging = self.dir / 'staging'
-            dist = lifecycle.download_release(gh, REPO, latest, staging)
+            dist = lifecycle_release.download_release(gh, REPO, latest, staging)
             self.assertEqual((dist / 'SHA256SUMS').read_bytes(), SUMS['v2.0.1'])
             self.assertEqual((dist / 'autocontroller-v2.0.1.tar.gz').read_bytes(), ARCHIVE['v2.0.1'])
 
@@ -393,7 +394,7 @@ class ProductContractTests(StandInTestBase):
                 mock.patch.object(github_api.API, 'obs', {}):
             gh = lifecycle.LiveGitHub()
             with self.assertRaises(lifecycle.LifecycleError):
-                lifecycle.download_release(gh, REPO, release, self.dir / 'staging2')
+                lifecycle_release.download_release(gh, REPO, release, self.dir / 'staging2')
 
 
 if __name__ == '__main__':

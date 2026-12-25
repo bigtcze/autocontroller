@@ -27,6 +27,8 @@ for entry in (str(ROOT), str(TESTS)):
 import ai_quota  # noqa: E402
 import github_api as gapi  # noqa: E402
 import lifecycle as lc  # noqa: E402
+import lifecycle_legacy  # noqa: E402
+import lifecycle_projects  # noqa: E402
 import storage  # noqa: E402
 from controller_db import ensure_db, read_quota, seed_budget  # noqa: E402
 
@@ -194,7 +196,7 @@ class LegacyHoldTests(unittest.TestCase):
                 "started_at": row["started_at"]}
 
     def request(self, entries):
-        lc.write_legacy_request(self.base, "a1b2c3d4e5f60718", entries)
+        lifecycle_legacy.write_legacy_request(self.base, "a1b2c3d4e5f60718", entries)
 
     def test_a_named_marker_is_never_observed_interrupted_or_cleared(self):
         self.request([self.identity()])
@@ -246,8 +248,8 @@ class LegacyHoldTests(unittest.TestCase):
     def test_a_missing_database_holds_a_request_bearing_project_without_raising(self):
         # Fail closed, and without a crash: a request names this project, but its database is gone. The hold must not
         # reach notice(), which opens controller.db for writing and would raise the same error out of the gate.
-        import lifecycle
-        lifecycle.write_legacy_request(self.base, "a1b2c3d4e5f60718", [
+        import lifecycle_legacy
+        lifecycle_legacy.write_legacy_request(self.base, "a1b2c3d4e5f60718", [
             {"name": "app", "execution_id": 1, "session_id": "ses_a", "started_at": 1000.0}])
         self.worker.state_home.joinpath("controller.db").unlink()
         self.assertEqual(self.worker.legacy_hold_reason(), "store unreadable")
@@ -387,13 +389,13 @@ class StatusSavedAtFreshnessTests(unittest.TestCase):
         self.now = 100_000.0
 
     def _text(self):
-        return "\n".join(lc.github_api_lines(self.db, now=self.now))
+        return "\n".join(lifecycle_projects.github_api_lines(self.db, now=self.now))
 
     def test_fresh_stale_and_unknown_follow_saved_at(self):
         seed_budget(self.db, {"saved_at": self.now - 10, "resources": {}, "cooldowns": {}, "failures": {},
                               "counters": {}})
         self.assertIn("github api state: fresh", self._text())
-        seed_budget(self.db, {"saved_at": self.now - lc.GITHUB_API_STALE_SECONDS - 60, "resources": {},
+        seed_budget(self.db, {"saved_at": self.now - lifecycle_projects.GITHUB_API_STALE_SECONDS - 60, "resources": {},
                               "cooldowns": {}, "failures": {}, "counters": {}})
         self.assertIn("github api state: stale", self._text())
         seed_budget(self.db, {"resources": {}, "cooldowns": {}, "failures": {}, "counters": {}})
@@ -401,7 +403,7 @@ class StatusSavedAtFreshnessTests(unittest.TestCase):
 
     def test_missing_database_reports_unknown_without_creating_it(self):
         missing = self.db.with_name("absent.db")
-        text = "\n".join(lc.github_api_lines(missing, now=self.now))
+        text = "\n".join(lifecycle_projects.github_api_lines(missing, now=self.now))
         self.assertIn("unknown (no state recorded yet)", text)
         self.assertFalse(missing.exists())
 

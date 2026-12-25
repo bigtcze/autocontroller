@@ -23,7 +23,8 @@ TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(ROOT))
-import lifecycle as lc  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
 import managed_runtime  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 import release_fixture as rf  # noqa: E402
@@ -165,7 +166,7 @@ class CliWorld(World):
         extracted = self.root / 'seed-v1.0.0'
         shutil.rmtree(extracted, ignore_errors=True)
         ra.safe_extract(self.asset_dir / 'v1.0.0' / ra.ARCHIVE_NAME.format(tag='v1.0.0'), extracted)
-        lc.install_program_files(extracted, self.install)
+        lifecycle_program.install_program_files(extracted, self.install)
         self.write_config({'projects': []})
 
 
@@ -240,7 +241,7 @@ class LifecycleCliTest(unittest.TestCase):
         (previous / 'VERSION').write_text(json.dumps({'commit': self.world.commits['v1.0.0'], 'tag': 'v1.0.0'}) + '\n')
         # What a real snapshot holds: the release's own PROGRAM.json (copied unchanged) and the SNAPSHOT.json record.
         shutil.copy2(self.world.install / 'PROGRAM.json', previous / 'PROGRAM.json')
-        lc.write_program_record(previous, lc.current_program(), [])
+        lifecycle_snapshot.write_program_record(previous, lifecycle_program.current_program(), [])
         before = self.installed_tag()
         proc = self.run_cli('rollback', '--yes', '--health-seconds', '0.5')
         self.assertEqual(proc.returncode, 1)
@@ -263,7 +264,7 @@ class LifecycleCliTest(unittest.TestCase):
         self.assertIn('applies to update only', proc.stderr)
 
     def test_restore_state_applies_to_rollback_only_and_not_to_recover(self):
-        # #127 2c decision 6: --restore-state is a rollback choice; it is refused on update and never reaches --recover.
+        # #127: --restore-state is a rollback choice; it is refused on update and never reaches --recover.
         proc = self.run_cli('update', '--yes', '--restore-state')
         self.assertEqual(proc.returncode, 1)
         self.assertIn('--restore-state applies to rollback only', proc.stderr)

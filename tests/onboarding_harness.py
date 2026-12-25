@@ -30,6 +30,8 @@ ROOT_FILES = ('onboarding.py', 'autonomy-controller.py', 'bootstrap_policy.py', 
               'release_policy.py', 'release_artifacts.py', 'lifecycle.py', 'state_copy.py', 'memory.py',
               'ai_quota.py', 'opencode_probe.py',
               'config.example.json')
+# The lifecycle_*.py parts that lifecycle.py imports eagerly (#158); a fixture tree needs every one of them.
+ROOT_FILES += tuple(sorted(p.name for p in Path(__file__).resolve().parent.parent.glob('lifecycle_*.py')))
 TIMEOUT = 120
 
 

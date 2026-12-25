@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_database  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
 
@@ -50,10 +53,10 @@ class TransitionGateTest(Base):
     def drop_storage_from_previous(self):
         """Make the kept previous release a JSON-only tree: no storage.py, and not in its recorded program set."""
         previous = self.install / 'rollback' / 'previous'
-        program, absent = lc.snapshot_program(previous)
+        program, absent = lifecycle_snapshot.snapshot_program(previous)
         program = {**program, 'executable': tuple(n for n in program['executable'] if n != 'storage.py')}
         (previous / 'storage.py').unlink(missing_ok=True)
-        lc.write_program_record(previous, program, [n for n in absent if n != 'storage.py'])
+        lifecycle_snapshot.write_program_record(previous, program, [n for n in absent if n != 'storage.py'])
 
     def test_json_only_rollback_target_is_refused_before_stop_once_db_exists(self):
         self.update()
@@ -169,27 +172,27 @@ class TransitionGateTest(Base):
         # An unhashable tuple element makes literal_eval raise TypeError; the read must refuse, not crash.
         self.write_target_storage(self.world.src_repo, 'SCHEMA_READ_WRITE = ({[1]: 2},)\n')
         with self.assertRaisesRegex(lc.LifecycleError, 'not a literal|not a tuple of integers'):
-            lc.target_schema_read_write(self.world.src_repo)
+            lifecycle_database.target_schema_read_write(self.world.src_repo)
         self.write_target_storage(self.world.src_repo, 'SCHEMA_READ_WRITE = (1,)\x00\n')
         with self.assertRaisesRegex(lc.LifecycleError, 'unreadable'):
-            lc.target_schema_read_write(self.world.src_repo)
+            lifecycle_database.target_schema_read_write(self.world.src_repo)
 
     def test_target_storage_read_uses_ast_and_never_executes_the_target(self):
         marker = self.world.src_repo / 'executed.txt'
         self.write_target_storage(self.world.src_repo,
                                   f"open({str(marker)!r}, 'w').write('ran')\nSCHEMA_READ_WRITE = (1,)\n")
-        self.assertEqual(lc.target_schema_read_write(self.world.src_repo), (1,))
+        self.assertEqual(lifecycle_database.target_schema_read_write(self.world.src_repo), (1,))
         self.assertFalse(marker.exists(), 'the target module must never be executed')
 
     def test_non_literal_target_schema_refuses(self):
         self.write_target_storage(self.world.src_repo, 'SCHEMA_READ_WRITE = tuple(range(1))\n')
         with self.assertRaisesRegex(lc.LifecycleError, 'not a literal'):
-            lc.target_schema_read_write(self.world.src_repo)
+            lifecycle_database.target_schema_read_write(self.world.src_repo)
 
     def test_missing_schema_declaration_refuses(self):
         self.write_target_storage(self.world.src_repo, 'SCHEMA_VERSION = 1\n')
         with self.assertRaisesRegex(lc.LifecycleError, 'declares no SCHEMA_READ_WRITE'):
-            lc.target_schema_read_write(self.world.src_repo)
+            lifecycle_database.target_schema_read_write(self.world.src_repo)
 
     def test_leftover_incoming_refuses_before_stop(self):
         (self.install / 'rollback' / 'incoming').mkdir(parents=True, mode=0o700)
@@ -201,7 +204,7 @@ class TransitionGateTest(Base):
         return self.install / storage.TRANSITION_RECORD
 
 
-START_SERVICE = lc.start_service  # the real function: Base.setUp replaces it with the fake service's
+START_SERVICE = lifecycle_service.start_service  # the real function: Base.setUp replaces it with the fake service's
 
 
 class StopFailureTest(Base):
@@ -214,7 +217,7 @@ class StopFailureTest(Base):
         self.record_path = self.world.install / storage.TRANSITION_RECORD
 
     def test_keyboard_interrupt_during_the_drain_leaves_no_record_and_starts_nothing(self):
-        with unittest.mock.patch.object(lc, '_stop_after_drain', side_effect=KeyboardInterrupt()):
+        with unittest.mock.patch.object(lifecycle_service, '_stop_after_drain', side_effect=KeyboardInterrupt()):
             with self.assertRaises(KeyboardInterrupt):
                 self.update()
         self.assertFalse(self.record_path.exists(), 'no record may stay after an interrupted stop')
@@ -230,7 +233,7 @@ class StopFailureTest(Base):
             raise lc.LifecycleError('systemctl stop of the runtime service failed; the service state is unknown, '
                                     'nothing replaced')
 
-        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_fail_runtime):
+        with unittest.mock.patch.object(lifecycle_service, 'stop_service', side_effect=stop_then_fail_runtime):
             with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed'):
                 self.update()
         self.assertIn('start', self.service.verbs, 'the service is started again')
@@ -246,7 +249,7 @@ class StopFailureTest(Base):
             raise lc.LifecycleError('systemctl stop of the runtime service failed')
 
         self.service.fail_start_for.add('v1.0.0')
-        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_fail_runtime):
+        with unittest.mock.patch.object(lifecycle_service, 'stop_service', side_effect=stop_then_fail_runtime):
             with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed; service did not restart; run '
                                                            r'`autocontroller start`') as ctx:
                 self.update()
@@ -262,9 +265,9 @@ class StopFailureTest(Base):
             real_stop(units)
             raise lc.LifecycleError('systemctl stop of the runtime service failed')
 
-        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_fail_runtime), \
-                unittest.mock.patch.object(lc, 'start_service', START_SERVICE), \
-                unittest.mock.patch.object(lc, 'systemctl', side_effect=lc.LifecycleError('systemctl start timed out')):
+        with unittest.mock.patch.object(lifecycle_service, 'stop_service', side_effect=stop_then_fail_runtime), \
+                unittest.mock.patch.object(lifecycle_service, 'start_service', START_SERVICE), \
+                unittest.mock.patch.object(lifecycle_service, 'systemctl', side_effect=lc.LifecycleError('systemctl start timed out')):
             with self.assertRaisesRegex(lc.LifecycleError, 'runtime service failed; service did not restart; run '
                                                            r'`autocontroller start`'):
                 self.update()
@@ -283,7 +286,7 @@ class StopFailureTest(Base):
             raise SilentStopError()
 
         self.service.fail_start_for.add('v1.0.0')
-        with unittest.mock.patch.object(lc, 'stop_service', side_effect=stop_then_silent_failure):
+        with unittest.mock.patch.object(lifecycle_service, 'stop_service', side_effect=stop_then_silent_failure):
             with self.assertRaisesRegex(lc.LifecycleError, r'^SilentStopError; service did not restart; run '
                                                            r'`autocontroller start`'):
                 self.update()

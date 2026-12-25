@@ -24,6 +24,14 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
+import lifecycle_legacy  # noqa: E402
+import lifecycle_liveness  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
+import lifecycle_transition  # noqa: E402
+import lifecycle_units  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 import storage  # noqa: E402
 import release_fixture as rf  # noqa: E402
@@ -107,7 +115,7 @@ class FakeService:
             return
         state = self.install / 'state'
         state.mkdir(mode=0o700, exist_ok=True)
-        (state / lc.CONTROLLER_READY).write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding='utf-8')
+        (state / lifecycle_service.CONTROLLER_READY).write_text(doc if isinstance(doc, str) else json.dumps(doc), encoding='utf-8')
 
     def installed_tag(self):
         try:
@@ -143,8 +151,8 @@ class FakeService:
         return True
 
 
-RESTART_HELPER = getattr(lc, '_try_restart_web', None)  # the real helper, kept so one test can exercise it past setUp's stub
-ENABLE_HELPER = getattr(lc, '_enable_new_web_unit', None)  # likewise for the daemon-reload and enable helper (item 3)
+RESTART_HELPER = lifecycle_units._try_restart_web  # the real helper, kept so one test can exercise it past setUp's stub
+ENABLE_HELPER = lifecycle_units._enable_new_web_unit  # likewise for the daemon-reload and enable helper (item 3)
 
 
 def no_web_venv(target, stage):
@@ -256,7 +264,7 @@ class World:
         self.state_dir = self.install / 'state'
         self.clock = FakeClock()
         self.service = FakeService(self.install)
-        self.transient_states: dict[str, str] = {}  # decision 1: per-transient-unit ActiveState (default inactive)
+        self.transient_states: dict[str, str] = {}  # per-transient-unit ActiveState (default inactive)
         self.on_sleep = None  # optional test hook, called on every virtual sleep
         self.commits = copy.deepcopy(template['commits'])
         self.archives_by_sha: dict[str, bytes] = dict(template['archives_by_sha'])  # bytes are immutable
@@ -301,10 +309,10 @@ class World:
     def cleanup(self):
         self._tmp.cleanup()
 
-    def transient_aware_unit_state(self, unit: str = lc.UNIT, timeout: float = 120) -> dict:
+    def transient_aware_unit_state(self, unit: str = lifecycle_service.UNIT, timeout: float = 120) -> dict:
         """lc.unit_state stand-in: the controller unit follows FakeService; a transient unit reads as inactive unless a
-        test sets self.transient_states[unit] (decision 1: an apply or onboarding unit that is loaded refuses)."""
-        if unit == lc.UNIT:
+        test sets self.transient_states[unit] (an apply or onboarding unit that is loaded refuses)."""
+        if unit == lifecycle_service.UNIT:
             return self.service.unit_state()
         state = self.transient_states.get(unit, 'inactive')
         return {'ActiveState': state, 'SubState': 'dead', 'MainPID': 0, 'NRestarts': 0}
@@ -404,7 +412,7 @@ class World:
         ra.safe_extract(dist / ra.ARCHIVE_NAME.format(tag=tag), seed)
         # A release without a runtime lock is a v1-style tree: its own program set has no runtime.lock.json.
         absent = () if (seed / 'runtime.lock.json').exists() else ('runtime.lock.json',)
-        lc.install_program_files(seed, self.install, absent=absent)
+        lifecycle_program.install_program_files(seed, self.install, absent=absent)
         shutil.rmtree(seed)
         (self.install / 'config.json').write_text('{"projects": []}\n')
 
@@ -417,10 +425,10 @@ class World:
     def answering_sleep(self, seconds):
         """Virtual sleep that plays the controller: once a drain request exists it writes a matching drain.ready."""
         self.clock.sleep(seconds)
-        request = self.state_dir / lc.DRAIN_REQUEST
-        if request.exists() and not (self.state_dir / lc.DRAIN_READY).exists():
+        request = self.state_dir / lifecycle_service.DRAIN_REQUEST
+        if request.exists() and not (self.state_dir / lifecycle_service.DRAIN_READY).exists():
             nonce = json.loads(request.read_text())['nonce']
-            (self.state_dir / lc.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': os.getpid(), 'at': 1}))
+            (self.state_dir / lifecycle_service.DRAIN_READY).write_text(json.dumps({'nonce': nonce, 'pid': os.getpid(), 'at': 1}))
         if self.on_sleep:
             self.on_sleep(seconds)
 
@@ -450,34 +458,36 @@ class Base(unittest.TestCase):
         self.world = World()
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
-        saved = {n: getattr(lc, n) for n in ('service_active', 'unit_state', 'stop_service', 'start_service',
-                                             'process_start_ticks', '_try_restart_web', '_enable_new_web_unit',
-                                             '_daemon_reload')}
-        self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
-        lc.service_active = self.service.is_active
-        lc.unit_state = self.world.transient_aware_unit_state  # N1: no fixture may reach the real systemctl show
-        lc.stop_service = self.service.stop
-        lc.start_service = self.service.start
-        lc.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc
-        lc._try_restart_web = lambda: None  # NB2: no fixture reaches the real systemctl try-restart
-        lc._enable_new_web_unit = lambda: []  # item 3: no fixture reaches the real daemon-reload or enable
-        lc._daemon_reload = lambda: None  # 2b: no fixture reaches the real `systemctl --user daemon-reload`
+        # Each name is patched on the part whose functions read it (lifecycle_service / lifecycle_units).
+        saved = {(lifecycle_service, n): getattr(lifecycle_service, n)
+                 for n in ('service_active', 'unit_state', 'stop_service', 'start_service', 'process_start_ticks')}
+        saved.update({(lifecycle_units, n): getattr(lifecycle_units, n)
+                      for n in ('_try_restart_web', '_enable_new_web_unit', '_daemon_reload')})
+        self.addCleanup(lambda: [setattr(owner, n, v) for (owner, n), v in saved.items()])
+        lifecycle_service.service_active = self.service.is_active
+        lifecycle_service.unit_state = self.world.transient_aware_unit_state  # N1: no fixture may reach the real systemctl show
+        lifecycle_service.stop_service = self.service.stop
+        lifecycle_service.start_service = self.service.start
+        lifecycle_service.process_start_ticks = fake_start_ticks  # startup readiness: no fixture reads the real /proc
+        lifecycle_units._try_restart_web = lambda: None  # NB2: no fixture reaches the real systemctl try-restart
+        lifecycle_units._enable_new_web_unit = lambda: []  # item 3: no fixture reaches the real daemon-reload or enable
+        lifecycle_units._daemon_reload = lambda: None  # 2b: no fixture reaches the real `systemctl --user daemon-reload`
         self.enabled_units: list[str] = []  # 2b: runtime enables are recorded, never run; web keeps its own stub
         self.enable_verbs: list[tuple[str, str]] = []  # #127 R7: (verb, unit) for each runtime enable
-        real_enable_units = lc._enable_new_units
+        real_enable_units = lifecycle_units._enable_new_units
 
         def record_enable(names, *, service_active=True):
             # #127 R7: the verb the real code would run is recorded (enable --now only for an active service).
             warnings = []
             for name in names:
                 if name == lc.WEB_UNIT:
-                    warnings.extend(lc._enable_new_web_unit())
+                    warnings.extend(lifecycle_units._enable_new_web_unit())
                 else:
                     self.enabled_units.append(name)
                     self.enable_verbs.append(('enable --now' if service_active else 'enable', name))
             return warnings
-        lc._enable_new_units = record_enable
-        self.addCleanup(setattr, lc, '_enable_new_units', real_enable_units)
+        lifecycle_units._enable_new_units = record_enable
+        self.addCleanup(setattr, lifecycle_units, '_enable_new_units', real_enable_units)
 
     def update(self, **kw):
         return lc.update(self.world.install, REPO, **self.world.update_kw(**kw))
@@ -508,17 +518,17 @@ class UpdateTest(Base):
     def test_running_service_is_stopped_then_started_after_drain(self):
         self.update()
         self.assertEqual(self.service.verbs, ['stop', 'start'])
-        self.assertFalse((self.world.state_dir / lc.DRAIN_REQUEST).exists())
-        self.assertFalse((self.world.state_dir / lc.DRAIN_READY).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_READY).exists())
 
     def test_drain_request_withdrawn_before_new_service_starts(self):
         seen = {}
         original = self.service.start
 
         def spy(units=None):
-            seen['request'] = (self.world.state_dir / lc.DRAIN_REQUEST).exists()
+            seen['request'] = (self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists()
             return original(units)
-        lc.start_service = spy
+        lifecycle_service.start_service = spy
         self.update()
         self.assertFalse(seen['request'], 'drain.request must be gone before start')
 
@@ -618,9 +628,9 @@ class UpdateTest(Base):
 
     def test_committed_update_try_restarts_the_web_unit_after_the_commit(self):
         order = []
-        real_restart = lc._try_restart_web
-        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
-        lc._try_restart_web = lambda: order.append(('restart', self.world.tag())) or None
+        real_restart = lifecycle_units._try_restart_web
+        self.addCleanup(setattr, lifecycle_units, '_try_restart_web', real_restart)
+        lifecycle_units._try_restart_web = lambda: order.append(('restart', self.world.tag())) or None
         (self.world.install / 'autocontroller-web.service').write_text('[Unit]\n', encoding='utf-8')
         self.update(web_venv=lambda target, stage: None)
         self.assertEqual(order, [('restart', 'v1.1.0')], 'the restart runs once, after the new release is installed')
@@ -628,7 +638,7 @@ class UpdateTest(Base):
     def test_web_restart_failure_is_a_warning_and_never_undoes_the_update(self):
         # The helper alone: a non-zero try-restart is a warning string, never an exception.
         # setUp stubs the helper for every update; this test exercises the real one.
-        lc._try_restart_web = RESTART_HELPER
+        lifecycle_units._try_restart_web = RESTART_HELPER
         calls = []
 
         def fake_run(argv, **kw):
@@ -637,14 +647,14 @@ class UpdateTest(Base):
         real = subprocess.run
         self.addCleanup(setattr, subprocess, 'run', real)
         subprocess.run = fake_run
-        warning = lc._try_restart_web()
+        warning = lifecycle_units._try_restart_web()
         self.assertIn('web service restart failed', warning)
         self.assertEqual(calls, [['systemctl', '--user', 'try-restart', 'autocontroller-web.service']])
         subprocess.run = real
         # The update: a failing restart is reported in its result and the committed update stands.
-        real_restart = lc._try_restart_web
-        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
-        lc._try_restart_web = lambda: 'web service restart failed (exit 5); run systemctl --user restart x'
+        real_restart = lifecycle_units._try_restart_web
+        self.addCleanup(setattr, lifecycle_units, '_try_restart_web', real_restart)
+        lifecycle_units._try_restart_web = lambda: 'web service restart failed (exit 5); run systemctl --user restart x'
         result = self.update(web_venv=lambda target, stage: None)
         self.assertIn('updated v1.0.0 -> v1.1.0', result)
         self.assertIn('warning: web service restart failed (exit 5)', result)
@@ -653,9 +663,9 @@ class UpdateTest(Base):
     def test_update_links_a_missing_web_unit_into_the_unit_dir(self):
         unit_dir = self.world.install.parent / 'units'
         enabled = []
-        real_enable = lc._enable_new_web_unit
-        self.addCleanup(setattr, lc, '_enable_new_web_unit', real_enable)
-        lc._enable_new_web_unit = lambda: enabled.append(1) or []
+        real_enable = lifecycle_units._enable_new_web_unit
+        self.addCleanup(setattr, lifecycle_units, '_enable_new_web_unit', real_enable)
+        lifecycle_units._enable_new_web_unit = lambda: enabled.append(1) or []
         self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
         link = unit_dir / 'autocontroller-web.service'
         self.assertTrue(link.is_symlink())
@@ -668,18 +678,18 @@ class UpdateTest(Base):
         unit_dir.mkdir()
         os.symlink(self.world.install / 'autocontroller-web.service', unit_dir / 'autocontroller-web.service')
         enabled = []
-        real_enable = lc._enable_new_web_unit
-        self.addCleanup(setattr, lc, '_enable_new_web_unit', real_enable)
-        lc._enable_new_web_unit = lambda: enabled.append(1) or []
+        real_enable = lifecycle_units._enable_new_web_unit
+        self.addCleanup(setattr, lifecycle_units, '_enable_new_web_unit', real_enable)
+        lifecycle_units._enable_new_web_unit = lambda: enabled.append(1) or []
         self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
         self.assertEqual(enabled, [])
 
     def test_enable_failure_after_a_new_web_link_is_a_warning_not_an_error(self):
         # Item 3: daemon-reload or enable failing does not undo the committed update; it is reported as a warning.
         unit_dir = self.world.install.parent / 'units'
-        real_enable = lc._enable_new_web_unit
-        self.addCleanup(setattr, lc, '_enable_new_web_unit', real_enable)
-        lc._enable_new_web_unit = lambda: ['enable --now failed (exit 1); run: systemctl --user enable --now '
+        real_enable = lifecycle_units._enable_new_web_unit
+        self.addCleanup(setattr, lifecycle_units, '_enable_new_web_unit', real_enable)
+        lifecycle_units._enable_new_web_unit = lambda: ['enable --now failed (exit 1); run: systemctl --user enable --now '
                                            'autocontroller-web.service']
         result = self.update(web_venv=lambda target, stage: None, unit_dir=unit_dir)
         self.assertIn('updated v1.0.0 -> v1.1.0', result)
@@ -695,9 +705,9 @@ class UpdateTest(Base):
         def fake_run(argv, **kw):
             calls.append(list(argv))
             return subprocess.CompletedProcess(argv, 1 if 'enable' in argv else 0, stdout='', stderr='')
-        with mock.patch.object(lc, '_enable_new_web_unit', ENABLE_HELPER), \
+        with mock.patch.object(lifecycle_units, '_enable_new_web_unit', ENABLE_HELPER), \
              mock.patch.object(subprocess, 'run', side_effect=fake_run):
-            warnings = lc._enable_new_web_unit()
+            warnings = lifecycle_units._enable_new_web_unit()
         self.assertEqual(calls, [['systemctl', '--user', 'daemon-reload'],
                                  ['systemctl', '--user', 'enable', '--now', 'autocontroller-web.service']])
         self.assertEqual(len(warnings), 1)
@@ -709,7 +719,7 @@ class UpdateTest(Base):
         unit_dir.mkdir()
         link = unit_dir / 'autocontroller-web.service'
         link.write_text('someone else\n', encoding='utf-8')
-        warning, created = lc.ensure_web_unit_link(unit_dir, self.world.install)
+        warning, created = lifecycle_units.ensure_web_unit_link(unit_dir, self.world.install)
         self.assertIsNotNone(warning)
         self.assertIn('exists and is not this install', warning)
         self.assertFalse(created)
@@ -721,7 +731,7 @@ class UpdateTest(Base):
             self.update(drain_timeout=3, sleep=self.world.clock.sleep)
         self.assertTrue(self.service.active)
         self.assertNotIn('stop', self.service.verbs)
-        self.assertFalse((self.world.state_dir / lc.DRAIN_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
 
@@ -1052,13 +1062,13 @@ class HealthAndRollbackTest(Base):
         def garbage_after_start(seconds):
             if 'start' in self.service.verbs and self.service.show_override is None and not reads['after_start']:
                 self.service.show_override = unreadable
-        original_stop = lc.stop_service
+        original_stop = lifecycle_service.stop_service
 
         def stop_and_clear(units=None):
             original_stop(units)
             self.service.show_override = None  # the rollback's stop ends the scripted failure
-        lc.stop_service = stop_and_clear
-        self.addCleanup(setattr, lc, 'stop_service', original_stop)
+        lifecycle_service.stop_service = stop_and_clear
+        self.addCleanup(setattr, lifecycle_service, 'stop_service', original_stop)
         self.world.on_sleep = garbage_after_start
         with self.assertRaisesRegex(lc.LifecycleError, 'failed its health check'):
             self.update()
@@ -1073,7 +1083,7 @@ class HealthAndRollbackTest(Base):
         # R1: the first read after start (the window's baseline) is also a failed check, never a raise
         # that would leave the new code running with rollback/incoming behind.
         before = (self.world.install / 'autonomy-controller.py').read_bytes()
-        original_start, original_stop = lc.start_service, lc.stop_service
+        original_start, original_stop = lifecycle_service.start_service, lifecycle_service.stop_service
 
         def unreadable(_service):
             raise lc.LifecycleError('systemctl show returned unreadable output')
@@ -1087,7 +1097,7 @@ class HealthAndRollbackTest(Base):
         def stop_and_clear(units=None):
             original_stop(units)
             self.service.show_override = None
-        lc.start_service, lc.stop_service = start_then_garbage, stop_and_clear
+        lifecycle_service.start_service, lifecycle_service.stop_service = start_then_garbage, stop_and_clear
         with self.assertRaisesRegex(lc.LifecycleError, 'failed its health check'):
             self.update()
         self.assertEqual(self.world.tag(), 'v1.0.0')
@@ -1116,13 +1126,13 @@ class HealthAndRollbackTest(Base):
                                                         'NRestarts': 1}
 
         self.world.on_sleep = crash_once
-        original_stop = lc.stop_service
+        original_stop = lifecycle_service.stop_service
 
         def stop_and_clear(units=None):
             original_stop(units)
             self.service.show_override = None  # the rollback's stop ends the scripted crash
-        lc.stop_service = stop_and_clear
-        self.addCleanup(setattr, lc, 'stop_service', original_stop)
+        lifecycle_service.stop_service = stop_and_clear
+        self.addCleanup(setattr, lifecycle_service, 'stop_service', original_stop)
         with self.assertRaisesRegex(lc.LifecycleError, 'failed its health check'):
             self.update()
         self.assertEqual(self.world.tag(), 'v1.0.0')
@@ -1145,13 +1155,13 @@ class HealthAndRollbackTest(Base):
         self.service.show_override = lambda s: {'ActiveState': 'activating', 'SubState': 'auto-restart',
                                                 'MainPID': 0, 'NRestarts': 3}
         drain_requests = []
-        real_drain = lc.drain
+        real_drain = lifecycle_service.drain
 
         def spy(state_dir, **kw):
             drain_requests.append(state_dir)
             return real_drain(state_dir, **kw)
-        lc.drain = spy
-        self.addCleanup(setattr, lc, 'drain', real_drain)
+        lifecycle_service.drain = spy
+        self.addCleanup(setattr, lifecycle_service, 'drain', real_drain)
         self.service.verbs.clear()
         with self.assertRaisesRegex(lc.LifecycleError, 'NOT healthy|restored|failed its health check|stop'):
             self.update(drain_timeout=3600)
@@ -1183,9 +1193,9 @@ class HealthAndRollbackTest(Base):
         # The shipped release carries the web unit (a manifested data file), so the restart gate sees it.
         self.update()
         restarts = []
-        real_restart = lc._try_restart_web
-        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
-        lc._try_restart_web = lambda: restarts.append(1) or 'web service restart failed (exit 5)'
+        real_restart = lifecycle_units._try_restart_web
+        self.addCleanup(setattr, lifecycle_units, '_try_restart_web', real_restart)
+        lifecycle_units._try_restart_web = lambda: restarts.append(1) or 'web service restart failed (exit 5)'
         result = self.rollback()
         self.assertEqual(restarts, [1])
         self.assertIn('rolled back v1.1.0 -> v1.0.0', result)
@@ -1271,14 +1281,14 @@ class ActionRecordTest(Base):
         self.assertEqual(self.record()['status'], 'failed')
 
     def test_a_failing_completed_write_keeps_the_successful_update_and_adds_a_warning(self):
-        real_write = lc.write_action_record
+        real_write = lifecycle_transition.write_action_record
 
         def fail_completed(target, action, status, **kw):
             if status == 'completed':
                 raise OSError('disk full')
             return real_write(target, action, status, **kw)
 
-        with mock.patch.object(lc, 'write_action_record', side_effect=fail_completed):
+        with mock.patch.object(lifecycle_transition, 'write_action_record', side_effect=fail_completed):
             out = self.update(record=True)
         self.assertTrue(out.startswith('updated v1.0.0 -> v1.1.0'))
         self.assertIn('warning: the progress record could not be updated', out)
@@ -1287,19 +1297,19 @@ class ActionRecordTest(Base):
 
     def test_a_failing_failed_write_reraises_the_original_error_not_the_write_error(self):
         self.service.fail_start_for = {'v1.1.0'}
-        real_write = lc.write_action_record
+        real_write = lifecycle_transition.write_action_record
 
         def fail_failed(target, action, status, **kw):
             if status == 'failed':
                 raise lc.LifecycleError('record write refused')
             return real_write(target, action, status, **kw)
 
-        with mock.patch.object(lc, 'write_action_record', side_effect=fail_failed):
+        with mock.patch.object(lifecycle_transition, 'write_action_record', side_effect=fail_failed):
             with self.assertRaisesRegex(lc.LifecycleError, 'restored and running'):
                 self.update(record=True)
 
     def test_an_unwritable_running_record_refuses_before_anything_is_stopped(self):
-        with mock.patch.object(lc, 'write_action_record', side_effect=OSError('read-only')):
+        with mock.patch.object(lifecycle_transition, 'write_action_record', side_effect=OSError('read-only')):
             with self.assertRaises(OSError):
                 self.update(record=True)
         self.assertEqual(self.service.verbs, [])
@@ -1308,9 +1318,9 @@ class ActionRecordTest(Base):
     def test_a_lock_refusal_leaves_the_older_record_untouched(self):
         # An earlier finished run's record: a refused second run must not overwrite it (the operation lock is taken
         # before _recorded writes `running`).
-        lc.write_action_record(self.world.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
+        lifecycle_transition.write_action_record(self.world.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
                                message='older result', started=1.0, finished=2.0)
-        with mock.patch.object(lc, 'locked', side_effect=lc.LifecycleError('lifecycle.lock is held by another operation')):
+        with mock.patch.object(lifecycle_base, 'locked', side_effect=lc.LifecycleError('lifecycle.lock is held by another operation')):
             with self.assertRaisesRegex(lc.LifecycleError, 'held'):
                 self.update(record=True)
         self.assertEqual(self.record()['message'], 'older result')
@@ -1335,16 +1345,16 @@ class RefusalTest(Base):
         # Pin the lock modes: a second update waits on lifecycle.lock (blocking), while onboarding.lock
         # is fail-fast. A real wait would hang an in-process test, so the modes are recorded instead.
         modes = []
-        original = lc.locked
+        original = lifecycle_base.locked
 
         def spy(path, *, blocking):
             modes.append((path.name, blocking))
             return original(path, blocking=blocking)
-        lc.locked = spy
+        lifecycle_base.locked = spy
         try:
             self.update()
         finally:
-            lc.locked = original
+            lifecycle_base.locked = original
         self.assertEqual(modes, [(lc.LIFECYCLE_LOCK, True), (lc.ONBOARDING_LOCK, False)])
 
     def test_onboarding_lock_blocks_update(self):
@@ -1362,11 +1372,11 @@ class RefusalTest(Base):
 class DrainCleanupTest(Base):
     def test_exception_in_body_withdraws_request_and_ready(self):
         with self.assertRaises(RuntimeError):
-            with lc.drain(self.world.state_dir, timeout=60, sleep=self.world.answering_sleep,
+            with lifecycle_service.drain(self.world.state_dir, timeout=60, sleep=self.world.answering_sleep,
                           clock=self.world.clock):
                 raise RuntimeError('boom')
-        self.assertFalse((self.world.state_dir / lc.DRAIN_REQUEST).exists())
-        self.assertFalse((self.world.state_dir / lc.DRAIN_READY).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_READY).exists())
 
 
 class LegacyRequestStepTest(unittest.TestCase):
@@ -1386,15 +1396,15 @@ class LegacyRequestStepTest(unittest.TestCase):
                                                        'started': started, 'pid': 99999999})
 
     def test_no_database_or_no_pending_marker_means_no_candidates(self):
-        self.assertEqual(lc.legacy_marker_candidates(self.target), [])
+        self.assertEqual(lifecycle_legacy.legacy_marker_candidates(self.target), [])
         import controller_db as cdb
         cdb.register_project(self.target / 'state', 'alpha', 'example-owner/alpha', Path(temp_checkout(self, 'alpha')))
-        self.assertEqual(lc.legacy_marker_candidates(self.target), [])
+        self.assertEqual(lifecycle_legacy.legacy_marker_candidates(self.target), [])
 
     def test_detection_names_each_pending_marker_with_its_identity_enabled_or_not(self):
         self.seed('alpha', session='ses_a', started=1000.0)
         self.seed('beta', session='ses_b', started=2000.0)
-        found = {c['name']: c for c in lc.legacy_marker_candidates(self.target)}
+        found = {c['name']: c for c in lifecycle_legacy.legacy_marker_candidates(self.target)}
         self.assertEqual(set(found), {'alpha', 'beta'})
         self.assertEqual(found['alpha']['session_id'], 'ses_a')
         self.assertEqual(found['beta']['started_at'], 2000.0)
@@ -1403,43 +1413,43 @@ class LegacyRequestStepTest(unittest.TestCase):
     def test_unreadable_database_refuses_instead_of_guessing(self):
         self.db.write_bytes(b'not a sqlite database at all')
         with self.assertRaisesRegex(lc.LifecycleError, 'cannot tell whether a V1.1 session is pending'):
-            lc.legacy_marker_candidates(self.target)
+            lifecycle_legacy.legacy_marker_candidates(self.target)
 
     def test_request_round_trips_and_is_private(self):
         candidates = [{'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}]
-        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
-        path = lc.legacy_request_path(self.target)
+        lifecycle_legacy.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        path = lifecycle_legacy.legacy_request_path(self.target)
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-        request, reason = lc.read_legacy_request(self.target)
+        request, reason = lifecycle_legacy.read_legacy_request(self.target)
         self.assertIsNone(reason)
         self.assertEqual(request['transition_id'], 'a1b2c3d4e5f60718')
         self.assertEqual(request['projects'], candidates)
 
     def test_request_is_never_overwritten_and_a_symlink_is_refused(self):
         candidates = [{'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}]
-        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        lifecycle_legacy.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
         with self.assertRaises(FileExistsError):
-            lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
-        path = lc.legacy_request_path(self.target)
+            lifecycle_legacy.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        path = lifecycle_legacy.legacy_request_path(self.target)
         path.unlink()
         path.symlink_to(Path(temp_checkout(self, 'elsewhere')) / 'x')
         with self.assertRaisesRegex(lc.LifecycleError, 'not a regular file'):
-            lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
-        request, reason = lc.read_legacy_request(self.target)
+            lifecycle_legacy.write_legacy_request(self.target, 'a1b2c3d4e5f60718', candidates)
+        request, reason = lifecycle_legacy.read_legacy_request(self.target)
         self.assertIsNone(request)
         self.assertEqual(reason, 'request is not a regular file')
 
     def test_status_and_doctor_show_a_pending_request_and_nothing_without_one(self):
-        self.assertEqual(lc.legacy_request_lines(self.target), [])
-        (self.target / 'state' / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
-        unusable = lc.legacy_request_lines(self.target)
+        self.assertEqual(lifecycle_legacy.legacy_request_lines(self.target), [])
+        (self.target / 'state' / lifecycle_legacy.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        unusable = lifecycle_legacy.legacy_request_lines(self.target)
         self.assertEqual(len(unusable), 1)
         self.assertIn('request unusable', unusable[0])
         self.assertIn('rollback --restore-state', unusable[0])  # E2: status names the working remedy
-        (self.target / 'state' / lc.LEGACY_RETIRE_REQUEST).unlink()
+        (self.target / 'state' / lifecycle_legacy.LEGACY_RETIRE_REQUEST).unlink()
         identity = {'name': 'alpha', 'execution_id': 7, 'session_id': 'ses_a', 'started_at': 1000.0}
-        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', [identity])
-        lines = lc.legacy_request_lines(self.target)
+        lifecycle_legacy.write_legacy_request(self.target, 'a1b2c3d4e5f60718', [identity])
+        lines = lifecycle_legacy.legacy_request_lines(self.target)
         self.assertEqual(len(lines), 1)
         self.assertIn('pending for alpha', lines[0])
         self.assertIn('a1b2c3d4e5f60718', lines[0])
@@ -1453,8 +1463,8 @@ class LegacyRequestStepTest(unittest.TestCase):
         self.assertFalse(any('pending for alpha' in f for f in failures))  # pending is normal state, never a failure
 
     def test_malformed_request_is_reported_not_trusted(self):
-        lc.legacy_request_path(self.target).write_text('{"schema": 1, "transition_id": "x", "projects": []}')
-        request, reason = lc.read_legacy_request(self.target)
+        lifecycle_legacy.legacy_request_path(self.target).write_text('{"schema": 1, "transition_id": "x", "projects": []}')
+        request, reason = lifecycle_legacy.read_legacy_request(self.target)
         self.assertIsNone(request)
         self.assertIsNotNone(reason)
 
@@ -1463,9 +1473,9 @@ class LegacyRequestStepTest(unittest.TestCase):
         identity = {'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}
         doc = {'schema': 1, 'transition_id': 'a1b2c3d4e5f60718', 'projects': [{'name': 'alpha.beta', **identity}]}
         with self.assertRaisesRegex(lc.LifecycleError, r'^legacy retire request project name is unsafe$'):
-            lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))  # the controller's name rule, by its message
+            lifecycle_legacy.validate_legacy_request(json.dumps(doc).encode('utf-8'))  # the controller's name rule, by its message
         doc['projects'][0]['name'] = 'alpha-beta'
-        self.assertEqual(lc.validate_legacy_request(json.dumps(doc).encode('utf-8'))['projects'][0]['name'], 'alpha-beta')
+        self.assertEqual(lifecycle_legacy.validate_legacy_request(json.dumps(doc).encode('utf-8'))['projects'][0]['name'], 'alpha-beta')
 
 
 class LegacyUpdateTest(Base):
@@ -1500,29 +1510,29 @@ class LegacyUpdateTest(Base):
         self.assertIn('Nothing was changed.', message)
         self.assertEqual(self.service.verbs, [])
         self.assertEqual(self.world.tag(), 'v1.0.0')
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())
         self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
 
     def test_flag_writes_the_request_inside_the_transition_and_a_failed_install_removes_it(self):
         self.seed_marker('alpha')
-        real_install = lc.install_program_files
+        real_install = lifecycle_program.install_program_files
         seen = {}
 
         def failing_install(*args, **kwargs):
             # The request exists after the snapshot and before the first install, and names the identity seen at detection.
             # The restore after a failed install calls install again: only the first call is the transition's own.
             if 'request' not in seen:
-                seen['request'], seen['reason'] = lc.read_legacy_request(self.world.install)
+                seen['request'], seen['reason'] = lifecycle_legacy.read_legacy_request(self.world.install)
             raise lc.LifecycleError('simulated install failure')
-        lc.install_program_files = failing_install
-        self.addCleanup(setattr, lc, 'install_program_files', real_install)
+        lifecycle_program.install_program_files = failing_install
+        self.addCleanup(setattr, lifecycle_program, 'install_program_files', real_install)
         with self.assertRaisesRegex(lc.LifecycleError, 'simulated install failure'):
             self.update(retire_legacy_sessions=True)
         self.assertIsNone(seen['reason'])
         self.assertEqual([p['name'] for p in seen['request']['projects']], ['alpha'])
         self.assertEqual(seen['request']['projects'][0]['session_id'], 'ses_alpha')
         self.assertIsInstance(seen['request']['transition_id'], str)
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # the abort removed it
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())  # the abort removed it
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
     def test_failed_qualification_removes_the_request_and_leaves_the_marker_untouched(self):
@@ -1532,7 +1542,7 @@ class LegacyUpdateTest(Base):
         with self.assertRaisesRegex(lc.LifecycleError, 'failed update|health'):
             self.update(retire_legacy_sessions=True, check=lambda: False)
         self.assertEqual(self.world.tag(), 'v1.0.0')
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())
         store = storage.Store(self.world.state_dir / storage.DB_NAME)
         try:
             row = store.load_execution('alpha')
@@ -1545,11 +1555,11 @@ class LegacyUpdateTest(Base):
     def test_rollback_removes_a_leftover_request_so_a_later_update_can_write_one(self):
         self.update()  # v1.0.0 -> v1.1.0, no marker
         identity = self.seed_marker('alpha')
-        lc.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [identity])  # a request left behind
+        lifecycle_legacy.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [identity])  # a request left behind
         self.rollback()
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())
         self.assertEqual(self.world.tag(), 'v1.0.0')
-        lc.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
+        lifecycle_legacy.write_legacy_request(self.world.install, 'b2c3d4e5f6071829', [identity])  # a fresh request is not blocked
 
     def test_a_disabled_projects_marker_is_detected_before_any_stop(self):
         # #127 V2 2d (fix B): a disabled config project is not synced, but its unreleased V1.1 row is still a pending
@@ -1566,7 +1576,7 @@ class LegacyUpdateTest(Base):
                 storage.sync_projects(tx, disabled_config)  # a disabled entry is skipped; the row is not touched
         finally:
             store.close()
-        candidates = lc.legacy_marker_candidates(self.world.install)
+        candidates = lifecycle_legacy.legacy_marker_candidates(self.world.install)
         self.assertEqual([c['name'] for c in candidates], ['omega'])
         with self.assertRaisesRegex(lc.LifecycleError, 'omega'):
             self.update()
@@ -1582,12 +1592,12 @@ class LegacyUpdateTest(Base):
         with self.assertRaisesRegex(lc.LifecycleError, r'gamma \(session title gamma cycle\)'):
             self.update()
         self.assertEqual(self.world.tag(), 'v1.0.0')
-        candidate = lc.legacy_marker_candidates(self.world.install)[0]
+        candidate = lifecycle_legacy.legacy_marker_candidates(self.world.install)[0]
         self.assertEqual(candidate['title'], 'gamma cycle')
-        lc.write_legacy_request(self.world.install, 'c3d4e5f607182930', [candidate])
-        request, problem = lc.read_legacy_request(self.world.install)
+        lifecycle_legacy.write_legacy_request(self.world.install, 'c3d4e5f607182930', [candidate])
+        request, problem = lifecycle_legacy.read_legacy_request(self.world.install)
         self.assertIsNone(problem)
-        self.assertEqual(set(request['projects'][0]), set(lc.LEGACY_RETIRE_PROJECT_KEYS))
+        self.assertEqual(set(request['projects'][0]), set(lifecycle_legacy.LEGACY_RETIRE_PROJECT_KEYS))
 
     def test_a_committed_update_keeps_the_request_for_the_v2_controller(self):
         # #127 V2 2d: the request is removed only on failure or rollback. A committed update leaves it for the V2
@@ -1595,7 +1605,7 @@ class LegacyUpdateTest(Base):
         self.seed_marker('alpha')
         self.update(retire_legacy_sessions=True, yes=True)
         self.assertEqual(self.world.tag(), 'v1.1.0')
-        request, problem = lc.read_legacy_request(self.world.install)
+        request, problem = lifecycle_legacy.read_legacy_request(self.world.install)
         self.assertIsNone(problem, 'a committed update leaves a readable request')
         self.assertIsNotNone(request, 'a committed update keeps the request for the V2 controller')
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
@@ -1611,8 +1621,8 @@ class LegacyUpdateTest(Base):
         # PRECONDITION: the operator has run `autocontroller stop` first, so the V2 unit is inactive. Without that step
         # the rollback starts the restored V1.1 controller (see the next test). This test checks the documented order.
         self.service.stop()
-        (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
-        request, problem = lc.read_legacy_request(self.world.install)
+        (self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        request, problem = lifecycle_legacy.read_legacy_request(self.world.install)
         self.assertIsNone(request)
         self.assertIsNotNone(problem)
         verbs_before = len(self.service.verbs)
@@ -1620,7 +1630,7 @@ class LegacyUpdateTest(Base):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertNotIn('start', self.service.verbs[verbs_before:], 'stopped first: the restored V1.1 controller stays down')
         self.assertFalse(self.service.is_active())
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())  # rollback removed the bad file
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())  # rollback removed the bad file
         store = storage.Store(self.world.state_dir / storage.DB_NAME)
         try:
             row = store.load_execution('alpha')
@@ -1631,7 +1641,7 @@ class LegacyUpdateTest(Base):
                          (identity['execution_id'], identity['session_id'], identity['started_at']))
         self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
         self.assertEqual(self.world.tag(), 'v2.0.0')
-        request, problem = lc.read_legacy_request(self.world.install)
+        request, problem = lifecycle_legacy.read_legacy_request(self.world.install)
         self.assertIsNone(problem, 'a second flagged update writes a valid request')
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
 
@@ -1642,7 +1652,7 @@ class LegacyUpdateTest(Base):
         self.world.gh.publish('v2.0.0', self.world.commits['v1.1.0'])
         self.seed_marker('alpha')
         self.update(tag='v2.0.0', retire_legacy_sessions=True, yes=True)
-        (self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).write_text('{not a request')
+        (self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).write_text('{not a request')
         # Only the first read (the pre-stop state) reports activating; later reads follow the fake, so the start is
         # verified as a normal start.
         reads = {'n': 0}
@@ -1704,20 +1714,21 @@ class LegacyUpdateTest(Base):
             self.world.gh.publish(tag, self.world.commits['v1.1.0'])
         self.seed_marker('alpha')
         self.update(tag='v2.0.0', retire_legacy_sessions=True)
-        return lc.legacy_request_path(self.world.install).read_bytes()
+        return lifecycle_legacy.legacy_request_path(self.world.install).read_bytes()
 
     def assert_held(self, tag, request):
         self.assertEqual(self.world.tag(), tag)
-        self.assertEqual([c['name'] for c in lc.legacy_marker_candidates(self.world.install)], ['alpha'])
-        path = lc.legacy_request_path(self.world.install)
+        self.assertEqual([c['name'] for c in lifecycle_legacy.legacy_marker_candidates(self.world.install)], ['alpha'])
+        path = lifecycle_legacy.legacy_request_path(self.world.install)
         self.assertTrue(path.is_file(), 'the pending marker lost its retirement request')
         self.assertEqual(path.read_bytes(), request)
         self.assertFalse((self.world.install / storage.TRANSITION_RECORD).exists())
 
-    def crash_in(self, name, run):
+    def crash_in(self, owner, name, run):
+        # owner: the part whose function is replaced; the caller names it, because a name's owner is not its prefix.
         class Crash(BaseException):
             pass
-        with mock.patch.object(lc, name, side_effect=Crash), self.assertRaises(Crash):
+        with mock.patch.object(owner, name, side_effect=Crash), self.assertRaises(Crash):
             run()
 
     def recover(self):
@@ -1739,11 +1750,11 @@ class LegacyUpdateTest(Base):
         with self.assertRaisesRegex(lc.LifecycleError, 'health'):
             self.update(tag='v2.0.1', check=lambda: next(health, True))
         self.assert_held('v2.0.0', request)
-        with mock.patch.object(lc, '_prune', side_effect=[lc.LifecycleError('simulated'), None]):
+        with mock.patch.object(lifecycle_program, '_prune', side_effect=[lc.LifecycleError('simulated'), None]):
             with self.assertRaisesRegex(lc.LifecycleError, 'simulated'):
                 self.update(tag='v2.0.1')
         self.assert_held('v2.0.0', request)
-        self.crash_in('verified', lambda: self.update(tag='v2.0.1'))
+        self.crash_in(lifecycle_service, 'verified', lambda: self.update(tag='v2.0.1'))
         self.recover()
         self.assert_held('v2.0.0', request)
 
@@ -1757,25 +1768,25 @@ class LegacyUpdateTest(Base):
     def test_a_state_restore_brings_a_settled_request_back_with_its_marker(self):
         request = self.held_request_on_v2()
         self.update(tag='v2.0.1')
-        with mock.patch.object(lc, 'guard_liveness', return_value='not running'), \
-             mock.patch.object(lc, '_legacy_child_evidence', return_value=('not running', None)):
+        with mock.patch.object(lifecycle_liveness, 'guard_liveness', return_value='not running'), \
+             mock.patch.object(lifecycle_liveness, '_legacy_child_evidence', return_value=('not running', None)):
             lc.process_legacy_request(self.world.state_dir)
-        self.assertEqual(lc.legacy_marker_candidates(self.world.install), [])
-        self.assertFalse(lc.legacy_request_path(self.world.install).exists())
+        self.assertEqual(lifecycle_legacy.legacy_marker_candidates(self.world.install), [])
+        self.assertFalse(lifecycle_legacy.legacy_request_path(self.world.install).exists())
         self.rollback(restore_state=True)
         self.assert_held('v2.0.0', request)
 
     def test_a_rollback_to_v1_1_interrupted_while_committing_still_removes_the_request(self):
         self.held_request_on_v2()
-        self.crash_in('commit_swap', lambda: self.rollback(restore_state=True))
-        self.assertTrue(lc.legacy_request_path(self.world.install).exists())
+        self.crash_in(lifecycle_snapshot, 'commit_swap', lambda: self.rollback(restore_state=True))
+        self.assertTrue(lifecycle_legacy.legacy_request_path(self.world.install).exists())
         self.recover()
         self.assertEqual(self.world.tag(), 'v1.1.0')
-        self.assertFalse(lc.legacy_request_path(self.world.install).exists())
+        self.assertFalse(lifecycle_legacy.legacy_request_path(self.world.install).exists())
 
     def test_a_request_that_is_not_a_regular_file_does_not_block_its_documented_remedy(self):
         self.held_request_on_v2()
-        path = lc.legacy_request_path(self.world.install)
+        path = lifecycle_legacy.legacy_request_path(self.world.install)
         path.unlink()
         path.symlink_to(self.world.install / 'config.json')
         self.rollback(restore_state=True)
@@ -1786,7 +1797,7 @@ class LegacyUpdateTest(Base):
     def test_an_update_refuses_an_unusable_request_before_any_stop_and_the_remedy_still_works(self):
         self.held_request_on_v2()
         self.service.stop()
-        path = lc.legacy_request_path(self.world.install)
+        path = lifecycle_legacy.legacy_request_path(self.world.install)
         path.write_text('{not a request', encoding='utf-8')
         verbs = len(self.service.verbs)
         with self.assertRaisesRegex(lc.LifecycleError, 'rollback --restore-state'):
@@ -1801,7 +1812,7 @@ class LegacyUpdateTest(Base):
 
     def update_with_a_marker_during_the_drain(self, name, **kw):
         """Run an update in which `name` gets a pending V1.1 marker after the pre-stop check and before the stop."""
-        real_stop = lc.stop_service
+        real_stop = lifecycle_service.stop_service
         seeded = []
 
         def stop(*args, **kwargs):
@@ -1809,15 +1820,15 @@ class LegacyUpdateTest(Base):
                 seeded.append(self.seed_marker(name))
             return real_stop(*args, **kwargs)
         self.world.service.verbs.clear()
-        with mock.patch.object(lc, 'stop_service', stop):
+        with mock.patch.object(lifecycle_service, 'stop_service', stop):
             with self.assertRaisesRegex(lc.LifecycleError, 'became pending while the controller drained') as ctx:
                 self.update(**kw)
         self.assertEqual(len(seeded), 1)
         self.assertEqual(self.world.tag(), 'v1.0.0')
         self.assertEqual(self.world.service.verbs, ['stop', 'start'], 'the old release runs again')
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())
         self.assertFalse((self.world.install / 'updates' / 'transition.json').exists())
-        self.assertIn(name, [c['name'] for c in lc.legacy_marker_candidates(self.world.install)])
+        self.assertIn(name, [c['name'] for c in lifecycle_legacy.legacy_marker_candidates(self.world.install)])
         return str(ctx.exception)
 
     def test_a_marker_that_appears_during_the_drain_refuses_after_the_stop(self):
@@ -1833,7 +1844,7 @@ class LegacyUpdateTest(Base):
 
     def test_no_pending_marker_needs_no_flag_and_writes_no_request(self):
         self.assertIn('v1.0.0 -> v1.1.0', self.update())
-        self.assertFalse((self.world.state_dir / lc.LEGACY_RETIRE_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_legacy.LEGACY_RETIRE_REQUEST).exists())
 
 
 class LegacyProcessTest(unittest.TestCase):
@@ -1868,7 +1879,7 @@ class LegacyProcessTest(unittest.TestCase):
             store.close()
 
     def request(self, *entries):
-        lc.write_legacy_request(self.target, 'a1b2c3d4e5f60718', list(entries))
+        lifecycle_legacy.write_legacy_request(self.target, 'a1b2c3d4e5f60718', list(entries))
 
     def marker(self, name):
         store = storage.Store(self.db)
@@ -1890,8 +1901,8 @@ class LegacyProcessTest(unittest.TestCase):
         self.assertEqual(store.load_checkpoint('alpha')['number'], 7)  # the checkpoint is kept
         retry = store.load_retries('alpha')['issue:7']
         store.close()
-        self.assertEqual(retry['reason'], lc.LEGACY_RETIRE_REASON)
-        self.assertFalse(lc.legacy_request_path(self.target).exists())
+        self.assertEqual(retry['reason'], lifecycle_legacy.LEGACY_RETIRE_REASON)
+        self.assertFalse(lifecycle_legacy.legacy_request_path(self.target).exists())
         self.assertTrue(any('retired for alpha' in line for line in lines))
 
     def test_a_project_renamed_after_detection_is_still_released(self):
@@ -1906,7 +1917,7 @@ class LegacyProcessTest(unittest.TestCase):
             store.close()
         lines = lc.process_legacy_request(self.state, self.proc)
         self.assertIsNone(self.marker('alpha-renamed'))  # released under the new name
-        self.assertFalse(lc.legacy_request_path(self.target).exists())
+        self.assertFalse(lifecycle_legacy.legacy_request_path(self.target).exists())
         self.assertTrue(any('retired for alpha' in line for line in lines))
 
     def test_a_new_execution_on_the_same_project_is_never_matched_by_an_old_request(self):
@@ -1932,7 +1943,7 @@ class LegacyProcessTest(unittest.TestCase):
         self.assertIsNotNone(self.marker('alpha'))  # still unreleased, same identity
         self.assertEqual(self.identity('alpha'), identity)
         self.assertTrue(any('no longer matches' in line for line in lines))
-        self.assertFalse(lc.legacy_request_path(self.target).exists())  # a stale request is consumed, harmlessly
+        self.assertFalse(lifecycle_legacy.legacy_request_path(self.target).exists())  # a stale request is consumed, harmlessly
 
     def test_the_rewrite_never_writes_through_a_symlink_at_the_tmp_path(self):
         # #127 V2 2d item 10: a kept entry rewrites the request through a tmp file; a link planted there must not be
@@ -1941,12 +1952,12 @@ class LegacyProcessTest(unittest.TestCase):
         self.request(identity)
         victim = self.target / 'victim.txt'
         victim.write_text('untouched')
-        tmp = lc.legacy_request_path(self.target).with_name(f'.{lc.LEGACY_RETIRE_REQUEST}.tmp')
+        tmp = lifecycle_legacy.legacy_request_path(self.target).with_name(f'.{lifecycle_legacy.LEGACY_RETIRE_REQUEST}.tmp')
         tmp.symlink_to(victim)
-        with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
+        with mock.patch.object(lifecycle_liveness, 'guard_liveness', return_value='unknown'):
             lc.process_legacy_request(self.state, self.proc)
         self.assertEqual(victim.read_text(), 'untouched')  # the link was never followed
-        request, problem = lc.read_legacy_request(self.target)
+        request, problem = lifecycle_legacy.read_legacy_request(self.target)
         self.assertIsNone(problem)
         self.assertEqual(request['projects'][0]['name'], 'alpha')  # the rewrite itself landed on the real request
         self.assertFalse(tmp.is_symlink())  # the stale link was replaced, not kept
@@ -1970,7 +1981,7 @@ class LegacyProcessTest(unittest.TestCase):
                                                   '--title', 'alpha cycle [guard:1-9]']}})
         lines = lc.process_legacy_request(self.state, proc)
         self.assertIsNotNone(self.marker('alpha'), 'a live OpenCode child keeps the marker')
-        request, problem = lc.read_legacy_request(self.target)
+        request, problem = lifecycle_legacy.read_legacy_request(self.target)
         self.assertIsNone(problem)
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])
         # G3: the line names the cause: the local child's pid and the session id it carries.
@@ -1990,16 +2001,16 @@ class LegacyProcessTest(unittest.TestCase):
     def test_an_id_inside_a_longer_argument_is_not_a_live_child(self):
         # G2: a substring of one argv element is not the session. A `bash -c` script that mentions the id is not it.
         proc = self.fake_proc({4242: {'cmdline': ['bash', '-c', 'echo ses_alpha; sleep 60']}})
-        self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha', 'title': 'alpha cycle'}, proc),
+        self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha', 'title': 'alpha cycle'}, proc),
                          ('not running', None))
 
     def test_an_exact_argv_element_is_live_and_so_is_the_title_of_a_fresh_start(self):
         proc = self.fake_proc({4242: {'cmdline': ['opencode', 'run', '--session', 'ses_alpha']},
                                4243: {'cmdline': ['opencode', 'run', '--title', 'alpha cycle [guard:1-9]']}})
         marker = {'session_id': 'ses_alpha', 'title': 'alpha cycle [guard:1-9]'}
-        self.assertEqual(lc._legacy_child_evidence(marker, proc), ('live', 4242))
+        self.assertEqual(lifecycle_liveness._legacy_child_evidence(marker, proc), ('live', 4242))
         only_title = {'session_id': None, 'title': 'alpha cycle [guard:1-9]'}
-        self.assertEqual(lc._legacy_child_evidence(only_title, proc), ('live', 4243))
+        self.assertEqual(lifecycle_liveness._legacy_child_evidence(only_title, proc), ('live', 4243))
 
     def test_the_lowest_matching_pid_is_reported_whatever_the_listing_order(self):
         # os.listdir order is not guaranteed. The scan reads /proc in ascending pid order, so with the listing forced to
@@ -2010,8 +2021,8 @@ class LegacyProcessTest(unittest.TestCase):
 
         def descending(path):
             return ['4244', '4243', '4242'] if Path(path) == proc else real_listdir(path)
-        with mock.patch.object(lc.os, 'listdir', descending):
-            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('live', 4242))
+        with mock.patch.object(os, 'listdir', descending):
+            self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('live', 4242))
 
     def test_the_lowest_pid_decides_between_live_and_unknown_whatever_the_listing_order(self):
         # Pid 4242 is ours and unreadable (unknown); pid 4243 is a live match. Ascending order decides on 4242.
@@ -2027,16 +2038,16 @@ class LegacyProcessTest(unittest.TestCase):
         def descending(path):
             return ['4243', '4242'] if Path(path) == proc else real_listdir(path)
         with mock.patch.object(Path, 'read_bytes', read), \
-             mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()), \
-             mock.patch.object(lc.os, 'listdir', descending):
-            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+             mock.patch.object(lifecycle_liveness, '_proc_owner', lambda entry: os.getuid()), \
+             mock.patch.object(os, 'listdir', descending):
+            self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
 
     def test_a_scan_that_cannot_run_names_that_in_the_kept_line(self):
         # G3: with no pid to name (the /proc root is missing), the kept line says the scan could not run, not 'pid None'.
         marker = {'pid': 4242, 'session_id': 'ses_alpha', 'title': 'alpha cycle'}
         missing = self.proc / 'absent'
-        self.assertEqual(lc._legacy_child_evidence(marker, missing), ('unknown', None))
-        cause = lc._child_cause(marker, 'unknown', None, missing)
+        self.assertEqual(lifecycle_liveness._legacy_child_evidence(marker, missing), ('unknown', None))
+        cause = lifecycle_liveness._child_cause(marker, 'unknown', None, missing)
         self.assertIn('the local process scan could not run', cause)
         self.assertNotIn('None', cause)
         self.assertIn('its guard pid 4242 is not running', cause)
@@ -2051,7 +2062,7 @@ class LegacyProcessTest(unittest.TestCase):
                 raise ProcessLookupError(3, 'No such process')
             return real_read(path)
         with mock.patch.object(Path, 'read_bytes', read):
-            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
+            self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
 
     def test_an_unreadable_process_of_another_uid_is_skipped(self):
         # hidepid=1: /proc/<pid>/cmdline is unreadable, and the entry belongs to another uid. It is not our child.
@@ -2064,8 +2075,8 @@ class LegacyProcessTest(unittest.TestCase):
                 raise PermissionError(13, 'Permission denied')
             return real_read(path)
         with mock.patch.object(Path, 'read_bytes', read), \
-             mock.patch.object(lc, '_proc_owner', lambda entry: other):
-            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
+             mock.patch.object(lifecycle_liveness, '_proc_owner', lambda entry: other):
+            self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('not running', None))
 
     def test_an_unreadable_process_of_our_own_uid_stays_unknown(self):
         proc = self.fake_proc({4242: {'cmdline': []}})
@@ -2076,8 +2087,8 @@ class LegacyProcessTest(unittest.TestCase):
                 raise PermissionError(13, 'Permission denied')
             return real_read(path)
         with mock.patch.object(Path, 'read_bytes', read), \
-             mock.patch.object(lc, '_proc_owner', lambda entry: os.getuid()):
-            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+             mock.patch.object(lifecycle_liveness, '_proc_owner', lambda entry: os.getuid()):
+            self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
 
     def test_a_marker_with_no_guard_pid_says_so_in_the_kept_line(self):
         # N4: a marker with no recorded guard pid is 'unknown' (kept), but the line must name the cause, not 'pid None'.
@@ -2087,7 +2098,7 @@ class LegacyProcessTest(unittest.TestCase):
             with self.subTest(marker=marker):
                 verdict = lc.guard_liveness(marker)
                 self.assertEqual(verdict, 'unknown')  # the verdict is unchanged: the entry is kept
-                cause = lc._guard_cause(marker, verdict)
+                cause = lifecycle_liveness._guard_cause(marker, verdict)
                 self.assertIn('records no guard pid', cause)
                 self.assertNotIn('None', cause)
                 self.assertNotIn('True', cause)
@@ -2101,16 +2112,16 @@ class LegacyProcessTest(unittest.TestCase):
                 raise PermissionError(13, 'Permission denied')
             return real_read(path)
         with mock.patch.object(Path, 'read_bytes', read), \
-             mock.patch.object(lc, '_proc_owner', lambda entry: None):
-            self.assertEqual(lc._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
+             mock.patch.object(lifecycle_liveness, '_proc_owner', lambda entry: None):
+            self.assertEqual(lifecycle_liveness._legacy_child_evidence({'session_id': 'ses_alpha'}, proc), ('unknown', 4242))
 
     def test_live_or_unknown_guard_keeps_the_marker_and_the_entry(self):
         identity = self.seed('alpha')
         self.request(identity)
-        with mock.patch.object(lc, 'guard_liveness', return_value='unknown'):
+        with mock.patch.object(lifecycle_liveness, 'guard_liveness', return_value='unknown'):
             lines = lc.process_legacy_request(self.state, self.proc)
         self.assertIsNotNone(self.marker('alpha'))
-        request, problem = lc.read_legacy_request(self.target)
+        request, problem = lifecycle_legacy.read_legacy_request(self.target)
         self.assertIsNone(problem)
         self.assertEqual([p['name'] for p in request['projects']], ['alpha'])  # kept for a later start
         # G3: an unknown guard names its guard pid (the marker's pid), so the operator can find it.

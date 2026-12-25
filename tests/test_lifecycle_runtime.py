@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_release  # noqa: E402
+import lifecycle_service  # noqa: E402
 import managed_runtime  # noqa: E402
 import release_fixture as rf  # noqa: E402
 from test_lifecycle_update import Base, World, program_state, fake_start_ticks  # noqa: E402
@@ -38,14 +40,15 @@ class RuntimeBase(Base):
         self.world = RuntimeWorld()
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
-        saved = {n: getattr(lc, n) for n in ('service_active', 'unit_state', 'stop_service', 'start_service',
-                                             'process_start_ticks')}
-        self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
-        lc.service_active = self.service.is_active
-        lc.unit_state = self.world.transient_aware_unit_state  # the transient apply/onboarding units read inactive
-        lc.stop_service = self.service.stop
-        lc.start_service = self.service.start
-        lc.process_start_ticks = fake_start_ticks
+        # Read by lifecycle_service's own functions: patch the owner, restore the same owner.
+        saved = {n: getattr(lifecycle_service, n) for n in ('service_active', 'unit_state', 'stop_service',
+                                                            'start_service', 'process_start_ticks')}
+        self.addCleanup(lambda: [setattr(lifecycle_service, n, v) for n, v in saved.items()])
+        lifecycle_service.service_active = self.service.is_active
+        lifecycle_service.unit_state = self.world.transient_aware_unit_state  # transient units read inactive
+        lifecycle_service.stop_service = self.service.stop
+        lifecycle_service.start_service = self.service.start
+        lifecycle_service.process_start_ticks = fake_start_ticks
 
     def update(self, **kw):
         kw.setdefault('runtime_download', self.no_download)
@@ -215,33 +218,33 @@ class PackageGarbageCollectionTest(RuntimeBase):
         self.assertFalse(stale.exists(), 'a stale opencode package directory is removed')
         self.assertIn('.stage-leftover', names, 'anything else under runtime/ is left alone')
         self.assertTrue(set(kept) <= set(names))
-        self.assertTrue(lc._package_names(lock) <= set(names))
+        self.assertTrue(lifecycle_release._package_names(lock) <= set(names))
 
     def test_unreadable_rollback_lock_removes_nothing(self):
         self.update()
         stale = self.world.install / 'runtime' / 'opencode-0.0.1-000000000000'
         stale.mkdir()
         (self.world.install / 'rollback' / 'previous' / 'runtime.lock.json').write_text('{not json')
-        lc.prune_runtime_packages(self.world.install)
+        lifecycle_release.prune_runtime_packages(self.world.install)
         self.assertTrue(stale.is_dir(), 'no package is removed while the rollback lock cannot be read')
 
 
 class RuntimePinValidationTest(unittest.TestCase):
     def test_pins_refuse_a_lock_without_components(self):
         with self.assertRaisesRegex(lc.LifecycleError, 'has no components'):
-            lc._runtime_pins({'schema': 1})
+            lifecycle_release._runtime_pins({'schema': 1})
 
     def test_pins_refuse_an_unsafe_asset_name(self):
         lock = rf.runtime_packages()[1]
         lock['components']['opencode']['asset'] = '../escape.tar.gz'
         with self.assertRaisesRegex(lc.LifecycleError, 'invalid opencode entry'):
-            lc._runtime_pins(lock)
+            lifecycle_release._runtime_pins(lock)
 
     def test_pins_refuse_a_malformed_digest(self):
         lock = rf.runtime_packages()[1]
         lock['components']['engram']['archive_sha256'] = 'x' * 10
         with self.assertRaisesRegex(lc.LifecycleError, 'invalid engram entry'):
-            lc._runtime_pins(lock)
+            lifecycle_release._runtime_pins(lock)
 
 
 if __name__ == '__main__':
