@@ -27,7 +27,7 @@ import github_api
 import release_policy as releases
 
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
-EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'guard_api.py', 'guard_sessions.py', 'guard_checkout.py',
+EXECUTABLE_PROGRAM_FILES = ('guard_api.py', 'guard_sessions.py', 'guard_checkout.py',
                             'guard_marker.py', 'guard_admission.py', 'guard_settlement.py', 'guard_recovery.py',
                             'guard_pending.py', 'guard_reviews.py', 'opencode-project-safe.py', 'opencode_probe.py',
                             'ai_quota.py',
@@ -42,7 +42,10 @@ EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'guard_api.py', 'guard_ses
                             'lifecycle_diagnostics.py', 'lifecycle_removal.py', 'lifecycle_transition.py',
                             'onboarding.py', 'lifecycle.py', 'storage.py', 'state_copy.py',
                             'install.sh', 'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
-                            'ast_grep_tools.py', 'management.py', 'web_app.py')
+                            'ast_grep_tools.py', 'management.py', 'web_app.py',
+                            'controller_base.py', 'controller_github.py', 'controller_protocol.py',
+                            'controller_config.py', 'controller_quota.py', 'controller_activation.py',
+                            'autonomy-controller.py')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
                       'autocontroller-web.service', 'web-requirements.txt', 'runtime.lock.json', 'LICENSE',
                       'THIRD_PARTY.md')
