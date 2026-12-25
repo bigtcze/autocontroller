@@ -1017,7 +1017,7 @@ class ReleaseReadThrottleTests(unittest.TestCase):
         glob = {"state_dir": str(tmp / "state"), "wrapper": str(tmp / "wrapper"),
                 "opencode": str(tmp / "oc"), "poll_seconds": 300}
         worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
-        worker.pdir.mkdir(parents=True, exist_ok=True)
+        worker.state.pdir.mkdir(parents=True, exist_ok=True)
         cdb.register_project(tmp / "state", "app", "example-owner/app", tmp / "checkout")
         self.addCleanup(worker.close)
         state = {"coordinator": {"tag": "v1.0.0", "type": "FEATURE", "phase": "publish", "number": 3}}
@@ -1042,7 +1042,7 @@ class WorkerRateLimitTests(unittest.TestCase):
         glob = {"state_dir": str(self.tmp / "state"), "wrapper": str(self.tmp / "wrapper"),
                 "opencode": str(self.tmp / "oc"), "poll_seconds": 300}
         self.worker = ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
-        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        self.worker.state.pdir.mkdir(parents=True, exist_ok=True)
         # Production activates controller.db before any worker runs; a worker never starts without it.
         cdb.register_project(self.tmp / "state", "app", "example-owner/app", self.tmp / "checkout")
         self.addCleanup(self.worker.close)
@@ -1050,7 +1050,7 @@ class WorkerRateLimitTests(unittest.TestCase):
     def test_rate_limit_during_ci_keeps_checkpoint_and_starts_no_work(self):
         checkpoint = {"kind": "issue", "number": 7, "url": "https://github.com/example-owner/app/issues/7",
                       "phase": "ci", "pr_number": 5, "started": 1.0}
-        self.worker.save_checkpoint(checkpoint)
+        self.worker.state.save_checkpoint(checkpoint)
         before = cdb.read_checkpoint(self.worker)
         pr = {"number": 5, "state": "open", "draft": False, "base": {"ref": "main"}, "head": {"sha": "a" * 40}}
         # `gh pr checks` is classified as GraphQL (see github_api.scope_for), so that scope is cooling down.
@@ -1060,8 +1060,8 @@ class WorkerRateLimitTests(unittest.TestCase):
             raise AssertionError("a real gh call was attempted")
 
         with mock.patch.object(self.worker, "related_pr", return_value=pr), \
-             mock.patch.object(self.worker, "checkout_state", return_value=("main", False)), \
-             mock.patch.object(self.worker, "checkout_problem", return_value=""), \
+             mock.patch.object(self.worker.checkout, "checkout_state", return_value=("main", False)), \
+             mock.patch.object(self.worker.checkout, "checkout_problem", return_value=""), \
              mock.patch.object(self.worker, "is_bootstrap", return_value=False), \
              mock.patch.object(self.worker, "route_divergence", return_value=False), \
              mock.patch.object(self.worker, "review_gate", return_value=False), \
@@ -1072,9 +1072,9 @@ class WorkerRateLimitTests(unittest.TestCase):
                 self.worker._cycle("issue", 7, checkpoint["url"], None)
         self.assertEqual(cdb.read_checkpoint(self.worker), before)
         self.assertEqual(cdb.read_retries(self.worker), {})
-        self.assertEqual(self.worker.db.load_backoff("app")["failures"], 0)
+        self.assertEqual(self.worker.state.db.load_backoff("app")["failures"], 0)
         # A GitHub rate limit is not an AI quota event: it must not write a quota block into controller.db.
-        quota_store = storage.Store(self.worker.state_home / storage.DB_NAME, readonly=True)
+        quota_store = storage.Store(self.worker.state.state_home / storage.DB_NAME, readonly=True)
         try:
             self.assertFalse(quota_store.load_quota().get("legacy_blocked"))
         finally:
@@ -1084,23 +1084,23 @@ class WorkerRateLimitTests(unittest.TestCase):
     def test_stop_while_queued_writes_no_backoff_or_failure_state(self):
         # A stop raised from inside an iteration (a call queued for a slot when shutdown began) must end the
         # worker without the generic failure path: no worker backoff, no retry entry, no notice of an error.
-        stop = self.worker.stop
+        stop = self.worker.state.stop
 
         def stopping_iteration():
             stop.set()
             raise gapi.Stopped("controller stopping; GitHub call not started")
 
         with mock.patch.object(self.worker, "validate"), \
-             mock.patch.object(self.worker, "worker_ready", return_value=0), \
+             mock.patch.object(self.worker.state, "worker_ready", return_value=0), \
              mock.patch.object(self.worker, "one_iteration", side_effect=stopping_iteration), \
-             mock.patch.object(self.worker, "worker_pause") as pause:
+             mock.patch.object(self.worker.state, "worker_pause") as pause:
             self.worker.run()
         pause.assert_not_called()
-        self.assertEqual(self.worker.db.load_backoff("app")["failures"], 0)
+        self.assertEqual(self.worker.state.db.load_backoff("app")["failures"], 0)
         self.assertEqual(cdb.read_retries(self.worker), {})
 
     def test_run_loop_waits_for_the_cooldown_without_backoff_state(self):
-        stop = self.worker.stop
+        stop = self.worker.state.stop
         waits = []
 
         def record_wait(seconds):
@@ -1108,14 +1108,14 @@ class WorkerRateLimitTests(unittest.TestCase):
             stop.set()
 
         with mock.patch.object(self.worker, "validate"), \
-             mock.patch.object(self.worker, "worker_ready", return_value=0), \
+             mock.patch.object(self.worker.state, "worker_ready", return_value=0), \
              mock.patch.object(self.worker, "one_iteration",
                                side_effect=ctl.GitHubRateLimited("core", time.time() + 30, "test")), \
              mock.patch.object(self.worker, "_idle_wait", side_effect=record_wait):
             self.worker.run()
         self.assertEqual(len(waits), 1)
         self.assertTrue(0 < waits[0] <= 300)
-        self.assertEqual(self.worker.db.load_backoff("app")["failures"], 0)
+        self.assertEqual(self.worker.state.db.load_backoff("app")["failures"], 0)
         self.assertEqual(cdb.read_retries(self.worker), {})
 
 

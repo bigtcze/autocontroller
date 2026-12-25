@@ -62,7 +62,7 @@ class DrainFixture(unittest.TestCase):
         cfg = dict(self.cfg, name=name)
         w = ctl.ProjectWorker(cfg, self.global_cfg, self.stop, threading.Lock())
         self.addCleanup(w.close)
-        w.lock_path = self.lock
+        w.state.lock_path = self.lock
         w.park_poll = 0.05  # S5: a parked worker wakes within 50ms, far inside wait_until's margin
         w._validated = True  # skip the GitHub validation step; drain logic is under test
         w.calls = 0

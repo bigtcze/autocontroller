@@ -885,8 +885,8 @@ class PendingDeadlineTests(ActiveSessionBase):
         worker = self.world.worker('alpha')
         # The world's worker strips AUTONOMY_* from os.environ around each iteration, so the opt-in is added to this
         # worker's wrapper environment instead (every wrapper call uses self.env()).
-        worker_env = worker.env
-        with patch.object(worker, 'env', lambda: {**worker_env(), 'AUTONOMY_E2E_SHORT_DRAIN': '1'}), \
+        worker_env = worker.state.env
+        with patch.object(worker.state, 'env', lambda: {**worker_env(), 'AUTONOMY_E2E_SHORT_DRAIN': '1'}), \
              patch.object(worker, 'retire_root', wraps=worker.retire_root) as retire, \
              self.assertRaises(ew.ctl.ControllerError):
             worker.one_iteration()

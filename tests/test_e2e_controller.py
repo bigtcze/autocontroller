@@ -20,6 +20,7 @@ import storage
 from controller_db import ensure_db, read_quota
 import controller_db as cdb
 import controller_github  # noqa: E402
+import controller_state  # noqa: E402
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -1146,7 +1147,7 @@ class CheckpointAndQuotaTests(E2EBase):
         self.world.script('alpha', [{'output': 'HTTP 429 quota exceeded', 'rc': 1}])
         self.world.script('beta', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
         self.drive('alpha', 1)
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
         self.drive('beta', 1)
         self.assertEqual([s['project'] for s in self.sessions()], ['alpha', 'beta'])
 
@@ -1163,7 +1164,7 @@ class CheckpointAndQuotaTests(E2EBase):
         self.assertIsNotNone(marker_row(), 'the failed dispatch retains its marker until it is verified')
         checkpoint = self.checkpoint()
         self.assertEqual((checkpoint['kind'], checkpoint['number']), ('issue', issue))
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
         first_code = self.sessions('code')[0]
 
         # During ordinary error backoff, even a verified unstarted marker must not re-admit the task.
@@ -1261,16 +1262,16 @@ class CrashRecoveryTests(E2EBase):
         state = ensure_db(self.world.state / storage.DB_NAME)
         budget_store = storage.Store(state)
         self.addCleanup(budget_store.close)
-        budget.configure(budget_store, stop=worker.stop)
+        budget.configure(budget_store, stop=worker.state.stop)
         with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(controller_github, 'command', command):
             with self.assertRaises(ew.ctl.GitHubRateLimited) as caught:
                 worker.one_iteration()
         self.assertTrue(caught.exception.dispatched)
         self.assertEqual(self.checkpoint(), checkpoint)
         self.assertEqual(cdb.read_retries(worker), {})
-        self.assertEqual(worker.db.load_backoff('alpha')['failures'], 0)
+        self.assertEqual(worker.state.db.load_backoff('alpha')['failures'], 0)
         # A GitHub rate limit must not write any AI quota state into controller.db: the quota stays the empty open state.
-        quota = read_quota(worker.state_home / storage.DB_NAME, {}) or {}
+        quota = read_quota(worker.state.state_home / storage.DB_NAME, {}) or {}
         self.assertFalse(quota.get("legacy_blocked"))
         self.assertEqual(quota.get("models"), {})
         self.assertEqual(quota.get("sources"), {})
@@ -1281,7 +1282,7 @@ class CrashRecoveryTests(E2EBase):
         restored = api.Budget(clock=lambda: clock[0], runner=runner)
         restored_store = storage.Store(state)
         self.addCleanup(restored_store.close)
-        restored.configure(restored_store, stop=worker.stop)
+        restored.configure(restored_store, stop=worker.state.stop)
         self.assertEqual(restored.cooldowns['secondary']['until'], 1_060.0)
         clock[0] = 1_061.0
         merge_sha = self.gh.pr(R, pr)['merge_commit_sha']
@@ -1348,7 +1349,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         return self.restart().renovate_route(pr, controller_github.gh_json('api', f'repos/{R}/pulls/{pr}'))
 
     def _blocked(self):
-        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+        return unittest.mock.patch.object(controller_state.WorkerState, 'quota_blocked', return_value=True)
 
     def _finish_green_main(self, pr: int):
         self.gh.set_run(R, self.gh.pr(R, pr)['merge_commit_sha'], 'completed', 'success')
@@ -1441,7 +1442,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertEqual(self.checkpoint()['phase'], 'code')
         self.assertIn('evidence', self.checkpoint()['review_feedback'])
         # Even after the task is handed off, the PR stays in the normal workflow.
-        self.restart().finish_checkpoint('agent-exit-handoff')
+        self.restart().state.finish_checkpoint('agent-exit-handoff')
         self.assertEqual(self._route(pr), 'agent')
         self.assertEqual(self.merges(), [])
 
@@ -1572,7 +1573,7 @@ class QuotaBlockedReconcileTests(E2EBase):
     worker, so the patch is class-wide for the duration of each `with` block."""
 
     def _blocked(self):
-        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+        return unittest.mock.patch.object(controller_state.WorkerState, 'quota_blocked', return_value=True)
 
     def _ready_pr(self) -> int:
         self.world.add_project('alpha', R, 1)
@@ -1681,13 +1682,13 @@ class WorkerRunLoopOutageTests(E2EBase):
             deadline = __import__('time').monotonic() + 60
             seen = []
             while __import__('time').monotonic() < deadline and len(seen) < 3:
-                state = worker.db.load_backoff('alpha')
+                state = worker.state.db.load_backoff('alpha')
                 if state['failures'] and (not seen or state['failures'] > seen[-1]):
                     seen.append(state['failures'])
                 __import__('time').sleep(0.2)
             self.assertGreaterEqual(len(seen), 2, f'backoff must grow across retries, saw {seen}')
             self.assertEqual(seen, sorted(seen), 'the failure count only grows during an outage')
-            self.assertGreater(worker.db.load_backoff('alpha')['failures'], 0,
+            self.assertGreater(worker.state.db.load_backoff('alpha')['failures'], 0,
                                'the backoff is persisted in controller.db while GitHub is down')
             self.assertEqual(self.sessions(), [], 'no AI session starts during the outage')
         finally:

@@ -129,7 +129,7 @@ class ControllerCase(unittest.TestCase):
                                  {'state_dir': str(self.root / 'state'), 'poll_seconds': 300,
                                   'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                  threading.Event(), threading.Lock())
-        cdb.register_project(self.root / 'state', self.w.name, REPO, self.root / 'checkout')  # production activates first
+        cdb.register_project(self.root / 'state', self.w.state.name, REPO, self.root / 'checkout')  # production activates first
         # #127 F/D1: the default world is a configured install, so every native role has a model (the unassigned pause
         # is tested on its own, in NativeRolePauseKeepsEvidence, which removes the rows again).
         cdb.assign_roles(self.root / 'state' / 'controller.db')
@@ -138,16 +138,16 @@ class ControllerCase(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.p(self.w, 'ensure_unsafe_group_gone')
         self.p(self.w, 'reconcile_legacy_workflow_issues')
-        self.p(self.w, 'checkout_neutral', return_value=True)
-        self.p(self.w, 'checkout_state', return_value=('main', False))
-        self.p(self.w, 'checkout_problem', return_value='')
-        self.p(self.w, 'quota_blocked', return_value=False)
-        self.p(self.w, 'cleanup_checkout')
+        self.p(self.w.checkout, 'checkout_neutral', return_value=True)
+        self.p(self.w.checkout, 'checkout_state', return_value=('main', False))
+        self.p(self.w.checkout, 'checkout_problem', return_value='')
+        self.p(self.w.state, 'quota_blocked', return_value=False)
+        self.p(self.w.checkout, 'cleanup_checkout')
         self.renovate = self.p(controller_github, 'renovate_prs', return_value=[])
         self.issue_state = self.p(controller_github, 'issue_state', return_value='open')
         self.command = self.p(controller_github, 'command', return_value='')
-        self.set_status = self.p(self.w.project, 'set_status')
-        self.items = self.p(self.w.project, 'active_items', return_value=[])
+        self.set_status = self.p(self.w.state.project, 'set_status')
+        self.items = self.p(self.w.state.project, 'active_items', return_value=[])
         self.p(m.GitHubProject, 'item', new=project_board_lookup.item_from_active)
         self.agent = self.p(self.w, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION'))
         # Offline guard: any GitHub read not explicitly fixture-backed by a test
@@ -215,7 +215,7 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.items.return_value = [board_item(BOOT), board_item(OTHER)]
 
     def stage(self, phase, **extra):
-        self.w.save_checkpoint({'kind': 'issue', 'number': BOOT, 'url': issue_url(BOOT), 'phase': phase,
+        self.w.state.save_checkpoint({'kind': 'issue', 'number': BOOT, 'url': issue_url(BOOT), 'phase': phase,
                                 'pr_number': 21, 'retry_same_task': True, 'started': time.time(), **extra})
 
     def assert_only_bootstrap_or_nothing(self, cycle):
@@ -235,9 +235,9 @@ class BootstrapBlocksOrdinaryWork(ControllerCase):
         self.w._cycle('issue', BOOT, issue_url(BOOT), None)
         self.agent.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'], 'code')
-        self.assertTrue(self.w.retry_map()[f'issue:{BOOT}']['until'] > time.time())
+        self.assertTrue(self.w.state.retry_map()[f'issue:{BOOT}']['until'] > time.time())
         # The test is about the CI gate, so the retry must be the CI-failed one, not a review gate reason.
-        self.assertEqual(self.w.retry_map()[f'issue:{BOOT}']['reason'], 'Required PR CI failed')
+        self.assertEqual(self.w.state.retry_map()[f'issue:{BOOT}']['reason'], 'Required PR CI failed')
         self.w.one_iteration()
         self.renovate.assert_not_called()
         self.agent.assert_not_called()
@@ -292,33 +292,33 @@ class WrapperPauseIsNotAFailure(ControllerCase):
 
     def setUp(self):
         super().setUp()
-        self.handoffs = self.p(self.w, 'retry', side_effect=AssertionError('a pause was counted as a failure'))
+        self.handoffs = self.p(self.w.state, 'retry', side_effect=AssertionError('a pause was counted as a failure'))
         self.items.return_value = [board_item(OTHER)]
         self.p(self.w, 'related_pr', return_value=None)
         self.p(self.w, 'review_evidence', return_value=(None, 'no trusted evidence', None))
 
     def test_a_code_pause_with_exit_76_counts_nothing_and_writes_nothing_to_github(self):
-        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
+        self.w.state.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
                                 'started': time.time()})
         self.agent.side_effect = None
         self.agent.return_value = (76, 'native role has no usable model')
         self.w._cycle('issue', OTHER, issue_url(OTHER), board_item(OTHER))
         self.handoffs.assert_not_called()
-        self.assertEqual(self.w.retry_map(), {}, 'a pause writes no retry or backoff')
-        self.assertEqual(self.w.db.load_notices(self.w.name).get('retry:issue:%d' % OTHER), None,
+        self.assertEqual(self.w.state.retry_map(), {}, 'a pause writes no retry or backoff')
+        self.assertEqual(self.w.state.db.load_notices(self.w.state.name).get('retry:issue:%d' % OTHER), None,
                          'a pause writes no retry notice')
 
     def test_the_pause_notice_names_the_role_and_the_model_and_is_written_once(self):
         cdb.clear_roles(self.root / 'state' / 'controller.db')
-        reason = self.w.roles_unassigned_reason()
+        reason = self.w.state.roles_unassigned_reason()
         self.assertIn('orchestrator', reason)
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         message = notices['roles-unassigned']['message']
         self.assertIn('orchestrator', message)
         self.assertIn('roles set', message)
         before = notices['roles-unassigned']['at']
-        self.w.roles_unassigned_reason()
-        self.assertEqual(self.w.db.load_notices(self.w.name)['roles-unassigned']['at'], before, 'one notice, not one per check')
+        self.w.state.roles_unassigned_reason()
+        self.assertEqual(self.w.state.db.load_notices(self.w.state.name)['roles-unassigned']['at'], before, 'one notice, not one per check')
 
 
 class NativeRolePauseKeepsEvidence(ControllerCase):
@@ -339,7 +339,7 @@ class NativeRolePauseKeepsEvidence(ControllerCase):
 
     def stage(self):
         evidence = {'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve', 'session': 'ses_oracle', 'root': 'ses_root'}
-        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
+        self.w.state.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'code',
                                 'started': time.time(), 'review_evidence': evidence})
         return evidence
 
@@ -359,7 +359,7 @@ class NativeRolePauseOnRepair(NativeRolePauseKeepsEvidence):
     def test_a_paused_repair_cycle_keeps_the_stored_review_evidence_and_starts_nothing(self):
         # A merged PR whose main CI failed enters the repair phase (BootstrapBlocksOrdinaryWork's postmerge case).
         evidence = {'sha': SHA, 'tree': '7' * 40, 'outcome': 'approve', 'session': 'ses_oracle', 'root': 'ses_root'}
-        self.w.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'repair',
+        self.w.state.save_checkpoint({'kind': 'issue', 'number': OTHER, 'url': issue_url(OTHER), 'phase': 'repair',
                                 'pr_number': 21, 'repairing': True, 'started': time.time(),
                                 'review_evidence': evidence})
         pr = {'number': 21, 'state': 'open', 'merged_at': None, 'draft': False,
@@ -378,7 +378,7 @@ class NativeRolePauseOnSelection(NativeRolePauseKeepsEvidence):
 
     def test_a_paused_selection_stores_no_selection_head_and_starts_nothing(self):
         # Real select_next_issue with one eligible item: the dispatch the idle poll would reach. Roles are unassigned.
-        self.p(self.w, 'checkout_head', return_value='b' * 40)
+        self.p(self.w.checkout, 'checkout_head', return_value='b' * 40)
         self.gh_json.side_effect = self.activity_only_fixture  # the selector's recent-activity read, nothing else
         self.w.select_next_issue([board_item(OTHER)])
         self.agent.assert_not_called()
@@ -482,7 +482,7 @@ class AdmissionWithoutReady(ControllerCase):
         self.assertIsNotNone(checkpoint)
         self.assertNotIn('chosen_issue', checkpoint)
         self.assertNotIn('decision', checkpoint)
-        self.assertTrue(self.w.retry_map()['selection:0']['until'] > time.time())
+        self.assertTrue(self.w.state.retry_map()['selection:0']['until'] > time.time())
         self.w.one_iteration()
         self.assertEqual(self.agent_kinds(), ['selection'])
 

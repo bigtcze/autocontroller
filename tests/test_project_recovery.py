@@ -27,6 +27,7 @@ SPEC.loader.exec_module(m)
 import controller_activation  # noqa: E402
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
+import controller_stall  # noqa: E402
 
 REPO = 'example-owner/alpha'
 NAME = 'alpha'
@@ -61,9 +62,9 @@ class RecoveryBase(unittest.TestCase):
         self.addCleanup(self.worker.close)
         self.worker.reconcile_legacy_workflow_issues = lambda: None
         # Tests here replace subprocess.Popen, which the hook's Git calls share. test_dco.py and test_regressions.py cover it.
-        self.worker.ensure_commit_hook = lambda: None
+        self.worker.checkout.ensure_commit_hook = lambda: None
         # No model-stall probe (no OpenCode event stream) unless a test resets the throttle.
-        self.worker.stall_next = float('inf')
+        self.worker.stall.stall_next = float('inf')
         self.started = NOW - 500
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': 7, 'started': self.started, 'phase': 'code',
                                           'url': f'https://github.com/{REPO}/issues/7'})
@@ -165,7 +166,7 @@ class ProcessingTests(RecoveryBase):
 
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
              patch.object(self.worker, 'observe_pending', return_value={'state': observed, 'evidence': [], 'text': ''}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False):
+             patch.object(self.worker.state, 'quota_blocked', return_value=False):
             self.worker.process_recovery_request()
         return calls
 
@@ -190,7 +191,7 @@ class ProcessingTests(RecoveryBase):
         self.seed_live_marker(guard.pid, session_id='ses-owned', title='alpha issue #7 owned')
         self.submit()
         cdb.seed_retry(self.worker, 'issue:7', {'failures': 3, 'until': NOW + 900, 'reason': 'OpenCode exit 1'})
-        with self.worker.db.write() as tx:
+        with self.worker.state.db.write() as tx:
             tx.set_backoff(NAME, failures=2, until=NOW + 300, reason='infra down')
         cdb.seed_recovery(self.worker, {'task': 'issue:7', 'phase': 'code', 'evidence': None, 'count': 2,
                                         'fresh_root_due': 'budget'})
@@ -202,7 +203,7 @@ class ProcessingTests(RecoveryBase):
         self.assertEqual((cp['kind'], cp['number'], cp['started']), ('issue', 7, self.started))
         self.assertTrue(cp['retry_same_task'])
         self.assertEqual(self.retries(), {}, 'the task retry entry is cleared')
-        self.assertEqual(self.worker.worker_ready(), 0, 'the local worker backoff is cleared')
+        self.assertEqual(self.worker.state.worker_ready(), 0, 'the local worker backoff is cleared')
         self.assertIsNone(self.worker.recovery_record(), 'the obsolete fresh-root/budget record is cleared')
         self.assertEqual(self.result()['status'], 'completed')
         self.assertFalse(self.request_path().exists())
@@ -218,7 +219,7 @@ class ProcessingTests(RecoveryBase):
                          'a dead guard still goes through the wrapper verification, never a bare release')
         self.assertEqual(self.result()['status'], 'completed')
         self.assertEqual(cdb.read_checkpoint(self.worker)['number'], 7)
-        self.assertFalse(self.worker.has_marker())
+        self.assertFalse(self.worker.state.has_marker())
         # Next pass: the retained checkpoint is still the owned task, so the worker resumes it, not another task.
         self.assertEqual(cdb.read_checkpoint(self.worker)['retry_same_task'], True)
 
@@ -248,9 +249,9 @@ class ProcessingTests(RecoveryBase):
                 return child.wait(timeout=timeout)
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
              patch.object(self.worker, 'request_fresh_root') as fresh:
             rc, _ = self.worker.run_wrapper('PROMPT', 'issue', 7)
         self.assertEqual(rc, 0, 'the run was not stopped by the request')
@@ -258,7 +259,7 @@ class ProcessingTests(RecoveryBase):
         retry.assert_not_called()
         fresh.assert_not_called()
         self.assertTrue(self.request_path().exists(), 'the request is still pending for processing')
-        with patch.object(m.subprocess, 'run') as run_call, patch.object(self.worker, 'quota_blocked', return_value=False):
+        with patch.object(m.subprocess, 'run') as run_call, patch.object(self.worker.state, 'quota_blocked', return_value=False):
             self.worker.process_recovery_request()
         run_call.assert_not_called()
         self.assertEqual(self.result()['status'], 'rejected')
@@ -288,15 +289,15 @@ class ProcessingTests(RecoveryBase):
         for index, (case, expected_calls) in enumerate(cases):
             with self.subTest(case=case):
                 self.seed_live_marker(dead.pid, title=f'alpha issue #7 try {index}', session_id=f'ses-fail-{index}')
-                with self.worker.db.write() as tx:
+                with self.worker.state.db.write() as tx:
                     tx.set_backoff(NAME, failures=2, until=time.time() + 3600, reason='infra down')
                 self.submit()
                 self.assertEqual(self.run_request(**case), expected_calls, 'the wrapper calls made, in order')
                 self.assertEqual(self.result()['status'], 'failed')
                 self.assertIn('checkpoint and marker kept', self.result()['message'])
-                self.assertTrue(self.worker.has_marker(), 'the marker is retained when the stop is not verified')
+                self.assertTrue(self.worker.state.has_marker(), 'the marker is retained when the stop is not verified')
                 self.assertEqual(cdb.read_checkpoint(self.worker)['number'], 7)
-                self.assertGreater(self.worker.worker_ready(), 0, 'backoff is not cleared by a failed recovery')
+                self.assertGreater(self.worker.state.worker_ready(), 0, 'backoff is not cleared by a failed recovery')
                 self.assertFalse(self.request_path().exists())
                 cdb.release_marker(self.state, NAME)  # isolate the next subtest's marker
 
@@ -307,7 +308,7 @@ class ProcessingTests(RecoveryBase):
                                           'url': ''})
         self.seed_live_marker(0, status='settled')
         cdb.seed_retry(self.worker, 'selection:0', {'failures': 1, 'until': NOW + 600, 'reason': 'x'})
-        with self.worker.db.write() as tx:
+        with self.worker.state.db.write() as tx:
             tx.set_backoff(NAME, failures=2, until=time.time() + 3600, reason='infra down')
         self.submit()
         calls = self.run_request(observed='settled')
@@ -315,8 +316,8 @@ class ProcessingTests(RecoveryBase):
         self.assertEqual(self.result()['status'], 'completed')
         self.assertIn('reconciliation takes over', self.result()['message'])
         self.assertEqual(self.retries(), {}, 'the local task retry is cleared so reconciliation is not delayed')
-        self.assertEqual(self.worker.worker_ready(), 0, 'the local worker backoff is cleared')
-        self.assertTrue(self.worker.has_marker(), 'the marker is left to reconciliation')
+        self.assertEqual(self.worker.state.worker_ready(), 0, 'the local worker backoff is cleared')
+        self.assertTrue(self.worker.state.has_marker(), 'the marker is left to reconciliation')
         self.assertFalse(cdb.read_checkpoint(self.worker).get('retry_same_task'),
                          'the settled path does not set retry_same_task')
 
@@ -335,11 +336,11 @@ class ProcessingTests(RecoveryBase):
         calls = []
         with patch.object(m.subprocess, 'run', side_effect=clear), \
              patch.object(self.worker, 'observe_pending', return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False):
+             patch.object(self.worker.state, 'quota_blocked', return_value=False):
             self.worker.process_recovery_request()
         self.assertEqual(calls, ['--clear-unstarted'], 'no interrupt or retire for a root that never started')
         self.assertEqual(self.result()['status'], 'completed')
-        self.assertFalse(self.worker.has_marker())
+        self.assertFalse(self.worker.state.has_marker())
         self.assertTrue(cdb.read_checkpoint(self.worker)['retry_same_task'])
 
     def test_unreadable_gates_never_turn_a_done_recovery_into_failed(self):
@@ -352,7 +353,7 @@ class ProcessingTests(RecoveryBase):
                  cdb.release_marker(self.state, NAME) if argv[-1] == '--retire-timed-out-root' else None,
                  subprocess.CompletedProcess(argv, 0, '', ''))[1]), \
              patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
-             patch.object(self.worker, 'quota_blocked', side_effect=ValueError('invalid quota state')):
+             patch.object(self.worker.state, 'quota_blocked', side_effect=ValueError('invalid quota state')):
             self.worker.process_recovery_request()
         self.assertEqual(self.result()['status'], 'completed')
         self.assertIn('shared gates could not be read', self.result()['message'])
@@ -363,7 +364,7 @@ class ProcessingTests(RecoveryBase):
         dead.wait()
         self.seed_live_marker(dead.pid)
         self.submit()
-        with patch.object(self.worker, 'load_checkpoint', side_effect=[cdb.read_checkpoint(self.worker),
+        with patch.object(self.worker.state, 'load_checkpoint', side_effect=[cdb.read_checkpoint(self.worker),
                                                                       m.storage.StorageError('disk I/O error')]):
             self.run_request()
         self.assertEqual(self.result()['status'], 'failed')
@@ -372,7 +373,7 @@ class ProcessingTests(RecoveryBase):
 
     def test_stopping_controller_leaves_the_request_pending(self):
         self.submit()
-        self.worker.stop.set()
+        self.worker.state.stop.set()
         with patch.object(m.subprocess, 'run') as run_call:
             self.worker.process_recovery_request()
         run_call.assert_not_called()
@@ -418,7 +419,7 @@ class PendingDeadlineUnitTests(RecoveryBase):
         states = iter(observed)
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
              patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False):
+             patch.object(self.worker.state, 'quota_blocked', return_value=False):
             self.assertEqual(self.worker.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
         return calls
 
@@ -427,26 +428,26 @@ class PendingDeadlineUnitTests(RecoveryBase):
         calls = []
         self.run_deadline({'last_resume': time.time()}, calls)
         self.assertEqual(calls, [], 'a still-valid recovery attempt is never interrupted')
-        self.assertFalse(self.worker.retry_map(), 'no retry is recorded for a valid attempt')
+        self.assertFalse(self.worker.state.retry_map(), 'no retry is recorded for a valid attempt')
 
     def test_completion_that_wins_the_race_is_reconciled_not_retired(self):
         calls = []
         self.run_deadline({}, calls, observed=('settled',))
         self.assertEqual(calls, ['--interrupt-owned'], 'a settled re-observation is never retired')
-        self.assertTrue(self.worker.has_marker(), 'the marker is left to reconciliation')
-        self.assertFalse(self.worker.retry_map(), 'no timeout retry is recorded')
+        self.assertTrue(self.worker.state.has_marker(), 'the marker is left to reconciliation')
+        self.assertFalse(self.worker.state.retry_map(), 'no timeout retry is recorded')
 
     def test_invalid_start_fails_closed_without_interrupting(self):
         calls = []
         self.run_deadline({'started': None}, calls)
         self.assertEqual(calls, [])
-        self.assertTrue(self.worker.has_marker())
+        self.assertTrue(self.worker.state.has_marker())
 
     def test_retired_root_whose_resume_record_fails_reports_the_retirement_honestly(self):
         # The root is verifiably retired; only the same-task resume record fails. The outcome must not claim the
         # checkpoint and marker were retained (the marker is released by the retirement).
         calls = []
-        with patch.object(self.worker, 'save_checkpoint', side_effect=m.storage.StorageError('disk I/O error')):
+        with patch.object(self.worker.state, 'save_checkpoint', side_effect=m.storage.StorageError('disk I/O error')):
             with self.assertRaises(controller_base.RecoveryStateUpdateFailed) as ctx:
                 self.run_deadline({}, calls, run_rc=0)
         self.assertIn('owned root retired', str(ctx.exception))
@@ -477,9 +478,9 @@ class ModelStallRecoveryTests(RecoveryBase):
         states = iter(observed)
         self.seed_pending()
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
-             patch.object(self.worker, 'stall_check', return_value=reason), \
+             patch.object(self.worker.stall, 'stall_check', return_value=reason), \
              patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
              patch.object(self.worker, 'terminate_guard_group', return_value=None):
             self.assertEqual(self.worker.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
         return calls
@@ -487,29 +488,29 @@ class ModelStallRecoveryTests(RecoveryBase):
     def test_verified_stall_interrupts_retires_and_records_one_retry_with_the_reason(self):
         calls = self.run_stall()
         self.assertEqual(calls, ['--interrupt-owned', '--retire-timed-out-root'])
-        self.assertFalse(self.worker.has_marker(), 'the verified retirement released the marker')
+        self.assertFalse(self.worker.state.has_marker(), 'the verified retirement released the marker')
         self.assertEqual(list(self.retries()), ['issue:7'])
         self.assertIn('model request msg-1', self.retries()['issue:7']['reason'])
         self.assertTrue(cdb.read_checkpoint(self.worker).get('retry_same_task'))
 
     def test_no_stall_means_nothing_is_interrupted(self):
         self.seed_pending()
-        with patch.object(m.subprocess, 'run') as run, patch.object(self.worker, 'stall_check', return_value=None), \
-             patch.object(self.worker, 'quota_blocked', return_value=False):
+        with patch.object(m.subprocess, 'run') as run, patch.object(self.worker.stall, 'stall_check', return_value=None), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False):
             self.assertEqual(self.worker.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
         run.assert_not_called()
-        self.assertTrue(self.worker.has_marker())
+        self.assertTrue(self.worker.state.has_marker())
 
     def test_settled_reobservation_wins_over_a_stall(self):
         calls = self.run_stall(observed=('settled',))
         self.assertEqual(calls, ['--interrupt-owned'], 'a settled re-observation is never retired')
-        self.assertTrue(self.worker.has_marker())
+        self.assertTrue(self.worker.state.has_marker())
         self.assertFalse(self.retries())
 
     def test_unverified_interrupt_raises_and_keeps_the_marker(self):
         with self.assertRaises(m.ControllerError):
             self.run_stall(interrupt_rc=2)
-        self.assertTrue(self.worker.has_marker())
+        self.assertTrue(self.worker.state.has_marker())
         self.assertFalse(self.retries())
 
     def test_deadline_still_enforced_and_wins_over_a_stall(self):
@@ -517,9 +518,9 @@ class ModelStallRecoveryTests(RecoveryBase):
         calls = []
         with patch.object(m.subprocess, 'run', side_effect=lambda argv, **k: calls.append(argv[-1]) or
                           subprocess.CompletedProcess(argv, 2, '', '')), \
-             patch.object(self.worker, 'stall_check') as stall, \
+             patch.object(self.worker.stall, 'stall_check') as stall, \
              patch.object(self.worker, 'terminate_guard_group', return_value='guard pid unknown'), \
-             patch.object(self.worker, 'quota_blocked', return_value=False):
+             patch.object(self.worker.state, 'quota_blocked', return_value=False):
             with self.assertRaises(m.ControllerError):
                 self.worker.enforce_pending_deadline()
         stall.assert_not_called()
@@ -527,8 +528,8 @@ class ModelStallRecoveryTests(RecoveryBase):
 
     def test_stall_check_fails_open_when_the_wrapper_snapshot_fails(self):
         self.seed_pending()
-        self.worker.stall_next = 0.0
-        self.worker.stall = None
+        self.worker.stall.stall_next = 0.0
+        self.worker.stall.stall = None
         fake_monitor = type('FakeMonitor', (), {})()
         fake_monitor.ensure = lambda: None
         fake_monitor.stale_sessions = lambda: {'ses-dl'}
@@ -536,9 +537,9 @@ class ModelStallRecoveryTests(RecoveryBase):
         fake_monitor.clock = lambda: 0.0
         fake_monitor.generation = 1
         fake_monitor.close = lambda: None
-        with patch.object(m, 'ModelStallMonitor', return_value=fake_monitor), \
+        with patch.object(controller_stall, 'ModelStallMonitor', return_value=fake_monitor), \
              patch.object(controller_github, 'command', side_effect=m.ControllerError('wrapper snapshot unavailable')) as command:
-            self.assertIsNone(self.worker.stall_check())
+            self.assertIsNone(self.worker.stall.stall_check())
         # The gate passed, so the snapshot really ran exactly once; a stub signature mismatch would skip it silently.
         command.assert_called_once()
         self.assertEqual(command.call_args.args[0][-1], '--stall-snapshot')
@@ -562,11 +563,11 @@ class ModelStallRecoveryTests(RecoveryBase):
 
     def check_with(self, monitor, command_result):
         self.seed_pending()
-        self.worker.stall_next = 0.0
-        self.worker.stall = None
-        with patch.object(m, 'ModelStallMonitor', return_value=monitor), \
+        self.worker.stall.stall_next = 0.0
+        self.worker.stall.stall = None
+        with patch.object(controller_stall, 'ModelStallMonitor', return_value=monitor), \
              patch.object(controller_github, 'command', side_effect=command_result):
-            return self.worker.stall_check()
+            return self.worker.stall.stall_check()
 
     def test_stall_check_returns_the_reason_only_when_the_reobservation_still_matches(self):
         candidate = ('ses-dl', 'msg-1', 999.0, 'http', 900)
@@ -600,12 +601,12 @@ class ModelStallRecoveryTests(RecoveryBase):
             calls.append(argv[-1])
             return json.dumps({'data': {'id': 'a/b c', 'settings': {'transport': 'websocket'}}})
 
-        self.worker.stall = type('M', (), {'generation': 1, 'close': lambda self: None})()
+        self.worker.stall.stall = type('M', (), {'generation': 1, 'close': lambda self: None})()
         with patch.object(controller_github, 'command', side_effect=fake_command):
-            first = self.worker.stall_provider('a/b c')
-            second = self.worker.stall_provider('a/b c')
-            self.worker.stall.generation = 2  # a new stream: the provider cache is dropped
-            third = self.worker.stall_provider('a/b c')
+            first = self.worker.stall.stall_provider('a/b c')
+            second = self.worker.stall.stall_provider('a/b c')
+            self.worker.stall.stall.generation = 2  # a new stream: the provider cache is dropped
+            third = self.worker.stall.stall_provider('a/b c')
         self.assertEqual(first, ('websocket', 1860))
         self.assertEqual(second, first)
         self.assertEqual(third, first)
@@ -631,17 +632,17 @@ class ModelStallRecoveryTests(RecoveryBase):
         previous.generation = 1
         closed = []
         previous.close = lambda: closed.append(True)
-        self.worker.stall = previous
-        self.worker.stall_next = 0.0
+        self.worker.stall.stall = previous
+        self.worker.stall.stall_next = 0.0
         cdb.release_marker(self.state, NAME)  # the owned execution ended
-        self.assertFalse(self.worker.has_marker())
-        self.assertIsNone(self.worker.stall_check())
+        self.assertFalse(self.worker.state.has_marker())
+        self.assertIsNone(self.worker.stall.stall_check())
         self.assertEqual(closed, [True], 'the previous monitor was closed')
-        self.assertIsNone(self.worker.stall, 'no monitor outlives the marker')
+        self.assertIsNone(self.worker.stall.stall, 'no monitor outlives the marker')
 
     def real_monitor_with(self, frames, clock):
         """A real ModelStallMonitor (fake clock, no subprocess) fed SSE frames, the way the reader thread would."""
-        monitor = m.ModelStallMonitor(['unused'], cwd=self.checkout, env={}, clock=clock)
+        monitor = controller_stall.ModelStallMonitor(['unused'], cwd=self.checkout, env={}, clock=clock)
         monitor.ensure = lambda: None  # no stream process: the frames are fed directly
         monitor.connected = True
         monitor.broken = False
@@ -681,8 +682,8 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.heartbeat_for(monitor, clock, 1000)
         self.assertEqual(monitor.stale_sessions(), {'ses-child'})
         self.seed_pending()
-        self.worker.stall_next = 0.0
-        self.worker.stall = None
+        self.worker.stall.stall_next = 0.0
+        self.worker.stall.stall = None
         snapshot = json.dumps({'root': 'ses-dl', 'sessions': ['ses-dl', 'ses-child'], 'jobs': [],
                                'busy': {'ses-dl': False, 'ses-child': False}})
         provider = json.dumps({'data': {'id': 'openai', 'settings': {}}})  # a real provider record (envelope)
@@ -691,9 +692,9 @@ class ModelStallRecoveryTests(RecoveryBase):
             # The provider lookup and the wrapper snapshot are different commands: answer each as the real one would.
             return snapshot if argv[-1] == '--stall-snapshot' else provider
 
-        with patch.object(m, 'ModelStallMonitor', return_value=monitor), \
+        with patch.object(controller_stall, 'ModelStallMonitor', return_value=monitor), \
              patch.object(controller_github, 'command', side_effect=route) as command:
-            reason = self.worker.stall_check()
+            reason = self.worker.stall.stall_check()
         self.assertIsNotNone(reason, 'the stalled child must not be hidden by the finished root step')
         self.assertIn('msg-child in ses-child', reason)
         snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
@@ -718,34 +719,34 @@ class ModelStallRecoveryTests(RecoveryBase):
         monitor = self.real_monitor_with(frames, clock)
         self.heartbeat_for(monitor, clock, 1000)
         self.seed_pending()
-        self.worker.stall_next = 0.0
-        self.worker.stall = monitor
+        self.worker.stall.stall_next = 0.0
+        self.worker.stall.stall = monitor
         snapshot = json.dumps({'root': 'ses-dl', 'sessions': ['ses-dl'], 'jobs': [],
                                'busy': {'ses-dl': False}})
         with patch.object(controller_github, 'command', return_value=snapshot) as command, \
-             patch.object(m, 'ModelStallMonitor', return_value=monitor):
-            self.assertIsNone(self.worker.stall_check())
-            self.worker.stall_next = 0.0
-            self.assertIsNone(self.worker.stall_check())
-            self.worker.stall_next = 0.0
-            self.assertIsNone(self.worker.stall_check())
+             patch.object(controller_stall, 'ModelStallMonitor', return_value=monitor):
+            self.assertIsNone(self.worker.stall.stall_check())
+            self.worker.stall.stall_next = 0.0
+            self.assertIsNone(self.worker.stall.stall_check())
+            self.worker.stall.stall_next = 0.0
+            self.assertIsNone(self.worker.stall.stall_check())
             snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
             self.assertEqual(len(snapshots), 1, 'a foreign stale session triggers one snapshot per connection')
-            self.assertEqual(self.worker.stall_foreign, {'ses-other'})
+            self.assertEqual(self.worker.stall.stall_foreign, {'ses-other'})
             # A new connection re-judges the foreign session: exactly one more snapshot, then none again.
             monitor.generation += 1
-            self.worker.stall_next = 0.0
-            self.assertIsNone(self.worker.stall_check())
-            self.worker.stall_next = 0.0
-            self.assertIsNone(self.worker.stall_check())
+            self.worker.stall.stall_next = 0.0
+            self.assertIsNone(self.worker.stall.stall_check())
+            self.worker.stall.stall_next = 0.0
+            self.assertIsNone(self.worker.stall.stall_check())
         snapshots = [c for c in command.call_args_list if c.args[0][-1] == '--stall-snapshot']
         self.assertEqual(len(snapshots), 2, 'exactly two snapshots: one per connection')
 
     def test_stall_check_is_throttled_to_the_quota_poll_interval(self):
         self.seed_pending()
-        self.worker.stall_next = float('inf')
-        with patch.object(m, 'ModelStallMonitor') as monitor:
-            self.assertIsNone(self.worker.stall_check())
+        self.worker.stall.stall_next = float('inf')
+        with patch.object(controller_stall, 'ModelStallMonitor') as monitor:
+            self.assertIsNone(self.worker.stall.stall_check())
         monitor.assert_not_called()
 
 
@@ -772,9 +773,9 @@ class WrapperInterruptionTests(RecoveryBase):
                 return child.wait(timeout=timeout)
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
              patch.object(self.worker, 'request_fresh_root') as fresh:
             with self.assertRaises(controller_base.RecoveryInterrupted):
                 self.worker.run_wrapper('PROMPT', 'issue', 7)
@@ -806,16 +807,16 @@ class WrapperInterruptionTests(RecoveryBase):
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
              patch.object(m.subprocess, 'run', side_effect=fake_run) as run, \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
              patch.object(self.worker, 'request_fresh_root') as fresh, \
-             patch.object(self.worker, 'stall_check', return_value='model request msg-1 in ses-rw idle 900s'), \
+             patch.object(self.worker.stall, 'stall_check', return_value='model request msg-1 in ses-rw idle 900s'), \
              patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}):
             with self.assertRaises(controller_base.StallRecovered):
                 self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
         self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was stopped')
-        wrapper_calls = [c.args[0][-1] for c in run.call_args_list if c.args[0][1:2] == [self.worker.wrapper]]
+        wrapper_calls = [c.args[0][-1] for c in run.call_args_list if c.args[0][1:2] == [self.worker.state.wrapper]]
         self.assertEqual(wrapper_calls, ['--interrupt-owned', '--retire-timed-out-root'])
         fresh.assert_not_called()
         # The tail records the single retry itself; run_wrapper's caller adds no second one.
@@ -848,13 +849,13 @@ class WrapperInterruptionTests(RecoveryBase):
                 if not arrived:
                     arrived.append(True)
                     if stop:
-                        self.worker.stop.set()
+                        self.worker.state.stop.set()
                     if drain:
                         drain_live['on'] = True
                     raise subprocess.TimeoutExpired('wrapper', timeout)  # the first kill wait: SIGTERM ignored
                 return child.wait(timeout=timeout)
 
-        self.addCleanup(self.worker.stop.clear)
+        self.addCleanup(self.worker.state.stop.clear)
         def spawn(*args, **kwargs):
             # Popen runs only after the pre-dispatch gate, so a drain is not yet live there (it would return 75).
             return Proc()
@@ -862,11 +863,11 @@ class WrapperInterruptionTests(RecoveryBase):
         with patch.object(m.subprocess, 'Popen', side_effect=spawn), \
              patch.object(m.subprocess, 'run') as run, \
              patch.object(controller_activation, 'drain_requested', side_effect=lambda *a, **k: drain_live['on']), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker, 'retry') as retry, \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
              patch.object(self.worker, 'request_fresh_root') as fresh, \
-             patch.object(self.worker, 'stall_check', return_value='model request msg-1 in ses-kw idle 900s'), \
+             patch.object(self.worker.stall, 'stall_check', return_value='model request msg-1 in ses-kw idle 900s'), \
              patch.object(self.worker, 'stop_and_retire_pending') as tail:
             try:
                 rc, _ = self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
@@ -877,12 +878,12 @@ class WrapperInterruptionTests(RecoveryBase):
 
     def assert_stall_suppressed(self, rc, run, retry, fresh, tail):
         self.assertEqual(rc, 124)
-        wrapper_calls = [c.args[0][-1] for c in run.call_args_list if c.args[0][1:2] == [self.worker.wrapper]]
+        wrapper_calls = [c.args[0][-1] for c in run.call_args_list if c.args[0][1:2] == [self.worker.state.wrapper]]
         self.assertNotIn('--interrupt-owned', wrapper_calls)
         self.assertNotIn('--retire-timed-out-root', wrapper_calls)
         tail.assert_not_called()
         retry.assert_not_called()
-        self.assertTrue(self.worker.has_marker(), 'the marker is kept for the next pass')
+        self.assertTrue(self.worker.state.has_marker(), 'the marker is kept for the next pass')
         # `fresh` is deliberately not asserted here: the ordinary stopped path may request a fresh root for a
         # recovery that a drain (not the stop event) ended. That is existing behaviour, outside the stall guard.
         self.assertIsNotNone(fresh)
@@ -898,8 +899,8 @@ class WrapperInterruptionTests(RecoveryBase):
     def test_pending_request_starts_no_new_run(self):
         self.submit()
         with patch.object(m.subprocess, 'Popen') as popen, patch.object(self.worker, 'memory_gate'), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'retry') as retry:
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
+             patch.object(self.worker.state, 'retry') as retry:
             with self.assertRaises(controller_base.RecoveryInterrupted):
                 self.worker.run_wrapper('PROMPT', 'issue', 7)
         popen.assert_not_called()
@@ -932,8 +933,8 @@ class WrapperInterruptionTests(RecoveryBase):
             return real(request)
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker, 'env', return_value={}), \
-             patch.object(self.worker, 'quota_blocked', return_value=False), \
+             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.state, 'quota_blocked', return_value=False), \
              patch.object(self.worker, 'drain_group'), \
              patch.object(self.worker, 'recovery_binding_matches', side_effect=flaky):
             with self.assertRaises(controller_base.RecoveryInterrupted):
@@ -965,7 +966,7 @@ class WrapperInterruptionTests(RecoveryBase):
 
     def test_run_processes_a_recovery_interruption_on_the_next_pass_without_backoff(self):
         # RecoveryInterrupted leads to the next loop pass, which processes the request; no pause, no backoff, no retry.
-        stop = self.worker.stop
+        stop = self.worker.state.stop
         calls = []
 
         def interrupted_once():
@@ -978,15 +979,15 @@ class WrapperInterruptionTests(RecoveryBase):
             stop.set()
 
         with patch.object(self.worker, 'validate'), \
-             patch.object(self.worker, 'worker_ready', return_value=0), \
+             patch.object(self.worker.state, 'worker_ready', return_value=0), \
              patch.object(self.worker, 'one_iteration', side_effect=interrupted_once), \
              patch.object(self.worker, 'process_recovery_request', side_effect=process), \
-             patch.object(self.worker, 'worker_pause') as pause, \
+             patch.object(self.worker.state, 'worker_pause') as pause, \
              patch.object(self.worker, '_idle_wait', side_effect=lambda s: calls.append(('wait', s))):
             self.worker.run()
         pause.assert_not_called()
         self.assertEqual(calls, ['iteration', 'process'], 'the request is processed on the next pass, with no wait')
-        self.assertEqual(self.worker.db.load_backoff(NAME)['failures'], 0)
+        self.assertEqual(self.worker.state.db.load_backoff(NAME)['failures'], 0)
         self.assertEqual(self.retries(), {})
 
 

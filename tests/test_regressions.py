@@ -47,8 +47,8 @@ class Regressions(unittest.TestCase):
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),'opencode':str(Path(self.tmp.name)/'opencode')}
         self.w=m.ProjectWorker(cfg,global_cfg,threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
-        self.addCleanup(lambda: self.w._db and self.w._db.close())
-        self.w.pdir.mkdir(parents=True)
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
+        self.w.state.pdir.mkdir(parents=True)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
         self.w.reconcile_legacy_workflow_issues=lambda: None
 
@@ -61,13 +61,13 @@ class Regressions(unittest.TestCase):
         conn={'totalCount':2,'pageInfo':{'hasNextPage':False,'endCursor':None},'nodes':[node]}
         page={'data':{'repositoryOwner':{'projectV2':{'items':conn}}}}
         with patch.object(controller_github,'gh_call',return_value=(0,json.dumps(page),'')):
-            with self.assertRaises(m.ControllerError):self.w.project.active_items()
+            with self.assertRaises(m.ControllerError):self.w.state.project.active_items()
 
     def test_retry_item_omitted_from_agent_candidates(self):
         cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
-        with patch.object(self.w,'quota_blocked',return_value=False), \
+        with patch.object(self.w.state,'quota_blocked',return_value=False), \
              patch.object(controller_github,'renovate_prs',return_value=[]), \
-             patch.object(self.w.project,'active_items',return_value=[issue(1)]), \
+             patch.object(self.w.state.project,'active_items',return_value=[issue(1)]), \
              patch.object(self.w,'select_next_issue') as select:
             self.w.one_iteration()
             select.assert_not_called()
@@ -75,45 +75,45 @@ class Regressions(unittest.TestCase):
     def test_pending_error_backoff_is_obeyed(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
         cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
-        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
-             patch.object(self.w.project,'active_items',return_value=[]):
+        cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w.state.project,'active_items',return_value=[]):
             value=self.w.one_iteration()
             self.assertGreater(value,100)
             cycle.assert_not_called()
 
     def test_pending_recovers_when_retry_due(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
-        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
-             patch.object(self.w.project,'active_items',return_value=[]):
+        cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w.state.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once()
 
     def test_dirty_checkout_requires_checkpoint(self):
         (self.repo/'unfinished.txt').write_text('work')
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(controller_github,'renovate_prs') as prs:
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(controller_github,'renovate_prs') as prs:
             with self.assertRaises(m.ControllerError):self.w.one_iteration()
             prs.assert_not_called()
 
     def test_dirty_checkout_resumes_same_target_only(self):
         (self.repo/'unfinished.txt').write_text('work')
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':17,'url':issue(17)['url']})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as prs, \
-             patch.object(self.w.project,'active_items',return_value=[]):
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as prs, \
+             patch.object(self.w.state.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',17,issue(17)['url'],None)
             prs.assert_not_called()
 
     def test_nondefault_branch_requires_same_checkpoint(self):
         subprocess.run(['git','-C',str(self.repo),'checkout','-q','-b','feature'],check=True)
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':2,'url':'https://github.com/own/repo/pull/2'})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
-             patch.object(self.w.project,'active_items',return_value=[]):
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
+             patch.object(self.w.state.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('renovate',2,'https://github.com/own/repo/pull/2',None)
 
     def test_pre_session_quota_retry_keeps_exact_target(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':9,'url':issue(9)['url'],'retry_same_task':True})
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as prs, \
-             patch.object(self.w.project,'active_items',return_value=[]):
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as prs, \
+             patch.object(self.w.state.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once_with('issue',9,issue(9)['url'],None);prs.assert_not_called()
 
     def test_closed_unmerged_pr_is_dismissed_not_successfully_merged(self):
@@ -128,7 +128,7 @@ class Regressions(unittest.TestCase):
     def test_open_pr_proceeds_to_review_but_not_done(self):
         pr=renovate_pr(8)
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper',return_value=(0,'')), \
-             patch.object(self.w,'quota_blocked',return_value=False):
+             patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
 
@@ -138,7 +138,7 @@ class Regressions(unittest.TestCase):
                                           'phase':'postmerge','pr_number':8,'merge_commit':'b'*40})
         (self.repo/'temp.txt').write_text('uncommitted')
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='passed'), \
-             patch.object(self.w.project,'set_status') as status:
+             patch.object(self.w.state.project,'set_status') as status:
             with self.assertRaises(m.ControllerError):
                 self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         status.assert_not_called()
@@ -146,19 +146,19 @@ class Regressions(unittest.TestCase):
 
     def test_nonquota_error_preserves_pending_and_defers_retry(self):
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':5,'url':'https://github.com/own/repo/pull/5','phase':'code'})
-        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=renovate_pr(5)), \
              patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
              patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
             self.w._cycle('renovate',5,'https://github.com/own/repo/pull/5',None)
-            self.assertTrue(self.w.has_marker())
-            self.assertGreater(self.w.retry_map()['renovate:5']['until'],time.time()+500)
-            self.assertFalse(self.w.quota_blocked())
+            self.assertTrue(self.w.state.has_marker())
+            self.assertGreater(self.w.state.retry_map()['renovate:5']['until'],time.time()+500)
+            self.assertFalse(self.w.state.quota_blocked())
 
     def test_quota_text_without_native_observation_does_not_block(self):
-        with patch.object(self.w,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w,'checkout_neutral',return_value=True):
+        with patch.object(self.w,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w.checkout,'checkout_neutral',return_value=True):
             self.w._cycle('issue',9,issue(9)['url'],None)
-            self.assertFalse(self.w.quota_blocked())
+            self.assertFalse(self.w.state.quota_blocked())
 
     def test_process_group_liveness_ignores_ended_process(self):
         child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(0.2)'],start_new_session=True)
@@ -168,16 +168,16 @@ class Regressions(unittest.TestCase):
         self.assertFalse(self.w.group_alive(child.pid))
 
     def test_postmerge_gate_uses_the_configured_workflow_and_names_it(self):
-        self.w.cfg['required_workflow']='ci.yml'
+        self.w.state.cfg['required_workflow']='ci.yml'
         pr=renovate_pr(8,state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha='b'*40)
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':'https://github.com/own/repo/pull/8',
                                           'phase':'postmerge','pr_number':8,'merge_commit':'b'*40,'ready_sha':'a'*40})
         with patch.object(self.w,'related_pr',return_value=pr),patch.object(controller_github,'main_ci_state',return_value='pending') as ci, \
-             patch.object(self.w.project,'set_status') as status:
+             patch.object(self.w.state.project,'set_status') as status:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         ci.assert_called_with('own/repo','b'*40,'ci.yml')
         status.assert_not_called()
-        self.assertIn('ci.yml on merged main commit',self.w.db.load_notices(self.w.name)['main-ci:renovate:8']['message'])
+        self.assertIn('ci.yml on merged main commit',self.w.state.db.load_notices(self.w.state.name)['main-ci:renovate:8']['message'])
 
     def test_main_ci_state_error_names_the_workflow_it_could_not_read(self):
         with patch.object(controller_github,'gh_json',return_value={'total_count':0}):
@@ -185,7 +185,7 @@ class Regressions(unittest.TestCase):
                 controller_github.main_ci_state('own/repo','a'*40,'ci.yml')
 
     def test_controller_state_is_outside_checkout(self):
-        self.assertNotIn(self.repo,self.w.pdir.parents)
+        self.assertNotIn(self.repo,self.w.state.pdir.parents)
 
 
 if __name__=='__main__':unittest.main()
@@ -225,11 +225,11 @@ class FreshRootFlagTests(unittest.TestCase):
         self.stop=threading.Event()
         self.w=m.ProjectWorker(cfg,global_cfg,self.stop,threading.Lock())
         cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
-        self.addCleanup(lambda: self.w._db and self.w._db.close())
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':'https://github.com/own/repo/issues/1'})
-        self.w.pdir.mkdir(parents=True)
+        self.w.state.pdir.mkdir(parents=True)
         # No model-stall probe (no OpenCode event stream) in these fake-process runs.
-        self.w.stall_next=float('inf')
+        self.w.stall.stall_next=float('inf')
         # The fake process pid must never reach a real os.killpg on this host.
         killpg=patch.object(m.os,'killpg');killpg.start();self.addCleanup(killpg.stop)
 
@@ -240,14 +240,14 @@ class FreshRootFlagTests(unittest.TestCase):
         def wait(self,timeout=None): return -15
 
     def run_once(self,*,marker,stop_during=False,timeout=1):
-        if marker: cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
+        if marker: cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'running','title':'t'})
         def launch(*args, **kwargs):
             if stop_during: self.stop.set()
             return self._Proc()
         with patch.object(m.subprocess,'Popen',side_effect=launch), \
              patch.object(m.subprocess,'run') as run, \
              patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
             run.return_value=subprocess.CompletedProcess([],0,'','')
             rc,_=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=timeout)
         return rc
@@ -268,7 +268,7 @@ class FreshRootFlagTests(unittest.TestCase):
         set_fresh_root(self.w,'timeout')
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],2,'','not verified')) as run, \
              patch.object(m.subprocess,'Popen') as popen, patch.object(self.w,'memory_gate'), \
-             patch.object(self.w,'env',return_value={}):
+             patch.object(self.w.state,'env',return_value={}):
             rc,tail=self.w.run_wrapper('PROMPT','issue',1)
         self.assertEqual(rc,75)
         self.assertIn('fresh root deferred',tail)
@@ -281,7 +281,7 @@ class FreshRootFlagTests(unittest.TestCase):
         set_fresh_root(self.w,'timeout')
         refused=subprocess.CompletedProcess([],m.RETIRE_CHECKOUT_REFUSED,'','checkout needs repair first')
         with patch.object(m.subprocess,'run',return_value=refused), patch.object(m.subprocess,'Popen') as popen, \
-             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
             rc,tail=self.w.run_wrapper('PROMPT','issue',1,phase='selection')
         self.assertEqual(rc,75)
         self.assertIn('previous root not verified inactive',tail)
@@ -298,14 +298,14 @@ class FreshRootFlagTests(unittest.TestCase):
         for rc in (1,78):
             with self.subTest(rc=rc):
                 self.w.set_recovery_record(None)
-                cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
+                cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'running','title':'t'})
                 def fake_popen(argv,cwd=None,env=None,stdout=None,stderr=None,start_new_session=None,*,rc=rc,**kw):
                     stdout.write('HTTP 429 Too Many Requests: quota reached\n')
                     return Exited(rc,stdout)
                 with patch.object(m.subprocess,'Popen',side_effect=fake_popen), \
                      patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
                      patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-                     patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+                     patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
                     got,tail=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
                 self.assertEqual(got,rc)
                 self.assertIn('429',tail)
@@ -320,7 +320,7 @@ class FreshRootFlagTests(unittest.TestCase):
         with patch.object(m.subprocess,'Popen',side_effect=popen), \
              patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
              patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
             return self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
 
     def test_commit_hook_is_installed_before_the_agent_starts(self):
@@ -339,7 +339,7 @@ class FreshRootFlagTests(unittest.TestCase):
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
              patch.object(m.subprocess,'Popen',return_value=self._Proc()) as popen, \
              patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
             self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
         self.assertFalse((self.w.fresh_root_due() is not None))
         self.assertTrue(popen.called)
@@ -366,18 +366,18 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.real_popen=subprocess.Popen
         self.retires=[]
         cdb.assign_roles(cdb.register_project(Path(self.tmp.name)/'state','example','own/repo',self.repo))
-        self.addCleanup(lambda: self.w._db and self.w._db.close())
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
         self.w=self.worker()
-        self.w.pdir.mkdir(parents=True)
+        self.w.state.pdir.mkdir(parents=True)
         self.url='https://github.com/own/repo/issues/1'
-        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'running','title':'t'})
+        cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'running','title':'t'})
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':self.url,'phase':'code'})
         cdb.seed_retry(self.w,'issue:1',{'failures':1,'until':0,'reason':'OpenCode exit 1'})
 
     def worker(self):
         """A new ProjectWorker over the same state directory (a process restart); its database handle is closed on cleanup."""
         worker=m.ProjectWorker(self.cfg,self.global_cfg,threading.Event(),threading.Lock())
-        self.addCleanup(lambda: worker._db and worker._db.close())
+        self.addCleanup(lambda: worker.state._db and worker.state._db.close())
         return worker
 
     class _Exited:
@@ -393,27 +393,27 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         real_popen=self.real_popen
         def fake_popen(argv,*args,**kw):
             # Only the OpenCode wrapper launch is faked; git inside the controller runs for real.
-            if argv[1:2]!=[str(self.w.wrapper)]:
+            if argv[1:2]!=[str(self.w.state.wrapper)]:
                 return real_popen(argv,*args,**kw)
             prompts.append(argv[-1])
             # The wrapper records an admitted recovery turn on the marker (resume_turn increments resume_attempts).
             # A fresh root (after a retirement) starts with no marker yet, so there is nothing to increment.
-            if worker.has_marker():
-                marker=cdb.read_marker(worker.state_home,worker.name)
+            if worker.state.has_marker():
+                marker=cdb.read_marker(worker.state.state_home,worker.state.name)
                 marker['resume_attempts']=int(marker.get('resume_attempts',0))+1
-                cdb.seed_marker(worker.state_home,worker.name,marker)
+                cdb.seed_marker(worker.state.state_home,worker.state.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
             if '--observe-pending' in argv:
                 return subprocess.CompletedProcess(argv,0,self.STOPPED,'')
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
-                cdb.release_marker(worker.state_home,worker.name)  # the wrapper removes the marker only after a verified retire
+                cdb.release_marker(worker.state.state_home,worker.state.name)  # the wrapper removes the marker only after a verified retire
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
-             patch.object(worker,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
-             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker,'env',return_value={}):
+             patch.object(worker.state,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
+             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker.state,'env',return_value={}):
             rc,_=worker.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
         self.assertEqual(rc,1)
         return prompts[-1]
@@ -435,12 +435,12 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         real_run=self.real_run
         real_popen=self.real_popen
         def fake_popen(argv,*args,**kw):
-            if argv[1:2]!=[str(self.w.wrapper)]:
+            if argv[1:2]!=[str(self.w.state.wrapper)]:
                 return real_popen(argv,*args,**kw)
             if admit:
-                marker=cdb.read_marker(worker.state_home,worker.name)
+                marker=cdb.read_marker(worker.state.state_home,worker.state.name)
                 marker['resume_attempts']=int(marker.get('resume_attempts',0))+1
-                cdb.seed_marker(worker.state_home,worker.name,marker)
+                cdb.seed_marker(worker.state.state_home,worker.state.name,marker)
             return self._Exited(1)
         def fake_run(argv,**kw):
             if '--observe-pending' in argv:
@@ -449,12 +449,12 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 self.retires.append(argv)
                 if self.retire_refused:
                     return subprocess.CompletedProcess(argv,2,'','refused')
-                cdb.release_marker(worker.state_home,worker.name)
+                cdb.release_marker(worker.state.state_home,worker.state.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
-             patch.object(worker,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
-             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker,'env',return_value={}):
+             patch.object(worker.state,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
+             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker.state,'env',return_value={}):
             return worker.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
 
     def run_admitted(self,worker):
@@ -509,10 +509,10 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         """
         cdb.seed_recovery(self.w,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':1})
         before=self.w.recovery_record()
-        with patch.object(self.w,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w,'run_wrapper') as run, \
              patch.object(self.w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
-             patch.object(self.w.project,'active_items',return_value=[]), \
+             patch.object(self.w.state.project,'active_items',return_value=[]), \
              patch.object(self.w,'memory_gate'), patch.object(self.w,'ensure_unsafe_group_gone'):
             self.assertEqual(self.w.one_iteration(),controller_base.QUOTA_POLL_SECONDS)
         cycle.assert_not_called()
@@ -600,12 +600,12 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         def fake_run(argv,**kw):
             if '--retire-timed-out-root' in argv:
                 self.retires.append(argv)
-                cdb.release_marker(self.w.state_home,self.w.name)
+                cdb.release_marker(self.w.state.state_home,self.w.state.name)
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w,'related_pr',return_value=pr), \
              patch.object(self.w,'code_evidence_complete',return_value=True),patch.object(self.w,'run_wrapper') as run, \
-             patch.object(self.w,'quota_blocked',return_value=False):
+             patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('issue',1,self.url,None,observed={'state':'stopped','evidence':[],'text':''})
         run.assert_not_called()
         self.assertEqual(len(self.retires),1,'the stopped root is retired through the existing path')

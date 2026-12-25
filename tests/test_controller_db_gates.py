@@ -183,7 +183,7 @@ class LegacyHoldTests(unittest.TestCase):
                                             "started": 1000.0, "pid": 99999999})
         self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         self.addCleanup(self.worker.close)
-        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        self.worker.state.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(self.state / storage.DB_NAME)
         # #127 F/D1: the hold tests measure the held-marker path; all roles assigned, so the unassigned pause is not it.
         cdb.assign_roles(self.state / storage.DB_NAME)
@@ -239,13 +239,13 @@ class LegacyHoldTests(unittest.TestCase):
 
     def test_a_marker_the_request_does_not_name_is_not_held(self):
         self.request([{**self.identity(), "execution_id": 999999}])  # a different identity: the normal path runs
-        self.assertIsNone(self.worker.legacy_hold_reason())
+        self.assertIsNone(self.worker.state.legacy_hold_reason())
         with mock.patch.object(self.worker, "observe_pending", return_value={"state": "settled"}) as observe:
             self.worker.wrapper_failed()
         observe.assert_called()
 
     def test_without_a_request_nothing_is_held(self):
-        self.assertIsNone(self.worker.legacy_hold_reason())
+        self.assertIsNone(self.worker.state.legacy_hold_reason())
 
     def test_a_missing_database_holds_a_request_bearing_project_without_raising(self):
         # Fail closed, and without a crash: a request names this project, but its database is gone. The hold must not
@@ -253,13 +253,13 @@ class LegacyHoldTests(unittest.TestCase):
         import lifecycle_legacy
         lifecycle_legacy.write_legacy_request(self.base, "a1b2c3d4e5f60718", [
             {"name": "app", "execution_id": 1, "session_id": "ses_a", "started_at": 1000.0}])
-        self.worker.state_home.joinpath("controller.db").unlink()
-        self.assertEqual(self.worker.legacy_hold_reason(), "store unreadable")
+        self.worker.state.state_home.joinpath("controller.db").unlink()
+        self.assertEqual(self.worker.state.legacy_hold_reason(), "store unreadable")
 
     def test_no_request_and_no_database_holds_nothing_and_opens_no_store(self):
         # A project with no request never needs the database for the hold, so a missing controller.db is not a hold.
-        self.worker.state_home.joinpath("controller.db").unlink()
-        self.assertIsNone(self.worker.legacy_hold_reason())
+        self.worker.state.state_home.joinpath("controller.db").unlink()
+        self.assertIsNone(self.worker.state.legacy_hold_reason())
 
     def test_failed_boot_never_wraps_a_held_v1_1_marker_but_still_wraps_a_normal_v2_marker(self):
         # #127 V2 2d (G1): the failed-boot path reaches interrupt_memory_session without the hold check of one_iteration.
@@ -279,7 +279,7 @@ class LegacyHoldTests(unittest.TestCase):
                                                "started": 1000.0, "pid": 99999999})
         other = self.ctl.ProjectWorker(other_cfg, other_glob, threading.Event(), threading.Lock())
         self.addCleanup(other.close)
-        other.pdir.mkdir(parents=True, exist_ok=True)
+        other.state.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(other_state / storage.DB_NAME)
         built = {"app": self.worker, "other": other}
         wrapper_calls = []
@@ -291,9 +291,9 @@ class LegacyHoldTests(unittest.TestCase):
         with mock.patch.object(self.ctl, "ProjectWorker", side_effect=lambda p, *a: built[p]), \
              mock.patch.object(self.ctl.subprocess, "run", side_effect=fake_run):
             self.ctl._interrupt_owned_at_failed_boot(["app", "other"], {}, threading.Event(), threading.Lock())
-        self.assertEqual(wrapper_calls, [(other.directory, "--interrupt-owned")],
+        self.assertEqual(wrapper_calls, [(other.state.directory, "--interrupt-owned")],
                          "the wrapper runs for the V2 marker only, never for the held V1.1 marker")
-        self.assertEqual(self.worker.db.load_runtime("app").get("memory_interrupt_pending"), None,
+        self.assertEqual(self.worker.state.db.load_runtime("app").get("memory_interrupt_pending"), None,
                          "a held project's interrupt flag is not written")
 
 
@@ -321,17 +321,17 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
         cdb.register_project(self.state, "app", "example-owner/app", self.base / "checkout")
         self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         self.addCleanup(self.worker.close)
-        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        self.worker.state.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(self.state / storage.DB_NAME)
         # #127 F/D1: these tests measure the observation and busy-store paths, so every role is assigned (a configured
         # install). Without it the unassigned-roles pause decides first, which is correct but not what they test.
         cdb.assign_roles(self.state / storage.DB_NAME)
 
     def test_wrapper_failed_with_busy_store_retains_checkpoint_and_returns_true(self):
-        cdb.seed_marker(self.worker.state_home, self.worker.name, {"started": 1.0, "status": "running"})
+        cdb.seed_marker(self.worker.state.state_home, self.worker.state.name, {"started": 1.0, "status": "running"})
         busy = storage.StorageBusy("controller database busy: test")
         with mock.patch.object(self.worker, "observe_pending", side_effect=busy), \
-             mock.patch.object(self.worker, "notice") as notice:
+             mock.patch.object(self.worker.state, "notice") as notice:
             self.assertTrue(self.worker.wrapper_failed(), "a busy store must defer, not report a clean failure")
         notice.assert_called_once()
         self.assertEqual(notice.call_args.args[0], "pending-observation")
@@ -339,17 +339,17 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
     def test_wrapper_failed_with_busy_marker_read_defers_not_clean_failure(self):
         # The marker read itself (has_marker) is inside the same catch: a busy store there must also defer.
         busy = storage.StorageBusy("controller database busy: marker read")
-        with mock.patch.object(self.worker, "has_marker", side_effect=busy), \
-             mock.patch.object(self.worker, "notice") as notice:
+        with mock.patch.object(self.worker.state, "has_marker", side_effect=busy), \
+             mock.patch.object(self.worker.state, "notice") as notice:
             self.assertTrue(self.worker.wrapper_failed(), "a busy marker read must defer, not report a clean failure")
         self.assertEqual(notice.call_args.args[0], "pending-observation")
 
     def test_failed_boot_cleanup_isolates_a_project_whose_marker_read_fails(self):
         # One project's failing marker read must not skip the other project's interruption or any close().
         bad, good = mock.MagicMock(name="bad"), mock.MagicMock(name="good")
-        bad.name, good.name = "bad", "good"
-        bad.has_marker.side_effect = storage.StorageBusy("busy: bad marker")
-        good.has_marker.return_value = True
+        bad.state.name, good.state.name = "bad", "good"
+        bad.state.has_marker.side_effect = storage.StorageBusy("busy: bad marker")
+        good.state.has_marker.return_value = True
         built = {"bad": bad, "good": good}
         with mock.patch.object(self.ctl, "ProjectWorker", side_effect=lambda p, *a: built[p]):
             self.ctl._interrupt_owned_at_failed_boot(["bad", "good"], {}, threading.Event(), threading.Lock())
@@ -360,8 +360,8 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
 
     def test_failed_boot_cleanup_survives_a_worker_that_cannot_open(self):
         good = mock.MagicMock(name="good")
-        good.name = "good"
-        good.has_marker.return_value = True
+        good.state.name = "good"
+        good.state.has_marker.return_value = True
 
         def build(project, *a):
             if project == "broken":
@@ -443,7 +443,7 @@ class NativeRoleDispatchTests(unittest.TestCase):
         cdb.register_project(self.state, "app", "example-owner/app", self.base / "checkout")
         self.worker = self.ctl.ProjectWorker(cfg, glob, threading.Event(), threading.Lock())
         self.addCleanup(self.worker.close)
-        self.worker.pdir.mkdir(parents=True, exist_ok=True)
+        self.worker.state.pdir.mkdir(parents=True, exist_ok=True)
         ensure_db(self.state / storage.DB_NAME)
 
     def assign(self, roles, default=None):
@@ -468,7 +468,7 @@ class NativeRoleDispatchTests(unittest.TestCase):
 
     def test_unassigned_roles_pause_paid_work_with_a_reason_and_one_notice(self):
         self.assign(self.ctl.native_agents.ROLES[:4])  # explorer has no model
-        reason = self.worker.roles_unassigned_reason()
+        reason = self.worker.state.roles_unassigned_reason()
         self.assertEqual(reason, "native roles without a model: explorer")
         message = self.notices()["roles-unassigned"]["message"]
         self.assertIn("autocontroller roles set ROLE MODEL", message)
@@ -477,7 +477,7 @@ class NativeRoleDispatchTests(unittest.TestCase):
     def test_a_run_is_refused_before_any_process_starts_and_counts_no_failure(self):
         self.assign([])
         with mock.patch.object(self.ctl.subprocess, "Popen", side_effect=AssertionError("a process started")) as popen, \
-             mock.patch.object(self.worker, "retry", side_effect=AssertionError("a retry was counted")) as retry:
+             mock.patch.object(self.worker.state, "retry", side_effect=AssertionError("a retry was counted")) as retry:
             rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
             # #127 F3: the role pause uses the shared pause code (76), not the generic defer code (75).
             self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)
@@ -492,10 +492,10 @@ class NativeRoleDispatchTests(unittest.TestCase):
         self.assign([])
         cdb.seed_marker(self.state, "app", {"session_id": "ses_held", "agent": "orchestrator",
                                             "model": "fixture/fixture", "title": "held", "status": "running"})
-        self.assertTrue(self.worker.has_marker())
+        self.assertTrue(self.worker.state.has_marker())
         stopped = {"state": "stopped", "complete": True}
         with mock.patch.object(self.worker, "observe_pending", return_value=stopped), \
-             mock.patch.object(self.worker, "retry", side_effect=AssertionError("a retry was counted")):
+             mock.patch.object(self.worker.state, "retry", side_effect=AssertionError("a retry was counted")):
             rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
             self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)  # #127 F3: the pause code, not the generic 75
             self.assertTrue(self.worker.wrapper_failed(), "a held marker with unassigned roles is deferred, not failed")
@@ -528,22 +528,22 @@ class NativeRoleDispatchTests(unittest.TestCase):
 
     def test_a_default_model_clears_the_pause(self):
         self.assign([], default="fixture/fixture")
-        self.assertIsNone(self.worker.roles_unassigned_reason())
+        self.assertIsNone(self.worker.state.roles_unassigned_reason())
 
     def test_assignment_resumes_on_the_next_cycle_without_waiting_out_a_backoff(self):
         self.assign([])
-        self.assertIsNotNone(self.worker.roles_unassigned_reason())
+        self.assertIsNotNone(self.worker.state.roles_unassigned_reason())
         # Paused: no retry is counted, so no backoff entry exists to wait out.
-        self.assertEqual(self.worker.retry_map(), {}, "the pause counts no retry")
+        self.assertEqual(self.worker.state.retry_map(), {}, "the pause counts no retry")
         self.assign(self.ctl.native_agents.ROLES)
-        self.assertIsNone(self.worker.roles_unassigned_reason())
+        self.assertIsNone(self.worker.state.roles_unassigned_reason())
         self.assertFalse(self.worker.wrapper_failed(), "a fully assigned project is not deferred by roles")
-        self.assertTrue(self.worker.project_retry_due("issue:12"), "no backoff holds the run after assignment")
+        self.assertTrue(self.worker.state.project_retry_due("issue:12"), "no backoff holds the run after assignment")
 
     def test_an_unreadable_managed_config_pauses_paid_work_and_names_the_cause(self):
         self.assign(self.ctl.native_agents.ROLES)
         self.managed.write_text("{not json", encoding="utf-8")
-        reason = self.worker.roles_unassigned_reason()
+        reason = self.worker.state.roles_unassigned_reason()
         self.assertIsNotNone(reason)
         self.assertIn("native roles cannot be checked", reason)
 
@@ -555,4 +555,4 @@ class NativeRoleDispatchTests(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
-        self.assertIn("no role table", self.worker.roles_unassigned_reason())
+        self.assertIn("no role table", self.worker.state.roles_unassigned_reason())

@@ -54,12 +54,12 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':8,'url':URL,'phase':'code','started':0})
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run, \
-             patch.object(self.w,'quota_blocked',return_value=False):
+             patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
         # Code phase, no pending marker, neutral checkout: the checkpoint is cleared.
         self.assertFalse(cdb.read_checkpoint(self.w))
-        self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
+        self.assertGreater(self.w.state.retry_map()['renovate:8']['until'],0)
 
     def test_repair_phase_refusal_keeps_checkpoint_and_never_runs_agent(self):
         # Main-is-red obligation: the repair checkpoint must survive an unverified PR.
@@ -70,18 +70,18 @@ class RenovateCycleRefusalTests(unittest.TestCase):
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
         self.assertEqual({k:v for k,v in cdb.read_checkpoint(self.w).items() if k!='revision'},checkpoint)  # revision is DB bookkeeping
-        self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
+        self.assertGreater(self.w.state.retry_map()['renovate:8']['until'],0)
 
     def test_code_phase_refusal_with_pending_marker_keeps_checkpoint(self):
         fork=renovate_pr(8,head={'ref':'renovate/pkg-8','sha':SHA,'repo':{'full_name':'attacker/repo'}})
         checkpoint={'kind':'renovate','number':8,'url':URL,'phase':'code','started':0}
         cdb.seed_checkpoint(self.w,checkpoint)
-        cdb.seed_marker(self.w.state_home,self.w.name,{'status':'resuming','session_id':'ses-test'})
+        cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=fork),patch.object(self.w,'run_wrapper') as run:
             self.w._cycle('renovate',8,URL,None)
         run.assert_not_called()
         self.assertEqual({k:v for k,v in cdb.read_checkpoint(self.w).items() if k!='revision'},checkpoint)  # revision is DB bookkeeping
-        self.assertGreater(self.w.retry_map()['renovate:8']['until'],0)
+        self.assertGreater(self.w.state.retry_map()['renovate:8']['until'],0)
 
     def test_fork_open_pr_through_real_related_pr_fails_closed_without_agent(self):
         # Drives the real related_pr -> pr_data path (only gh_json is faked).
@@ -105,7 +105,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
 
     def test_verified_renovate_pr_still_reaches_agent_phase(self):
         with patch.object(self.w,'related_pr',return_value=renovate_pr(8)),patch.object(self.w,'run_wrapper',return_value=(0,'')) as run, \
-             patch.object(self.w,'quota_blocked',return_value=False):
+             patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,URL,None)
         run.assert_called_once()
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
@@ -116,9 +116,9 @@ class RenovateCycleRefusalTests(unittest.TestCase):
             self.w._cycle('renovate',9,URL,None)
         run.assert_not_called()
         # Backoff is in force: the selector must not pick it again.
-        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w,'quota_blocked',return_value=False), \
-             patch.object(self.w,'checkout_neutral',return_value=True),patch.object(self.w,'bootstrap_gate',return_value=False), \
-             patch.object(controller_github,'renovate_prs',return_value=[spoofed]),patch.object(self.w.project,'active_items',return_value=[]), \
+        with patch.object(self.w,'ensure_unsafe_group_gone'),patch.object(self.w.state,'quota_blocked',return_value=False), \
+             patch.object(self.w.checkout,'checkout_neutral',return_value=True),patch.object(self.w,'bootstrap_gate',return_value=False), \
+             patch.object(controller_github,'renovate_prs',return_value=[spoofed]),patch.object(self.w.state.project,'active_items',return_value=[]), \
              patch.object(self.w,'_cycle') as cycle:
             self.w.one_iteration()
         cycle.assert_not_called()

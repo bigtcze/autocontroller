@@ -91,10 +91,10 @@ class AccountingBase(RecoveryBase):
         git = ["git", "-C", str(self.checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         subprocess.run(["git", "init", "-q", str(self.checkout)], check=True)
         subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
-        self.worker.directory = self.checkout
+        self.worker.state.directory = self.checkout
         self.probe = ProbeAdapter()
         # The worker's own coordinator (same database); the probe stands in for OpenCode and the model is fixed.
-        self.quota = self.worker.quota
+        self.quota = self.worker.state.quota
         self.quota.release_model_resolver = lambda: MODEL_TUPLE
         self.quota.legacy_model_resolver = lambda: None
         self.quota.session_id_factory = self._fresh("ses_fresh")
@@ -118,7 +118,7 @@ class AccountingBase(RecoveryBase):
         real_command = controller_github.command
 
         def fake_command(argv, **kwargs):
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper) and argv[-1] == "--observe-pending":
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper) and argv[-1] == "--observe-pending":
                 return observation_text
             return real_command(argv, **kwargs)
 
@@ -134,14 +134,14 @@ class AccountingBase(RecoveryBase):
         real_popen = m.subprocess.Popen
 
         def admit_turn():
-            marker = self.worker.marker()
+            marker = self.worker.state.marker()
             if marker is not None:
                 cdb.seed_marker(self.state, NAME, {**marker, "resume_attempts": int(marker.get("resume_attempts", 0)) + 1,
                                                    "last_resume": NOW - 50})
 
         def fake_command(argv, **kwargs):
             # Only the wrapper is fake; git reads (checkout HEAD, status) run for real on the empty checkout.
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper):
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper):
                 if argv[-1] == "--observe-pending":
                     return observation_text
                 raise AssertionError(f"unexpected wrapper call {argv[-1:]}")
@@ -149,15 +149,15 @@ class AccountingBase(RecoveryBase):
 
         def fake_popen(argv, *args, **kwargs):
             # Only the wrapper's run is a finished fake process; any other spawn keeps the real Popen.
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper):
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper):
                 admit_turn()
                 return FinishedProc(rc)
             return real_popen(argv, *args, **kwargs)
 
         with patch.object(m.subprocess, "Popen", side_effect=fake_popen), \
              patch.object(controller_github, "command", side_effect=fake_command), \
-             patch.object(self.worker, "memory_gate"), patch.object(self.worker, "env", return_value={}), \
-             patch.object(self.worker, "drain_group"), patch.object(self.worker, "stall_check", return_value=None), \
+             patch.object(self.worker, "memory_gate"), patch.object(self.worker.state, "env", return_value={}), \
+             patch.object(self.worker, "drain_group"), patch.object(self.worker.stall, "stall_check", return_value=None), \
              patch.object(self.worker, "request_fresh_root") as fresh:
             rc_out, _ = self.worker.run_wrapper("PROMPT", "issue", 7, phase=phase)
         return rc_out, fresh
@@ -173,8 +173,8 @@ class AccountingBase(RecoveryBase):
         return int((self.worker.recovery_record() or {}).get("count", 0))
 
     def root_and_checkpoint_kept(self):
-        self.assertTrue(self.worker.has_marker(), "the marker is kept")
-        self.assertEqual((self.worker.marker() or {}).get("session_id"), ROOT_ID, "the root is kept")
+        self.assertTrue(self.worker.state.has_marker(), "the marker is kept")
+        self.assertEqual((self.worker.state.marker() or {}).get("session_id"), ROOT_ID, "the root is kept")
         self.assertTrue(cdb.read_checkpoint(self.worker), "the checkpoint is kept")
 
 
@@ -277,8 +277,8 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
                                        threading.Event(), threading.Lock())
         self.addCleanup(gamma_worker.close)
         for worker in (self.worker, beta_worker, gamma_worker):
-            worker.quota.release_model_resolver = lambda: MODEL_TUPLE
-            worker.quota.legacy_model_resolver = lambda: MODEL_TUPLE
+            worker.state.quota.release_model_resolver = lambda: MODEL_TUPLE
+            worker.state.quota.legacy_model_resolver = lambda: MODEL_TUPLE
 
         answers = {
             str(self.checkout): observed("stopped", ["provider.auth"], turns=["msg_alpha"]),
@@ -287,7 +287,7 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
         real_command = controller_github.command
 
         def fake_command(argv, **kwargs):
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper) and argv[-1] == "--observe-pending":
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper) and argv[-1] == "--observe-pending":
                 return answers[str(kwargs["cwd"])]
             return real_command(argv, **kwargs)
 
@@ -309,7 +309,7 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
             for t in threads:
                 t.join(timeout=30)
         self.assertEqual(errors, [], "concurrent observations are not errors")
-        self.assertTrue(self.worker.quota.blocked(), "both failures closed the shared gate")
+        self.assertTrue(self.worker.state.quota.blocked(), "both failures closed the shared gate")
 
         submits = []
 
@@ -319,8 +319,8 @@ class SingleProbeAcrossConcurrentProjects(AccountingBase):
                 super().submit(model, session_id, turn_id)
 
         adapter = CountingAdapter()
-        first = self.worker.quota.tick(adapter, allow_mutation=lambda: True)
-        second = beta_worker.quota.tick(adapter, allow_mutation=lambda: True)
+        first = self.worker.state.quota.tick(adapter, allow_mutation=lambda: True)
+        second = beta_worker.state.quota.tick(adapter, allow_mutation=lambda: True)
         self.assertEqual(first, "submitted")
         self.assertNotEqual(second, "submitted", "a second project does not start a second probe")
         self.assertEqual(len(submits), 1, "exactly one probe submission in total")
@@ -368,7 +368,7 @@ class RunningProcessIsNotSignalled(AccountingBase):
                 return 0
 
         def fake_command(argv, **kwargs):
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper):
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper):
                 if argv[-1] == "--observe-pending":
                     return observed("settled", [])
                 raise AssertionError(f"unexpected wrapper call {argv[-1:]}")
@@ -378,15 +378,15 @@ class RunningProcessIsNotSignalled(AccountingBase):
 
         def fake_popen(argv, *args, **kwargs):
             # Only the wrapper's run is the running fake; git and other spawns keep the real Popen.
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper):
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper):
                 return RunningProc()
             return real_popen(argv, *args, **kwargs)
 
         def run_alpha():
             with patch.object(m.subprocess, "Popen", side_effect=fake_popen), \
                  patch.object(controller_github, "command", side_effect=fake_command), \
-                 patch.object(self.worker, "memory_gate"), patch.object(self.worker, "env", return_value={}), \
-                 patch.object(self.worker, "drain_group"), patch.object(self.worker, "stall_check", return_value=None), \
+                 patch.object(self.worker, "memory_gate"), patch.object(self.worker.state, "env", return_value={}), \
+                 patch.object(self.worker, "drain_group"), patch.object(self.worker.stall, "stall_check", return_value=None), \
                  patch.object(self.worker, "request_fresh_root"), \
                  patch.object(m.os, "killpg", side_effect=lambda pgid, sig: killpg_calls.append((pgid, sig))):
                 result["rc"] = self.worker.run_wrapper("PROMPT", "issue", 7)[0]
@@ -401,17 +401,17 @@ class RunningProcessIsNotSignalled(AccountingBase):
                                  "wrapper": "/tmp/guard", "opencode": "/tmp/opencode"},
                                 threading.Event(), threading.Lock())
         self.addCleanup(other.close)
-        other.quota.release_model_resolver = lambda: MODEL_TUPLE
-        other.quota.legacy_model_resolver = lambda: MODEL_TUPLE
+        other.state.quota.release_model_resolver = lambda: MODEL_TUPLE
+        other.state.quota.legacy_model_resolver = lambda: MODEL_TUPLE
 
         def other_command(argv, **kwargs):
-            if len(argv) > 1 and argv[1] == str(self.worker.wrapper) and argv[-1] == "--observe-pending":
+            if len(argv) > 1 and argv[1] == str(self.worker.state.wrapper) and argv[-1] == "--observe-pending":
                 return observed("stopped", ["provider.rate-limit"], turns=["msg_beta"])
             return real_command(argv, **kwargs)
 
         with patch.object(controller_github, "command", side_effect=other_command):
             other.observe_pending()
-        self.assertTrue(self.worker.quota.blocked(), "beta's failure closed the shared gate")
+        self.assertTrue(self.worker.state.quota.blocked(), "beta's failure closed the shared gate")
         gate_closed.set()
 
         # The loop's own polls are the test's clock: wait until it has polled twice after the gate closed, or until

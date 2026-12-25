@@ -18,6 +18,7 @@ import e2e_world as ew
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
 from test_e2e_controller import R, SHA_ISSUE
 import controller_github  # noqa: E402
+import controller_state  # noqa: E402
 
 ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head',
                   'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}
@@ -58,14 +59,14 @@ class NormalCompletionTests(SettledBase):
         issue = self.add_backlog('Feature checkpoint crash window')
         self.selection_then_code(issue, self.finish_pr_code(issue), resume_plans=[{}])
         self.drive('alpha', 1)
-        save = ew.ctl.ProjectWorker.save_checkpoint
+        save = controller_state.WorkerState.save_checkpoint
 
         def fail_ci(worker, checkpoint):
             if checkpoint.get('phase') == 'ci':
                 raise RuntimeError('simulated crash before CI checkpoint')
             save(worker, checkpoint)
 
-        with patch.object(ew.ctl.ProjectWorker, 'save_checkpoint', fail_ci):
+        with patch.object(controller_state.WorkerState, 'save_checkpoint', fail_ci):
             with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
                 self.drive('alpha', 1)
         checkpoint = self.checkpoint()
@@ -412,7 +413,7 @@ class RejectionReasonTests(SettledBase):
         worker = self.world.worker('alpha')
 
         def git(*argv):
-            controller_github.command(['git', '-C', str(worker.directory), *argv])
+            controller_github.command(['git', '-C', str(worker.state.directory), *argv])
         real = controller_github.command
         pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
 
@@ -595,7 +596,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
             for argv in self.CASES[case][0]:
                 self.git(*argv)
             checkpoint = {k: v for k, v in self.checkpoint().items() if k != 'revision'}
-            worker.save_checkpoint({**checkpoint, 'phase': 'code'})  # a recovery phase that still owns the PR
+            worker.state.save_checkpoint({**checkpoint, 'phase': 'code'})  # a recovery phase that still owns the PR
         else:
             cdb.seed_checkpoint(worker, {
                 'kind': 'issue', 'number': issue, 'url': f'https://github.com/{R}/issues/{issue}', 'phase': 'code'})
@@ -798,7 +799,7 @@ class RepairFastPathTests(SettledBase):
     """B2: the repair phase's fast path (gate at the repair call site)."""
 
     def seed_repair_checkpoint(self, original_pr: int) -> None:
-        self.world.worker('alpha').save_checkpoint({
+        self.world.worker('alpha').state.save_checkpoint({
             'kind': 'issue', 'number': 1, 'url': 'https://github.com/example-owner/alpha/issues/1',
             'phase': 'repair', 'pr_number': original_pr, 'repairing': True,
             'review_feedback': 'Fix failing main CI', 'retry_same_task': True})
@@ -1245,7 +1246,7 @@ class SelectionRecoveryTurn(SettledBase):
                             recovery={'output': 'AUTOCONTROLLER_NO_ACTION'})
         self.drive('alpha', 2)
         worker = self.world.worker('alpha')
-        notice = worker.db.load_notices('alpha').get('selection-blocker-unconfirmed')
+        notice = worker.state.db.load_notices('alpha').get('selection-blocker-unconfirmed')
         self.assertIsNotNone(notice, 'the unconfirmed blocker is noticed')
         self.assertIn('blocker', notice['message'])
         self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
@@ -1256,7 +1257,7 @@ class SelectionRecoveryTurn(SettledBase):
         self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
 
     def worker_rows(self, name: str) -> dict:
-        return self.world.worker(name).db.load_blockers(name)
+        return self.world.worker(name).state.db.load_blockers(name)
 
 
 if __name__ == '__main__':

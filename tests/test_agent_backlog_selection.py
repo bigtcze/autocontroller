@@ -20,6 +20,8 @@ SPEC.loader.exec_module(m)
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
+import controller_checkout  # noqa: E402
+import controller_state  # noqa: E402
 
 
 NO_SNAPSHOT = {'cursor': 0, 'facts': {}}  # an offline selection snapshot for tests that are not about blocker wakes
@@ -42,13 +44,13 @@ class AgentBacklogSelection(unittest.TestCase):
                      'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                      threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
-        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
+        self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
-            mock=patch.object(w,name,return_value=True)
+        for owner,name in ((w,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w,'reconcile_legacy_workflow_issues')):
+            mock=patch.object(owner,name,return_value=True)
             mock.start(); self.addCleanup(mock.stop)
-        mock=patch.object(w,'quota_blocked',return_value=False)
+        mock=patch.object(w.state,'quota_blocked',return_value=False)
         mock.start();self.addCleanup(mock.stop)
         # Exact lookups answer from the same fake board as active_items (see tests/project_board_lookup.py).
         mock=patch.object(m.GitHubProject,'item',new=project_board_lookup.item_from_active)
@@ -60,8 +62,8 @@ class AgentBacklogSelection(unittest.TestCase):
     def run_one(self,cards):
         w=self.worker
         with patch.object(controller_github,'renovate_prs',return_value=[]), \
-             patch.object(w.project,'active_items',return_value=cards), \
-             patch.object(w,'quota_blocked',return_value=False):
+             patch.object(w.state.project,'active_items',return_value=cards), \
+             patch.object(w.state,'quota_blocked',return_value=False):
             return w.one_iteration()
 
     def test_orchestrator_can_choose_lower_priority_higher_number(self):
@@ -70,7 +72,7 @@ class AgentBacklogSelection(unittest.TestCase):
                issue(80,'Actual prerequisite',priority='P3')]
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #80')) as run, \
              patch.object(controller_github,'issue_state',return_value='open'), \
-             patch.object(w.project,'set_status') as status:
+             patch.object(w.state.project,'set_status') as status:
             self.run_one(cards)
         self.assertEqual(cdb.read_checkpoint(w)['number'],80)
         self.assertEqual(cdb.read_checkpoint(w)['phase'],'code')
@@ -86,7 +88,7 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #80')), \
              patch.object(controller_github,'issue_state',return_value='open'), \
-             patch.object(w.project,'set_status'):
+             patch.object(w.state.project,'set_status'):
             self.run_one([issue(80)])
         with patch.object(w,'_cycle') as cycle,patch.object(w,'select_next_issue') as selector:
             self.run_one([issue(10),issue(80)])
@@ -96,17 +98,17 @@ class AgentBacklogSelection(unittest.TestCase):
     def test_invalid_selection_never_claims_unlisted_issue(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #999')), \
-             patch.object(w.project,'set_status') as status:
+             patch.object(w.state.project,'set_status') as status:
             self.run_one([issue(10)])
         status.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
-        self.assertIn('selection:0',w.retry_map())
+        self.assertIn('selection:0',w.state.retry_map())
 
     def test_closed_issue_cannot_be_selected_even_if_card_stays_backlog(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #8')), \
              patch.object(controller_github,'issue_state',return_value='closed'), \
-             patch.object(w.project,'set_status') as status:
+             patch.object(w.state.project,'set_status') as status:
             self.run_one([issue(8)])
         status.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
@@ -135,14 +137,14 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         cdb.seed_checkpoint(w,{'kind':'selection','number':0,'phase':'selection',
                                'url':'https://github.com/org/repo'})
-        cdb.seed_marker(w.state_home,w.name,{'status':'resuming','session_id':'ses-demo'})
+        cdb.seed_marker(w.state.state_home,w.state.name,{'status':'resuming','session_id':'ses-demo'})
         with patch.object(w,'select_next_issue') as select,patch.object(controller_github,'renovate_prs') as prs, \
              patch.object(w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
-             patch.object(w.project,'active_items',return_value=[issue(77)]):
+             patch.object(w.state.project,'active_items',return_value=[issue(77)]):
             self.assertEqual(w.one_iteration(),controller_base.QUOTA_POLL_SECONDS)
         select.assert_not_called()
         prs.assert_not_called()
-        self.assertTrue(w.has_marker())
+        self.assertTrue(w.state.has_marker())
         self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
 
     def test_selector_failure_cooldown_and_checkpoint_survive_restart(self):
@@ -150,7 +152,7 @@ class AgentBacklogSelection(unittest.TestCase):
         with patch.object(w,'run_wrapper',return_value=(78,'Agent not found')):
             self.run_one([issue(19)])
         self.assertEqual(cdb.read_checkpoint(w)['kind'],'selection')
-        self.assertGreater(w.retry_map()['selection:0']['until'],time.time()+300)
+        self.assertGreater(w.state.retry_map()['selection:0']['until'],time.time()+300)
         with patch.object(w,'run_wrapper') as run:
             self.run_one([issue(19)])
         run.assert_not_called()
@@ -170,7 +172,7 @@ class AgentBacklogSelection(unittest.TestCase):
             self.run_one(cards)
         offered=[i['number'] for i in select.call_args[0][0]]
         self.assertEqual(offered,[13],'the parked Issue must not be offered to the selector')
-        self.assertIn('issue:12',w.parked_keys())
+        self.assertIn('issue:12',w.state.parked_keys())
 
     def test_no_work_no_agent(self):
         w=self.worker
@@ -181,7 +183,7 @@ class AgentBacklogSelection(unittest.TestCase):
 
     def test_readonly_selection_if_dirty_refuses_and_preserves_checkpoint(self):
         w=self.worker
-        with patch.object(w,'checkout_neutral',return_value=False),patch.object(w,'run_wrapper') as run:
+        with patch.object(w.checkout,'checkout_neutral',return_value=False),patch.object(w,'run_wrapper') as run:
             with self.assertRaises(m.ControllerError):
                 w.select_next_issue([issue(10)])
         run.assert_not_called()
@@ -193,7 +195,7 @@ class AgentBacklogSelection(unittest.TestCase):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #12')) as run, \
              patch.object(controller_github,'issue_state',return_value='open'), \
-             patch.object(w.project,'set_status'):
+             patch.object(w.state.project,'set_status'):
             self.run_one([issue(12,'Release v5.0.0')])
         self.assertEqual(run.call_count,1)
         cp=cdb.read_checkpoint(w)
@@ -241,19 +243,20 @@ class HumanInputBlockers(unittest.TestCase):
         cdb.assign_roles(cdb.register_project(self.state, 'demo', 'org/repo', '/home/example/repositories/repo'))
         self.worker = self.new_worker()
         # Class-level patches, so a restarted worker (a new instance) sees the same offline world.
-        for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'reconcile_legacy_workflow_issues'):
-            mock = patch.object(m.ProjectWorker, name, return_value=True)
+        for owner, name in ((m.ProjectWorker, 'ensure_unsafe_group_gone'), (controller_checkout.Checkout, 'checkout_neutral'),
+                            (m.ProjectWorker, 'reconcile_legacy_workflow_issues')):
+            mock = patch.object(owner, name, return_value=True)
             mock.start()
             self.addCleanup(mock.stop)
         # A read-only selector leaves the checkout at the head it started from (the evidence check compares them).
-        mock = patch.object(m.ProjectWorker, 'checkout_head', return_value='head-a')
+        mock = patch.object(controller_checkout.Checkout, 'checkout_head', return_value='head-a')
         mock.start()
         self.addCleanup(mock.stop)
         for target, name, kw in ((controller_github, 'gh_json', {'side_effect': self.gh.gh_json}),
                                  (controller_github, 'gh_api_pages', {'side_effect': self.gh.gh_api_pages}),
                                  (controller_github, 'renovate_prs', {'return_value': []}),
                                  (controller_github, 'issue_state', {'return_value': 'open'}),
-                                 (m.ProjectWorker, 'quota_blocked', {'return_value': False}),
+                                 (controller_state.WorkerState, 'quota_blocked', {'return_value': False}),
                                  (m.GitHubProject, 'item', {'new': project_board_lookup.item_from_active})):
             mock = patch.object(target, name, **kw)
             mock.start()
@@ -278,7 +281,7 @@ class HumanInputBlockers(unittest.TestCase):
             return (0, log)
 
         def observe(*args, **kwargs):
-            if not self.worker.has_marker():
+            if not self.worker.state.has_marker():
                 return {'state': 'unstarted', 'evidence': [], 'text': ''}
             return {'state': 'settled', 'evidence': [], 'text': final}
 
@@ -299,12 +302,12 @@ class HumanInputBlockers(unittest.TestCase):
                                  {'state_dir': self.state, 'poll_seconds': 300,
                                   'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                  threading.Event(), threading.Lock())
-        self.addCleanup(lambda: worker._db and worker._db.close())
+        self.addCleanup(lambda: worker.state._db and worker.state._db.close())
         return worker
 
     def run_one(self, cards=None, worker=None):
         w = worker or self.worker
-        with patch.object(w.project, 'active_items', return_value=cards if cards is not None else self.cards):
+        with patch.object(w.state.project, 'active_items', return_value=cards if cards is not None else self.cards):
             return w.one_iteration()
 
     def test_blocker_and_another_issue_are_handled_in_one_run(self):
@@ -312,12 +315,12 @@ class HumanInputBlockers(unittest.TestCase):
         w = self.worker
         self.cards = [issue(80), issue(81)]
         output = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'
-        with self.selector_run(output) as run, patch.object(w.project, 'set_status') as status:
+        with self.selector_run(output) as run, patch.object(w.state.project, 'set_status') as status:
             self.run_one()
         run.assert_called_once()
         self.assertEqual(len(self.gh.posts), 1)
         self.assertIn('Needed: `Pick the schema`', self.gh.comments[80][-1]['body'])
-        row = w.db.load_blockers('demo')[80]
+        row = w.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         self.assertEqual(row['published'], row['nonce'])
         self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
@@ -343,7 +346,7 @@ class HumanInputBlockers(unittest.TestCase):
         with patch.object(w, 'run_wrapper', return_value=(0, output)):
             self.run_one()
         self.assertEqual(self.gh.posts, [])
-        self.assertEqual(w.db.load_blockers('demo'), {})
+        self.assertEqual(w.state.db.load_blockers('demo'), {})
 
     def test_blocker_lines_never_change_the_decision(self):
         """Only the decision lines decide: a blocker line, valid or not, neither raises nor overrides a decision."""
@@ -371,11 +374,11 @@ class HumanInputBlockers(unittest.TestCase):
         self.cards = [issue(80), issue(81)]
         self.gh.fail_post = 1
         output = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'
-        with self.selector_run(output), patch.object(w.project, 'set_status'):
+        with self.selector_run(output), patch.object(w.state.project, 'set_status'):
             self.run_one()
         self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
         self.assertEqual(self.gh.posts, [])
-        self.assertFalse(w.db.load_blockers('demo')[80]['published'])
+        self.assertFalse(w.state.db.load_blockers('demo')[80]['published'])
         # Publish alone, not a full pass: the selected Issue would otherwise start its own coding cycle here.
         w.publish_pending_blockers(self.cards)
         self.assertEqual(len(self.gh.posts), 1)
@@ -395,13 +398,13 @@ class HumanInputBlockers(unittest.TestCase):
         with self.selector_run('AUTOCONTROLLER_NO_ACTION') as again:
             self.run_one()  # next normal poll: no 24h wait, no new approval gate
         again.assert_called_once()
-        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_same_account_human_reply_wakes_but_controller_comment_does_not(self):
         self.block_issue_80()
         self.gh.permissions['controller-bot'] = ('admin', 900)
         self.run_one()  # only the controller's own comment exists: nothing wakes
-        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
         self.gh.add_comment(80, author=900, body='Human note from the same account', login='controller-bot')
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
             self.run_one()
@@ -414,7 +417,7 @@ class HumanInputBlockers(unittest.TestCase):
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
             self.run_one()
         again.assert_not_called()
-        row = self.worker.db.load_blockers('demo')[80]
+        row = self.worker.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         self.assertGreater(row['cursor'], 0)
 
@@ -425,7 +428,7 @@ class HumanInputBlockers(unittest.TestCase):
         with patch.object(self.worker, 'run_wrapper') as again:
             self.run_one()
         again.assert_not_called()
-        row = self.worker.db.load_blockers('demo')[80]
+        row = self.worker.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         self.assertLess(row['cursor'], max(c['id'] for c in self.gh.comments[80]))  # not consumed: rechecked
         self.gh.permissions['alice'] = ('write', 7)
@@ -439,7 +442,7 @@ class HumanInputBlockers(unittest.TestCase):
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
             self.run_one()
         again.assert_called_once()
-        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_post_that_succeeded_before_state_save_is_adopted_not_duplicated(self):
         """The POST lands, then the state save fails: a restarted worker adopts the same nonce, never posts again."""
@@ -455,11 +458,11 @@ class HumanInputBlockers(unittest.TestCase):
              patch.object(storage.Tx, 'save_blocker', save_failing_publish):
             self.run_one()
         self.assertEqual(len(self.gh.posts), 1)
-        self.assertIsNone(self.worker.db.load_blockers('demo')[80]['published'])
+        self.assertIsNone(self.worker.state.db.load_blockers('demo')[80]['published'])
         restarted = self.new_worker()
         restarted.publish_pending_blockers(self.cards)
         self.assertEqual(len(self.gh.posts), 1, 'the same nonce must be adopted, never posted again')
-        row = restarted.db.load_blockers('demo')[80]
+        row = restarted.state.db.load_blockers('demo')[80]
         self.assertEqual(row['published'], row['nonce'])
         self.assertEqual(row['comment_ids'], [self.gh.posts[0]])
 
@@ -471,16 +474,16 @@ class HumanInputBlockers(unittest.TestCase):
         self.gh.issues[80]['labels'] = [{'name': 'clarified'}]  # frees the first blocker
         with self.selector_run('AUTOCONTROLLER_NO_ACTION'):
             self.run_one()
-        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
         self.gh.issues[80]['labels'] = [{'name': 'clarified'}, {'name': 'again'}]  # no reply, no edit to re-block on
         with self.selector_run(BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION') as run:
             self.run_one()
         self.assertEqual(len(self.gh.posts), 2)  # the second blocker is posted
-        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
         with self.selector_run('AUTOCONTROLLER_NO_ACTION') as again:
             self.run_one()  # the new controller comment is the only new comment: it must not wake
         again.assert_not_called()
-        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
         run.assert_called_once()
 
     def test_issue_outside_the_active_board_is_pruned(self):
@@ -488,7 +491,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.cards = [issue(81)]
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')):
             self.run_one()
-        self.assertEqual(self.worker.db.load_blockers('demo'), {})
+        self.assertEqual(self.worker.state.db.load_blockers('demo'), {})
 
     def test_reply_during_a_persisted_no_action_is_not_swallowed(self):
         """Issue #150: a reply that frees a blocker while a persisted NO_ACTION decision is applied must wake
@@ -515,7 +518,7 @@ class HumanInputBlockers(unittest.TestCase):
             self.run_one()
         run.assert_not_called()
         self.assertEqual(cdb.read_checkpoint(self.worker), {})
-        self.assertNotIn('selection:0', self.worker.retry_map())
+        self.assertNotIn('selection:0', self.worker.state.retry_map())
         with patch.object(self.worker, 'run_renovate', return_value=False) as renovate, \
              patch.object(self.worker, 'run_wrapper') as run:
             self.run_one()
@@ -544,7 +547,7 @@ class HumanInputBlockers(unittest.TestCase):
             self.run_one(worker=restarted)
         again.assert_called_once()
         self.assertEqual(len(self.gh.posts), 1, 'the adopted comment is reused, not posted again')
-        self.assertFalse(restarted.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(restarted.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_reply_posted_during_the_selector_run_wakes_on_the_next_poll(self):
         """A reply made while the selector runs is newer than the snapshot cursor, so the next poll wakes the Issue."""
@@ -560,7 +563,7 @@ class HumanInputBlockers(unittest.TestCase):
         with self.selector_run('AUTOCONTROLLER_NO_ACTION') as again:
             self.run_one()
         again.assert_called_once()
-        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_issue_edit_during_the_selector_run_frees_the_blocker(self):
         """An Issue edit made while the selector runs differs from the facts in the snapshot, so it frees the blocker."""
@@ -574,7 +577,7 @@ class HumanInputBlockers(unittest.TestCase):
         with self.selector_run('AUTOCONTROLLER_NO_ACTION') as again:
             self.run_one()
         again.assert_called_once()
-        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_restart_mid_selection_resumes_the_stored_snapshot_and_a_later_reply_still_wakes(self):
         """A marked selection resumes on a new worker with its stored snapshot: no new snapshot is taken, the stored
@@ -584,15 +587,15 @@ class HumanInputBlockers(unittest.TestCase):
                                           'url': 'https://github.com/org/repo', 'selection_head': 'head-a',
                                           'selection_snapshot': json.dumps({'cursor': 4000,
                                                                             'facts': {'80': 'stored-facts'}})})
-        cdb.seed_marker(self.worker.state_home, 'demo', {'status': 'settled', 'session_id': 'ses-demo'})
+        cdb.seed_marker(self.worker.state.state_home, 'demo', {'status': 'settled', 'session_id': 'ses-demo'})
         restarted = self.new_worker()
         observed = {'state': 'settled', 'evidence': [], 'text': BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION'}
         with patch.object(restarted, 'selection_snapshot') as fresh, \
-             patch.object(restarted, 'checkout_head', return_value='head-a'), \
+             patch.object(restarted.checkout, 'checkout_head', return_value='head-a'), \
              patch.object(restarted, 'release_settled', return_value=True):
             restarted.select_next_issue(self.cards, checkpoint=cdb.read_checkpoint(restarted), observed=observed)
         fresh.assert_not_called()  # a marked selection keeps its stored snapshot, never a new one
-        row = restarted.db.load_blockers('demo')[80]
+        row = restarted.state.db.load_blockers('demo')[80]
         self.assertEqual((row['cursor'], row['facts']), (4000, 'stored-facts'))
         cdb.release_marker(self.state, 'demo')
         self.gh.permissions['alice'] = ('write', 7)
@@ -611,13 +614,13 @@ class HumanInputBlockers(unittest.TestCase):
         with self.selector_run(BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION') as reported:
             self.run_one()
         reported.assert_called_once()
-        row = self.worker.db.load_blockers('demo')[80]
+        row = self.worker.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         self.assertEqual(row['cursor'], freeing_reply)  # from the snapshot of the selection that re-reported it
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
             self.run_one()
         again.assert_not_called()  # the freeing reply is not counted a second time
-        self.assertTrue(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
         self.gh.add_comment(80, author=7, body='A new reply', login='alice')
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
             self.run_one()
@@ -628,12 +631,12 @@ class HumanInputBlockers(unittest.TestCase):
         self.block_issue_80()
         cdb.seed_checkpoint(self.worker, {'kind': 'selection', 'number': 0, 'phase': 'selection',
                                           'url': 'https://github.com/org/repo'})
-        cdb.seed_marker(self.worker.state_home, 'demo', {'status': 'resuming', 'session_id': 'ses-demo'})
+        cdb.seed_marker(self.worker.state.state_home, 'demo', {'status': 'resuming', 'session_id': 'ses-demo'})
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as run:
             self.worker.select_next_issue([issue(80)], checkpoint=cdb.read_checkpoint(self.worker),
                                           observed={'state': 'active', 'evidence': [], 'text': ''})
         run.assert_called_once()  # the owned session is reconciled, not finished by the no-actionable guard
-        self.assertTrue(self.worker.has_marker(), 'an owned session must not be dropped by the no-actionable guard')
+        self.assertTrue(self.worker.state.has_marker(), 'an owned session must not be dropped by the no-actionable guard')
         self.assertEqual(cdb.read_checkpoint(self.worker)['kind'], 'selection')
 
     def test_authorised_reply_after_an_unavailable_check_still_frees_the_blocker(self):
@@ -648,11 +651,11 @@ class HumanInputBlockers(unittest.TestCase):
         with patch.object(self.worker, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION')) as again:
             self.run_one()
         again.assert_called_once()
-        self.assertFalse(self.worker.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(self.worker.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_unavailable_then_unauthorised_keeps_the_cursor_before_the_unavailable_comment(self):
         self.block_issue_80()
-        cursor_before_replies = self.worker.db.load_blockers('demo')[80]['cursor']
+        cursor_before_replies = self.worker.state.db.load_blockers('demo')[80]['cursor']
         self.gh.permissions['alice'] = 'gh: Internal Server Error (HTTP 500)'
         self.gh.permissions['mallory'] = ('read', 9)
         unverifiable = self.gh.add_comment(80, author=7, body='Unverifiable', login='alice')
@@ -660,7 +663,7 @@ class HumanInputBlockers(unittest.TestCase):
         with patch.object(self.worker, 'run_wrapper') as again:
             self.run_one()
         again.assert_not_called()
-        row = self.worker.db.load_blockers('demo')[80]
+        row = self.worker.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         # The cursor stops before the unverifiable comment, so it is checked again; the snapshot cursor is the start.
         self.assertEqual(row['cursor'], cursor_before_replies)
@@ -672,33 +675,33 @@ class HumanInputBlockers(unittest.TestCase):
         self.cards = [issue(80), issue(81)]
         log = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #81'
         with self.selector_run(log, final='AUTOCONTROLLER_SELECT_ISSUE #81') as run, \
-             patch.object(w.project, 'set_status'):
+             patch.object(w.state.project, 'set_status'):
             self.run_one()
         run.assert_called_once()
         self.assertEqual(self.gh.posts, [])
-        self.assertEqual(w.db.load_blockers('demo'), {})
+        self.assertEqual(w.state.db.load_blockers('demo'), {})
         self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
 
     def test_malformed_blocker_beside_a_selection_is_ignored_and_the_selection_starts(self):
         w = self.worker
         self.cards = [issue(80), issue(81)]
         output = 'AUTOCONTROLLER_ISSUE_BLOCKED #80 blocker=missing the needed field\nAUTOCONTROLLER_SELECT_ISSUE #81'
-        with self.selector_run(output) as run, patch.object(w.project, 'set_status'):
+        with self.selector_run(output) as run, patch.object(w.state.project, 'set_status'):
             self.run_one()
         run.assert_called_once()
         self.assertEqual(self.gh.posts, [])
-        self.assertEqual(w.db.load_blockers('demo'), {})
+        self.assertEqual(w.state.db.load_blockers('demo'), {})
         self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
 
     def test_issue_both_selected_and_blocked_starts_the_selection_and_posts_nothing(self):
         w = self.worker
         self.cards = [issue(80), issue(81)]
         output = BLOCK_80 + '\nAUTOCONTROLLER_SELECT_ISSUE #80'
-        with self.selector_run(output) as run, patch.object(w.project, 'set_status'):
+        with self.selector_run(output) as run, patch.object(w.state.project, 'set_status'):
             self.run_one()
         run.assert_called_once()
         self.assertEqual(self.gh.posts, [])
-        self.assertEqual(w.db.load_blockers('demo'), {})
+        self.assertEqual(w.state.db.load_blockers('demo'), {})
         self.assertEqual(cdb.read_checkpoint(w)['number'], 80)
 
     def test_failed_final_message_observation_saves_nothing_and_the_next_pass_applies_without_a_model_call(self):
@@ -710,7 +713,7 @@ class HumanInputBlockers(unittest.TestCase):
             settled = w.observe_pending
 
             def flaky():
-                if w.has_marker() and not failed:  # the observation right after the run fails once
+                if w.state.has_marker() and not failed:  # the observation right after the run fails once
                     failed.append(True)
                     raise m.ControllerError('simulated observation failure')
                 return settled()
@@ -719,15 +722,15 @@ class HumanInputBlockers(unittest.TestCase):
                 self.run_one()
         run.assert_called_once()
         self.assertTrue(failed)
-        self.assertEqual(w.db.load_blockers('demo'), {})
+        self.assertEqual(w.state.db.load_blockers('demo'), {})
         self.assertNotIn('decision', cdb.read_checkpoint(w))
-        self.assertIn('selection-final-message', w.db.load_notices('demo'))
-        self.assertTrue(w.has_marker(), 'the marker stays so the next pass reconciles the same root')
-        with self.selector_run(output) as again, patch.object(w.project, 'set_status'):
+        self.assertIn('selection-final-message', w.state.db.load_notices('demo'))
+        self.assertTrue(w.state.has_marker(), 'the marker stays so the next pass reconciles the same root')
+        with self.selector_run(output) as again, patch.object(w.state.project, 'set_status'):
             self.run_one()
         again.assert_not_called()  # no second model call: the decision and the blocker come from the settled run
         self.assertEqual(len(self.gh.posts), 1)
-        self.assertTrue(w.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(w.state.db.load_blockers('demo')[80]['awaiting'])
         self.assertEqual(cdb.read_checkpoint(w)['number'], 81)
 
     def test_awaiting_issue_is_not_offered_to_the_selector_and_naming_it_starts_nothing(self):
@@ -743,14 +746,14 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertNotIn('awaiting_input', prompt)
         w.set_selector_idle('stale-signature', 0.0)  # a new selection, as if the backlog changed
         with self.selector_run('AUTOCONTROLLER_SELECT_ISSUE #80') as named, \
-             patch.object(w.project, 'set_status') as status:
+             patch.object(w.state.project, 'set_status') as status:
             self.run_one()
         named.assert_called_once()
         status.assert_not_called()
-        self.assertTrue(w.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(w.state.db.load_blockers('demo')[80]['awaiting'])
         self.assertEqual(len(self.gh.posts), 1)
         self.assertNotIn('chosen_issue', cdb.read_checkpoint(w))
-        self.assertIn('selection:0', w.retry_map())
+        self.assertIn('selection:0', w.state.retry_map())
 
     def test_issue_edit_frees_an_unpublished_blocker(self):
         w = self.worker
@@ -758,7 +761,7 @@ class HumanInputBlockers(unittest.TestCase):
         with self.selector_run(BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION'), \
              patch.object(w, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
             self.run_one()
-        row = w.db.load_blockers('demo')[80]
+        row = w.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
         self.assertNotEqual(row['published'], row['nonce'])
         self.assertEqual(self.gh.posts, [])
@@ -766,7 +769,7 @@ class HumanInputBlockers(unittest.TestCase):
         with self.selector_run('AUTOCONTROLLER_NO_ACTION'), \
              patch.object(w, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
             self.run_one()
-        self.assertFalse(w.db.load_blockers('demo')[80]['awaiting'])
+        self.assertFalse(w.state.db.load_blockers('demo')[80]['awaiting'])
 
     def test_unrecorded_controller_comment_does_not_free_the_blocker(self):
         w = self.worker
@@ -783,12 +786,12 @@ class HumanInputBlockers(unittest.TestCase):
              patch.object(storage.Tx, 'save_blocker', save_failing_publish):
             self.run_one()
         self.assertEqual(len(self.gh.posts), 1)
-        self.assertIsNone(w.db.load_blockers('demo')[80]['published'])
+        self.assertIsNone(w.state.db.load_blockers('demo')[80]['published'])
         with self.selector_run('AUTOCONTROLLER_NO_ACTION') as again, \
              patch.object(w, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
             self.run_one()
         again.assert_not_called()
-        self.assertTrue(w.db.load_blockers('demo')[80]['awaiting'])
+        self.assertTrue(w.state.db.load_blockers('demo')[80]['awaiting'])
 
 
 class FakeGitHub:
@@ -875,12 +878,12 @@ class OutsiderCommentWake(unittest.TestCase):
                     {'state_dir':temp.name,'poll_seconds':300,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                     threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
-        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
+        self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        for name in ('ensure_unsafe_group_gone','checkout_neutral','reconcile_legacy_workflow_issues'):
-            p=patch.object(w,name,return_value=True);p.start();self.addCleanup(p.stop)
-        p=patch.object(w,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
+        for owner,name in ((w,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w,'reconcile_legacy_workflow_issues')):
+            p=patch.object(owner,name,return_value=True);p.start();self.addCleanup(p.stop)
+        p=patch.object(w.state,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
         p=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT);p.start();self.addCleanup(p.stop)  # offline (#150)
         p=patch.object(controller_github,'renovate_prs',return_value=[]);p.start();self.addCleanup(p.stop)
 
@@ -895,7 +898,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         base=[activity_row(10,updated='2026-11-25T08:00:00Z')]
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'active_items',return_value=self.board()):
+             patch.object(w.state.project,'active_items',return_value=self.board()):
             self.run_with_activity(base,None)
             self.assertEqual(run.call_count,1)
             # Outsider comment: updated_at and comments bump; no content change.
@@ -910,7 +913,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         w.set_selector_idle('legacy-string',time.time()+86400)
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'active_items',return_value=self.board()):
+             patch.object(w.state.project,'active_items',return_value=self.board()):
             self.run_with_activity([activity_row(10,updated='2026-11-26T08:00:00Z')],None)
             self.assertEqual(run.call_count,1)
             self.run_with_activity([activity_row(10,updated='2026-11-26T09:00:00Z',comments=3)],None)
@@ -920,16 +923,16 @@ class OutsiderCommentWake(unittest.TestCase):
     def test_body_edit_wakes_after_no_action(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run:
-            with patch.object(w.project,'active_items',return_value=self.board(body='a'*64)):
+            with patch.object(w.state.project,'active_items',return_value=self.board(body='a'*64)):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
-            with patch.object(w.project,'active_items',return_value=self.board(body='b'*64)):
+            with patch.object(w.state.project,'active_items',return_value=self.board(body='b'*64)):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
         self.assertEqual(run.call_count,2)
 
     def test_label_change_wakes_after_no_action(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'active_items',return_value=self.board()):
+             patch.object(w.state.project,'active_items',return_value=self.board()):
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z',labels=('bug',))],None)
         self.assertEqual(run.call_count,2)
@@ -937,9 +940,9 @@ class OutsiderCommentWake(unittest.TestCase):
     def test_status_change_wakes_after_no_action(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run:
-            with patch.object(w.project,'active_items',return_value=self.board(status='Backlog')):
+            with patch.object(w.state.project,'active_items',return_value=self.board(status='Backlog')):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
-            with patch.object(w.project,'active_items',return_value=self.board(status='Todo')):
+            with patch.object(w.state.project,'active_items',return_value=self.board(status='Todo')):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
         self.assertEqual(run.call_count,2)
 
@@ -949,7 +952,7 @@ class OutsiderCommentWake(unittest.TestCase):
         w=self.worker
         board=[dict(issue(10),body_sha256='a'*64),dict(issue(11),body_sha256='c'*64)]
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run, \
-             patch.object(w.project,'active_items',return_value=board):
+             patch.object(w.state.project,'active_items',return_value=board):
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
             self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z'),
                                     activity_row(11,updated='2026-11-26T09:00:00Z',comments=4)],None)
@@ -960,9 +963,9 @@ class OutsiderCommentWake(unittest.TestCase):
     def test_released_board_membership_change_still_wakes(self):
         w=self.worker
         with patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as run:
-            with patch.object(w.project,'active_items',return_value=self.board()):
+            with patch.object(w.state.project,'active_items',return_value=self.board()):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
-            with patch.object(w.project,'active_items',return_value=self.board()+[dict(issue(12),body_sha256='e'*64)]):
+            with patch.object(w.state.project,'active_items',return_value=self.board()+[dict(issue(12),body_sha256='e'*64)]):
                 self.run_with_activity([activity_row(10,updated='2026-11-25T08:00:00Z')],None)
         self.assertEqual(run.call_count,2)
 
@@ -985,17 +988,17 @@ class SelectionReconcile(unittest.TestCase):
                 {'state_dir':temp.name,'wrapper':'/tmp/guard','opencode':'/tmp/opencode'},
                 threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(temp.name,'demo','org/repo','/home/example/repositories/repo'))
-        self.addCleanup(lambda: self.w._db and self.w._db.close())
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
         mock=patch.object(m.ProjectWorker,'selection_snapshot',return_value=NO_SNAPSHOT)  # offline (issue #150)
         mock.start();self.addCleanup(mock.stop)
 
     def test_selected_issue_retries_github_without_new_ai_call(self):
         w=self.w
-        with patch.object(w,'checkout_neutral',return_value=True), \
+        with patch.object(w.checkout,'checkout_neutral',return_value=True), \
              patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #18')) as model, \
-             patch.object(w.project,'item',side_effect=[RuntimeError('temporary GitHub failure'),issue(18)]), \
+             patch.object(w.state.project,'item',side_effect=[RuntimeError('temporary GitHub failure'),issue(18)]), \
              patch.object(controller_github,'issue_state',return_value='open'), \
-             patch.object(w.project,'set_status'):
+             patch.object(w.state.project,'set_status'):
             with self.assertRaises(RuntimeError):
                 w.select_next_issue([issue(18)])
             checkpoint=cdb.read_checkpoint(w)
@@ -1015,22 +1018,22 @@ class SelectionReconcile(unittest.TestCase):
         w=self.w
         cdb.seed_parked(w,{'kind':'issue','number':18,'url':'https://github.com/org/repo/issues/18',
                            'phase':'code','started':1.0})
-        with patch.object(w,'checkout_neutral',return_value=True), \
+        with patch.object(w.checkout,'checkout_neutral',return_value=True), \
              patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_SELECT_ISSUE #18')), \
-             patch.object(w.project,'item',return_value=issue(18)), \
+             patch.object(w.state.project,'item',return_value=issue(18)), \
              patch.object(controller_github,'issue_state',return_value='open'), \
-             patch.object(w.project,'set_status') as status:
+             patch.object(w.state.project,'set_status') as status:
             w.select_next_issue([issue(18)])
         status.assert_not_called()
         # The unavailable selection is retried under the selection key (selection:0), like any other rejected choice.
-        self.assertIsNotNone(w.retry_map().get('selection:0'),'the unavailable selection enters the retry path')
+        self.assertIsNotNone(w.state.retry_map().get('selection:0'),'the unavailable selection enters the retry path')
         self.assertNotIn('decision',cdb.read_checkpoint(w),'the rejected decision is cleared, not promoted')
         self.assertNotEqual(cdb.read_checkpoint(w).get('kind'),'issue','no owned Issue checkpoint is created')
-        self.assertIn('issue:18',w.parked_keys(),'the parked copy is left for restore_parked')
+        self.assertIn('issue:18',w.state.parked_keys(),'the parked copy is left for restore_parked')
 
     def test_noaction_retries_github_without_new_ai_call(self):
         w=self.w
-        with patch.object(w,'checkout_neutral',return_value=True), \
+        with patch.object(w.checkout,'checkout_neutral',return_value=True), \
              patch.object(w,'run_wrapper',return_value=(0,'AUTOCONTROLLER_NO_ACTION')) as model, \
              patch.object(w,'selector_signature',side_effect=[RuntimeError('api failed'), 'signature']):
             with self.assertRaises(RuntimeError):

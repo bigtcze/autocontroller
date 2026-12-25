@@ -221,7 +221,7 @@ class WorkerStartupTest(DrainFixture):
 
     def make(self, iteration):
         w = ctl.ProjectWorker(dict(self.cfg), self.global_cfg, self.stop, threading.Lock())
-        w.lock_path = self.lock
+        w.state.lock_path = self.lock
         w.park_poll = 0.05
         w.validate = lambda ignore_conflicts=False: None
         w.one_iteration = iteration
@@ -238,8 +238,8 @@ class WorkerStartupTest(DrainFixture):
         def validate(ignore_conflicts=False):
             counts['validate'] += 1
         w.validate = validate
-        w.pdir.mkdir(parents=True, exist_ok=True)
-        with w.db.write() as tx:  # the persisted backoff of a previous process (project_runtime)
+        w.state.pdir.mkdir(parents=True, exist_ok=True)
+        with w.state.db.write() as tx:  # the persisted backoff of a previous process (project_runtime)
             tx.set_backoff('alpha', failures=3, until=time.time() + 3600, reason='old')
         self.start(w)
         self.assertTrue(wait_until(w.initialized.is_set), 'validation must run before the persisted backoff')
@@ -255,7 +255,7 @@ class WorkerStartupTest(DrainFixture):
             raise ctl.ControllerError('github unreachable')
         w.validate = validate
         self.start(w)
-        self.assertTrue(wait_until(lambda: w.db.load_backoff('alpha')['failures'] > 0),
+        self.assertTrue(wait_until(lambda: w.state.db.load_backoff('alpha')['failures'] > 0),
                         'a failure must go through worker_pause')
         time.sleep(0.3)
         self.assertEqual(counts['validate'], 1)
@@ -268,7 +268,7 @@ class WorkerStartupTest(DrainFixture):
         self.start(w)
         self.assertTrue(wait_until(w.initialized.is_set))
         self.assertTrue(wait_until(lambda: seen))
-        self.assertEqual(w.db.load_backoff('alpha')['failures'], 0)
+        self.assertEqual(w.state.db.load_backoff('alpha')['failures'], 0)
 
 
 REAL_EVENT = threading.Event
@@ -335,6 +335,7 @@ class MainReadinessTest(unittest.TestCase):
 
     class FakeWorker:
         def __init__(self, cfg, global_cfg, stop, quota_lock):
+            self.state = self  # main reads the name and the marker through worker.state
             self.name = str(cfg['name'])
             self.stop = stop
             MainReadinessTest.Harness.stop_event = stop

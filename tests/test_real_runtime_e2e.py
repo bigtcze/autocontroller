@@ -780,7 +780,7 @@ class QuotaGateTests(_Base):
         self.addCleanup(worker.close)
         with mock.patch.dict(os.environ, self.rt.wrapper_env()):
             worker.observe_pending()
-        self.assertTrue(worker.quota_blocked(), 'the recorded quota failure blocks paid work')
+        self.assertTrue(worker.state.quota_blocked(), 'the recorded quota failure blocks paid work')
         self.assertIn('project:alpha', cdb.read_quota(self.rt.base / 'controller.db')['sources'])
 
         # The next paid turn is the same-root recovery: the gate refuses it before any model request is sent.

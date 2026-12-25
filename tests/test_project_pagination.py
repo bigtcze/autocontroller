@@ -531,12 +531,13 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                       threading.Event(), threading.Lock())
         cdb.register_project(temp.name, 'demo', REPO, '/home/example/repositories/repo')
-        self.addCleanup(lambda: self.worker._db and self.worker._db.close())
-        for name in ('ensure_unsafe_group_gone', 'checkout_neutral', 'bootstrap_gate', 'reconcile_legacy_workflow_issues'):
-            p = patch.object(self.worker, name, return_value=(True if name == 'checkout_neutral' else False))
+        self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
+        for owner, name in ((self.worker, 'ensure_unsafe_group_gone'), (self.worker.checkout, 'checkout_neutral'),
+                            (self.worker, 'bootstrap_gate'), (self.worker, 'reconcile_legacy_workflow_issues')):
+            p = patch.object(owner, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()
             self.addCleanup(p.stop)
-        p = patch.object(self.worker, 'quota_blocked', return_value=False)
+        p = patch.object(self.worker.state, 'quota_blocked', return_value=False)
         p.start()
         self.addCleanup(p.stop)
 
