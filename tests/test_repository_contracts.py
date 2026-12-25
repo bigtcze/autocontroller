@@ -16,6 +16,7 @@ import tomllib
 import unittest
 
 import bootstrap_policy
+import release_artifacts
 import release_policy
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import test_groups  # noqa: E402
@@ -684,6 +685,62 @@ class ReleaseFixtureContractTests(unittest.TestCase):
             proc = subprocess.run(['git', '-C', str(ROOT), 'show', f'v1.0.0:{name}'],
                                   capture_output=True, check=True)
             self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.0.0')
+
+
+class StorageModuleContractTests(unittest.TestCase):
+    """storage.py is the interface; its parts depend one way and leave the write transaction to Store (issue #160)."""
+    SHARED = {'storage', 'storage_connection', 'storage_schema', 'storage_transaction', 'storage_import'}
+
+    def setUp(self):
+        self.trees = {p.stem: ast.parse(p.read_text(encoding='utf-8')) for p in ROOT.glob('storage*.py')}
+        self.assertLess(self.SHARED, set(self.trees))
+        self.domains = set(self.trees) - self.SHARED  # every other part is a domain, so a new one is covered too
+
+    def imports(self, name):
+        found = set()
+        for node in ast.walk(self.trees[name]):
+            if isinstance(node, ast.ImportFrom):
+                found.add(node.module)
+            elif isinstance(node, ast.Import):
+                found.update(alias.name for alias in node.names)
+        return found & set(self.trees)
+
+    def test_parts_never_import_storage_and_domains_never_import_each_other(self):
+        for name in set(self.trees) - {'storage'}:
+            self.assertNotIn('storage', self.imports(name), name)
+        for name in self.domains:
+            self.assertEqual(self.imports(name), {'storage_connection'}, name)
+
+    def test_domain_modules_never_control_a_transaction(self):
+        for name in self.domains | {'storage_transaction', 'storage_import'}:
+            for node in ast.walk(self.trees[name]):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    self.assertNotRegex(node.value, r'^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT)\b', name)
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr.startswith('execute')):  # SQL keywords are case-insensitive
+                    for part in (c for arg in node.args for c in ast.walk(arg) if isinstance(c, ast.Constant)):
+                        self.assertNotRegex(str(part.value), r'(?i)^\s*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT)\b', name)
+                if isinstance(node, ast.Attribute):
+                    self.assertNotIn(node.attr, ('commit', 'rollback', 'executescript'), name)
+
+    def test_no_domain_operation_shadows_another(self):
+        for suffix in ('Reads', 'Writes'):
+            owner = {}
+            for name in self.domains:
+                for cls in self.trees[name].body:
+                    if isinstance(cls, ast.ClassDef) and cls.name.endswith(suffix):
+                        for method in cls.body:
+                            if isinstance(method, ast.FunctionDef):
+                                self.assertNotIn(method.name, owner, f'{name} and {owner.get(method.name)}')
+                                owner[method.name] = name
+            self.assertTrue(owner)
+
+    def test_a_release_ships_every_part_before_storage_py(self):
+        """An interrupted copy must not leave a new storage.py beside missing parts."""
+        shipped = list(release_artifacts.EXECUTABLE_PROGRAM_FILES)
+        for name in set(self.trees) - {'storage'}:
+            self.assertIn(f'{name}.py', shipped)
+            self.assertLess(shipped.index(f'{name}.py'), shipped.index('storage.py'))
 
 
 class V1_1_1FixtureContractTests(unittest.TestCase):

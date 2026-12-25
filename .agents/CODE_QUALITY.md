@@ -35,7 +35,7 @@
 - Type checking: mypy (pinned in `mise.toml`, config in `mypy.ini`) runs via
   `mise run typecheck` and in `mise run ci`. It is incremental: the core typed
   modules must stay fully annotated. Inside those modules, storage shapes (TypedDicts in
-  `storage.py`) are checked for signatures, consumers and four loaders; the Checkpoint and
+  the `storage_*.py` domain modules) are checked for signatures, consumers and four loaders; the Checkpoint and
   Marker loaders and the legacy imports are not key-checked, and autonomy-controller.py's use
   is not checked yet (see `docs/DEVELOPMENT.md`). Use `cast` or `Any` only for truly dynamic
   data (sqlite rows, parsed JSON), and every `# type: ignore` needs a specific error code and

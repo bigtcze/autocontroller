@@ -12,6 +12,7 @@
 | `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, qualification validation and repair-label provisioning); release-notes prompt, output normalisation and validation |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
+| `storage.py`, `storage_*.py` | SQLite controller state. `storage.py` is the only module callers import; the parts hold schema and migrations, one domain each, and the legacy import (see docs/ARCHITECTURE.md "Storage modules") |
 | `state_copy.py` | Update-safety copy of controller state (plan, space check, SQLite backup, restore of exactly the copied files; refuses links and special files); called only by `lifecycle.py` |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
 | `dco.py` | DCO 1.1 sign-off: operator identity from the checkout's Git config, merge-message sign-offs, and the managed `prepare-commit-msg` hook |

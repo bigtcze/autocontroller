@@ -25,6 +25,7 @@ import managed_runtime as mr  # noqa: E402
 from llm_fixture import LLMFixture, provider_config  # noqa: E402
 
 LAUNCHER = ROOT / 'managed_runtime.py'
+STORAGE_MODULES = tuple(sorted(p.name for p in ROOT.glob('storage*.py')))  # storage.py and the parts it imports
 WRAPPER = TESTS / 'e2e_real_wrapper.py'
 FIX_COMMAND = ('python3 managed_runtime.py runtime fetch --out DIR && '
                'python3 managed_runtime.py runtime install --archives DIR')
@@ -108,7 +109,7 @@ class RealRuntime:
                 shutil.copy2(ROOT / name, self.install_root / name)
             # managed_env imports these lazily (native_agents, storage for the roles; opencode_probe and release_policy
             # for the controller agents, and their imports); a serve from the temp install root needs the closure, copied.
-            for name in ('native_agents.py', 'storage.py', 'task_tools.py', 'ast_grep_tools.py', 'opencode_probe.py',
+            for name in ('native_agents.py', *STORAGE_MODULES, 'task_tools.py', 'ast_grep_tools.py', 'opencode_probe.py',
                          'release_policy.py', 'ai_quota.py', 'github_api.py'):
                 shutil.copy2(ROOT / name, self.install_root / name)
             for name in ('runtime.lock.json', 'runtime', 'licenses'):

@@ -29,6 +29,9 @@ import release_policy as releases
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
 EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
+                            'storage_connection.py', 'storage_schema.py', 'storage_projects.py', 'storage_tasks.py',
+                            'storage_executions.py', 'storage_releases.py', 'storage_quota.py', 'storage_models.py',
+                            'storage_transaction.py', 'storage_import.py',
                             'github_api.py', 'dco.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'state_copy.py',
                             'install.sh', 'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
                             'ast_grep_tools.py', 'management.py', 'web_app.py')
