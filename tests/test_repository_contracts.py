@@ -765,7 +765,7 @@ class GuardModuleContractTests(unittest.TestCase):
 
 class LifecycleModuleContractTests(unittest.TestCase):
     """lifecycle.py is a facade over the lifecycle_*.py parts (#158): the parts ship first, import in order, and never
-    import the facade back."""
+    import the facade back. Only lifecycle.py imports a part; no other production module does."""
 
     def test_no_part_imports_the_facade_and_parts_are_imported_only_at_module_level(self):
         parts = {p.stem: p for p in ROOT.glob('lifecycle_*.py')}
@@ -790,6 +790,39 @@ class LifecycleModuleContractTests(unittest.TestCase):
                 modules = {alias.name.split('.')[0] for alias in node.names} if isinstance(node, ast.Import) else {node.module or ''}
                 self.assertTrue(modules <= lazy_allowed,
                                 f'{name}:{node.lineno} imports {sorted(modules)} inside a block; only the lazy imports are allowed')
+
+    def test_facade_imports_every_part_at_module_level_and_no_part_lazily(self):
+        parts = {p.stem for p in ROOT.glob('lifecycle_*.py')}
+        tree = ast.parse((ROOT / 'lifecycle.py').read_text(encoding='utf-8'))
+        eager = {node.names[0].name for node in tree.body
+                 if isinstance(node, ast.Import) and node.names[0].name.startswith('lifecycle_')}
+        self.assertEqual(eager, parts, 'lifecycle.py must import every part at module level, and only the parts')
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and node not in tree.body:
+                modules = {alias.name for alias in node.names} if isinstance(node, ast.Import) else {node.module or ''}
+                self.assertFalse(any(m.startswith('lifecycle_') for m in modules),
+                                 f'lifecycle.py:{node.lineno} imports a part inside a block')
+
+    def test_parts_never_use_from_import_between_parts(self):
+        for path in ROOT.glob('lifecycle_*.py'):
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.ImportFrom) and (node.module or '').startswith('lifecycle_'):
+                    self.fail(f'{path.name}:{node.lineno} uses from {node.module} import ...; parts are module-qualified')
+
+    def test_no_production_module_outside_the_family_imports_a_part(self):
+        # Root *.py only (hyphenated files included). Tests live under tests/ and are exempt.
+        for path in ROOT.glob('*.py'):
+            if path.name == 'lifecycle.py' or path.name.startswith('lifecycle_'):
+                continue
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.Import):
+                    names = {alias.name for alias in node.names}
+                elif isinstance(node, ast.ImportFrom):
+                    names = {node.module or ''}
+                else:
+                    continue
+                self.assertFalse(any(n.startswith('lifecycle_') for n in names),
+                                 f'{path.name}:{node.lineno} imports a lifecycle part; only lifecycle.py may')
 
     def test_parts_ship_before_the_facade_and_onboarding_and_each_part_imports_ship_first(self):
         shipped = list(release_artifacts.EXECUTABLE_PROGRAM_FILES)

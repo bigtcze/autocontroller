@@ -157,17 +157,13 @@ def _lifecycle_lock_held(lock: Path) -> bool:
         os.close(fd)
 
 
-# Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
-# (after health passes) moves them to rollback/previous. abort_swap restores incoming.
-
 RECOVER_HINT = ('recover it with `onboarding.py update --recover --install-root <install>` from the extracted, verified '
                 'release that the interrupted update was installing (for a rollback, the release being left); '
                 'see OPERATIONS.md, "Recovering an interrupted update"')
 
 
-# ---- orchestration ------------------------------------------------------------------
-# Drain covers only the stop: the request is withdrawn before the new service starts,
-# otherwise the new workers would see the request and park at boot.
+# ---- operation lock ----------------------------------------------------------------
+# `operation` holds lifecycle.lock (blocking) and onboarding.lock (non-blocking) for one change to the install.
 
 @contextmanager
 def operation(target: Path):
@@ -180,9 +176,8 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
-# ---- install integrity, status and doctor (read-only) ----------------------------------
-# Nothing here creates, locks or writes a file. updates/, rollback/ and lifecycle.lock are
-# managed install-root entries: status reports them, doctor flags only interrupted leftovers.
+# ---- file reads and exclusive writes ------------------------------------------------
+# _write_exclusive is the only creator here (O_EXCL, O_NOFOLLOW); the others read. Status and doctor use the readers.
 
 def _digest(path: Path) -> str | None:
     if path.is_symlink() or not path.is_file():

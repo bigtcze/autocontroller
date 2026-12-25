@@ -16,7 +16,7 @@ import release_artifacts as ra
 import lifecycle_base
 
 
-# ---- program sets ------------------------------------------------------------------
+# ---- program sets and program-file install and prune (under operation) ---------------
 # A tree's program set comes from its OWN PROGRAM.json (or, for a source install without one, its own
 # release_artifacts.py lists), and a snapshot's from its SNAPSHOT.json; never the running code's.
 # An update installs exactly what the verified release declares; a rollback restores exactly

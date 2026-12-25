@@ -249,11 +249,7 @@ def _age(stamp, now: float) -> dict:
     return {'at': _iso_utc(float(stamp)), 'age_seconds': max(0, int(now - float(stamp)))}
 
 
-# ---- remove one project -------------------------------------------------------------------
-# Removes one entry from config.json. Memory, GitHub state and the checkout are kept unless
-# --delete-local-data, which deletes only a clean, fully pushed managed clone directly under
-# ~/repositories plus state/projects/<name>. state/memory is never touched.
-
+# ---- canonical repository names ------------------------------------------------------
 REMOVE_REPO = re.compile(r'(?:https://github\.com/)?([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+?)(?:\.git)?/?', re.I)
 
 

@@ -202,6 +202,10 @@ def _unmark_project_removed(db: Path, name: str, stamp: float):
         store.close()
 
 
+# ---- remove one project -------------------------------------------------------------------
+# Removes one entry from config.json. Memory, GitHub state and the checkout are kept unless
+# --delete-local-data, which deletes only a clean, fully pushed managed clone directly under
+# ~/repositories plus state/projects/<name>. state/memory is never touched.
 def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bool = False,
            delete_local_data: bool = False, ask=input, repositories: Path | None = None,
            drain_timeout: float = lifecycle_service.DEFAULT_DRAIN_TIMEOUT, sleep=time.sleep, clock=time.monotonic) -> str:

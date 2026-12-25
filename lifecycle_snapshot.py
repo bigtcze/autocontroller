@@ -16,7 +16,7 @@ import lifecycle_database
 import lifecycle_program
 
 
-# ---- snapshot (rollback store) and history ----------------------------------------
+# ---- snapshot (rollback store), state copy and swap commit or abort ---------------
 
 SNAPSHOT_RECORD = 'SNAPSHOT.json'
 
@@ -190,6 +190,8 @@ def _complete_state_copy(target: Path, snap: Path) -> Path | None:
     return _checked_state_copy(target, snap, 'recover refused')
 
 
+# Two-phase swap used by _transition. The pre-swap files go to rollback/incoming; only commit_swap
+# (after health passes) moves them to rollback/previous. abort_swap restores incoming.
 def commit_swap(target: Path):
     rollback = target / 'rollback'
     lifecycle_base._remove(rollback / 'previous')

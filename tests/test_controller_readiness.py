@@ -113,7 +113,7 @@ class ProcessStartTicksTest(unittest.TestCase):
 
 
 class ControllerReadyTest(unittest.TestCase):
-    """lifecycle.controller_ready: only the marker of THIS pid and its current start ticks is ready."""
+    """lifecycle_service.controller_ready: only the marker of THIS pid and its current start ticks is ready."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='ready-')

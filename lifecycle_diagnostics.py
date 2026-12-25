@@ -21,6 +21,10 @@ import lifecycle_service
 import lifecycle_units
 
 
+# ---- install integrity, status and doctor (read-only) ----------------------------------
+# Nothing here creates, locks or writes a file. updates/, rollback/ and lifecycle.lock are
+# managed install-root entries: status reports them, doctor flags only interrupted leftovers.
+
 def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str], list[str]]:
     """Return (failures, warnings) for the installed copy. Read-only.
 

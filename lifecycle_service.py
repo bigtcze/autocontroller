@@ -381,6 +381,8 @@ def verified(target: Path, *, active: bool, health_seconds: int, check=None, sle
     return ok
 
 
+# Drain covers only the stop: the request is withdrawn before the new service starts,
+# otherwise the new workers would see the request and park at boot.
 def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic, units=None):
     """Drain running workers, then stop the unit. Returns whether it was running (so it is restarted).
 

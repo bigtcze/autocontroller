@@ -24,8 +24,8 @@ FIXTURE_TAGS = (CANDIDATE_TAG, 'v2.0.1')
 NEXT_TAG = 'v2.0.1'
 CONFIG_KEY = 'update_repository'
 TOKEN_FILE = f'{INSTALL}/state/web/setup-token'
-ACTION_RECORD = f'{INSTALL}/updates/action.json'   # lifecycle.ACTION_RECORD
-READY_FILE = f'{INSTALL}/state/ready.json'         # lifecycle.CONTROLLER_READY
+ACTION_RECORD = f'{INSTALL}/updates/action.json'   # lifecycle_transition.ACTION_RECORD
+READY_FILE = f'{INSTALL}/state/ready.json'         # lifecycle_service.CONTROLLER_READY
 LOADED = ('activating', 'active', 'deactivating', 'reloading')
 
 
@@ -89,7 +89,7 @@ def _no_personal_setup(ctx) -> str:
 
 def _ready(ctx) -> bool:
     """The controller is active, no startup failure marker exists, state/ready.json names the current MainPID (the
-    product's own readiness, lifecycle.controller_ready; the controller removes the file when it starts), and
+    product's own readiness, lifecycle_service.controller_ready; the controller removes the file when it starts), and
     `autocontroller memory` reports status ok. An absent failure marker alone proves nothing right after a start."""
     if user_unit_state(ctx, SERVICE, timeout=60) != 'active':
         return False
@@ -205,7 +205,7 @@ def _transient_loaded(ctx) -> bool:
 
 
 def _record(ctx) -> dict | None:
-    """updates/action.json as the CLI wrote it (lifecycle.write_action_record). Read as tester; only used to detect
+    """updates/action.json as the CLI wrote it (lifecycle_transition.write_action_record). Read as tester; only used to detect
     that the launched run has started, never to decide success (that comes from the web poll)."""
     raw = ssh_out(ctx, 'tester', ['sh', '-c', f'cat {ACTION_RECORD} 2>/dev/null || true'], timeout=60)
     try:

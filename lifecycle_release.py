@@ -20,7 +20,7 @@ import lifecycle_base
 ROOT = Path(__file__).resolve().parent
 
 
-# ---- release download, verification and staging ---------------------------------
+# ---- release download, verification and staging ----------------------------------
 # Trust chain: each asset's GitHub API digest -> SHA256SUMS -> archive -> MANIFEST.
 # The tag commit resolved from GitHub must equal the archive's VERSION commit.
 GH_TIMEOUT = 240
@@ -125,7 +125,7 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
     return {'tag': name, 'commit': commit, 'src': src, 'dist': dist, 'release': release}
 
 
-# ---- managed runtime packages (issue #117) ----------------------------------------
+# ---- managed runtime packages and the web venv (issue #117) -----------------------------
 # A release that carries runtime.lock.json pins OpenCode, Engram and ast-grep archives as release assets. Each is
 # fetched and checked here, then installed by the staged tree's own managed_runtime.py under the install root, before
 # any stop.
