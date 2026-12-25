@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 import github_api as gapi  # noqa: E402
 import lifecycle_projects  # noqa: E402
 import controller_db as cdb  # noqa: E402
+import controller_github  # noqa: E402
 import storage  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("autonomy_controller_gh", ROOT / "autonomy-controller.py")
@@ -1023,7 +1024,7 @@ class ReleaseReadThrottleTests(unittest.TestCase):
         state = {"coordinator": {"tag": "v1.0.0", "type": "FEATURE", "phase": "publish", "number": 3}}
         saved = []
         throttle = ctl.GitHubRateLimited("graphql", time.time() + 600, "primary")
-        with mock.patch.object(worker, "base_head", return_value="a" * 40), \
+        with mock.patch.object(controller_github, "base_head", return_value="a" * 40), \
              mock.patch.object(worker, "main_ci_state_or_wait", return_value="passed"), \
              mock.patch.object(worker, "qualification_config", return_value=("required.yml", ("check",))), \
              mock.patch.object(worker, "save_release_state", side_effect=lambda s: saved.append(dict(s))), \

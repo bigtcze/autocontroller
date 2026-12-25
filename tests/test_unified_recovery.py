@@ -336,7 +336,7 @@ class AgentObstacleNeverTerminalTests(UnifiedRecoveryBase):
         self.assertTrue(hasattr(m, 'remember_agent_completion'))
         self.assertTrue(hasattr(m, 'clear_agent_completion'))
         self.assertTrue(hasattr(controller_github, '_is_gone'))
-        self.assertTrue(hasattr(m.ProjectWorker, 'repo_readable'))
+        self.assertTrue(hasattr(controller_github, 'repo_readable'))
 
 
 class V11PendingWorkAcceptanceTests(unittest.TestCase):

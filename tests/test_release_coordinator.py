@@ -454,7 +454,7 @@ class ApprovalEdgeCases(CoordinatorHarness):
 
     def test_identity_lookup_failure_fails_closed(self):
         self._request_phase()
-        with mock.patch.object(ctl.ProjectWorker, 'viewer', side_effect=ctl.ControllerError('identity down')):
+        with mock.patch.object(controller_github, 'viewer', side_effect=ctl.ControllerError('identity down')):
             with self.assertRaises(ctl.ControllerError):
                 self.run_release()
         self.assertEqual(self.coord()['phase'], 'approval')
@@ -1062,9 +1062,9 @@ class RenovateAndMainBeforeTagScenario(CoordinatorHarness):
         self.run_release()
         self.assertEqual(self.coord()['phase'], 'publish')
         reads = iter([MAIN_A])
-        real_head = ctl.ProjectWorker.base_head
-        with mock.patch.object(ctl.ProjectWorker, 'base_head',
-                               autospec=True, side_effect=lambda w: next(reads, None) or real_head(w)):
+        real_head = controller_github.base_head
+        with mock.patch.object(controller_github, 'base_head',
+                               autospec=True, side_effect=lambda *a: next(reads, None) or real_head(*a)):
             self.set_main(MAIN_B)
             self.green_run(MAIN_B)
             self.run_release()
@@ -2273,7 +2273,7 @@ class QualificationRepairScenario(CoordinatorHarness):
         self.store.set_labels(REPO, ('release-blocker', 'ship-blocker'))
         self._to_qualify_on_controller_repo()
         self.vm_run(MAIN_A, run_id=9003, conclusion='failure', jobs_ok=False)
-        viewer = self.worker.viewer()
+        viewer = controller_github.viewer()
         real_pages = controller_github.gh_api_pages
         seen = []
 
@@ -2302,7 +2302,7 @@ class QualificationRepairScenario(CoordinatorHarness):
         self._to_qualify_on_controller_repo()
         self.vm_run(MAIN_A, run_id=9002, conclusion='failure', jobs_ok=False)
         self.store.lose_response_for('repos/example-owner/app/issues')
-        viewer = self.worker.viewer()
+        viewer = controller_github.viewer()
         with self.assertRaises(ctl.ControllerError):
             self.worker.ensure_repair_issue(viewer, MAIN_A, 9002, ctl.releases.VM_LIFECYCLE_WORKFLOW)
         def repair_posts():

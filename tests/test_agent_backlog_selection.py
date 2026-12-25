@@ -760,7 +760,7 @@ class HumanInputBlockers(unittest.TestCase):
         w = self.worker
         self.cards = [issue(80)]
         with self.selector_run(BLOCK_80 + '\nAUTOCONTROLLER_NO_ACTION'), \
-             patch.object(w, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
+             patch.object(controller_github, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
             self.run_one()
         row = w.state.db.load_blockers('demo')[80]
         self.assertTrue(row['awaiting'])
@@ -768,7 +768,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(self.gh.posts, [])
         self.gh.issues[80]['labels'] = [{'name': 'clarified'}]  # an edit, with the controller comment still unrecorded
         with self.selector_run('AUTOCONTROLLER_NO_ACTION'), \
-             patch.object(w, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
+             patch.object(controller_github, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
             self.run_one()
         self.assertFalse(w.state.db.load_blockers('demo')[80]['awaiting'])
 
@@ -789,7 +789,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.assertEqual(len(self.gh.posts), 1)
         self.assertIsNone(w.state.db.load_blockers('demo')[80]['published'])
         with self.selector_run('AUTOCONTROLLER_NO_ACTION') as again, \
-             patch.object(w, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
+             patch.object(controller_github, 'viewer', side_effect=m.ControllerError('simulated viewer failure')):
             self.run_one()
         again.assert_not_called()
         self.assertTrue(w.state.db.load_blockers('demo')[80]['awaiting'])

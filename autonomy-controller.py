@@ -247,13 +247,6 @@ class ProjectWorker:
             return
         self.state.retry(key, **retry_kwargs, finish_outcome="deferred")
 
-    def base_head(self) -> str:
-        branch=controller_github.gh_json("api",f"repos/{self.state.repo}/branches/{self.state.base_branch}")
-        head=branch.get("commit",{}).get("sha") if isinstance(branch,dict) else None
-        if not re.fullmatch(r"[a-fA-F0-9]{40}",str(head or "")):
-            raise controller_base.ControllerError(f"Cannot read base branch head of {self.state.repo}")
-        return head
-
     def load_selector_idle(self) -> dict:
         """The orchestrator no-action idle state ``{signature, review_after}``, or {} when none."""
         runtime = self.state.db.load_runtime(self.state.name)
@@ -508,7 +501,7 @@ class ProjectWorker:
         if not pending:
             return
         try:
-            viewer = self.viewer()
+            viewer = controller_github.viewer()
         except controller_base.GitHubRateLimited:
             raise
         except controller_base.ControllerError as exc:
@@ -794,14 +787,6 @@ class ProjectWorker:
     def release_enabled(self) -> bool:
         # Enabled by default; only an explicit boolean false opts out.
         return self.state.release_cfg.get("enabled", True) is not False
-
-    def viewer(self) -> dict:
-        """Authenticated GitHub account. Identity is the numeric id; logins are never proof."""
-        data=controller_github.gh_json("api","user")
-        if not isinstance(data,dict) or isinstance(data.get("id"),bool) or not isinstance(data.get("id"),int) \
-           or not isinstance(data.get("login"),str) or not data["login"]:
-            raise controller_base.ControllerError("Cannot verify the authenticated GitHub account")
-        return {"id":data["id"],"login":data["login"]}
 
     def load_release_state(self) -> dict:
         """The release state ``{"coordinator": ..., "decision": ...}`` read from controller.db (empty parts when absent)."""
@@ -1171,7 +1156,7 @@ class ProjectWorker:
             self.coordinate_release(state, items, ai_allowed)
             return
         baseline, baseline_sha = self.idle_baseline()
-        main = self.base_head()
+        main = controller_github.base_head(self.state.repo,self.state.base_branch)
         if baseline_sha == main:
             return
         ci = controller_github.main_ci_state(self.state.repo, main, self.state.required_workflow)
@@ -1195,7 +1180,7 @@ class ProjectWorker:
         # Cached idle facts may have been superseded by an external release or a changed main. Refresh every
         # decision input before persisting a coordinator; reusing the decision is safe only when its key matches.
         baseline, baseline_sha = self.idle_baseline(fresh=True)
-        main = self.base_head()
+        main = controller_github.base_head(self.state.repo,self.state.base_branch)
         if baseline_sha == main:
             return
         if controller_github.main_ci_state(self.state.repo, main, self.state.required_workflow) != "passed":
@@ -1213,7 +1198,7 @@ class ProjectWorker:
         if outcome == "NO_RELEASE":
             return
         # Before any coordinator, approval request or tag: the native workflow must be ready.
-        if not self.release_workflow_gate(self.viewer(), main):
+        if not self.release_workflow_gate(controller_github.viewer(), main):
             return
         state["coordinator"] = {"number": None, "nonce": os.urandom(16).hex(), "type": outcome,
                                 "phase": "create", "baseline": facts["baseline"], "candidate": main,
@@ -1401,13 +1386,13 @@ class ProjectWorker:
 
     def coordinate_release(self, state: dict, items: list[dict], ai_allowed: bool):
         """Advance the single coordinator. Every pass re-reads main and the baseline first."""
-        viewer = self.viewer()
+        viewer = controller_github.viewer()
         coord = state["coordinator"]
         if coord.get("number") is None or coord.get("phase") == "create":
             self.ensure_coordinator(state, viewer)
             coord["phase"] = "prepare"
             self.save_release_state(state)
-        main = self.base_head()
+        main = controller_github.base_head(self.state.repo,self.state.base_branch)
         baseline = self.release_latest()
         base_tag = baseline["tag_name"] if baseline else None
         # M4: a crash after the tag was pushed and the release published leaves a coordinator whose tag is
@@ -1905,7 +1890,7 @@ class ProjectWorker:
         """Final gate before the irreversible push. Any failed check waits or moves back; never posts."""
         coord = state["coordinator"]
         tag = coord["tag"]
-        if self.base_head() != sha:
+        if controller_github.base_head(self.state.repo,self.state.base_branch) != sha:
             return False
         ci = self.main_ci_state_or_wait(sha)
         if ci != "passed":
@@ -2501,7 +2486,7 @@ class ProjectWorker:
         except controller_base.GitHubRateLimited:
             raise
         except controller_base.ControllerError as exc:
-            if controller_github._is_gone(exc) and self.repo_readable():
+            if controller_github._is_gone(exc) and controller_github.repo_readable(self.state.repo):
                 return "broken", f"workflow {wf} is missing on the default branch"
             return "unknown", f"workflow {wf} unreadable"
         if not isinstance(data,dict):
@@ -2523,7 +2508,7 @@ class ProjectWorker:
         except controller_base.GitHubRateLimited:
             raise
         except controller_base.ControllerError as exc:
-            if controller_github._is_gone(exc) and self.repo_readable():
+            if controller_github._is_gone(exc) and controller_github.repo_readable(self.state.repo):
                 return "broken", f"workflow file {wf} is missing at {main[:12]}"
             return "unknown", f"workflow {wf} unreadable"
         text=None
@@ -2594,7 +2579,7 @@ class ProjectWorker:
         """
         if self.state.db.load_runtime(self.state.name).get("legacy_workflow_reconciled"):
             return
-        viewer = self.viewer()
+        viewer = controller_github.viewer()
         wf = str(self.state.release_cfg.get("workflow", "release.yml"))
         marker = self.RELEASE_WORKFLOW_MARKER.format(wf=wf)
         rows = controller_github.gh_api_pages(f"repos/{self.state.repo}/issues?state=open&creator={viewer['login']}&labels={urllib.parse.quote(self.blocker_label(), safe='')}&per_page=100")
@@ -3224,15 +3209,6 @@ class ProjectWorker:
             self.state.notice(f"ci-wait-blocked:{key}", f"PR #{pr['number']} CI wait blocked: {verdict[1]}", warning=True)
             return verdict[1] or "blocked"
         return None
-
-    def repo_readable(self) -> bool:
-        """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
-        try:
-            return isinstance(controller_github.gh_json("api", f"repos/{self.state.repo}"), dict)
-        except controller_base.GitHubRateLimited:
-            raise
-        except Exception:
-            return False
 
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self.execution.memory_gate()

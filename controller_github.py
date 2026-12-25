@@ -759,3 +759,30 @@ def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, m
     if latest.get("status") != "completed":
         return "pending"
     return "passed" if latest.get("conclusion") == "success" else "failed"
+
+
+def viewer() -> dict:
+    """Authenticated GitHub account. Identity is the numeric id; logins are never proof."""
+    data=gh_json("api","user")
+    if not isinstance(data,dict) or isinstance(data.get("id"),bool) or not isinstance(data.get("id"),int) \
+       or not isinstance(data.get("login"),str) or not data["login"]:
+        raise controller_base.ControllerError("Cannot verify the authenticated GitHub account")
+    return {"id":data["id"],"login":data["login"]}
+
+
+def base_head(repo: str, branch_name: str) -> str:
+    branch=gh_json("api",f"repos/{repo}/branches/{branch_name}")
+    head=branch.get("commit",{}).get("sha") if isinstance(branch,dict) else None
+    if not re.fullmatch(r"[a-fA-F0-9]{40}",str(head or "")):
+        raise controller_base.ControllerError(f"Cannot read base branch head of {repo}")
+    return head
+
+
+def repo_readable(repo: str) -> bool:
+    """One read of the repository itself: True only when GitHub answers for it. Any error reads as unreadable."""
+    try:
+        return isinstance(gh_json("api", f"repos/{repo}"), dict)
+    except controller_base.GitHubRateLimited:
+        raise
+    except Exception:
+        return False
