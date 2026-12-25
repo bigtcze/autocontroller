@@ -627,7 +627,8 @@ def connect(path: str | os.PathLike[str], *, readonly: bool = False) -> sqlite3.
 
 
 # --- typed shapes exchanged with the controller (issue #153) ---------------------------------------------------
-# These are checked at the typed boundaries only. Rows read from sqlite are dynamic: the loaders that assemble a
+# These are checked only inside the checked modules: storage.py's own signatures and producers. autonomy-controller.py's
+# use of them is not checked yet. Rows read from sqlite are dynamic: the loaders that assemble a
 # shape from a column map cast once, at that boundary, and say so in their docstring.
 TaskPhase = Literal["selection", "code", "repair", "ci", "merge", "postmerge"]
 ReleasePhase = Literal["create", "prepare", "qualify", "approval", "publish", "verify"]

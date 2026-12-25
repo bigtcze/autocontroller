@@ -19,16 +19,16 @@ Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts 
 ## Local checks
 
 ```sh
-mise run ci                   # syntax checks + lint + full offline regression suite + web GUI checks
+mise run ci                   # syntax checks + lint + typecheck + full offline regression suite + web GUI checks
 mise run lint                 # Ruff, ShellCheck and actionlint (versions pinned in mise.toml; Ruff config in ruff.toml, actionlint config in .github/actionlint.yaml)
-mise run typecheck            # incremental mypy: the core typed modules and web_app.py (see "Type checking" below)
+mise run typecheck            # incremental mypy: core typed modules and web_app.py; needs the web venv (see "Type checking" below)
 mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
 bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff, ShellCheck or actionlint)
 bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
 bash scripts/offline-tests.sh settled  # one static test group, same environment (names in scripts/test-groups.txt)
 ```
 
-Without `mise`, you can run the syntax checks and the test suite, but not Ruff, ShellCheck or actionlint. Those need `mise run lint` or pinned copies of the tools. The first `mise` tool install needs network access. The test suite itself runs offline.
+Without `mise`, you can run the syntax checks and the test suite, but not Ruff, ShellCheck, actionlint or mypy. Those need `mise run lint` and `mise run typecheck`, or pinned copies of the tools. `mise run typecheck` also needs the web venv: run `python3 management.py web-env install` once (network). The first `mise` tool install needs network access. The test suite itself runs offline.
 
 `scripts/offline-tests.sh` with no argument runs `python3 -m unittest discover -s tests -v`. With a group name (`settled`, `active`, `real-runtime`, `onboarding-web` or `rest`) it runs only that group's modules, verbose, with the same test ids. The groups are whole modules in `scripts/test-groups.txt`; `rest` is every other `tests/test_*.py`. They are balanced from measured CI module times. The script rejects an unknown group or extra arguments before running anything. Each run uses:
 
@@ -40,17 +40,24 @@ The tests use a simulated GitHub and Engram backend, and mostly a simulated Open
 
 ## Type checking
 
-`mise run typecheck` runs mypy 2.5.0 (pinned in `mise.toml`; dev/CI only, never a runtime dependency; the `pipx:mypy` backend needs the pinned `uv`). It is incremental: only the modules listed in `mypy.ini` are checked, and new modules join when they are typed. It runs two invocations:
+`mise run typecheck` runs mypy (pinned in `mise.toml`; dev/CI only, never a runtime dependency; the `pipx:mypy` backend needs the pinned `uv`). It is incremental: only the modules listed in `mypy.ini` are checked, and new modules join when they are typed. It runs two invocations:
 
-- **Core** (`mypy.ini`): `storage.py`, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. They are checked where the controller and the storage layer exchange them.
-- **Web** (`web_app.py`): checked with the private web venv's interpreter, after `python3 management.py web-env verify`. It is checked for types but its route handlers are not annotated, because FastAPI turns return annotations into response models and that would change `web/openapi.json`. The shared `ERR_*` response maps are typed.
+- **Core** (`mypy.ini`): `storage.py`, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. They are checked only inside the checked modules: storage.py's own signatures and producers. autonomy-controller.py's use of them is not checked yet.
+- **Web** (`web_app.py`): checked with the private web venv's interpreter (install it with `python3 management.py web-env install`, then `web-env verify`). It is checked for types but its route handlers are not annotated, because FastAPI turns return annotations into response models and that would change `web/openapi.json`. The shared `ERR_*` response maps are typed.
 
 Type checking does not cover the modules below. Imports from them are followed silently, so errors inside them are not reported, and callers inside them are not checked against the shapes:
 
 - `autonomy-controller.py`, `opencode-project-safe.py`, `lifecycle.py`, `management.py`, `memory.py`, `onboarding.py`, `managed_runtime.py`, `opencode_probe.py`, `release_artifacts.py`, `task_tools.py` and `ast_grep_tools.py`;
 - `tests/`, `scripts/` and `vmtest/`.
 
-Migration order: smaller modules first, then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`. `autonomy-controller.py` adopts the storage shapes at its call sites.
+To move a module into the checked set:
+
+1. Run mypy on it (`mypy MODULE.py`) and fix the errors it reports.
+2. Annotate its functions.
+3. Add it to `files` in `mypy.ini` and to the `disallow_untyped_defs` section.
+4. Remove it from the unchecked list above.
+
+Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`, `release_artifacts.py`, `opencode_probe.py`), then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`, and last `autonomy-controller.py`, which adopts the storage shapes at its call sites.
 
 ## Test suites
 

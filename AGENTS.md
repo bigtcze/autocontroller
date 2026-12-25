@@ -51,11 +51,11 @@ for the real-runtime E2E suite (one-time `python3 managed_runtime.py runtime
 fetch --out DIR` and `runtime install --archives DIR`). The tests run offline.
 
 ```sh
-mise run ci                  # syntax + lint + full offline regression suite
+mise run ci                  # syntax + lint + typecheck + full offline regression suite + web GUI checks
 mise run lint                # Ruff, ShellCheck and actionlint (pinned in mise.toml; dev/CI only, not runtime dependencies)
-mise run typecheck           # incremental mypy over the core typed modules and web_app.py (pinned; dev/CI only; docs/DEVELOPMENT.md)
+mise run typecheck           # incremental mypy over the core typed modules and web_app.py (needs the web venv; pinned; dev/CI only; docs/DEVELOPMENT.md)
 mise run web                 # web GUI in web/: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, build (Node pinned in mise.toml; dev/CI only)
-# without mise: syntax and tests only; Ruff, ShellCheck and actionlint need `mise run lint` or pinned tools.
+# without mise: syntax and tests only; Ruff, ShellCheck and actionlint need `mise run lint`, and mypy needs `mise run typecheck`, or pinned tools.
 # The first mise tool install needs network; the offline guarantee applies to the test suite.
 bash scripts/check-syntax.sh
 bash scripts/offline-tests.sh
@@ -71,13 +71,13 @@ for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and
 in the same environment (for example `bash scripts/offline-tests.sh settled`).
 CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks,
 one `tests` job per group (together the full hermetic suite on every PR and
-`main` push), `mise run lint` and `mise run web`, and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
+`main` push), `mise run lint`, `mise run typecheck` and `mise run web`, and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
 clean Debian 12/13 and Ubuntu 24.04/26.04 containers. The containers are pinned
 to image digests that Renovate maintains. The aggregate check `required` must be
 green. Release qualification (`release.yml` → `regression.yml` with `full: true`)
-runs the full offline suite in all four containers. The lint (Ruff, ShellCheck, actionlint) runs as part of
+runs the full offline suite in all four containers. The lint (Ruff, ShellCheck, actionlint) and the type check run as part of
 `mise run ci`; the Ruff config is `ruff.toml`, actionlint's is `.github/actionlint.yaml`. `mise run ci` also runs the web GUI checks (`mise run web`), which need
-Node from `mise.toml` and network for the first `npm ci`; the test suite itself stays offline.
+Node from `mise.toml` and network for the first `npm ci`; the test suite itself stays offline. The type check needs the web venv for `web_app.py`: the `lint and web` job (`checks` in `regression.yml`) runs `python3 management.py web-env install` and `web-env verify` before `mise run typecheck`; locally, run the same two commands first.
 
 ## Coding guidance
 
