@@ -21,6 +21,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import controller_db as cdb  # noqa: E402
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
+import lifecycle_removal  # noqa: E402
+import lifecycle_service  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import World, FakeService  # noqa: E402
 
@@ -50,14 +53,15 @@ class RemoveBase(unittest.TestCase):
         self.make_checkout()
         self.calls: list[tuple] = []
         self.service = FakeService(self.world.install)
-        saved = {n: getattr(lc, n) for n in ('systemctl', 'service_active', 'unit_state', 'stop_service',
-                                             'start_service')}
-        self.addCleanup(lambda: [setattr(lc, n, v) for n, v in saved.items()])
-        lc.service_active = self.service.is_active
-        lc.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
-        lc.stop_service = self.service.stop
-        lc.start_service = self.service.start
-        lc.systemctl = self.fake_systemctl
+        # The service-state names are read by lifecycle_service's own functions: patch the owner.
+        saved = {n: getattr(lifecycle_service, n) for n in ('systemctl', 'service_active', 'unit_state', 'stop_service',
+                                                            'start_service')}
+        self.addCleanup(lambda: [setattr(lifecycle_service, n, v) for n, v in saved.items()])
+        lifecycle_service.service_active = self.service.is_active
+        lifecycle_service.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
+        lifecycle_service.stop_service = self.service.stop
+        lifecycle_service.start_service = self.service.start
+        lifecycle_service.systemctl = self.fake_systemctl
         self.write_config([self.project()])
         self.pdir = self.world.install / 'state' / 'projects' / 'demo-1234'
         self.pdir.mkdir(parents=True)
@@ -205,7 +209,7 @@ class InFlightWithoutDbTest(RemoveBase):
     def test_legacy_cycle_file_refuses_without_a_database(self):
         (self.pdir / 'cycle.pending').write_text('')
         (self.world.install / 'state' / storage.DB_NAME).unlink()
-        self.assertEqual(lc.in_flight(self.world.install / 'state', 'demo-1234'), ['cycle.pending'])
+        self.assertEqual(lifecycle_removal.in_flight(self.world.install / 'state', 'demo-1234'), ['cycle.pending'])
 
     def test_removal_without_a_database_never_creates_one(self):
         (self.world.install / 'state' / storage.DB_NAME).unlink()
@@ -239,27 +243,27 @@ class ConfigAndServiceTest(RemoveBase):
         original = self.service.stop
 
         def spy(units=None):
-            seen['request_existed_at_stop'] = (self.world.state_dir / lc.DRAIN_REQUEST).exists()
+            seen['request_existed_at_stop'] = (self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists()
             original(units)
-        lc.stop_service = spy
+        lifecycle_service.stop_service = spy
         self.remove()
         self.assertTrue(seen['request_existed_at_stop'])
-        self.assertFalse((self.world.state_dir / lc.DRAIN_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
 
     def test_config_write_failure_restores_service_and_keeps_config(self):
-        original = lc._write_json
+        original = lifecycle_base._write_json
 
         def failing(path, value):
             # Only the config write fails; the drain request must still be written so the stop happens.
             if Path(path).name == 'config.json':
                 raise OSError('disk full')
             return original(path, value)
-        lc._write_json = failing
+        lifecycle_base._write_json = failing
         try:
             with self.assertRaises(OSError):
                 self.remove()
         finally:
-            lc._write_json = original
+            lifecycle_base._write_json = original
         self.assertEqual(len(self.config()['projects']), 1)
         self.assertEqual(self.service.verbs, ['stop', 'start'])
         self.assertTrue(self.service.active)
@@ -441,7 +445,7 @@ class MarkBeforeDeleteTest(RemoveBase):
     def test_failed_row_mark_deletes_nothing_and_restarts_the_service(self):
         def failing_mark(db, name):
             raise storage.StorageBusy('controller database busy: test mark')
-        with mock.patch.object(lc, '_mark_project_removed', side_effect=failing_mark):
+        with mock.patch.object(lifecycle_removal, '_mark_project_removed', side_effect=failing_mark):
             with self.assertRaises(storage.StorageBusy):
                 self.remove(delete_local_data=True)
         self.assertTrue(self.checkout.is_dir(), 'nothing may be deleted when the mark fails')
@@ -453,7 +457,7 @@ class MarkBeforeDeleteTest(RemoveBase):
     def test_mark_happens_before_the_checkout_is_deleted(self):
         order = []
         real_rmtree = shutil.rmtree
-        real_mark = lc._mark_project_removed
+        real_mark = lifecycle_removal._mark_project_removed
 
         def recording_mark(db, name):
             order.append(('mark', name))
@@ -462,8 +466,8 @@ class MarkBeforeDeleteTest(RemoveBase):
         def recording_rmtree(path, *a, **kw):
             order.append(('rmtree', Path(path)))
             return real_rmtree(path, *a, **kw)
-        with mock.patch.object(lc, '_mark_project_removed', side_effect=recording_mark), \
-             mock.patch.object(lc.shutil, 'rmtree', side_effect=recording_rmtree):
+        with mock.patch.object(lifecycle_removal, '_mark_project_removed', side_effect=recording_mark), \
+             mock.patch.object(shutil, 'rmtree', side_effect=recording_rmtree):
             self.remove(delete_local_data=True)
         self.assertEqual(order[0], ('mark', 'demo-1234'), 'the row is marked before anything is deleted')
         self.assertIn(('rmtree', self.checkout), order[1:], 'the checkout is deleted after the mark')

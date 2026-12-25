@@ -27,6 +27,7 @@ ROOT = TESTS.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import lifecycle as lc  # noqa: E402
+import lifecycle_service  # noqa: E402
 from test_lifecycle_update import Base, FakeClock, fake_start_ticks, good_marker  # noqa: E402
 from test_drain import DrainFixture, wait_until  # noqa: E402
 
@@ -112,55 +113,55 @@ class ProcessStartTicksTest(unittest.TestCase):
 
 
 class ControllerReadyTest(unittest.TestCase):
-    """lifecycle.controller_ready: only the marker of THIS pid and its current start ticks is ready."""
+    """lifecycle_service.controller_ready: only the marker of THIS pid and its current start ticks is ready."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='ready-')
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name) / 'state'
         self.state.mkdir(mode=0o700)
-        patcher = mock.patch.object(lc, 'process_start_ticks', side_effect=fake_start_ticks)
+        patcher = mock.patch.object(lifecycle_service, 'process_start_ticks', side_effect=fake_start_ticks)
         patcher.start()
         self.addCleanup(patcher.stop)
 
     def write(self, doc):
-        (self.state / lc.CONTROLLER_READY).write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        (self.state / lifecycle_service.CONTROLLER_READY).write_text(doc if isinstance(doc, str) else json.dumps(doc))
 
     def test_current_marker_is_ready(self):
         self.write(good_marker(1234))
-        self.assertTrue(lc.controller_ready(self.state, 1234))
+        self.assertTrue(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_missing_marker_is_not_ready(self):
-        self.assertFalse(lc.controller_ready(self.state, 1234))
+        self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_previous_pid_marker_is_stale(self):
         self.write(good_marker(1233))
-        self.assertFalse(lc.controller_ready(self.state, 1234))
+        self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_same_pid_with_other_start_ticks_is_stale_pid_reuse(self):
         self.write({**good_marker(1234), 'started': 1})
-        self.assertFalse(lc.controller_ready(self.state, 1234))
+        self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_unknown_schema_is_not_ready(self):
         self.write({**good_marker(1234), 'schema': 2})
-        self.assertFalse(lc.controller_ready(self.state, 1234))
+        self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_garbage_and_non_integer_fields_are_not_ready(self):
         for doc in ('{not json', [], {'schema': 1, 'pid': '1234', 'started': fake_start_ticks(1234)},
                     {'schema': 1, 'pid': True, 'started': fake_start_ticks(1234)}, {**good_marker(1234), 'started': None}):
             with self.subTest(doc=doc):
                 self.write(doc)
-                self.assertFalse(lc.controller_ready(self.state, 1234))
+                self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_process_gone_is_not_ready(self):
         self.write(good_marker(1234))
-        with mock.patch.object(lc, 'process_start_ticks', return_value=None):
-            self.assertFalse(lc.controller_ready(self.state, 1234))
+        with mock.patch.object(lifecycle_service, 'process_start_ticks', return_value=None):
+            self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
     def test_deeply_nested_marker_is_not_ready_without_raising(self):
         # json.loads raises RecursionError here; a probe must answer "not ready", never escape.
         self.write('[' * 100000)
-        self.assertFalse(lc.controller_ready(self.state, 1234))
+        self.assertFalse(lifecycle_service.controller_ready(self.state, 1234))
 
 
 class SyncControllerReadyTest(unittest.TestCase):
@@ -205,7 +206,7 @@ class SyncControllerReadyTest(unittest.TestCase):
 
     def test_lifecycle_accepts_the_marker_written_by_this_process(self):
         ctl.sync_controller_ready(self.state, [self.worker(True)])
-        self.assertTrue(lc.controller_ready(self.state, os.getpid()))
+        self.assertTrue(lifecycle_service.controller_ready(self.state, os.getpid()))
 
 
 class WorkerStartupTest(DrainFixture):
@@ -466,13 +467,13 @@ class MainReadinessTest(unittest.TestCase):
 
 
 class ProbeRequirementTest(unittest.TestCase):
-    """lifecycle.healthy readiness: observed AND window elapsed; bounded; reasons are reported."""
+    """lifecycle_service.healthy readiness: observed AND window elapsed; bounded; reasons are reported."""
 
     def run_healthy(self, ready, *, state=HEALTHY_STATE, seconds=3, ready_timeout=10, check=lambda: True):
         clock = FakeClock()
         reasons: list[str] = []
-        with mock.patch.object(lc, 'unit_state', side_effect=lambda: dict(state)):
-            ok = lc.healthy(check=check, seconds=seconds, sleep=clock.sleep, clock=clock, ready=ready,
+        with mock.patch.object(lifecycle_service, 'unit_state', side_effect=lambda: dict(state)):
+            ok = lifecycle_service.healthy(check=check, seconds=seconds, sleep=clock.sleep, clock=clock, ready=ready,
                             ready_timeout=ready_timeout, reasons=reasons)
         return ok, reasons, clock
 
@@ -486,8 +487,8 @@ class ProbeRequirementTest(unittest.TestCase):
     def test_readiness_observed_late_but_inside_the_bound_passes_after_the_window(self):
         clock = FakeClock()
         reasons: list[str] = []
-        with mock.patch.object(lc, 'unit_state', side_effect=lambda: dict(HEALTHY_STATE)):
-            ok = lc.healthy(check=lambda: True, seconds=3, sleep=clock.sleep, clock=clock,
+        with mock.patch.object(lifecycle_service, 'unit_state', side_effect=lambda: dict(HEALTHY_STATE)):
+            ok = lifecycle_service.healthy(check=lambda: True, seconds=3, sleep=clock.sleep, clock=clock,
                             ready=lambda pid: clock.now >= 5, ready_timeout=10, reasons=reasons)
         self.assertTrue(ok)
         self.assertEqual(clock.now, 5, 'passes once readiness is seen and the window has elapsed')
@@ -514,8 +515,8 @@ class ProbeRequirementTest(unittest.TestCase):
             polls['n'] += 1
             return dict(HEALTHY_STATE, MainPID=HEALTHY_STATE['MainPID'] if polls['n'] == 1 else 9999)
         reasons: list[str] = []
-        with mock.patch.object(lc, 'unit_state', side_effect=lambda: changing()):
-            ok = lc.healthy(check=lambda: True, seconds=3, sleep=clock.sleep, clock=clock,
+        with mock.patch.object(lifecycle_service, 'unit_state', side_effect=lambda: changing()):
+            ok = lifecycle_service.healthy(check=lambda: True, seconds=3, sleep=clock.sleep, clock=clock,
                             ready=lambda pid: True, reasons=reasons)
         self.assertFalse(ok)
         self.assertTrue(any('changed during the health window (MainPID/NRestarts)' in r for r in reasons), reasons)
@@ -525,8 +526,8 @@ class ProbeRequirementTest(unittest.TestCase):
         # active with the same MainPID. The window ends on the poll where the marker is gone: it must fail.
         clock = FakeClock()
         reasons: list[str] = []
-        with mock.patch.object(lc, 'unit_state', side_effect=lambda: dict(HEALTHY_STATE)):
-            ok = lc.healthy(check=lambda: True, seconds=3, sleep=clock.sleep, clock=clock,
+        with mock.patch.object(lifecycle_service, 'unit_state', side_effect=lambda: dict(HEALTHY_STATE)):
+            ok = lifecycle_service.healthy(check=lambda: True, seconds=3, sleep=clock.sleep, clock=clock,
                             ready=lambda pid: clock.now < 3, ready_timeout=10, reasons=reasons)
         self.assertFalse(ok)
         self.assertEqual(clock.now, 3)
@@ -535,8 +536,8 @@ class ProbeRequirementTest(unittest.TestCase):
     def test_marker_withdrawn_mid_window_fails_with_the_withdrawal_reason(self):
         clock = FakeClock()
         reasons: list[str] = []
-        with mock.patch.object(lc, 'unit_state', side_effect=lambda: dict(HEALTHY_STATE)):
-            ok = lc.healthy(check=lambda: True, seconds=5, sleep=clock.sleep, clock=clock,
+        with mock.patch.object(lifecycle_service, 'unit_state', side_effect=lambda: dict(HEALTHY_STATE)):
+            ok = lifecycle_service.healthy(check=lambda: True, seconds=5, sleep=clock.sleep, clock=clock,
                             ready=lambda pid: clock.now < 1, ready_timeout=10, reasons=reasons)
         self.assertFalse(ok)
         self.assertEqual(reasons, ['controller pid 4242 withdrew startup readiness during the health window'])
@@ -567,7 +568,7 @@ class UpdateReadinessTest(Base):
 
     def test_current_marker_is_accepted_and_bound_to_the_running_pid(self):
         self.assertIn('v1.0.0 -> v1.1.0', self.update())
-        self.assertTrue(lc.controller_ready(self.world.state_dir, self.service.pid))
+        self.assertTrue(lifecycle_service.controller_ready(self.world.state_dir, self.service.pid))
         self.assertEqual(self.history()[-1]['result'], 'ok')
 
     def test_marker_from_a_previous_pid_is_stale(self):
@@ -605,7 +606,7 @@ class UpdateReadinessTest(Base):
         self.assertIn('did not publish startup readiness', self.history()[-1]['reason'])
 
     def test_readiness_does_not_mask_a_main_pid_change(self):
-        original_stop = lc.stop_service
+        original_stop = lifecycle_service.stop_service
 
         def moved(seconds):
             if ('start' in self.service.verbs and self.service.show_override is None
@@ -616,8 +617,8 @@ class UpdateReadinessTest(Base):
         def stop_and_clear(units=None):
             original_stop(units)
             self.service.show_override = None
-        lc.stop_service = stop_and_clear
-        self.addCleanup(setattr, lc, 'stop_service', original_stop)
+        lifecycle_service.stop_service = stop_and_clear
+        self.addCleanup(setattr, lifecycle_service, 'stop_service', original_stop)
         self.world.on_sleep = moved
         with self.assertRaisesRegex(lc.LifecycleError, 'changed during the health window'):
             self.update()
@@ -636,12 +637,12 @@ class UpdateReadinessTest(Base):
         self.service.active = False
         self.service.silent_tags.add('v1.1.0')  # no readiness is ever published
         consulted = []
-        real_ready = lc.controller_ready
+        real_ready = lifecycle_service.controller_ready
 
         def spy(state_dir, pid):
             consulted.append(pid)
             return real_ready(state_dir, pid)
-        with mock.patch.object(lc, 'controller_ready', side_effect=spy):
+        with mock.patch.object(lifecycle_service, 'controller_ready', side_effect=spy):
             self.assertIn('v1.0.0 -> v1.1.0', self.update())
         self.assertEqual(consulted, [], 'an inactive service must not consult the readiness path')
         self.assertEqual(self.service.verbs, ['stop'], 'an inactive service is never started')
@@ -650,15 +651,15 @@ class UpdateReadinessTest(Base):
 
     def test_stop_after_drain_invalidates_the_marker_before_restart(self):
         self.world.state_dir.mkdir(parents=True, exist_ok=True)
-        (self.world.state_dir / lc.CONTROLLER_READY).write_text(json.dumps(good_marker(1000)))
+        (self.world.state_dir / lifecycle_service.CONTROLLER_READY).write_text(json.dumps(good_marker(1000)))
         seen = {}
-        original_start = lc.start_service
+        original_start = lifecycle_service.start_service
 
         def spy(units=None):
-            seen['marker'] = (self.world.state_dir / lc.CONTROLLER_READY).exists()
+            seen['marker'] = (self.world.state_dir / lifecycle_service.CONTROLLER_READY).exists()
             return original_start(units)
-        lc.start_service = spy
-        self.addCleanup(setattr, lc, 'start_service', original_start)
+        lifecycle_service.start_service = spy
+        self.addCleanup(setattr, lifecycle_service, 'start_service', original_start)
         self.update()
         self.assertFalse(seen['marker'], 'a stopped controller must not leave readiness behind')
 

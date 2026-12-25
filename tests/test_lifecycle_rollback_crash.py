@@ -16,6 +16,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
+import lifecycle_transition  # noqa: E402
+import release_artifacts  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import Base, program_state  # noqa: E402
 
@@ -46,9 +51,10 @@ class TransitionCrashTest(Base):
     def rollback(self):
         return lc.rollback(self.install, **self.world.rollback_kw())
 
-    def crash_on_nth(self, target, nth: int):
-        """Raise Boom on the nth call of lifecycle `target` (a module attribute), then behave normally."""
-        real = getattr(lc, target)
+    def crash_on_nth(self, owner, target, nth: int):
+        """Raise Boom on the nth call of `target`, an attribute of the part `owner` that the code reads, then behave
+        normally. The caller names the owner: a name's part is not implied by the name."""
+        real = getattr(owner, target)
         seen = {'count': 0}
 
         def wrapper(*args, **kwargs):
@@ -56,21 +62,21 @@ class TransitionCrashTest(Base):
             if seen['count'] == nth:
                 raise Boom(f'crash in {target}')
             return real(*args, **kwargs)
-        return mock.patch.object(lc, target, side_effect=wrapper)
+        return mock.patch.object(owner, target, side_effect=wrapper)
 
     def crash_on_write_of(self, phase: str):
         """Raise Boom on the write of a record carrying `phase`; earlier writes happen normally."""
-        real = lc._write_transition
+        real = lifecycle_transition._write_transition
 
         def write(target, doc):
             if doc.get('phase') == phase:
                 raise Boom(f'crash after writing phase={phase}')
             return real(target, doc)
-        return mock.patch.object(lc, '_write_transition', side_effect=write)
+        return mock.patch.object(lifecycle_transition, '_write_transition', side_effect=write)
 
     def names(self):
-        program = lc.current_program()
-        return [*program['executable'], *program['data'], *program['dirs'], *lc.ra.GENERATED_FILES]
+        program = lifecycle_program.current_program()
+        return [*program['executable'], *program['data'], *program['dirs'], *release_artifacts.GENERATED_FILES]
 
     def assert_consistent_end(self, tag: str, *, staged: bool = False):
         self.assertEqual(self.world.tag(), tag)
@@ -91,7 +97,7 @@ class TransitionCrashTest(Base):
             killed['record'] = self.record.read_bytes()
             raise Boom('killed during the drain')
 
-        with mock.patch.object(lc, '_stop_after_drain', side_effect=die):
+        with mock.patch.object(lifecycle_service, '_stop_after_drain', side_effect=die):
             with self.assertRaises(Boom):
                 self.rollback()
         self.record.write_bytes(killed['record'])
@@ -102,7 +108,7 @@ class TransitionCrashTest(Base):
 
     def test_interrupt_during_the_drain_removes_the_record(self):
         # Record staged, nothing stopped yet, no snapshot. The tree must still be v1.1.0: nothing was installed.
-        with mock.patch.object(lc, '_stop_after_drain', side_effect=Boom('crash after record')):
+        with mock.patch.object(lifecycle_service, '_stop_after_drain', side_effect=Boom('crash after record')):
             with self.assertRaises(Boom):
                 self.rollback()
         # #127 E: a BaseException during the drain removes the record itself (nothing was stopped or installed), so
@@ -116,7 +122,7 @@ class TransitionCrashTest(Base):
 
     def test_crash_after_snapshot_recovers_to_previous_version(self):
         # incoming holds v1.1.0; the install was not yet touched.
-        with self.crash_on_nth('install_program_files', 1):
+        with self.crash_on_nth(lifecycle_program, 'install_program_files', 1):
             with self.assertRaises(Boom):
                 self.rollback()
         self.assertTrue(self.incoming.exists())
@@ -125,7 +131,7 @@ class TransitionCrashTest(Base):
 
     def test_crash_after_install_recovers_to_previous_version(self):
         # Install already holds v1.0.0; the prune did not run. Restore from incoming, verify, clear.
-        with self.crash_on_nth('_prune', 1):
+        with self.crash_on_nth(lifecycle_program, '_prune', 1):
             with self.assertRaises(Boom):
                 self.rollback()
         self.assertEqual(self.world.tag(), 'v1.0.0')
@@ -144,7 +150,7 @@ class TransitionCrashTest(Base):
 
     def test_crash_after_committing_record_converges_to_target(self):
         # phase=committing written, commit_swap not yet done. The target is installed: keep it, finish the store.
-        with mock.patch.object(lc, 'commit_swap', side_effect=Boom('crash before commit_swap')):
+        with mock.patch.object(lifecycle_snapshot, 'commit_swap', side_effect=Boom('crash before commit_swap')):
             with self.assertRaises(Boom):
                 self.rollback()
         self.assertIn('"phase": "committing"', self.record.read_text())
@@ -161,7 +167,7 @@ class TransitionCrashTest(Base):
             if str(dst).endswith(os.path.join('rollback', 'previous')):
                 raise Boom('crash inside commit_swap os.replace')
             return real_replace(src, dst, *args, **kwargs)
-        with mock.patch.object(lc.os, 'replace', side_effect=replace):
+        with mock.patch.object(os, 'replace', side_effect=replace):
             with self.assertRaises(Boom):
                 self.rollback()
         self.assertIn('"phase": "committing"', self.record.read_text())
@@ -174,7 +180,7 @@ class TransitionCrashTest(Base):
         # commit_swap done (incoming is now previous); history and the record removal did not run.
         def crash_at_history(target, entry):
             raise Boom('crash after commit_swap, before history')
-        with mock.patch.object(lc, 'append_history', side_effect=crash_at_history):
+        with mock.patch.object(lifecycle_transition, 'append_history', side_effect=crash_at_history):
             with self.assertRaises(Boom):
                 self.rollback()
         self.assertFalse(self.incoming.exists())
@@ -184,8 +190,8 @@ class TransitionCrashTest(Base):
 
     def test_crash_during_restore_keeps_record_and_a_retry_converges(self):
         # Health fails; the restore step dies after abort_swap started. A retry from the record converges.
-        with mock.patch.object(lc, 'verified', return_value=False):
-            with mock.patch.object(lc, 'abort_swap', side_effect=Boom('crash in restore')):
+        with mock.patch.object(lifecycle_service, 'verified', return_value=False):
+            with mock.patch.object(lifecycle_snapshot, 'abort_swap', side_effect=Boom('crash in restore')):
                 with self.assertRaises(Boom):
                     self.rollback()
         self.assertTrue(self.record.exists())
@@ -193,7 +199,7 @@ class TransitionCrashTest(Base):
         self.assert_consistent_end('v1.1.0', staged=True)
 
     def test_recovery_history_records_from_and_to_of_the_interrupted_transition(self):
-        with self.crash_on_nth('install_program_files', 1):
+        with self.crash_on_nth(lifecycle_program, 'install_program_files', 1):
             with self.assertRaises(Boom):
                 self.rollback()
         self.recover()
@@ -205,7 +211,7 @@ class TransitionCrashTest(Base):
     def test_exception_in_forward_step_restores_the_current_release_and_reraises(self):
         names = self.names()
         before = program_state(self.install, names)
-        real = lc._prune
+        real = lifecycle_program._prune
         seen = {'count': 0}
 
         def prune(*args, **kwargs):
@@ -213,7 +219,7 @@ class TransitionCrashTest(Base):
             if seen['count'] == 1:
                 raise RuntimeError('forward prune failed')
             return real(*args, **kwargs)
-        with mock.patch.object(lc, '_prune', side_effect=prune):
+        with mock.patch.object(lifecycle_program, '_prune', side_effect=prune):
             with self.assertRaises(RuntimeError):
                 self.rollback()
         self.assertEqual(self.world.tag(), 'v1.1.0')
@@ -228,7 +234,7 @@ class TransitionCrashTest(Base):
     def test_failed_install_restarts_a_running_service_and_removes_the_record(self):
         # One-shot: abort_swap also calls install_program_files to restore, and that restore must succeed.
         self.service.active = True
-        real = lc.install_program_files
+        real = lifecycle_program.install_program_files
         calls = {'count': 0}
 
         def fail_once(*args, **kwargs):
@@ -236,7 +242,7 @@ class TransitionCrashTest(Base):
             if calls['count'] == 1:
                 raise RuntimeError('disk full mid-install')
             return real(*args, **kwargs)
-        with mock.patch.object(lc, 'install_program_files', side_effect=fail_once):
+        with mock.patch.object(lifecycle_program, 'install_program_files', side_effect=fail_once):
             with self.assertRaises(RuntimeError):
                 self.rollback()
         self.assertEqual(self.service.verbs[-1], 'start', 'a running service is started again after a failed install')
@@ -247,7 +253,7 @@ class TransitionCrashTest(Base):
 
     def test_failed_snapshot_restarts_a_running_service_and_removes_the_record(self):
         self.service.active = True
-        with mock.patch.object(lc, 'snapshot', side_effect=RuntimeError('snapshot failed')):
+        with mock.patch.object(lifecycle_snapshot, 'snapshot', side_effect=RuntimeError('snapshot failed')):
             with self.assertRaises(RuntimeError):
                 self.rollback()
         self.assertEqual(self.service.verbs[-1], 'start')
@@ -257,7 +263,7 @@ class TransitionCrashTest(Base):
 
     def test_failed_record_write_refuses_without_stopping_and_leaves_no_record(self):
         # A failed record write happens before stop: nothing is stopped, and no record stays behind.
-        with mock.patch.object(lc, '_write_transition', side_effect=OSError('disk full')):
+        with mock.patch.object(lifecycle_transition, '_write_transition', side_effect=OSError('disk full')):
             with self.assertRaises(OSError):
                 self.rollback()
         self.assertEqual(self.service.verbs, [])

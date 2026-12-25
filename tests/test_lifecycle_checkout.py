@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import lifecycle as lc  # noqa: E402
+import lifecycle_removal  # noqa: E402
 from test_lifecycle_update import Base, REPO  # noqa: E402
 from test_lifecycle_uninstall import UninstallBase  # noqa: E402
 
@@ -92,7 +93,7 @@ class CheckoutUninstallTest(UninstallBase):
         _make_checkout(self.world.install)
         prompts = []
         with self.assertRaisesRegex(lc.LifecycleError, 'is a git checkout'):
-            self.uninstall(purge=True, ask=lambda p: prompts.append(p) or lc.PURGE_WORD)
+            self.uninstall(purge=True, ask=lambda p: prompts.append(p) or lifecycle_removal.PURGE_WORD)
         self.assertEqual(prompts, [], 'the checkout refusal must come before even the purge word prompt')
 
 

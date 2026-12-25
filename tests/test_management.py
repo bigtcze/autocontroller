@@ -795,10 +795,11 @@ class ApplyOperationTests(unittest.TestCase):
 
     def run_apply(self, *, running, runtime_active, verified_ok=True, drain_raises=None):
         from unittest import mock
-        import lifecycle
+        import lifecycle_base
+        import lifecycle_service
         calls = self.calls
 
-        def fake_systemctl(*verb, timeout=120, unit=lifecycle.UNIT):
+        def fake_systemctl(*verb, timeout=120, unit=lifecycle_service.UNIT):
             calls.append(('systemctl', verb, unit))
             return 0
 
@@ -818,13 +819,13 @@ class ApplyOperationTests(unittest.TestCase):
         runtime = {'ActiveState': 'active' if runtime_active else 'inactive', 'SubState': 'running',
                    'MainPID': 1, 'NRestarts': 0}
         with mock.patch.object(self.onboarding, 'ROOT', self.root), \
-             mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]), \
+             mock.patch.object(lifecycle_base, 'agent_markers', return_value=[]), \
              mock.patch.object(self.onboarding.lifecycle, 'controller_running', return_value=running), \
-             mock.patch.object(self.onboarding.lifecycle, 'unit_state', lambda unit=lifecycle.UNIT: runtime), \
+             mock.patch.object(self.onboarding.lifecycle, 'unit_state', lambda unit=lifecycle_service.UNIT: runtime), \
              mock.patch.object(self.onboarding.lifecycle, 'systemctl', fake_systemctl), \
              mock.patch.object(self.onboarding.lifecycle, 'verified', fake_verified), \
              mock.patch.object(self.onboarding.lifecycle, '_stop_after_drain', fake_stop_after_drain), \
-             mock.patch.object(self.onboarding.lifecycle, 'stop_service', lambda: calls.append(('stop_service',))), \
+             mock.patch.object(lifecycle_service, 'stop_service', lambda: calls.append(('stop_service',))), \
              mock.patch.object(self.onboarding.lifecycle, '_stop_unhealthy', lambda t: calls.append(('unhealthy',))):
             try:
                 message = self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0,
@@ -879,6 +880,7 @@ class ApplyOperationTests(unittest.TestCase):
         from unittest import mock
         import lifecycle
 
+        import lifecycle_base
         in_progress = {'schema': 1, 'status': 'applying', 'message': 'applying', 'at': 50.0}
         self.record.write_text(_json.dumps(in_progress), encoding='utf-8')
 
@@ -888,8 +890,9 @@ class ApplyOperationTests(unittest.TestCase):
             yield  # pragma: no cover
 
         with mock.patch.object(self.onboarding.lifecycle, 'operation', refusing_operation), \
+             mock.patch.object(lifecycle_base, 'operation', refusing_operation), \
              mock.patch.object(self.onboarding, 'ROOT', self.root), \
-             mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]):
+             mock.patch.object(lifecycle_base, 'agent_markers', return_value=[]):
             with self.assertRaisesRegex(lifecycle.LifecycleError, 'lifecycle.lock is held'):
                 self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0, sleep=lambda s: None)
         self.assertEqual(_json.loads(self.record.read_text(encoding='utf-8')), in_progress,
@@ -902,6 +905,8 @@ class ApplyOperationTests(unittest.TestCase):
         from unittest import mock
         import lifecycle
 
+        import lifecycle_base
+
         @contextlib.contextmanager
         def operation_then_fail(target):
             yield
@@ -910,8 +915,9 @@ class ApplyOperationTests(unittest.TestCase):
             raise lifecycle.LifecycleError('drain timed out')
 
         with mock.patch.object(self.onboarding.lifecycle, 'operation', operation_then_fail), \
+             mock.patch.object(lifecycle_base, 'operation', operation_then_fail), \
              mock.patch.object(self.onboarding, 'ROOT', self.root), \
-             mock.patch.object(self.onboarding.lifecycle, 'agent_markers', return_value=[]), \
+             mock.patch.object(lifecycle_base, 'agent_markers', return_value=[]), \
              mock.patch.object(self.onboarding, '_apply_under_lock', side_effect=fail_under_lock):
             with self.assertRaisesRegex(lifecycle.LifecycleError, 'drain timed out'):
                 self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0, sleep=lambda s: None)
@@ -924,7 +930,8 @@ class ApplyOperationTests(unittest.TestCase):
         # lifecycle.lock). The shared check ignores the lock reason, so the refusal names the transition and the recover
         # command, and nothing is written or stopped.
         import lifecycle
-        (self.root / lifecycle.storage.ROLLBACK_INCOMING).mkdir(parents=True)
+        import storage
+        (self.root / storage.ROLLBACK_INCOMING).mkdir(parents=True)
         result = self.run_apply(running=True, runtime_active=True)
         self.assertIsInstance(result, lifecycle.LifecycleError)
         self.assertIn('rollback/incoming exists', str(result))
@@ -2320,8 +2327,11 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.write_config({'local': {'name': 'L', 'package': mgmt.COMPAT_PACKAGES['openai'],
                                      'settings': {'baseURL': 'https://a.example/v1'}}})
         self.credentials = [{'id': 'c3', 'integrationID': 'local'}]
+        # management reads the facade's _lifecycle_lock_held; the parts read their own copy. Hold both, so the refusal
+        # is the same whichever reader asks.
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime), \
-                mock.patch('lifecycle._lifecycle_lock_held', return_value=True):
+                mock.patch('lifecycle._lifecycle_lock_held', return_value=True), \
+                mock.patch('lifecycle_base._lifecycle_lock_held', return_value=True):
             with self.assertRaises(mgmt.SettingsBusy):
                 mgmt.provider_delete(self.root, 'local')
         deletes = [c for c in self.calls if c[0] == 'DELETE']
@@ -3670,7 +3680,7 @@ class UpdateLaunchTests(unittest.TestCase):
         previous.mkdir(parents=True, exist_ok=True)
         (previous / 'VERSION').write_text(json.dumps({'tag': 'v1.0.0', 'commit': 'b' * 40}), encoding='utf-8')
         if present:
-            # A real program set must list release_artifacts.py among its executables (lifecycle._check_program).
+            # A real program set must list release_artifacts.py among its executables (lifecycle_program._check_program).
             program = {'schema': 2, 'executable': ['release_artifacts.py'], 'data': list(data_names), 'dirs': []}
             (previous / 'PROGRAM.json').write_text(json.dumps(program), encoding='utf-8')
 
@@ -3698,8 +3708,8 @@ class UpdateLaunchTests(unittest.TestCase):
         self.assertIsNone(doc['rollback']['web_unit'])
 
     def test_a_running_record_with_no_unit_and_no_lock_reads_as_interrupted(self):
-        lc = __import__('lifecycle')
-        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+        import lifecycle_transition
+        lifecycle_transition.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
                                message='update is running', started=1.0)
         doc = mgmt.updates_status(self.install)
         self.assertEqual(doc['record']['status'], 'interrupted')
@@ -3709,8 +3719,8 @@ class UpdateLaunchTests(unittest.TestCase):
 
     def test_a_running_record_with_an_unreadable_unit_is_unknown_not_interrupted(self):
         # #127 F2: an unreadable unit proves nothing. The record is unknown, and no interrupted recovery text is shown.
-        lc = __import__('lifecycle')
-        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+        import lifecycle_transition
+        lifecycle_transition.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
                                message='update is running', started=1.0)
         self.states['autocontroller-update.service'] = None
         doc = mgmt.updates_status(self.install)
@@ -3720,8 +3730,8 @@ class UpdateLaunchTests(unittest.TestCase):
 
     def test_a_running_record_with_an_inactive_unit_and_no_lock_is_still_interrupted(self):
         # The readable side of F2: a unit that was read and is not loaded still ends the run as interrupted.
-        lc = __import__('lifecycle')
-        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+        import lifecycle_transition
+        lifecycle_transition.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
                                message='update is running', started=1.0)
         self.states['autocontroller-update.service'] = {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0,
                                                        'NRestarts': 0}
@@ -3741,8 +3751,8 @@ class UpdateLaunchTests(unittest.TestCase):
         self.assertIn(lifecycle.RECOVER_HINT, doc['recovery'])
 
     def test_a_running_record_with_the_update_unit_loaded_stays_running(self):
-        lc = __import__('lifecycle')
-        lc.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
+        import lifecycle_transition
+        lifecycle_transition.write_action_record(self.install, 'update', 'running', from_tag='v1.0.0', to_tag='v1.1.0',
                                message='update is running', started=1.0)
         self.states['autocontroller-update.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
                                                        'NRestarts': 0}
@@ -3751,8 +3761,8 @@ class UpdateLaunchTests(unittest.TestCase):
     def test_a_refused_launch_leaves_an_older_completed_record_as_the_older_result(self):
         # A launch refused up front never writes the record: the older finished result stays, labelled with its own
         # action and times, and the refusal is what the POST returned (not a new record for this launch).
-        lc = __import__('lifecycle')
-        lc.write_action_record(self.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
+        import lifecycle_transition
+        lifecycle_transition.write_action_record(self.install, 'update', 'completed', from_tag='v1.0.0', to_tag='v1.1.0',
                                message='updated v1.0.0 -> v1.1.0', started=1.0, finished=2.0)
         self.states['autocontroller-apply.service'] = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 9,
                                                        'NRestarts': 0}
@@ -3763,9 +3773,9 @@ class UpdateLaunchTests(unittest.TestCase):
         self.assertEqual(doc['record']['finished'], 2.0)
 
     def test_the_record_message_is_scrubbed_before_it_reaches_the_browser(self):
-        lc = __import__('lifecycle')
+        import lifecycle_transition
         secret = 'ghp_' + 'A' * 36
-        lc.write_action_record(self.install, 'update', 'failed', from_tag='v1.0.0', to_tag='v1.2.3',
+        lifecycle_transition.write_action_record(self.install, 'update', 'failed', from_tag='v1.0.0', to_tag='v1.2.3',
                                message=f'gh failed with token {secret} at {self.install}/state', started=1.0,
                                finished=2.0)
         doc = mgmt.updates_status(self.install)

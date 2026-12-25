@@ -118,7 +118,7 @@ class ActivationLockTest(unittest.TestCase):
     def test_activation_retires_the_marker_a_legacy_request_names_before_workers_start(self):
         # #127 V2 2d: the request is processed inside activation, under lifecycle.lock, so no worker can see the marker.
         import controller_db as cdb
-        import lifecycle
+        import lifecycle_legacy
         self.lock.write_text("")
         config = {"projects": [{"name": "alpha", "repo": "example-owner/alpha", "directory": str(self.root / "checkout"),
                                 "enabled": False}]}
@@ -130,17 +130,17 @@ class ActivationLockTest(unittest.TestCase):
             row = store.load_execution("alpha")
         finally:
             store.close()
-        lifecycle.write_legacy_request(self.root, "a1b2c3d4e5f60718", [{
+        lifecycle_legacy.write_legacy_request(self.root, "a1b2c3d4e5f60718", [{
             "name": "alpha", "execution_id": row["id"], "session_id": row["session_id"], "started_at": row["started_at"]}])
         store = self.ctl.activate_in_process(self.state, config, self.lock)
         try:
             self.assertIsNone(store.load_execution("alpha"))
         finally:
             store.close()
-        self.assertFalse(lifecycle.legacy_request_path(self.root).exists())
+        self.assertFalse(lifecycle_legacy.legacy_request_path(self.root).exists())
 
     def test_a_database_the_wizard_created_before_the_first_start_activates_and_syncs_its_projects(self):
-        # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle._create_fresh_database). The
+        # #126 B1: the web/CLI wizard creates controller.db on a fresh install (lifecycle_database._create_fresh_database). The
         # controller's first start then finds an existing current-schema database: no legacy import, no OMO role import,
         # no runtime restart, but its config projects are still registered.
         import lifecycle
@@ -259,7 +259,8 @@ class CandidateTest(unittest.TestCase):
         # #127 V2 2d: processing is an active-activation step under lifecycle.lock. A candidate boot is read-only: it
         # must not call process_legacy_request, and it must leave the request file byte-identical.
         import lifecycle
-        request = lifecycle.legacy_request_path(self.state.parent)
+        import lifecycle_legacy
+        request = lifecycle_legacy.legacy_request_path(self.state.parent)
         request.write_text('{"schema": 1, "transition_id": "a1b2c3d4e5f60718", "projects": []}')
         before = request.read_bytes()
         with mock.patch.object(lifecycle, "process_legacy_request") as process:

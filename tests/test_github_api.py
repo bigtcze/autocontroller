@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import github_api as gapi  # noqa: E402
-import lifecycle  # noqa: E402
+import lifecycle_projects  # noqa: E402
 import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
 
@@ -970,7 +970,7 @@ class StatusTests(unittest.TestCase):
                       "resources": {"core": {"limit": 5000, "remaining": 4200, "reset": 1900, "observed_at": 3900}},
                       "cooldowns": {"secondary": {"until": 4500, "reason": "x"}},
                       "counters": {"app": {"1": {"cli": 3, "http": 7, "no_headers": 1}}}})
-        fresh = "\n".join(lifecycle.github_api_lines(path, now=now))
+        fresh = "\n".join(lifecycle_projects.github_api_lines(path, now=now))
         self.assertIn("github api state: fresh", fresh)
         self.assertIn("gh CLI invocations 3", fresh)
         self.assertIn("HTTP requests (measured) 7", fresh)
@@ -979,7 +979,7 @@ class StatusTests(unittest.TestCase):
         self.assertIn("github core: remaining 4200/5000, reset 1900, observed 1970-01-01T01:05:00Z", fresh)
         self.assertNotIn("(stale)", fresh.split("github cooldown")[0])
 
-        stale = "\n".join(lifecycle.github_api_lines(path, now=now + 1000))
+        stale = "\n".join(lifecycle_projects.github_api_lines(path, now=now + 1000))
         self.assertIn("github api state: stale", stale)
         self.assertIn("github core (stale): remaining 4200/5000", stale)
         self.assertIn("(stale)", stale)
@@ -987,9 +987,9 @@ class StatusTests(unittest.TestCase):
         recorded = tmp / "recorded.json"
         _write(recorded, {"saved_at": 3900, "counters": {"app": {"1": {"cli": 1, "http": 1, "points": 12}}}})
         self.assertIn("GraphQL points (reported by GitHub for controller queries) 12",
-                      "\n".join(lifecycle.github_api_lines(recorded, now=now)))
+                      "\n".join(lifecycle_projects.github_api_lines(recorded, now=now)))
 
-        missing = "\n".join(lifecycle.github_api_lines(tmp / "absent.json", now=now))
+        missing = "\n".join(lifecycle_projects.github_api_lines(tmp / "absent.json", now=now))
         self.assertIn("github api: unknown", missing)
 
 

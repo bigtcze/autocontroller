@@ -35,7 +35,12 @@ EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'guard_api.py', 'guard_ses
                             'storage_connection.py', 'storage_schema.py', 'storage_projects.py', 'storage_tasks.py',
                             'storage_executions.py', 'storage_releases.py', 'storage_quota.py', 'storage_models.py',
                             'storage_transaction.py', 'storage_import.py',
-                            'github_api.py', 'dco.py', 'onboarding.py', 'lifecycle.py', 'storage.py', 'state_copy.py',
+                            'github_api.py', 'dco.py',
+                            'lifecycle_base.py', 'lifecycle_liveness.py', 'lifecycle_database.py', 'lifecycle_program.py',
+                            'lifecycle_projects.py', 'lifecycle_release.py', 'lifecycle_service.py', 'lifecycle_snapshot.py',
+                            'lifecycle_legacy.py', 'lifecycle_project_recovery.py', 'lifecycle_engram.py', 'lifecycle_units.py',
+                            'lifecycle_diagnostics.py', 'lifecycle_removal.py', 'lifecycle_transition.py',
+                            'onboarding.py', 'lifecycle.py', 'storage.py', 'state_copy.py',
                             'install.sh', 'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
                             'ast_grep_tools.py', 'management.py', 'web_app.py')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',

@@ -15,11 +15,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
+import storage  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
 
 
 class TransientUnitAndLockRefusalTest(Base):
-    """Decision 1: a loaded apply/onboarding unit and a held lifecycle.lock refuse before anything is stopped."""
+    """A loaded apply/onboarding unit and a held lifecycle.lock refuse before anything is stopped."""
 
     def assert_nothing_stopped(self):
         self.assertEqual(self.service.verbs, [])
@@ -41,11 +45,11 @@ class TransientUnitAndLockRefusalTest(Base):
         self.assertEqual(self.world.tag(), 'v1.1.0')
 
     def test_unreadable_transient_unit_state_refuses_fail_closed(self):
-        def unreadable(unit=lc.UNIT, timeout=120):
-            if unit != lc.UNIT:
+        def unreadable(unit=lifecycle_service.UNIT, timeout=120):
+            if unit != lifecycle_service.UNIT:
                 raise lc.LifecycleError('systemctl show exited 1; the unit state is unknown')
             return self.service.unit_state()
-        lc.unit_state = unreadable
+        lifecycle_service.unit_state = unreadable  # read by lifecycle_service's own functions
         with self.assertRaisesRegex(lc.LifecycleError, 'unit state is unknown'):
             self.update()
         self.assert_nothing_stopped()
@@ -88,11 +92,11 @@ class TransientUnitAndLockRefusalTest(Base):
             self.assertIsNotNone(store)
         finally:
             store.close()
-        self.assertTrue((self.world.install / 'state' / lc.storage.DB_NAME).is_file())
+        self.assertTrue((self.world.install / 'state' / storage.DB_NAME).is_file())
 
 
 class InterruptedSwapCrashSafetyTest(Base):
-    """Decision 2c-7 crash case: an interrupted install_program_files can leave a tree with a new lifecycle.py and a
+    """Crash case: an interrupted install_program_files can leave a tree with a new lifecycle.py and a
     missing or old state_copy.py. recover must still restore the program files; a state restore that needs the
     missing module must refuse before any service starts."""
 
@@ -101,16 +105,16 @@ class InterruptedSwapCrashSafetyTest(Base):
         self.update()
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.service.verbs.clear()
-        self.record = self.world.install / lc.storage.TRANSITION_RECORD
-        self.incoming = self.world.install / lc.storage.ROLLBACK_INCOMING
+        self.record = self.world.install / storage.TRANSITION_RECORD
+        self.incoming = self.world.install / storage.ROLLBACK_INCOMING
 
     def interrupt_rollback_with_state_module_missing(self):
         """The crash: incoming holds v1.1.0, the install already has v1.0.0, and the installed state_copy.py is gone."""
         install = self.world.install
         previous = install / 'rollback' / 'previous'
-        prev_program, prev_absent = lc.snapshot_program(previous)
-        lc.snapshot(install, self.incoming, lc.installed_program(install))
-        lc.install_program_files(previous, install, prev_program, prev_absent)
+        prev_program, prev_absent = lifecycle_snapshot.snapshot_program(previous)
+        lifecycle_snapshot.snapshot(install, self.incoming, lc.installed_program(install))
+        lifecycle_program.install_program_files(previous, install, prev_program, prev_absent)
         (install / 'state_copy.py').unlink()
         self.record.parent.mkdir(mode=0o700, exist_ok=True)
         self.record.write_text(json.dumps({'id': 'x', 'action': 'rollback', 'from': 'v1.1.0', 'to': 'v1.0.0',
@@ -139,8 +143,9 @@ class InterruptedSwapCrashSafetyTest(Base):
         import tempfile as tf
         with tf.TemporaryDirectory(prefix='crash-tree-') as tmp:
             tree = Path(tmp)
-            for name in ('lifecycle.py', *(p.name for p in ROOT.glob('storage*.py')), 'release_artifacts.py', 'release_policy.py', 'github_api.py',
-                         'ai_quota.py'):
+            for name in ('lifecycle.py', *(p.name for p in ROOT.glob('lifecycle_*.py')),
+                         *(p.name for p in ROOT.glob('storage*.py')), 'release_artifacts.py', 'release_policy.py',
+                         'github_api.py', 'ai_quota.py'):
                 (tree / name).write_bytes((ROOT / name).read_bytes())
             self.assertFalse((tree / 'state_copy.py').exists())
             proc = subprocess.run([sys.executable, '-c', 'import lifecycle; print("import-ok")'], cwd=tree,
@@ -153,7 +158,7 @@ class InterruptedSwapCrashSafetyTest(Base):
         dest = install / 'rollback' / 'probe-store'
         with mock.patch.dict(sys.modules, {'state_copy': None}):
             with self.assertRaisesRegex(lc.LifecycleError, 'state_copy.py is missing or unreadable'):
-                lc.snapshot(install, dest, state_entries=[])
+                lifecycle_snapshot.snapshot(install, dest, state_entries=[])
         self.assertFalse(dest.exists())
         self.assertFalse((dest.with_name(dest.name + '.new')).exists())
 

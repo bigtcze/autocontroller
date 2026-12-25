@@ -329,6 +329,7 @@ class RolesSetRefusesSchemaOne(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from unittest import mock
+        import lifecycle_base
         import onboarding
         import storage
         from test_omo_import import schema_one_database
@@ -346,7 +347,7 @@ class RolesSetRefusesSchemaOne(unittest.TestCase):
                 conn.close()
             before = db.read_bytes()
             with mock.patch.object(onboarding, 'ROOT', root), \
-                 mock.patch.object(onboarding.lifecycle, 'agent_markers', return_value=[]):
+                 mock.patch.object(lifecycle_base, 'agent_markers', return_value=[]):
                 with self.assertRaises(onboarding.lifecycle.LifecycleError) as caught:
                     onboarding.roles_action(['set', 'oracle', 'example-provider/big'])
             self.assertEqual(db.read_bytes(), before, 'roles set never modifies the database it refuses')

@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import lifecycle_program  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 
 
@@ -102,7 +103,7 @@ class InstallProgramFilesTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_copies_every_listed_file_with_install_modes(self):
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         for name in ra.EXECUTABLE_PROGRAM_FILES:
             with self.subTest(name=name):
                 self.assertEqual(os.stat(self.target / name).st_mode & 0o777, 0o700)
@@ -120,31 +121,31 @@ class InstallProgramFilesTest(unittest.TestCase):
         executable = re.search(r'for file in ([^;]+); do\n\s+\[\[ "\$SOURCE/\$file"', text)
         self.assertIsNotNone(executable)
         self.assertEqual(tuple(executable.group(1).split()), ra.EXECUTABLE_PROGRAM_FILES)
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         written = sorted(p.name for p in self.target.iterdir() if p.is_file() and p.name not in ra.GENERATED_FILES)
         self.assertEqual(written, sorted(ra.EXECUTABLE_PROGRAM_FILES + ra.DATA_PROGRAM_FILES))
 
     def test_lifecycle_module_is_a_program_file(self):
         self.assertIn('lifecycle.py', ra.EXECUTABLE_PROGRAM_FILES)
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         self.assertTrue((self.target / 'lifecycle.py').is_file())
 
     def test_stale_generated_files_removed_when_source_has_none(self):
         (self.target / 'VERSION').write_text('{"tag": "v0.0.1"}\n')
         (self.target / 'MANIFEST.sha256').write_text('old\n')
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         self.assertFalse((self.target / 'VERSION').exists())
         self.assertFalse((self.target / 'MANIFEST.sha256').exists())
 
     def test_generated_files_copied_when_source_has_them(self):
         (self.source / 'VERSION').write_text('{"tag": "v1.2.3"}\n')
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         self.assertEqual((self.target / 'VERSION').read_text(), '{"tag": "v1.2.3"}\n')
 
     def test_leaves_unlisted_files_untouched(self):
         (self.target / 'config.json').write_text('{"projects": []}\n')
         (self.target / 'state').mkdir()
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         self.assertEqual((self.target / 'config.json').read_text(), '{"projects": []}\n')
         self.assertTrue((self.target / 'state').is_dir())
 
@@ -152,7 +153,7 @@ class InstallProgramFilesTest(unittest.TestCase):
         leftover = self.target / '.tests.new'
         leftover.mkdir()
         (leftover / 'junk').write_text('x')
-        lc.install_program_files(self.source, self.target)
+        lifecycle_program.install_program_files(self.source, self.target)
         self.assertFalse(leftover.exists())
         self.assertFalse((self.target / 'tests' / 'junk').exists())
 

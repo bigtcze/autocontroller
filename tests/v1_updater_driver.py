@@ -175,12 +175,17 @@ def recover_main(install: Path, expect_error: str | None) -> dict:
     sys.path.insert(0, str(HELPER.parent.parent))  # this release's own onboarding and lifecycle
     import onboarding
     import lifecycle as lc
+    import lifecycle_service
     svc = {'active': False}
-    lc.unit_state = lambda: {'ActiveState': 'active' if svc['active'] else 'inactive', 'SubState': 'running' if svc['active'] else 'dead', 'MainPID': 1001 if svc['active'] else 0, 'NRestarts': 0}
-    lc.stop_service = lambda: svc.update(active=False)
-    lc.start_service = lambda: svc.update(active=True) or True
-    lc.run_check = lambda target: True
-    lc.process_start_ticks = lambda pid: 100000 + pid
+    unit_state = lambda: {'ActiveState': 'active' if svc['active'] else 'inactive', 'SubState': 'running' if svc['active'] else 'dead', 'MainPID': 1001 if svc['active'] else 0, 'NRestarts': 0}
+    # unit_state is read both by onboarding (through the facade) and by lifecycle_service's own functions.
+    lc.unit_state = unit_state
+    lifecycle_service.unit_state = unit_state
+    # The rest are read by lifecycle_service (the owner) only.
+    lifecycle_service.stop_service = lambda: svc.update(active=False)
+    lifecycle_service.start_service = lambda: svc.update(active=True) or True
+    lifecycle_service.run_check = lambda target: True
+    lifecycle_service.process_start_ticks = lambda pid: 100000 + pid
     argv = ['autocontroller', 'update', '--recover', '--yes', '--install-root', str(install)]
     env = {k: os.environ[k] for k in ('PATH', 'HOME') if k in os.environ}  # keep the shims and the temporary HOME
     with mock.patch.object(sys, 'argv', argv), mock.patch.dict(onboarding.os.environ, env, clear=True):

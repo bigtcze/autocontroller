@@ -27,15 +27,17 @@ ROOT = TESTS.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import lifecycle as lc  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_units  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import Base, RESTART_HELPER  # noqa: E402
 
 RUNTIME = lc.RUNTIME_UNIT
 WEB = lc.WEB_UNIT
-CONTROLLER = lc.UNIT
+CONTROLLER = lifecycle_service.UNIT
 V1_1_CONTROLLER_ONLY = {'executable': (), 'data': (CONTROLLER,), 'dirs': ()}
 # Captured at import, before any Base.setUp replaces it with the recorder: the G5 tests need the real verb choice.
-REAL_ENABLE_NEW_UNITS = lc._enable_new_units
+REAL_ENABLE_NEW_UNITS = lifecycle_units._enable_new_units
 
 
 class UnitLinkBase(Base):
@@ -55,8 +57,8 @@ class UnitLinkBase(Base):
         def logged_stop(units=None):
             self.events.append(('stop', None if units is None else tuple(units)))
             return real_stop(units)
-        lc.start_service = logged_start
-        lc.stop_service = logged_stop
+        lifecycle_service.start_service = logged_start
+        lifecycle_service.stop_service = logged_stop
         self.reload_failures: list[int] = []  # call numbers (1-based) of daemon-reload that must fail
         self.reload_calls = 0
 
@@ -65,7 +67,7 @@ class UnitLinkBase(Base):
             self.events.append(('daemon-reload',))
             if self.reload_calls in self.reload_failures:
                 raise lc.LifecycleError('systemctl daemon-reload failed; run it manually')
-        lc._daemon_reload = logged_reload
+        lifecycle_units._daemon_reload = logged_reload
 
     def update(self, **kw):
         kw.setdefault('unit_dir', self.unit_dir)
@@ -122,19 +124,19 @@ class StartStopFollowTheTreeTest(unittest.TestCase):
         return calls
 
     def test_start_of_a_v1_1_x_tree_starts_only_the_controller(self):
-        calls = self.systemctl_calls(lambda: lc.start_service((CONTROLLER,)))
+        calls = self.systemctl_calls(lambda: lifecycle_service.start_service((CONTROLLER,)))
         self.assertEqual(calls, [CONTROLLER])
 
     def test_start_of_a_v2_tree_starts_the_runtime_unit_then_the_controller(self):
-        calls = self.systemctl_calls(lambda: lc.start_service((CONTROLLER, RUNTIME)))
+        calls = self.systemctl_calls(lambda: lifecycle_service.start_service((CONTROLLER, RUNTIME)))
         self.assertEqual(calls, [RUNTIME, CONTROLLER])
 
     def test_stop_of_a_v1_1_x_tree_never_touches_a_runtime_unit_it_does_not_declare(self):
-        calls = self.systemctl_calls(lambda: lc.stop_service((CONTROLLER,)))
+        calls = self.systemctl_calls(lambda: lifecycle_service.stop_service((CONTROLLER,)))
         self.assertEqual(calls, [CONTROLLER])
 
     def test_stop_of_a_v2_tree_stops_the_controller_then_the_runtime(self):
-        calls = self.systemctl_calls(lambda: lc.stop_service((CONTROLLER, RUNTIME)))
+        calls = self.systemctl_calls(lambda: lifecycle_service.stop_service((CONTROLLER, RUNTIME)))
         self.assertEqual(calls, [CONTROLLER, RUNTIME])
 
 
@@ -212,7 +214,7 @@ class EnableCrashTest(UnitLinkBase):
         def die(names, *, service_active=True):
             raise self.Boom('crash while enabling the new units')
 
-        with mock.patch.object(lc, '_enable_new_units', side_effect=die):
+        with mock.patch.object(lifecycle_units, '_enable_new_units', side_effect=die):
             with self.assertRaises(self.Boom):
                 self.update()
         self.assertTrue(self.record.exists(), 'the record stays for recover')
@@ -283,7 +285,7 @@ class ForeignControllerUnitTest(UnitLinkBase):
         self.unit_dir.mkdir(exist_ok=True)
         elsewhere = self.world.install.parent / 'other-controller.service'
         elsewhere.write_text('[Unit]\n', encoding='utf-8')
-        os.symlink(elsewhere, self.unit_dir / lc.UNIT)
+        os.symlink(elsewhere, self.unit_dir / lifecycle_service.UNIT)
         return elsewhere
 
     def test_update_refuses_a_foreign_controller_unit_before_any_stop(self):
@@ -293,7 +295,7 @@ class ForeignControllerUnitTest(UnitLinkBase):
             self.update()
         self.assertEqual(self.service.verbs, [], 'refused before any stop')
         self.assertEqual(self.world.tag(), 'v1.0.0')
-        self.assertEqual(Path(os.readlink(self.link(lc.UNIT))), elsewhere, 'the foreign link is left as it was')
+        self.assertEqual(Path(os.readlink(self.link(lifecycle_service.UNIT))), elsewhere, 'the foreign link is left as it was')
 
     def test_rollback_refuses_a_foreign_controller_unit_before_any_stop(self):
         self.update()
@@ -326,7 +328,7 @@ class ForeignControllerUnitTest(UnitLinkBase):
     def test_absent_controller_unit_is_allowed(self):
         self.make_v1_1_1_install()
         self.unit_dir.mkdir(exist_ok=True)
-        self.assertFalse(self.link(lc.UNIT).exists() or self.link(lc.UNIT).is_symlink())
+        self.assertFalse(self.link(lifecycle_service.UNIT).exists() or self.link(lifecycle_service.UNIT).is_symlink())
         self.update()
         self.assertEqual(self.world.tag(), 'v1.1.0')
 
@@ -424,7 +426,7 @@ class RecoverEnableVerbTest(UnitLinkBase):
         self.assertEqual(self.world.tag(), 'v1.1.0')
         self.assertFalse((self.world.install / storage.ROLLBACK_INCOMING).exists())
         self.record = self.world.install / storage.TRANSITION_RECORD
-        lc._enable_new_units = REAL_ENABLE_NEW_UNITS  # Base.setUp restores the real function at teardown
+        lifecycle_units._enable_new_units = REAL_ENABLE_NEW_UNITS  # Base.setUp restores the real function at teardown
         self.service.verbs.clear()
         self.events.clear()
 
@@ -440,7 +442,7 @@ class RecoverEnableVerbTest(UnitLinkBase):
         def fake_run(argv, **kw):
             calls.append(list(argv))
             return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
-        with mock.patch.object(lc.subprocess, 'run', side_effect=fake_run):
+        with mock.patch.object(subprocess, 'run', side_effect=fake_run):
             result = lc.recover(self.world.install, yes=True, environ={}, drain_timeout=60, health_seconds=2,
                                 sleep=self.world.answering_sleep, clock=self.world.clock, check=lambda: True,
                                 ask=lambda prompt: 'y', unit_dir=self.unit_dir)
@@ -496,13 +498,13 @@ class CommittedRollbackTest(UnitLinkBase):
         super().setUp()
         self.wants = self.unit_dir / 'default.target.wants'
         self.stop_codes: dict[str, int] = {}  # unit -> exit code of its `stop` (default 0)
-        real_systemctl = lc.systemctl
-        self.addCleanup(setattr, lc, 'systemctl', real_systemctl)
+        real_systemctl = lifecycle_service.systemctl
+        self.addCleanup(setattr, lifecycle_service, 'systemctl', real_systemctl)
 
-        def fake_systemctl(*verb, timeout=120, unit=lc.UNIT):
+        def fake_systemctl(*verb, timeout=120, unit=lifecycle_service.UNIT):
             self.events.append(('systemctl', verb[0], unit, os.path.lexists(self.link(unit))))
             return self.stop_codes.get(unit, 0) if verb == ('stop',) else 0
-        lc.systemctl = fake_systemctl
+        lifecycle_service.systemctl = fake_systemctl
 
     def enable_by_hand(self, unit: str, through_unit_link: bool = True):
         self.wants.mkdir(parents=True, exist_ok=True)
@@ -530,7 +532,7 @@ class CommittedRollbackTest(UnitLinkBase):
 
     def crash_after_commit(self):
         """The rollback commits, then the process dies before the unit cleanup starts."""
-        with mock.patch.object(lc, '_retire_undeclared_units', side_effect=SimulatedCrash):
+        with mock.patch.object(lifecycle_units, '_retire_undeclared_units', side_effect=SimulatedCrash):
             with self.assertRaises(SimulatedCrash):
                 self.roll_back()
         self.assertEqual(self.world.tag(), 'v1.0.0', 'the rollback is committed')
@@ -576,7 +578,7 @@ class CommittedRollbackTest(UnitLinkBase):
         # about it. The fixture stubs _try_restart_web; this test restores the real helper and records every systemctl
         # call it makes, so a try-restart of the retired unit would be seen.
         self.migrate_to_v2()
-        lc._try_restart_web = RESTART_HELPER
+        lifecycle_units._try_restart_web = RESTART_HELPER
         argv_calls: list[list[str]] = []
 
         def fake_run(argv, **kw):
@@ -638,16 +640,16 @@ class CommittedRollbackTest(UnitLinkBase):
     def roll_back_with_failed_runtime_stop(self, state: str) -> str:
         self.migrate_to_v2()
         self.stop_codes[RUNTIME] = 5
-        real_state = lc.unit_state
+        real_state = lifecycle_service.unit_state
 
-        def fake_state(unit=lc.UNIT, timeout=120):
+        def fake_state(unit=lifecycle_service.UNIT, timeout=120):
             if unit != RUNTIME:
                 return real_state(unit, timeout)
             if state == 'unreadable':
                 raise lc.LifecycleError('systemctl show failed')
             return {'ActiveState': state, 'SubState': 'running' if state == 'active' else 'dead', 'MainPID': 0,
                     'NRestarts': 0}
-        with mock.patch.object(lc, 'unit_state', fake_state):
+        with mock.patch.object(lifecycle_service, 'unit_state', fake_state):
             result = self.roll_back()
         self.assertEqual(self.world.tag(), 'v1.0.0')
         self.assert_retired()
@@ -661,7 +663,7 @@ class CommittedRollbackTest(UnitLinkBase):
             self.events.append(('daemon-reload',))
             if not os.path.lexists(self.link(RUNTIME)):
                 raise lc.LifecycleError('systemctl daemon-reload failed; run it manually')
-        lc._daemon_reload = reload_fails_once_the_units_are_gone
+        lifecycle_units._daemon_reload = reload_fails_once_the_units_are_gone
         result = self.roll_back()
         self.assertEqual(self.world.tag(), 'v1.0.0')
         self.assertIn('warning: systemctl --user daemon-reload failed', result)

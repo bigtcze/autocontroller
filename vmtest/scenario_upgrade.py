@@ -162,7 +162,7 @@ def unit_links(ctx, unit: str) -> tuple[bool, bool]:
     link (`test -L`) and its target must exist (`test -e`: `readlink -f` alone still prints a path for a dangling
     link), then `readlink -f` is compared with INSTALL/<unit>. The raw readlink text is not compared: systemd may write
     the wants link as a relative target or point it at the unit link in ~/.config/systemd/user, and the product accepts
-    those forms (lifecycle._owned_wants_link)."""
+    those forms (lifecycle_units._owned_wants_link)."""
     unit_path = f'{GUEST_HOME}/.config/systemd/user/{unit}'
     wants_path = f'{GUEST_HOME}/.config/systemd/user/default.target.wants/{unit}'
     result = []

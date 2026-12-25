@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location('controller_stale', DIR / 'autonom
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
 import lifecycle as lc  # noqa: E402
+import lifecycle_service  # noqa: E402
 
 
 class _Event:
@@ -90,7 +91,7 @@ class DoctorStaleRequestTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.target = Path(tmp.name) / 'install'
         (self.target / 'state').mkdir(parents=True, mode=0o700)
-        self.request = self.target / 'state' / lc.DRAIN_REQUEST
+        self.request = self.target / 'state' / lifecycle_service.DRAIN_REQUEST
         self.request.write_text(json.dumps({'nonce': 'n1', 'requested_at': 1}))
         self.unit = Path(tmp.name) / 'units'
         self.bin = Path(tmp.name) / 'bin'

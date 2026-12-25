@@ -27,6 +27,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import lifecycle as lc  # noqa: E402
+import lifecycle_engram  # noqa: E402
+import lifecycle_liveness  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_projects  # noqa: E402
+import lifecycle_service  # noqa: E402
 import memory  # noqa: E402
 import onboarding  # noqa: E402
 import release_artifacts as ra  # noqa: E402
@@ -83,18 +88,18 @@ class OwnProgramSetCoverageTest(unittest.TestCase):
     def test_v1_shaped_tree_with_a_smaller_own_set_reports_no_coverage_problem(self):
         # This release's ra declares ai_quota.py, github_api.py, opencode_probe.py; the v1.0.0 tree does not.
         self.assertTrue(set(ra.EXECUTABLE_PROGRAM_FILES) - set(self.V1_EXECUTABLE))
-        self.assertEqual([p for p in lc.manifest_problems(self.target) if 'not covered' in p], [])
-        self.assertEqual(lc.manifest_problems(self.target), [])
+        self.assertEqual([p for p in lifecycle_program.manifest_problems(self.target) if 'not covered' in p], [])
+        self.assertEqual(lifecycle_program.manifest_problems(self.target), [])
 
     def test_tree_missing_a_file_its_own_program_json_lists_still_fails(self):
         (self.target / 'lifecycle.py').unlink()
         self.write_manifest()  # the manifest now omits lifecycle.py, which the tree's own PROGRAM.json still lists
-        self.assertIn('program file not covered by manifest: lifecycle.py', lc.manifest_problems(self.target))
+        self.assertIn('program file not covered by manifest: lifecycle.py', lifecycle_program.manifest_problems(self.target))
 
     def test_program_json_listing_a_file_absent_from_the_manifest_fails_coverage(self):
         lines = (self.target / 'MANIFEST.sha256').read_text().splitlines()
         (self.target / 'MANIFEST.sha256').write_text('\n'.join(l for l in lines if not l.endswith('  memory.py')) + '\n')
-        self.assertIn('program file not covered by manifest: memory.py', lc.manifest_problems(self.target))
+        self.assertIn('program file not covered by manifest: memory.py', lifecycle_program.manifest_problems(self.target))
 
 
 class IntegrityTest(unittest.TestCase):
@@ -108,7 +113,7 @@ class IntegrityTest(unittest.TestCase):
         self.bin_dir = self.links / 'bin'
         self.unit_dir.mkdir()
         self.bin_dir.mkdir()
-        (self.unit_dir / lc.UNIT).symlink_to(self.target / 'autocontroller.service')
+        (self.unit_dir / lifecycle_service.UNIT).symlink_to(self.target / 'autocontroller.service')
         (self.bin_dir / 'autocontroller').symlink_to(self.target / 'onboarding.py')
         write_manifest(self.target)
 
@@ -131,16 +136,16 @@ class IntegrityTest(unittest.TestCase):
 
     def test_source_checkout_without_manifest_is_not_flagged(self):
         (self.target / 'MANIFEST.sha256').unlink()
-        self.assertEqual(lc.manifest_problems(self.target), [])
+        self.assertEqual(lifecycle_program.manifest_problems(self.target), [])
 
     def test_manifest_that_omits_a_program_file_is_a_failure(self):
         lines = (self.target / 'MANIFEST.sha256').read_text().splitlines()
         (self.target / 'MANIFEST.sha256').write_text('\n'.join(l for l in lines if 'memory.py' not in l) + '\n')
-        self.assertIn('program file not covered by manifest: memory.py', lc.manifest_problems(self.target))
+        self.assertIn('program file not covered by manifest: memory.py', lifecycle_program.manifest_problems(self.target))
 
     def test_malformed_manifest_line_is_a_failure(self):
         (self.target / 'MANIFEST.sha256').write_text('not a digest line\n')
-        self.assertEqual(lc.manifest_problems(self.target), ['MANIFEST.sha256 has a malformed line'])
+        self.assertEqual(lifecycle_program.manifest_problems(self.target), ['MANIFEST.sha256 has a malformed line'])
 
     def test_dangling_owned_unit_link_is_a_failure(self):
         (self.target / 'autocontroller.service').unlink()
@@ -183,7 +188,7 @@ class IntegrityTest(unittest.TestCase):
     def test_leftover_drain_request_without_lock_is_a_stale_failure(self):
         # S2: no operation holds lifecycle.lock, so the request is stale (fully covered in test_drain_staleness).
         (self.target / 'state').mkdir(exist_ok=True)
-        (self.target / 'state' / lc.DRAIN_REQUEST).write_text('{}')
+        (self.target / 'state' / lifecycle_service.DRAIN_REQUEST).write_text('{}')
         failures, _ = self.diagnose()
         self.assertTrue(any('stale state/drain.request' in f for f in failures), failures)
 
@@ -282,12 +287,12 @@ class RealArchiveInstallTest(unittest.TestCase):
         self.install.mkdir(mode=0o700)
         extracted = base / 'extracted'
         ra.safe_extract(dist / ra.ARCHIVE_NAME.format(tag='v9.9.9'), extracted)
-        lc.install_program_files(extracted, self.install)
+        lifecycle_program.install_program_files(extracted, self.install)
         (self.install / 'config.json').write_text('{"projects": []}\n')
         self.links = base / 'links'
         (self.links / 'units').mkdir(parents=True)
         (self.links / 'bin').mkdir()
-        (self.links / 'units' / lc.UNIT).symlink_to(self.install / 'autocontroller.service')
+        (self.links / 'units' / lifecycle_service.UNIT).symlink_to(self.install / 'autocontroller.service')
         (self.links / 'bin' / 'autocontroller').symlink_to(self.install / 'onboarding.py')
 
     def test_archive_installed_through_install_program_files_has_zero_doctor_failures(self):
@@ -317,17 +322,17 @@ class RealArchiveInstallTest(unittest.TestCase):
         self.assertIn('modified or missing: PROGRAM.json', failures)
 
     def test_installed_tree_has_no_manifest_only_or_extra_program_entries(self):
-        self.assertEqual(lc.manifest_problems(self.install), [])
+        self.assertEqual(lifecycle_program.manifest_problems(self.install), [])
         self.assertFalse((self.install / 'docs').exists(), 'docs are not part of the installed set')
 
     def test_extra_file_inside_an_installed_program_directory_is_flagged(self):
         (self.install / 'skills' / 'stray.txt').write_text('unexpected\n')
         self.assertIn('unexpected file in installed program directory: skills/stray.txt',
-                      lc.manifest_problems(self.install))
+                      lifecycle_program.manifest_problems(self.install))
 
     def test_modified_file_inside_an_installed_program_directory_is_a_failure(self):
         (self.install / 'standards' / 'marker.txt').write_text('tampered\n')
-        self.assertIn('modified or missing: standards/marker.txt', lc.manifest_problems(self.install))
+        self.assertIn('modified or missing: standards/marker.txt', lifecycle_program.manifest_problems(self.install))
 
 
 class StatusTest(unittest.TestCase):
@@ -351,7 +356,7 @@ class StatusTest(unittest.TestCase):
             'counters': {'app': {'1': {'cli': 100, 'http': 100, 'points': 100},
                                  '2': {'cli': 2, 'http': 3, 'points': 4, 'no_headers': 1},
                                  '3': {'cli': 5, 'http': 6, 'points': 7}}}})
-        text = '\n'.join(lc.github_api_lines(path, now=now))
+        text = '\n'.join(lifecycle_projects.github_api_lines(path, now=now))
         self.assertIn('github api state: fresh', text)
         self.assertIn('github core (stale): remaining 3', text)
         self.assertIn('github graphql: remaining 4', text)
@@ -406,7 +411,7 @@ class StatusTest(unittest.TestCase):
         retry = {'issue:9': {'failures': 1, 'until': now + 600, 'reason': long_reason, 'hold_settled': False}}
         state = lc.project_state(view('code', number=9, retries=retry), now=now)
         self.assertTrue(state.startswith('WAITING until 1970-01-01T01:33:20Z ('), state)
-        self.assertLessEqual(len(state), len('WAITING until 1970-01-01T01:33:20Z (') + lc.STATUS_REASON_LIMIT + 1)
+        self.assertLessEqual(len(state), len('WAITING until 1970-01-01T01:33:20Z (') + lifecycle_projects.STATUS_REASON_LIMIT + 1)
 
         # A repair checkpoint with recovery evidence after its retry expired is RECOVERING.
         rec = {'task': 'renovate:3', 'phase': 'repair', 'evidence': {'head': 'a', 'status': 'x'}, 'count': 1}
@@ -415,7 +420,7 @@ class StatusTest(unittest.TestCase):
         # Config `enabled: false` is DISABLED even when a checkpoint is left behind.
         (self.target / 'config.json').write_text(json.dumps({'projects': [
             {'name': 'off', 'enabled': False}, {'name': 'on'}]}))
-        self.assertEqual(lc._disabled_projects(self.target), {'off'})
+        self.assertEqual(lifecycle_projects._disabled_projects(self.target), {'off'})
         self.assertEqual(lc.project_state(view('ci'), disabled=True, now=now), 'DISABLED')
 
     def test_falsy_enabled_values_are_disabled_like_the_controller_gate(self):
@@ -423,7 +428,7 @@ class StatusTest(unittest.TestCase):
         (self.target / 'config.json').write_text(json.dumps({'projects': [
             {'name': 'f', 'enabled': False}, {'name': 'z', 'enabled': 0}, {'name': 'n', 'enabled': None},
             {'name': 'e', 'enabled': ''}, {'name': 'on', 'enabled': True}, {'name': 'default'}]}))
-        self.assertEqual(lc._disabled_projects(self.target), {'f', 'z', 'n', 'e'})
+        self.assertEqual(lifecycle_projects._disabled_projects(self.target), {'f', 'z', 'n', 'e'})
 
     def test_shared_quota_block_is_waiting_with_a_bounded_reason(self):
         """Finding 7: a checkpoint held only by the shared AI quota is WAITING, not RUNNING or IDLE."""
@@ -436,7 +441,7 @@ class StatusTest(unittest.TestCase):
                  'retries': {}, 'recovery': None}
         store = storage.Store(self.target / 'state' / storage.DB_NAME, readonly=True)
         self.addCleanup(store.close)
-        state = lc.project_state(views, now=5_000.0, quota_blocked=lc._quota_blocked(store))
+        state = lc.project_state(views, now=5_000.0, quota_blocked=lifecycle_projects._quota_blocked(store))
         self.assertTrue(state.startswith('WAITING'), state)
         self.assertEqual(state, 'WAITING for the shared AI availability check (availability probe pending)')
         self.assertLessEqual(len(state), 200, 'the reason stays bounded')
@@ -567,11 +572,11 @@ class StatusTest(unittest.TestCase):
                       '(transition not committed))', self.lines())
 
     def test_reports_drain_files_and_memory_marker(self):
-        (self.target / 'state' / lc.DRAIN_REQUEST).write_text('{}')
+        (self.target / 'state' / lifecycle_service.DRAIN_REQUEST).write_text('{}')
         (self.target / 'state' / 'memory').mkdir(parents=True)
         (self.target / 'state' / 'memory' / 'failure').touch()
         lines = self.lines()
-        self.assertIn(f'drain files: {lc.DRAIN_REQUEST}', lines)
+        self.assertIn(f'drain files: {lifecycle_service.DRAIN_REQUEST}', lines)
         self.assertIn('memory failure marker: present', lines)
 
     def test_reports_last_history_entry(self):
@@ -612,7 +617,7 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         return lc.project_diagnostics(self.target, self.NAME, now=self.NOW)
 
     def boot_id(self):
-        return Path(lc.BOOT_ID_FILE).read_text(encoding='utf-8').strip()
+        return Path(lifecycle_liveness.BOOT_ID_FILE).read_text(encoding='utf-8').strip()
 
     def dead_pid(self):
         child = subprocess.Popen([sys.executable, '-c', 'pass'])
@@ -908,8 +913,8 @@ class EngramDiagnosticsTest(unittest.TestCase):
 
     def test_stale_probe_while_controller_runs_is_flagged(self):
         self.record('running', probe='ok')
-        with unittest.mock.patch.object(lc, 'process_start_ticks', return_value=lc.process_start_ticks(os.getpid())):
-            d = lc.engram_diagnostics(self.target, unit={'ActiveState': 'active'}, now=self.NOW + 10 * lc.ENGRAM_PROBE_PERIOD_SECONDS)
+        with unittest.mock.patch.object(lifecycle_service, 'process_start_ticks', return_value=lc.process_start_ticks(os.getpid())):
+            d = lc.engram_diagnostics(self.target, unit={'ActiveState': 'active'}, now=self.NOW + 10 * lifecycle_engram.ENGRAM_PROBE_PERIOD_SECONDS)
         self.assertTrue(d['probe']['stale'])
         self.assertIn('functional probe is stale', d['problems'])
 

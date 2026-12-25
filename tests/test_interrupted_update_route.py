@@ -6,7 +6,7 @@ The route is `python3 <extracted>/onboarding.py update --recover --yes --install
 - The install is a temp tree in release format holding a previous release. That stand-in is this checkout's files
   without the programs the previous release did not ship, and each .py executable carries a marker line.
   It has its state, the real transition record, and a real rollback/incoming snapshot that holds a state copy.
-- The update is interrupted by lifecycle.install_program_files with its copy stopped at each point.
+- The update is interrupted by lifecycle_program.install_program_files with its copy stopped at each point.
 - Recovery runs as a subprocess with an isolated HOME and PATH. The only fake is a systemctl that reports an inactive
   unit, so nothing starts. The program dirs tests/ and web/ are stubs, because recovery does not read them.
 
@@ -27,7 +27,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
-from lifecycle import program_names  # noqa: E402
+import lifecycle_base  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 import state_copy as sc  # noqa: E402
 import storage  # noqa: E402
@@ -119,7 +121,7 @@ class RouteCase:
 
     def __init__(self, tmp: Path):
         # The new release is the checkout's real program set plus one directory the old release did not ship.
-        real = lc.current_program()
+        real = lifecycle_program.current_program()
         self.new = {'executable': real['executable'], 'data': real['data'], 'dirs': (*real['dirs'], NEW_ONLY_DIR)}
         self.old = {'executable': tuple(n for n in self.new['executable'] if n not in NEW_ONLY),
                     'data': self.new['data'], 'dirs': tuple(d for d in self.new['dirs'] if d != NEW_ONLY_DIR)}
@@ -150,7 +152,7 @@ class RouteCase:
         (self.install / 'config.json').write_text('{"projects": []}\n', encoding='utf-8')
         (state / 'marker.json').write_text('{"before": true}\n', encoding='utf-8')
         # The snapshot an update takes before it stops: program files, and a state copy holding the database.
-        lc.snapshot(self.install, self.install / storage.ROLLBACK_INCOMING, lc.installed_program(self.install),
+        lifecycle_snapshot.snapshot(self.install, self.install / storage.ROLLBACK_INCOMING, lc.installed_program(self.install),
                     state_entries=sc.plan(self.install))
         (state / 'marker.json').write_text('{"half_written": true}\n', encoding='utf-8')  # state changed since
         record = self.install / storage.TRANSITION_RECORD
@@ -167,7 +169,7 @@ class RouteCase:
         Files go through lifecycle's _copy; directories are staged and renamed into place with os.replace. The order
         comes from lifecycle itself.
         """
-        real_copy = lc._copy
+        real_copy = lifecycle_base._copy
         real_replace = os.replace
 
         def copy(source, dest, mode):
@@ -180,9 +182,9 @@ class RouteCase:
             if Path(dst).name == stop_after:
                 raise Interrupted(f'killed just after {stop_after}')
 
-        with mock.patch.object(lc, '_copy', side_effect=copy), mock.patch.object(lc.os, 'replace', side_effect=replace):
+        with mock.patch.object(lifecycle_base, '_copy', side_effect=copy), mock.patch.object(os, 'replace', side_effect=replace):
             try:
-                lc.install_program_files(self.extracted, self.install, self.new)
+                lifecycle_program.install_program_files(self.extracted, self.install, self.new)
             except Interrupted:
                 return
         raise AssertionError('the simulated death did not interrupt the copy')
@@ -224,7 +226,7 @@ class RealTreeRouteTest(unittest.TestCase):
         for name, digest in case.old_sha.items():
             self.assertEqual(_sha(case.install / name), digest, f'{name} is not the previous release')
         # Every name the new release adds, and no other, is gone: the leftovers of either set are checked by name.
-        new_only = set(program_names(case.new)) - set(program_names(case.old))
+        new_only = set(lifecycle_program.program_names(case.new)) - set(lifecycle_program.program_names(case.old))
         self.assertEqual(new_only, set(NEW_ONLY), 'the fixture adds exactly the new-only names it is meant to')
         for name in sorted(new_only):
             self.assertFalse((case.install / name).exists(), f'{name} was copied by the update and not removed')
@@ -236,7 +238,7 @@ class RealTreeRouteTest(unittest.TestCase):
         self.assertFalse((case.install / storage.TRANSITION_RECORD).exists())
         self.assertFalse((case.install / storage.ROLLBACK_INCOMING).exists())
         self.assertIsNone(storage.transition_pending(case.install))
-        self.assertEqual(lc.manifest_problems(case.install), [])
+        self.assertEqual(lifecycle_program.manifest_problems(case.install), [])
         self.assertEqual(_tree_digest(case.extracted), case.extracted_before, 'the extracted release changed')
 
     def test_the_extracted_release_recovers_each_interrupt_point_as_a_fresh_process(self):

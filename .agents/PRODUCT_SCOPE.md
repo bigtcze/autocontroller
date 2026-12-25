@@ -70,7 +70,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push
   CI, product qualification for feature releases; the controller also holds the tag while admitted Project work is open), built in the
   four supported containers, and published only after asset digest verification.
-- **Lifecycle CLI** (`lifecycle.py`; offline-tested; `update`/`rollback` between
+- **Lifecycle CLI** (`lifecycle.py` and its `lifecycle_*.py` parts; offline-tested; `update`/`rollback` between
   published releases not yet exercised, see below): `update` and `rollback`
   (verified release, drain, one kept previous release, health check, automatic
   rollback), `remove`, `uninstall`, `status`, `doctor` (both also per project:
@@ -114,7 +114,7 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
 - Lifecycle and release interfaces: the startup readiness marker `state/ready.json`
   (bound to the controller pid and start ticks; required by update/rollback health checks),
   and the drain state files `state/drain.request`
-  and `state/drain.ready` (the same names in `lifecycle.py` and
+  and `state/drain.ready` (the same names in the lifecycle parts and
   `autonomy-controller.py`); the config keys `update_repository` and
   `release.blocker_label`; the archive layout `autocontroller-<tag>/` with its
   `VERSION` and `MANIFEST.sha256` files; and the `release-blocker` label (used for controller repair Issues, not as a release gate).

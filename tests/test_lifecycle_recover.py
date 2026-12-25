@@ -24,6 +24,12 @@ ROOT = TESTS.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
+import lifecycle_legacy  # noqa: E402
+import lifecycle_program  # noqa: E402
+import lifecycle_service  # noqa: E402
+import lifecycle_snapshot  # noqa: E402
+import lifecycle_units  # noqa: E402
 import storage  # noqa: E402
 from test_lifecycle_update import Base  # noqa: E402
 
@@ -85,11 +91,11 @@ class RecoverTest(Base):
         and the staged record is present."""
         install = self.world.install
         previous = install / 'rollback' / 'previous'
-        prev_program, prev_absent = lc.snapshot_program(previous)
-        lc.snapshot(install, self.incoming, lc.installed_program(install))
+        prev_program, prev_absent = lifecycle_snapshot.snapshot_program(previous)
+        lifecycle_snapshot.snapshot(install, self.incoming, lc.installed_program(install))
         if tamper_incoming:
             tamper_incoming(self.incoming)
-        lc.install_program_files(previous, install, prev_program, prev_absent)
+        lifecycle_program.install_program_files(previous, install, prev_program, prev_absent)
         self.write_record('staged')
         self.assertEqual(self.world.tag(), 'v1.0.0')  # precondition: the interruption really happened
         return self.incoming
@@ -103,8 +109,8 @@ class RecoverTest(Base):
     def test_recover_removes_the_request_of_the_transition_it_restores(self):
         # #127 V2 2d: an interrupted update's request never outlives its restore; the restored release must not carry it.
         self.interrupt_rollback()
-        request = lc.legacy_request_path(self.world.install)
-        lc.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [
+        request = lifecycle_legacy.legacy_request_path(self.world.install)
+        lifecycle_legacy.write_legacy_request(self.world.install, 'a1b2c3d4e5f60718', [
             {'name': 'alpha', 'execution_id': 1, 'session_id': 'ses_a', 'started_at': 1000.0}])
         self.assertTrue(request.exists(), 'precondition: the interrupted transition left a request')
         self.recover()
@@ -126,7 +132,7 @@ class RecoverTest(Base):
         self.service.active = True
         self.recover()
         self.assertEqual(self.service.verbs, ['stop', 'start'])
-        self.assertFalse((self.world.state_dir / lc.DRAIN_REQUEST).exists())
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
 
     def test_recover_with_service_stopped_stops_idempotently_and_never_starts(self):
         self.interrupt_rollback()
@@ -257,9 +263,9 @@ class RecoverTest(Base):
         # would fail the manifest check.
         self.interrupt_rollback()
         restarts = []
-        real_restart = lc._try_restart_web
-        self.addCleanup(setattr, lc, '_try_restart_web', real_restart)
-        lc._try_restart_web = lambda: restarts.append(1) or 'web service restart failed (exit 5)'
+        real_restart = lifecycle_units._try_restart_web
+        self.addCleanup(setattr, lifecycle_units, '_try_restart_web', real_restart)
+        lifecycle_units._try_restart_web = lambda: restarts.append(1) or 'web service restart failed (exit 5)'
         result = self.recover()
         self.assertEqual(restarts, [1], 'exactly one web restart after the committed recovery')
         self.assertIn('recovered the interrupted transition', result)
@@ -386,7 +392,7 @@ class NewOnlyFileTest(Base):
 
         `death` is the exception class: OSError for a failure the update cleans up after, or a BaseException subclass
         for a process death, where no cleanup runs and the record is left behind."""
-        real = lc._copy
+        real = lifecycle_base._copy
 
         def copy(source, dest, mode):
             if name is None:
@@ -394,7 +400,7 @@ class NewOnlyFileTest(Base):
             real(source, dest, mode)
             if Path(dest).name == name:
                 raise death(f'simulated death just after {name}')
-        return mock.patch.object(lc, '_copy', side_effect=copy)
+        return mock.patch.object(lifecycle_base, '_copy', side_effect=copy)
 
     def update_killed_after(self, name):
         """A process death: BaseException is not caught by the update's cleanup, so the record and the snapshot stay."""
@@ -431,7 +437,7 @@ class NewOnlyFileTest(Base):
         def stop_before_prune(*args, **kw):
             calls['n'] += 1
             raise OSError('simulated death before the prune')
-        with mock.patch.object(lc, '_prune', side_effect=stop_before_prune):
+        with mock.patch.object(lifecycle_program, '_prune', side_effect=stop_before_prune):
             with self.assertRaises(OSError):
                 self.recover()
         self.assertEqual(calls['n'], 1)
