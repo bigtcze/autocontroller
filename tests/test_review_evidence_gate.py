@@ -58,6 +58,11 @@ class ReviewGate(unittest.TestCase):
         cdb.assign_roles(cdb.register_project(root / 'state', 'demo', 'org/demo', root / 'repo'))
         self.addCleanup(lambda: self.w._db and self.w._db.close())
         self.w.pdir.mkdir(parents=True)
+        # The merge path reads the operator's identity from this checkout (dco.operator_identity). A real repo with
+        # an explicit local identity: the test environment has no global one.
+        subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
+        subprocess.run(['git', '-C', str(root / 'repo'), 'config', 'user.name', 'Example Operator'], check=True)
+        subprocess.run(['git', '-C', str(root / 'repo'), 'config', 'user.email', 'operator@example.invalid'], check=True)
         self.pr = {'number': 94, 'state': 'open', 'base': {'ref': 'main'}, 'head': {'sha': SHA},
                    'body': 'original', 'draft': False}
         self.trees = {SHA: TREE1, NEW: TREE2}
@@ -82,6 +87,9 @@ class ReviewGate(unittest.TestCase):
         stack.enter_context(patch.object(self.w.project, 'active_items', return_value=[]))
         stack.enter_context(patch.object(m.GitHubProject, 'item', new=project_board_lookup.item_from_active))
         stack.enter_context(patch.object(m, 'gh_json', side_effect=self._gh_json))
+        # The PR commit list ends at the current head, whichever PR (the original or the repair) the path names.
+        stack.enter_context(patch.object(m, 'gh_api_pages', side_effect=lambda path, **kw: [
+            {'sha': self._head_of(path), 'commit': {'message': 'feat: change'}}]))
         stack.enter_context(patch.object(m.subprocess, 'run', side_effect=self._run))
         stack.enter_context(patch.object(self.w, 'run_wrapper', side_effect=self._agent))
 
@@ -95,7 +103,14 @@ class ReviewGate(unittest.TestCase):
                 stored.update(state='closed', merged_at='2026-11-26T12:00:00Z', merge_commit_sha='m' * 40)
         return ''
 
+    def _head_of(self, path):
+        number = int(path.split('/pulls/')[1].split('/')[0])
+        pr = getattr(self, 'pr_store', {}).get(number) or self.pr
+        return pr['head']['sha']
+
     def _gh_json(self, *args, timeout=180):
+        if args[:2] == ('api', 'graphql') and any('viewerMergeBodyText' in a for a in args):
+            return {'data': {'repository': {'pullRequest': {'viewerMergeBodyText': 'Default body\n'}}}}
         path = args[1]
         head = path.rsplit('/', 1)[-1]
         if path.startswith('repos/org/demo/git/commits/') and head in self.trees:

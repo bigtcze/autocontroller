@@ -959,10 +959,10 @@ class DecisionFactsScenario(CoordinatorHarness):
         self.merged_pr(title=RENOVATE_TITLE, renovate=True, body='Security fix for CVE-2026-7777')
         real = self.store.run_gh
 
-        def fail_advisory(argv, actor='controller'):
+        def fail_advisory(argv, actor='controller', input=None):
             if any('advisories' in a for a in argv):
                 raise ctl.ControllerError('Command rc=1: advisories: HTTP 503 Service Unavailable')
-            return real(argv, actor=actor)
+            return real(argv, actor=actor, input=input)
 
         with mock.patch.object(self.store, 'run_gh', side_effect=fail_advisory):
             self.run_release()
@@ -1973,10 +1973,10 @@ class FailClosedDecisionScenario(CoordinatorHarness):
         # failure is isolated to the release facts path that feeds the AI decision.
         self._baseline()
         real = self.store.run_gh
-        def fail_compare(argv, actor='controller'):
+        def fail_compare(argv, actor='controller', input=None):
             if any('/compare/' in a for a in argv):
                 raise ctl.ControllerError('Command rc=1: compare: HTTP 503 Service Unavailable')
-            return real(argv, actor=actor)
+            return real(argv, actor=actor, input=input)
         with mock.patch.object(self.store, 'run_gh', side_effect=fail_compare):
             self.run_release()
         self.assertEqual(self.ai_count(), 0, 'an unreadable comparison never reaches AI')

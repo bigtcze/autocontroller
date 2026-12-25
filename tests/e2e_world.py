@@ -269,6 +269,9 @@ class World:
         git(['push', '-q', str(remote), 'HEAD:refs/heads/main'], cwd=seed)
         checkout = self.tmp / 'repositories' / name
         git(['clone', '-q', str(remote), str(checkout)])
+        # Onboarding sets the operator's identity locally in the managed checkout; the merge path signs off as it.
+        git(['config', '--local', 'user.name', 'Example Operator'], cwd=checkout)
+        git(['config', '--local', 'user.email', 'operator@example.invalid'], cwd=checkout)
         cfg = {'name': name, 'repo': repo, 'directory': str(checkout),
                'project_owner': owner, 'project_number': number, 'bootstrap_issue': 0}
         if release is not None:

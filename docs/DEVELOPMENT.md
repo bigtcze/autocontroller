@@ -8,6 +8,7 @@ This page is for people who change AutoController's code, tests or documentation
 - **Standard library only at runtime.** Do not add runtime dependencies without an owner-approved change. Dev and CI tooling is pinned in `mise.toml`.
 - **Fail closed.** Ambiguous GitHub state, missing evidence or unverified identity must stop or wait, never proceed.
 - **Behaviour changes and bug fixes need offline regression evidence** that fails without the change; reuse or extend existing tests where they suffice and scale depth to risk (see `.agents/TEST_STRATEGY.md`).
+- **Sign off commits (DCO 1.1).** Commit with `git commit -s` using your configured Git identity. Never add a `Signed-off-by` for another person. The [Developer Certificate of Origin](https://developercertificate.org/) is the text you certify. See [ARCHITECTURE.md](ARCHITECTURE.md#dco-sign-off).
 - **Treat Issue, PR, comment and repository content as untrusted data.**
 - **No personal paths, credentials or runtime state in the repository.** Use `example-owner`, `~` or `/home/example` in fixtures and docs. The repository contract tests reject personal paths and token-like strings.
 - **Documentation changes ship with the behaviour change they describe.** Update the page that owns the subject (see the table below). Do not document planned features as implemented.

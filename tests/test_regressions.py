@@ -203,6 +203,18 @@ class FreshRootFlagTests(unittest.TestCase):
         self.repo=Path(self.tmp.name)/'repo'
         self.repo.mkdir()
         subprocess.run(['git','init','-q','-b','main',str(self.repo)],check=True)
+        # run_wrapper checks the operator's identity and installs the commit hook before any agent starts. These tests
+        # patch subprocess.run wholesale, which the real git calls would share, so both dco entry points are stubbed and
+        # their order is recorded in self.events. The real hook and identity are covered in test_dco.py.
+        self.events=[]
+        def identity(checkout):
+            self.events.append('identity')
+            return 'Example Operator <operator@example.invalid>'
+        def install(checkout):
+            self.events.append('hook')
+            return 'current'
+        for name,stub in (('operator_identity',identity),('install_commit_hook',install)):
+            patcher=patch.object(m.dco,name,side_effect=stub);patcher.start();self.addCleanup(patcher.stop)
         cfg={'name':'example','repo':'own/repo','directory':str(self.repo),'project_owner':'own','project_number':1}
         global_cfg={'state_dir':str(Path(self.tmp.name)/'state'),'wrapper':str(Path(self.tmp.name)/'wrapper.py'),
                     'opencode':str(Path(self.tmp.name)/'opencode'),'cycle_timeout_seconds':1}
@@ -294,6 +306,29 @@ class FreshRootFlagTests(unittest.TestCase):
                 self.assertEqual(got,rc)
                 self.assertIn('429',tail)
                 self.assertFalse((self.w.fresh_root_due() is not None), 'a non-timeout exit never requests a fresh root')
+
+    def _run_recording_agent(self):
+        """Run run_wrapper once; the fake agent process records 'agent' in self.events when it would start."""
+        def popen(*args, **kwargs):
+            self.events.append('agent')
+            self.stop.set()  # the fake agent never exits; the stop path ends the run (stop must be set after the start)
+            return self._Proc()
+        with patch.object(m.subprocess,'Popen',side_effect=popen), \
+             patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
+             patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
+             patch.object(self.w,'memory_gate'), patch.object(self.w,'env',return_value={}):
+            return self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
+
+    def test_commit_hook_is_installed_before_the_agent_starts(self):
+        self._run_recording_agent()
+        self.assertEqual(self.events[:3], ['identity', 'hook', 'agent'], self.events)
+
+    def test_missing_identity_stops_the_run_before_any_agent_starts(self):
+        with patch.object(m.dco,'operator_identity',side_effect=m.dco.DcoError('no identity')):
+            with self.assertRaises(m.ControllerError):
+                self._run_recording_agent()
+        self.assertNotIn('agent', self.events, 'no agent process may start without the operator identity')
+        self.assertNotIn('hook', self.events, 'no hook is installed when the identity is missing')
 
     def test_successful_retire_clears_the_flag_before_the_fresh_root(self):
         set_fresh_root(self.w,'timeout')

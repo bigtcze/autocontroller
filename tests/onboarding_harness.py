@@ -26,7 +26,7 @@ OWNER = 'example-owner'
 ORG = 'example-org'
 USER_ID = 1001
 BOT = {'login': 'renovate[bot]', 'type': 'Bot', 'id': 29139614}
-ROOT_FILES = ('onboarding.py', 'autonomy-controller.py', 'bootstrap_policy.py', 'github_api.py',
+ROOT_FILES = ('onboarding.py', 'autonomy-controller.py', 'bootstrap_policy.py', 'github_api.py', 'dco.py',
               'release_policy.py', 'release_artifacts.py', 'lifecycle.py', 'state_copy.py', 'memory.py',
               'ai_quota.py', 'opencode_probe.py',
               'config.example.json')
@@ -348,6 +348,12 @@ class World:
         proc = subprocess.run(['git', '--git-dir', str(bare), 'rev-list', '--count', f'refs/heads/{branch}'],
                               env=self.env(), capture_output=True, text=True, timeout=TIMEOUT, check=False)
         return int(proc.stdout.strip()) if proc.returncode == 0 else None
+
+    def remote_head_message(self, owner: str, name: str, branch: str) -> str | None:
+        bare = self.remote_path(owner, name)
+        proc = subprocess.run(['git', '--git-dir', str(bare), 'log', '-1', '--format=%B', f'refs/heads/{branch}'],
+                              env=self.env(), capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        return proc.stdout if proc.returncode == 0 else None
 
     def remote_branch_count(self, owner: str, name: str) -> int:
         bare = self.remote_path(owner, name)

@@ -39,11 +39,11 @@ NEW_ONLY_FILES = ('native_agents.py', 'task_tools.py', 'ast_grep_tools.py')
 NEW_ONLY_DIR = 'newdir'
 NEW_ONLY = (*NEW_ONLY_FILES, NEW_ONLY_DIR)
 OLD_MARK = b'\n# previous release (test stand-in)\n'
-# (label, the last file the copy finishes before the process dies). github_api.py is the executable copied just
+# (label, the last file the copy finishes before the process dies). dco.py is the program file copied just
 # before onboarding.py. PROGRAM.json is the generated file copied before BUNDLE.json, and the link is created after
 # the copy, so the point after PROGRAM.json has no runtime link yet.
 POINTS = (
-    ('before onboarding.py', 'github_api.py'),
+    ('before onboarding.py', 'dco.py'),
     ('just after onboarding.py', 'onboarding.py'),
     ('just after lifecycle.py', 'lifecycle.py'),
     ('after management.py, before runtime.lock.json', 'management.py'),

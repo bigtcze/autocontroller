@@ -14,6 +14,7 @@
 | `lifecycle.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers |
 | `state_copy.py` | Update-safety copy of controller state (plan, space check, SQLite backup, restore of exactly the copied files; refuses links and special files); called only by `lifecycle.py` |
 | `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
+| `dco.py` | DCO 1.1 sign-off: operator identity from the checkout's Git config, merge-message sign-offs, and the managed `prepare-commit-msg` hook |
 | `management.py` | Web service management (stdlib only): `web-env install|verify` for the private hash-pinned venv, `serve` (replaces the process with the venv's `web_app.py`); config validation for `web`; the stdlib services (status, projects, logs, settings, roles, apply launch) and auth/session/CSRF logic |
 | `web_app.py` | FastAPI/uvicorn adapter (venv only, `web-requirements.txt`): routes, sessions, security headers and SSE. Holds no business logic; errors map to HTTP in one place |
 | `web-requirements.txt` | Hash-pinned FastAPI, uvicorn and their closure; installed only into `runtime/web-<sha12>/` |

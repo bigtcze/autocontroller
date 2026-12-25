@@ -122,6 +122,13 @@ State is in `state/controller.db`. The controller never rebuilds it from JSON on
 - If Engram reports that an existing process still owns the store, stop that process before a restart. Do not delete the store to get past the error.
 - The updater's staged copy is not a backup. See [MEMORY.md](MEMORY.md).
 
+## A commit or merge is refused for sign-off
+
+- **`DCO sign-off:` with `Git committer identity is not configured`.** The checkout has no usable `user.name` and `user.email`, so the controller stops the run before the agent commits, or stops a squash or merge before merging. Onboarding sets both when it creates the checkout; if they were removed, set them again in that checkout (`git -C <checkout> config user.name ...` and `user.email ...`). The running controller does not change them. See [DCO sign-off](ARCHITECTURE.md#dco-sign-off).
+- **`DCO sign-off: cannot write the commit hook`.** The checkout's hooks directory is not writable, so the run stops before the agent starts. Fix the permissions on that directory. See [DCO sign-off](ARCHITECTURE.md#dco-sign-off).
+- **`dco-hook-skipped` notice.** The checkout has a `prepare-commit-msg` hook that is not AutoController's, or `core.hooksPath` is set. The controller leaves it alone. The agent still commits with `git commit -s`, and a `squash` or `merge` still adds the operator's sign-off (`rebase` adds none). To use the managed hook, remove the foreign hook or unset `core.hooksPath` yourself; the next run installs the managed hook.
+- **Squash merge refused: `commit list may be truncated` or `commit list does not contain its head`.** A PR with 250 or more commits is refused because the commit listing may be incomplete, and a listing without the head is refused because it cannot be trusted. Nothing is merged. Reduce the PR's commit count, or merge it by hand after checking its sign-offs.
+
 ## A task waits or is recovering
 
 - **A project is stuck in one execution.** Run `autocontroller status <project>`. A `pending wrapper marker` with a `guard process: live` line means the wrapper guard process for that project is alive; OpenCode itself is not queried. To stop it and resume the same task, run `autocontroller recover <project>`. The controller checks that the stop is verified before it resumes the task. If the outcome is `failed`, the checkpoint and marker are kept; read the message, fix the cause (for example, the `unsafe process group` or the stop is not verified), and submit again. Recovery never bypasses the shared AI availability check, a drain, CI, review or release gates; the outcome message says when one of them still blocks development. See [OPERATIONS.md](OPERATIONS.md#recovering-a-project-with-recover).

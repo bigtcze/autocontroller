@@ -46,3 +46,5 @@ Preserve project-specific settings and schedules, including grouping, managers, 
 ## Delivery
 
 Use the ordinary orchestrator → fixer → independent oracle review workflow. Run meaningful actual verification; distinguish inherited issues and do not fake success. Create a single PR linked to the bootstrap issue. Never close or merge it yourself, never change the controller, never create another backlog, and never start unrelated work. The controller verifies the exact PR commit, then checks the merged default branch. If anything cannot be made safe, leave the PR draft and explain the concrete blocker.
+
+Commits follow the Developer Certificate of Origin 1.1: each carries a `Signed-off-by` trailer (`git commit -s`) naming the configured Git identity of the responsible operator. For agent commits that is the checkout's configured identity, not the agent's. Never add a sign-off for another person, change the configured identity to do so, or rewrite pushed history to add one. Squash and merge commits keep the existing sign-offs in order and add the operator's. Rebase merges keep the commits' own sign-offs unchanged and add none.
