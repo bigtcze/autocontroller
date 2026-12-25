@@ -30,7 +30,7 @@ class ReviewTransition(unittest.TestCase):
         cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'repo'))  # production activates controller.db first
         self.addCleanup(self.w.close)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        self.w.reconcile_legacy_workflow_issues=lambda: None
+        self.w.workflow.reconcile_legacy_workflow_issues=lambda: None
         self.pr={'number':94,'state':'open','base':{'ref':'main'},
                  'head':{'sha':SHA},'body':'CI runs production Docker','draft':False}
         self.prompts=[]

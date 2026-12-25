@@ -51,7 +51,7 @@ class Regressions(unittest.TestCase):
         self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
         self.w.state.pdir.mkdir(parents=True)
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        self.w.reconcile_legacy_workflow_issues=lambda: None
+        self.w.workflow.reconcile_legacy_workflow_issues=lambda: None
 
     def test_unset_project_status_is_automatic_backlog(self):
         item=controller_github.normalize_project_item({'type':'ISSUE','content':{'type':'Issue','url':'https://github.com/own/repo/issues/1'}},'own/repo')

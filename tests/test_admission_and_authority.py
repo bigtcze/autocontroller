@@ -138,7 +138,7 @@ class ControllerCase(unittest.TestCase):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.p(self.w.execution, 'ensure_unsafe_group_gone')
-        self.p(self.w, 'reconcile_legacy_workflow_issues')
+        self.p(self.w.workflow, 'reconcile_legacy_workflow_issues')
         self.p(self.w.checkout, 'checkout_neutral', return_value=True)
         self.p(self.w.checkout, 'checkout_state', return_value=('main', False))
         self.p(self.w.checkout, 'checkout_problem', return_value='')

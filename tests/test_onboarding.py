@@ -323,7 +323,7 @@ class OnboardingTests(unittest.TestCase):
             w=o.c.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
             self.addCleanup(w.close)
             cdb.register_project(Path(tmp),'demo','org/demo','/tmp/demo')  # production activates controller.db first
-            w.reconcile_legacy_workflow_issues=lambda: None  # one-time legacy reconciliation: see test_release_coordinator.py
+            w.workflow.reconcile_legacy_workflow_issues=lambda: None  # one-time legacy reconciliation: see test_release_coordinator.py
             item={'number':42,'status':'Todo','url':'https://github.com/org/demo/issues/42','item_id':'1'}
             with patch.object(w.checkout,'checkout_neutral',return_value=True),patch.object(w.execution,'ensure_unsafe_group_gone'),patch.object(w.state.project,'active_items',return_value=[item]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(controller_github,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as renovate:
                 w.one_iteration();cycle.assert_called_once_with('issue',42,item['url'],item);renovate.assert_not_called()

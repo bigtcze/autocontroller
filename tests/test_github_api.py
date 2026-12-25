@@ -1025,12 +1025,12 @@ class ReleaseReadThrottleTests(unittest.TestCase):
         saved = []
         throttle = ctl.GitHubRateLimited("graphql", time.time() + 600, "primary")
         with mock.patch.object(controller_github, "base_head", return_value="a" * 40), \
-             mock.patch.object(worker, "main_ci_state_or_wait", return_value="passed"), \
-             mock.patch.object(worker, "qualification_config", return_value=("required.yml", ("check",))), \
-             mock.patch.object(worker, "save_release_state", side_effect=lambda s: saved.append(dict(s))), \
+             mock.patch.object(worker.publication, "main_ci_state_or_wait", return_value="passed"), \
+             mock.patch.object(worker.publication, "qualification_config", return_value=("required.yml", ("check",))), \
+             mock.patch.object(worker.ticket, "save_release_state", side_effect=lambda s: saved.append(dict(s))), \
              mock.patch.object(ctl.releases, "qualification_run", side_effect=throttle):
             with self.assertRaises(ctl.GitHubRateLimited):
-                worker.publish_rechecks_pass(state, {}, None, "a" * 40)
+                worker.publication.publish_rechecks_pass(state, {}, None, "a" * 40)
         self.assertEqual(state["coordinator"]["phase"], "publish")
         self.assertEqual(saved, [])
 

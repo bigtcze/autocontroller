@@ -24,6 +24,7 @@ import controller_checkout  # noqa: E402
 import controller_state  # noqa: E402
 import controller_execution  # noqa: E402
 import controller_selection  # noqa: E402
+import controller_release_workflow  # noqa: E402
 
 
 NO_SNAPSHOT = {'cursor': 0, 'facts': {}}  # an offline selection snapshot for tests that are not about blocker wakes
@@ -49,7 +50,7 @@ class AgentBacklogSelection(unittest.TestCase):
         self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        for owner,name in ((w.execution,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w,'reconcile_legacy_workflow_issues')):
+        for owner,name in ((w.execution,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w.workflow,'reconcile_legacy_workflow_issues')):
             mock=patch.object(owner,name,return_value=True)
             mock.start(); self.addCleanup(mock.stop)
         mock=patch.object(w.state,'quota_blocked',return_value=False)
@@ -246,7 +247,7 @@ class HumanInputBlockers(unittest.TestCase):
         self.worker = self.new_worker()
         # Class-level patches, so a restarted worker (a new instance) sees the same offline world.
         for owner, name in ((controller_execution.Execution, 'ensure_unsafe_group_gone'), (controller_checkout.Checkout, 'checkout_neutral'),
-                            (m.ProjectWorker, 'reconcile_legacy_workflow_issues')):
+                            (controller_release_workflow.ReleaseWorkflow, 'reconcile_legacy_workflow_issues')):
             mock = patch.object(owner, name, return_value=True)
             mock.start()
             self.addCleanup(mock.stop)
@@ -883,7 +884,7 @@ class OutsiderCommentWake(unittest.TestCase):
         self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
         w=self.worker
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        for owner,name in ((w.execution,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w,'reconcile_legacy_workflow_issues')):
+        for owner,name in ((w.execution,'ensure_unsafe_group_gone'),(w.checkout,'checkout_neutral'),(w.workflow,'reconcile_legacy_workflow_issues')):
             p=patch.object(owner,name,return_value=True);p.start();self.addCleanup(p.stop)
         p=patch.object(w.state,'quota_blocked',return_value=False);p.start();self.addCleanup(p.stop)
         p=patch.object(controller_selection.Selection,'selection_snapshot',return_value=NO_SNAPSHOT);p.start();self.addCleanup(p.stop)  # offline (#150)

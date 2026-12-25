@@ -21,6 +21,8 @@ from controller_db import ensure_db, read_quota
 import controller_db as cdb
 import controller_github  # noqa: E402
 import controller_state  # noqa: E402
+import controller_release  # noqa: E402
+import controller_release_decision  # noqa: E402
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -942,7 +944,7 @@ class ReleaseWhileBugWorkTests(E2EBase):
             if not pending:
                 raise AssertionError(f'unscripted ai_text call: {title}')
             return pending.pop(0)
-        patch = unittest.mock.patch.object(ew.ctl.ProjectWorker, 'ai_text', autospec=True, side_effect=fake_ai)
+        patch = unittest.mock.patch.object(controller_release_decision.ReleaseDecision, 'ai_text', autospec=True, side_effect=fake_ai)
         patch.start()
         self.addCleanup(patch.stop)
         return calls
@@ -972,12 +974,12 @@ class ReleaseWhileBugWorkTests(E2EBase):
         ai_before_work = len(ai)
         # Contract: release_step never runs while engineering work (a non-coordinator item) is open.
         open_release_calls = []
-        real_release_step = ew.ctl.ProjectWorker.release_step
+        real_release_step = controller_release.ReleaseCoordinator.release_step
         def spy_release_step(worker, items, ai_allowed=True):
             if any(i['number'] != number and i['status'] != 'Done' for i in items):
                 open_release_calls.append([i['number'] for i in items])
             return real_release_step(worker, items, ai_allowed=ai_allowed)
-        self.enterContext(unittest.mock.patch.object(ew.ctl.ProjectWorker, 'release_step', spy_release_step))
+        self.enterContext(unittest.mock.patch.object(controller_release.ReleaseCoordinator, 'release_step', spy_release_step))
 
         # A new bug Issue is admitted. The next iterations run the normal work session.
         bug = self.gh.add_issue(R, title='Bug: crash', body='Fix the crash', project='example-owner/1',

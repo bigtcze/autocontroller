@@ -36,7 +36,7 @@ class Continuity(unittest.TestCase):
         # independent PR verification is covered in test_quality_gates.py.
         w.gates.related_pr=lambda *args: None
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        w.reconcile_legacy_workflow_issues=lambda: None
+        w.workflow.reconcile_legacy_workflow_issues=lambda: None
         return w
 
     def test_worker_failure_retry_is_persistent_across_restart(self):
@@ -71,7 +71,7 @@ class Continuity(unittest.TestCase):
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(controller_github,'gh_json') as gh, patch.object(controller_github,'gh_api_pages') as pages, \
              patch.object(controller_github,'renovate_prs',return_value=[]), patch.object(self.w.state.project,'active_items') as items, \
-             patch.object(self.w,'release_step') as step, patch.object(self.w.execution,'run_wrapper') as run:
+             patch.object(self.w.release,'release_step') as step, patch.object(self.w.execution,'run_wrapper') as run:
             wait=self.w.one_iteration()
             self.assertGreater(wait,1)
             gh.assert_not_called();pages.assert_not_called()
@@ -83,7 +83,7 @@ class Continuity(unittest.TestCase):
             {'model': ('provider-x', 'model-y', 'default'), 'terminal_id': 'ses-test/msg-test'}])
         with patch.object(controller_github,'gh_json') as gh, patch.object(controller_github,'gh_api_pages') as pages, \
              patch.object(controller_github,'renovate_prs',return_value=[]), patch.object(self.w.state.project,'active_items') as items, \
-             patch.object(self.w,'release_step') as step, patch.object(self.w.execution,'run_wrapper') as run:
+             patch.object(self.w.release,'release_step') as step, patch.object(self.w.execution,'run_wrapper') as run:
             self.w.one_iteration()
             gh.assert_not_called();pages.assert_not_called()
             items.assert_not_called();step.assert_not_called();run.assert_not_called()

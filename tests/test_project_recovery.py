@@ -60,7 +60,7 @@ class RecoveryBase(unittest.TestCase):
                                        'wrapper': '/tmp/guard', 'opencode': '/tmp/opencode'},
                                       threading.Event(), threading.Lock())
         self.addCleanup(self.worker.close)
-        self.worker.reconcile_legacy_workflow_issues = lambda: None
+        self.worker.workflow.reconcile_legacy_workflow_issues = lambda: None
         # Tests here replace subprocess.Popen, which the hook's Git calls share. test_dco.py and test_regressions.py cover it.
         self.worker.checkout.ensure_commit_hook = lambda: None
         # No model-stall probe (no OpenCode event stream) unless a test resets the throttle.

@@ -45,7 +45,7 @@ class RenovateCycleRefusalTests(unittest.TestCase):
         self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
         # The one-time legacy reconciliation has its own offline tests (test_release_coordinator.py).
-        self.w.reconcile_legacy_workflow_issues=lambda: None
+        self.w.workflow.reconcile_legacy_workflow_issues=lambda: None
         cdb.assign_roles(cdb.register_project(root/'state','demo',REPO,checkout))  # production activates controller.db first
         self.addCleanup(self.w.close)
 

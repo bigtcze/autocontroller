@@ -533,7 +533,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
         cdb.register_project(temp.name, 'demo', REPO, '/home/example/repositories/repo')
         self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
         for owner, name in ((self.worker.execution, 'ensure_unsafe_group_gone'), (self.worker.checkout, 'checkout_neutral'),
-                            (self.worker, 'bootstrap_gate'), (self.worker, 'reconcile_legacy_workflow_issues')):
+                            (self.worker, 'bootstrap_gate'), (self.worker.workflow, 'reconcile_legacy_workflow_issues')):
             p = patch.object(owner, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()
             self.addCleanup(p.stop)
@@ -548,7 +548,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                 with patch.object(controller_github, 'gh_call', side_effect=fake), \
                      patch.object(controller_github, 'renovate_prs', return_value=[]), \
                      patch.object(self.worker, '_cycle') as cycle, \
-                     patch.object(self.worker, 'release_step') as release, \
+                     patch.object(self.worker.release, 'release_step') as release, \
                      patch.object(self.worker.selection, 'select_next_issue') as select:
                     with self.assertRaises(m.ControllerError):
                         self.worker.one_iteration()
@@ -580,7 +580,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
         with patch.object(controller_github, 'gh_call', side_effect=FakeGraphQL(board())), \
              patch.object(controller_github, 'renovate_prs', side_effect=renovate), \
              patch.object(m.GitHubProject, 'active_items', autospec=True, side_effect=active), \
-             patch.object(self.worker, 'release_step', side_effect=lambda *a, **k: order.append('release')), \
+             patch.object(self.worker.release, 'release_step', side_effect=lambda *a, **k: order.append('release')), \
              patch.object(self.worker.selection, 'select_next_issue', side_effect=lambda *a, **k: order.append('select')):
             self.worker.one_iteration()
         self.assertLess(order.index('renovate'), order.index('board'))

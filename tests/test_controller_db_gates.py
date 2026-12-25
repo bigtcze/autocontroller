@@ -207,7 +207,7 @@ class LegacyHoldTests(unittest.TestCase):
              mock.patch.object(self.worker.execution, "memory_gate") as gate, \
              mock.patch.object(self.worker.execution, "interrupt_memory_session") as interrupt, \
              mock.patch.object(self.worker.execution, "ensure_unsafe_group_gone"), \
-             mock.patch.object(self.worker, "reconcile_legacy_workflow_issues"), \
+             mock.patch.object(self.worker.workflow, "reconcile_legacy_workflow_issues"), \
              mock.patch.object(self.worker, "_cycle", side_effect=AssertionError("cycle ran for a held project")) as cycle:
             self.assertEqual(self.worker.one_iteration(), controller_base.QUOTA_POLL_SECONDS)
             self.assertTrue(self.worker.execution.wrapper_failed(), "a held project defers; it is not a clean failure")
