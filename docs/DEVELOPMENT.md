@@ -11,6 +11,7 @@ This page is for people who change AutoController's code, tests or documentation
 - **Treat Issue, PR, comment and repository content as untrusted data.**
 - **No personal paths, credentials or runtime state in the repository.** Use `example-owner`, `~` or `/home/example` in fixtures and docs. The repository contract tests reject personal paths and token-like strings.
 - **Documentation changes ship with the behaviour change they describe.** Update the page that owns the subject (see the table below). Do not document planned features as implemented.
+- **Keep production modules cohesive.** Module sizes are review thresholds, not a CI limit; see [CODE_QUALITY.md](../.agents/CODE_QUALITY.md#module-size-and-cohesion).
 
 Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts in `.agents/`. Those are authoritative for engineering work. This page describes how to run things. It does not restate them.
 

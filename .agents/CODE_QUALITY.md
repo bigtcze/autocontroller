@@ -32,3 +32,24 @@
   add other linters, or widen Ruff rules into style churn, without an Issue;
   do not reformat unrelated code.
 - Comments explain safety reasons and invariants, not history.
+
+## Module size and cohesion
+
+- Size thresholds apply to production modules, not tests. They are review
+  triggers, not a universal hard maximum: prefer up to 500 lines; 500 to 800
+  lines is acceptable; 800 to 1000 lines prompts a review of cohesion; above
+  1000 lines requires a concrete justification; above 2000 lines is a strong
+  refactoring candidate.
+- Prefer cohesive responsibilities, explicit interfaces, a readable dependency
+  direction and minimal abstractions. Justified exceptions include generated
+  code and cohesive schema or migration data. Do not split a module only to
+  meet a number; avoid needless fragmentation.
+- This applies to new and materially changed production modules. Existing
+  large modules are addressed by dedicated refactoring Issues, not by an
+  unrelated repository-wide rewrite. A change that takes a module above 1000
+  lines, or meaningfully grows one already above it, states its justification
+  in the PR description. Reviewers assess meaningful growth and ownership
+  boundaries. There is no metrics framework and no CI line-count check.
+- This section is specific to AutoController and is not part of the Golden
+  Standard for managed repositories; a Golden Standard upgrade must preserve
+  it unless an owner-authorized Issue changes it.
