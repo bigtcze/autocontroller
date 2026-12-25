@@ -5,7 +5,7 @@ This page describes how AutoController is put together and which behaviours are 
 ## Components
 
 - **Controller (`autonomy-controller.py`).** A stdlib-only Python process, one worker per enabled project. It selects work, drives agent sessions, waits on GitHub state, enforces merge and release gates, and records checkpoints and retries.
-- **Safe wrapper (`opencode-project-safe.py`).** Runs one OpenCode session for a project through the managed launcher, records its session and settles its result.
+- **Safe wrapper (`opencode-project-safe.py`, `guard_*.py`).** Runs one OpenCode session for a project through the managed launcher, records its session and settles its result. The guard logic lives in the `guard_*.py` modules (see [Guard modules](#guard-modules)).
 - **Onboarding (`onboarding.py`).** Interactive setup of GitHub authorization, the repository, the dedicated Project, the required-check gate, the bootstrap Issue and the config.
 - **Web service (`management.py`, `web_app.py`, `autocontroller-web.service`).** An optional local HTTP API for status, diagnostics, recovery requests, logs, settings, native roles and `apply`. `management.py` is stdlib-only and holds the logic; `web_app.py` is a FastAPI adapter in a private hash-pinned venv. It reuses the lifecycle locks and helpers, and the controller does not depend on it. See [WEB.md](WEB.md).
 - **Repository contract (`bootstrap_policy.py`).** Defines the versioned repository contract that the bootstrap task must satisfy. It requires the agent contract files under `.agents/` and `AGENTS.md`, the `required.yml` and `release.yml` workflows, a mise configuration, a Renovate configuration, and a `.agents/STANDARD_VERSION` marker that matches the controller's version. The controller checks this only for the bootstrap task: on the bootstrap PR's head SHA during the `ci` and `merge` phases, and on `merge_commit` when the bootstrap task completes. Release qualification does not run this check. The contract follows the versioned [Golden Standard](../standards/GOLDEN_STANDARD.md).
@@ -243,6 +243,22 @@ Foreground work is not visible in the SSE state after a reconnect, a first conne
 ## State storage
 
 All controller state lives in one SQLite database, `state/controller.db` (mode 0600; `state/` is 0700). `storage.py` is its public interface and callers import only that module (see [Storage modules](#storage-modules)). Callers use typed operations: reads go through `Store`, and writes go through `with store.write() as tx:`, which runs one `BEGIN IMMEDIATE` transaction per call. Connections are per thread and use `foreign_keys=ON`, `synchronous=FULL`, `busy_timeout=5000` and `journal_mode=WAL`. Read-only opens (`status`, `doctor`, `remove` checks) use a `mode=ro` URI and never migrate or write. *Enforced.*
+
+### Guard modules
+
+`opencode-project-safe.py` keeps the CLI and the guarded run. Its guard logic is split into `guard_*.py` modules beside it, in dependency order: a module imports only the modules above it, and no module imports the wrapper. Cross-module use is module-qualified (`guard_api.opencode_api(...)`), so a patch targets the module that owns a name. `guard_api` reads `AUTONOMY_*` once at import, so the modules are loaded only by the wrapper's own process, beside the wrapper file.
+
+| Module | Responsibility |
+| --- | --- |
+| `guard_api.py` | Environment-bound paths, the managed launcher call, the V2 service check and the pinned version |
+| `guard_sessions.py` | Active and root sessions, the owned tree of one root (children, jobs, inbox) |
+| `guard_checkout.py` | Ready-checkout checks and the repair problem a controller-allowed run may fix first |
+| `guard_marker.py` | The pending execution marker: boot id, previous-guard liveness, persistence |
+| `guard_admission.py` | Native agent verification, paid-quota admission, the quota evidence check |
+| `guard_settlement.py` | Waiting for quiet sessions, native execution state, quota evidence, and the pending root's active/unresolved/unstarted/settled/stopped state |
+| `guard_recovery.py` | The same-root recovery turn, its nonce, and the cycle that may resume |
+| `guard_pending.py` | Pending lifecycle: checkpoint, guard check, clearing, interrupting owned sessions, retiring, release |
+| `guard_reviews.py` | Oracle review evidence for `--oracle-reviews`: every oracle child of the exact root, with a per-tree result; the controller decides |
 
 ### Storage modules
 

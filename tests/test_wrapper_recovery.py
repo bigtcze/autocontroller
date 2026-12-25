@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import controller_db as cdb
 import storage
+import wrapper_loader
 
 WRAPPER=Path(__file__).resolve().parents[1]/'opencode-project-safe.py'
 
@@ -105,14 +106,10 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
     setUp = WrapperRecoveryTests.setUp
 
     def load_wrapper(self):
-        import importlib.util
-        from unittest.mock import patch
-        spec=importlib.util.spec_from_file_location('quota_wrapper',str(WRAPPER))
-        mod=importlib.util.module_from_spec(spec)
-        with patch.dict(os.environ,{'AUTONOMY_PROJECT_ROOT':str(self.repo),'AUTONOMY_PROJECT_NAME':'test',
-                                   'AUTONOMY_CONTROLLER_DB':str(self.state/storage.DB_NAME),'AUTONOMY_OPENCODE':str(self.fake)}):
-            spec.loader.exec_module(mod)
-        return mod
+        return wrapper_loader.load_wrapper('quota_wrapper', AUTONOMY_PROJECT_ROOT=str(self.repo),
+                                           AUTONOMY_PROJECT_NAME='test',
+                                           AUTONOMY_CONTROLLER_DB=str(self.state/storage.DB_NAME),
+                                           AUTONOMY_OPENCODE=str(self.fake))
 
 
     def test_empty_durable_history_uses_session_evidence(self):
@@ -129,9 +126,9 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
         ]
         for session, messages, expected in cases:
             with (self.subTest(session=session, messages=messages),
-                  patch.object(mod, "_session_log", return_value=sync),
-                  patch.object(mod, "opencode_api", return_value={"data": messages})):
-                self.assertEqual(mod._native_execution_state("ses_root", session)[0], expected)
+                  patch.object(mod.guards["guard_sessions"], "session_log", return_value=sync),
+                  patch.object(mod.guards["guard_api"], "opencode_api", return_value={"data": messages})):
+                self.assertEqual(mod.guards['guard_settlement']._native_execution_state("ses_root", session)[0], expected)
 
     def test_settled_root_without_durable_events_can_release(self):
         from unittest.mock import patch
@@ -144,15 +141,15 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
         cdb.seed_marker(self.state, "test", {"status": "settled", "title": session["title"],
                        "session_id": "ses_root", "settled_message": "msg_final"})
         with (patch.dict(os.environ, {"AUTONOMY_QUOTA_STATE": str(self.state / storage.DB_NAME)}),
-              patch.object(mod, "verify_v2_service"),
-              patch.object(mod, "get_session", return_value=session),
-              patch.object(mod, "active_sessions", return_value=[]),
-              patch.object(mod, "_paged_sessions", return_value=[]),
-              patch.object(mod, "_session_log", return_value=sync),
-              patch.object(mod, "opencode_api", side_effect=lambda method, path, **kw:
+              patch.object(mod.guards["guard_api"], "verify_v2_service"),
+              patch.object(mod.guards["guard_sessions"], "get_session", return_value=session),
+              patch.object(mod.guards["guard_sessions"], "active_sessions", return_value=[]),
+              patch.object(mod.guards["guard_sessions"], "paged_sessions", return_value=[]),
+              patch.object(mod.guards["guard_sessions"], "session_log", return_value=sync),
+              patch.object(mod.guards["guard_api"], "opencode_api", side_effect=lambda method, path, **kw:
                            {"data": []} if "job?" in path or path.endswith("/inbox") else page)):
-            self.assertEqual(mod.observe_pending()["state"], "settled")
-            self.assertEqual(mod.release_settled(), 0)
+            self.assertEqual(mod.guards['guard_settlement'].observe_pending()["state"], "settled")
+            self.assertEqual(mod.guards['guard_pending'].release_settled(), 0)
         self.assertIsNone(cdb.read_marker(self.state, "test"))
 
     def test_current_structured_quota_failure_returns_identity(self):
@@ -165,11 +162,11 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
                       {'id':'msg_assistant','type':'assistant','model':session['model'],
                        'error':{'type':'provider.rate-limit','message':'limited'}},
                       {'id':'msg_user','type':'user'}]}
-        with (patch.object(mod,'get_session',return_value=session),
-              patch.object(mod,'active_sessions',return_value=set()),
-              patch.object(mod,'_paged_sessions',return_value=[]),
-              patch.object(mod,'opencode_api',return_value=page)):
-            self.assertEqual(mod.quota_evidence('ses_root'),[{'session_id':'ses_root','provider_id':'acme',
+        with (patch.object(mod.guards['guard_sessions'],'get_session',return_value=session),
+              patch.object(mod.guards['guard_sessions'],'active_sessions',return_value=set()),
+              patch.object(mod.guards['guard_sessions'],'paged_sessions',return_value=[]),
+              patch.object(mod.guards['guard_api'],'opencode_api',return_value=page)):
+            self.assertEqual(mod.guards['guard_settlement'].quota_evidence('ses_root'),[{'session_id':'ses_root','provider_id':'acme',
                 'model_id':'model-x','variant':'default','error_type':'provider.rate-limit','turn_id':'msg_idle','terminal_at':20000,'unresolved':False,
                 'malformed_variant':False}])
 
@@ -182,11 +179,11 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
                        'error':{'type':'provider.rate-limit','message':'limited'}},
                       {'id':'msg_assistant','type':'assistant','model':session['model']},
                       {'id':'msg_user','type':'user'}]}
-        with (patch.object(mod,'get_session',return_value=session),
-              patch.object(mod,'active_sessions',return_value=set()),
-              patch.object(mod,'_paged_sessions',return_value=[]),
-              patch.object(mod,'opencode_api',return_value=page)):
-            rows=mod.quota_evidence('ses_root')
+        with (patch.object(mod.guards['guard_sessions'],'get_session',return_value=session),
+              patch.object(mod.guards['guard_sessions'],'active_sessions',return_value=set()),
+              patch.object(mod.guards['guard_sessions'],'paged_sessions',return_value=[]),
+              patch.object(mod.guards['guard_api'],'opencode_api',return_value=page)):
+            rows=mod.guards['guard_settlement'].quota_evidence('ses_root')
         self.assertEqual([(row['provider_id'],row['model_id'],row['unresolved'],row['malformed_variant'])
                           for row in rows],[(None,None,True,False)])
 
@@ -200,15 +197,15 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
                       {'id':'msg_assistant','type':'assistant','model':session['model']},
                       {'id':'msg_user','type':'user'}]}
         cdb.seed_marker(self.state,'test',{'status':'running','session_id':'ses_root','title':session['title']})
-        with (patch.object(mod,'verify_v2_service'),
-              patch.object(mod,'get_session',return_value=session),
-              patch.object(mod,'active_sessions',return_value=set()),
-              patch.object(mod,'_paged_sessions',return_value=[]),
-              patch.object(mod,'_owned_tree',return_value=[('ses_root',session)]),
-              patch.object(mod,'_native_execution_state',return_value=('settled',session)),
-              patch.object(mod,'opencode_api',side_effect=lambda method,path,**kw:
+        with (patch.object(mod.guards['guard_api'],'verify_v2_service'),
+              patch.object(mod.guards['guard_sessions'],'get_session',return_value=session),
+              patch.object(mod.guards['guard_sessions'],'active_sessions',return_value=set()),
+              patch.object(mod.guards['guard_sessions'],'paged_sessions',return_value=[]),
+              patch.object(mod.guards['guard_sessions'],'owned_tree',return_value=[('ses_root',session)]),
+              patch.object(mod.guards['guard_settlement'],'_native_execution_state',return_value=('settled',session)),
+              patch.object(mod.guards['guard_api'],'opencode_api',side_effect=lambda method,path,**kw:
                            {'data':[]} if 'job?' in path or path.endswith('/inbox') else page)):
-            observation=mod.observe_pending()
+            observation=mod.guards['guard_settlement'].observe_pending()
         self.assertEqual([(row['provider_id'],row['model_id']) for row in observation['evidence']],[('acme','model-x')])
 
     def test_owned_descendant_quota_failure_is_included(self):
@@ -223,11 +220,11 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
                       {'id':'msg_user_child','type':'user'}]}
         def session(session_id): return root if session_id=='ses_root' else child
         def children(query): return [{'id':'ses_child'}] if 'parentID=ses_root' in query else []
-        with (patch.object(mod,'get_session',side_effect=session),
-              patch.object(mod,'active_sessions',return_value=set()),
-              patch.object(mod,'_paged_sessions',side_effect=children),
-              patch.object(mod,'opencode_api',return_value=page)):
-            evidence=mod.quota_evidence('ses_root')
+        with (patch.object(mod.guards['guard_sessions'],'get_session',side_effect=session),
+              patch.object(mod.guards['guard_sessions'],'active_sessions',return_value=set()),
+              patch.object(mod.guards['guard_sessions'],'paged_sessions',side_effect=children),
+              patch.object(mod.guards['guard_api'],'opencode_api',return_value=page)):
+            evidence=mod.guards['guard_settlement'].quota_evidence('ses_root')
         self.assertEqual(len(evidence),1)
         self.assertEqual(evidence[0]['session_id'],'ses_child')
         self.assertEqual(evidence[0]['model_id'],'child-model')
@@ -243,11 +240,11 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
             page={'data':[{'id':'msg_idle','type':'idle','outcome':'failed','error':{'type':error_type,'message':'HTTP 429'}},
                           {'id':'msg_assistant','type':'assistant','model':session['model'],'content':[{'type':'text','text':'429 quota'}]},
                           {'id':'msg_user','type':'user'}]}
-            with (patch.object(mod,'get_session',return_value=session),
-                  patch.object(mod,'active_sessions',return_value=set()),
-                  patch.object(mod,'_paged_sessions',return_value=[]),
-                  patch.object(mod,'opencode_api',return_value=page)):
-                self.assertEqual(mod.quota_evidence('ses_root'),[])
+            with (patch.object(mod.guards['guard_sessions'],'get_session',return_value=session),
+                  patch.object(mod.guards['guard_sessions'],'active_sessions',return_value=set()),
+                  patch.object(mod.guards['guard_sessions'],'paged_sessions',return_value=[]),
+                  patch.object(mod.guards['guard_api'],'opencode_api',return_value=page)):
+                self.assertEqual(mod.guards['guard_settlement'].quota_evidence('ses_root'),[])
 
     def root_terminal_page(self, error, model=None):
         """A settled failed session's bounded page: the terminal idle row (with ``error`` when given) and its assistant."""
@@ -269,11 +266,11 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
             return page.get(path.split('/api/session/',1)[1].split('/',1)[0],{'data':[]})
         if not isinstance(table,dict) or 'id' in table:
             table={'ses_root':table}
-        with (patch.object(mod,'get_session',side_effect=lambda sid: table[sid]),
-              patch.object(mod,'active_sessions',return_value=set(active)),
-              patch.object(mod,'_paged_sessions',side_effect=paged),
-              patch.object(mod,'opencode_api',side_effect=api)):
-            return mod.quota_evidence('ses_root')
+        with (patch.object(mod.guards['guard_sessions'],'get_session',side_effect=lambda sid: table[sid]),
+              patch.object(mod.guards['guard_sessions'],'active_sessions',return_value=set(active)),
+              patch.object(mod.guards['guard_sessions'],'paged_sessions',side_effect=paged),
+              patch.object(mod.guards['guard_api'],'opencode_api',side_effect=api)):
+            return mod.guards['guard_settlement'].quota_evidence('ses_root')
 
     def test_generic_and_missing_types_on_the_root_give_evidence_with_their_type(self):
         mod=self.load_wrapper()
@@ -359,18 +356,15 @@ class StructuredQuotaEvidenceTests(unittest.TestCase):
 
 class SelectionPhaseRecoveryPromptTests(unittest.TestCase):
     def test_selection_recovery_is_readonly_triage_not_coding(self):
-        import importlib.util
         from unittest.mock import patch
-        spec=importlib.util.spec_from_file_location('selection_wrapper',str(WRAPPER))
-        mod=importlib.util.module_from_spec(spec)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{
-             'AUTONOMY_PHASE':'selection',
-             'AUTONOMY_PROJECT_ROOT':tmp,
-             'AUTONOMY_PROJECT_NAME':'repo',
-             'AUTONOMY_CONTROLLER_DB':tmp+'/controller.db',
-             'AUTONOMY_OPENCODE':'/bin/true'}):
-            spec.loader.exec_module(mod)
-            text=mod.recovery_prompt('PROJECT_RECOVERY_COMPLETE_TEST')
+        with tempfile.TemporaryDirectory() as tmp:
+            mod=wrapper_loader.load_wrapper('selection_wrapper', AUTONOMY_PROJECT_ROOT=tmp,
+                                            AUTONOMY_PROJECT_NAME='repo',
+                                            AUTONOMY_CONTROLLER_DB=tmp+'/controller.db',
+                                            AUTONOMY_OPENCODE='/bin/true')
+            with patch.dict(os.environ,{'AUTONOMY_PHASE':'selection'}):  # read when the prompt is built
+                text=mod.guards['guard_recovery'].recovery_prompt('PROJECT_RECOVERY_COMPLETE_TEST')
+        self.assertIn('Controller phase: selection.',text)
         self.assertIn("For phase 'selection'",text)
         self.assertIn('READ-ONLY backlog triage',text)
         self.assertIn('Never start coding during selection',text)

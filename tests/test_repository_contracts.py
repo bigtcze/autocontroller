@@ -743,6 +743,26 @@ class StorageModuleContractTests(unittest.TestCase):
             self.assertLess(shipped.index(f'{name}.py'), shipped.index('storage.py'))
 
 
+class GuardModuleContractTests(unittest.TestCase):
+    """The wrapper's guard_*.py parts ship before it, and each one's guard imports are shipped before it (#159)."""
+
+    def test_guard_modules_ship_before_the_wrapper_and_their_imports_come_first(self):
+        shipped = list(release_artifacts.EXECUTABLE_PROGRAM_FILES)
+        guards = {p.stem: p for p in ROOT.glob('guard_*.py')}
+        self.assertTrue(guards)
+        for name, path in guards.items():
+            self.assertIn(f'{name}.py', shipped)
+            self.assertLess(shipped.index(f'{name}.py'), shipped.index('opencode-project-safe.py'))
+            imported = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
+                if isinstance(node, ast.Import):
+                    imported.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    imported.add(node.module)  # `from guard_x import y` is an import of guard_x too
+            for other in imported & set(guards):
+                self.assertLess(shipped.index(f'{other}.py'), shipped.index(f'{name}.py'), name)
+
+
 class V1_1_1FixtureContractTests(unittest.TestCase):
     """tests/fixtures/release_v1_1_1 must be the v1.1.1 updater, byte for byte (#127 slice 1, old-updater evidence)."""
     FILES = ('lifecycle.py', 'release_artifacts.py', 'release_policy.py', 'storage.py', 'ai_quota.py', 'github_api.py')

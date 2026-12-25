@@ -8,12 +8,12 @@ Every test here runs with the memory runtime on (a stand-in Engram), so the cont
 learning grants exactly as in production.
 """
 import json
-import os
 import subprocess
 import sys
 import secrets
 from pathlib import Path
 import e2e_world as ew
+import wrapper_loader
 
 from test_e2e_controller import E2EBase, R, SHA_ISSUE
 import storage  # noqa: E402
@@ -607,17 +607,13 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
     """Fresh native rows must name exactly the observed identities before any paid spawn."""
 
     def _wrapper(self):
-        import importlib.util
         import tempfile
-        from unittest.mock import patch
-        wrapper = Path(__file__).resolve().parents[1] / 'opencode-project-safe.py'
-        spec = importlib.util.spec_from_file_location('preadmission_wrapper', str(wrapper))
-        mod = importlib.util.module_from_spec(spec)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
-                'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'repo',
-                'AUTONOMY_CONTROLLER_DB': tmp + '/controller.db', 'AUTONOMY_OPENCODE': '/bin/true'}):
-            spec.loader.exec_module(mod)
-        return mod
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)  # guard modules bound to tmp are dropped by wrapper_loader, never reused
+        return wrapper_loader.load_wrapper('preadmission_wrapper', AUTONOMY_PROJECT_ROOT=tmp.name,
+                                           AUTONOMY_PROJECT_NAME='repo',
+                                           AUTONOMY_CONTROLLER_DB=tmp.name + '/controller.db',
+                                           AUTONOMY_OPENCODE='/bin/true')
 
     @staticmethod
     def _row(session, turn, provider=None, model=None):
@@ -626,30 +622,30 @@ class PreAdmissionEvidenceRereadTests(RealWrapperBase):
     def test_unchanged_observed_set_is_admitted_and_late_native_change_fails_closed(self):
         mod = self._wrapper()
         observed = {'ses_a/msg_1': ('p', 'm', 'default')}
-        self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
+        self.assertTrue(mod.guards['guard_admission'].quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
         # A structured failure recorded after observation must refuse the spawn.
-        self.assertFalse(mod._quota_evidence_unchanged(
+        self.assertFalse(mod.guards['guard_admission'].quota_evidence_unchanged(
             observed, [self._row('ses_a', 'msg_1', 'p', 'm'), self._row('ses_b', 'msg_2', 'p', 'm')]))
         # Evidence that disappears from the tree is also a change.
-        self.assertFalse(mod._quota_evidence_unchanged(observed, []))
+        self.assertFalse(mod.guards['guard_admission'].quota_evidence_unchanged(observed, []))
 
     def test_new_native_model_for_an_unresolved_identity_fails_closed(self):
         mod = self._wrapper()
         observed = {'ses_a/msg_1': None}
-        self.assertFalse(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
-        self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))
+        self.assertFalse(mod.guards['guard_admission'].quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1', 'p', 'm')]))
+        self.assertTrue(mod.guards['guard_admission'].quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))
 
     def test_late_native_model_or_variant_change_fails_closed(self):
         mod = self._wrapper()
         observed = {'ses_a/msg_1': ('p', 'm', 'default')}
-        self.assertFalse(mod._quota_evidence_unchanged(
+        self.assertFalse(mod.guards['guard_admission'].quota_evidence_unchanged(
             observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 'high'}]))
-        self.assertFalse(mod._quota_evidence_unchanged(
+        self.assertFalse(mod.guards['guard_admission'].quota_evidence_unchanged(
             observed, [{**self._row('ses_a', 'msg_1', 'p', 'm'), 'variant': 17}]))
-        self.assertFalse(mod._quota_evidence_unchanged(
+        self.assertFalse(mod.guards['guard_admission'].quota_evidence_unchanged(
             observed, [{**self._row('ses_a', 'msg_1', 'p', 'other')}]))
 
     def test_gate_attributed_identity_with_model_less_native_rows_is_still_unchanged(self):
         mod = self._wrapper()
         observed = {'ses_a/msg_1': ('p', 'm', 'default')}
-        self.assertTrue(mod._quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))
+        self.assertTrue(mod.guards['guard_admission'].quota_evidence_unchanged(observed, [self._row('ses_a', 'msg_1')]))

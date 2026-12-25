@@ -27,7 +27,10 @@ import github_api
 import release_policy as releases
 
 # Source of truth for install.sh. tests/test_release_artifacts.py checks install.sh against these lists.
-EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'opencode-project-safe.py', 'opencode_probe.py', 'ai_quota.py',
+EXECUTABLE_PROGRAM_FILES = ('autonomy-controller.py', 'guard_api.py', 'guard_sessions.py', 'guard_checkout.py',
+                            'guard_marker.py', 'guard_admission.py', 'guard_settlement.py', 'guard_recovery.py',
+                            'guard_pending.py', 'guard_reviews.py', 'opencode-project-safe.py', 'opencode_probe.py',
+                            'ai_quota.py',
                             'release_policy.py', 'release_artifacts.py', 'memory.py', 'bootstrap_policy.py',
                             'storage_connection.py', 'storage_schema.py', 'storage_projects.py', 'storage_tasks.py',
                             'storage_executions.py', 'storage_releases.py', 'storage_quota.py', 'storage_models.py',

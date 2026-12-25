@@ -17,7 +17,7 @@ ExecutionStatus = Literal["starting", "running", "resuming", "adopted-active", "
 class Marker(TypedDict, total=False):
     """The wrapper's pending marker (the cycle.pending shape). Absent keys are NULL columns.
 
-    Types follow the wrapper's writes (opencode-project-safe.py). session_id is None on the create path before
+    Types follow the wrapper's writes (guard_marker.py, which saves the marker). session_id is None on the create path before
     OpenCode allocates a session, and boot_id is None when /proc/sys/kernel/random/boot_id cannot be read. The wrapper
     never writes None to any other key. checkpointed_legacy is the exception to its bool type: the wrapper stores a
     timestamp there, and storage stores it as 1 (MARKER_BOOLEANS).

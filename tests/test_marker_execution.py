@@ -36,6 +36,7 @@ WRAPPER_KEYS = {
 
 RACE_SCRIPT = r'''
 import importlib.util, os, sys, time
+sys.path.insert(0, os.path.dirname(sys.argv[1]))  # the wrapper imports its guard_*.py parts by name
 spec = importlib.util.spec_from_file_location("wrapper_under_test", sys.argv[1])
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -43,8 +44,8 @@ go = sys.argv[2]
 while not os.path.exists(go):
     time.sleep(0.0005)
 try:
-    mod.save_marker({"started": time.time(), "status": "starting", "opencode": "v2",
-                     "title": "race " + str(os.getpid())}, exclusive=True)
+    sys.modules["guard_marker"].save_marker({"started": time.time(), "status": "starting", "opencode": "v2",
+                                            "title": "race " + str(os.getpid())}, exclusive=True)
     print("WON")
 except Exception as exc:
     print("LOST:" + type(exc).__name__)
