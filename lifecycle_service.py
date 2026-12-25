@@ -16,7 +16,7 @@ import lifecycle_program
 
 
 # ---- graceful drain and service control ---------------------------------------
-# Same file names as autonomy-controller.py (DRAIN_REQUEST/DRAIN_READY/CONTROLLER_READY); tests pin them.
+# Same file names as controller_activation.py (DRAIN_REQUEST/DRAIN_READY/CONTROLLER_READY); tests pin them.
 DRAIN_REQUEST = 'drain.request'
 
 

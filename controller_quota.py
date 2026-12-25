@@ -60,7 +60,7 @@ def release_decision_ref(state_home: Path, config: dict) -> str | None:
 
     release_decision_model when the operator set it; otherwise the orchestrator role's model in controller.db;
     otherwise the managed config's default model. Read at call time. Fails closed: an unreadable database or
-    managed config gives None, never a guess. ProjectWorker.decision_model_ref and the release quota resolvers
+    managed config gives None, never a guess. ReleaseDecision.decision_model_ref and the release quota resolvers
     both use this one rule, so the model a release call passes is the model its quota block clears through.
     """
     configured = config.get("release_decision_model")

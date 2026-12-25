@@ -2307,7 +2307,7 @@ def _session_doc(install_root: Path, session_id: str) -> dict:
 
 def _is_ticket_root(title: str | None, project: str, checkpoint: dict) -> bool:
     """True when the session's title is the controller's guarded root for the checkpoint: exactly
-    "<project> <kind> #<number> [guard:<a>-<b>]" (autonomy-controller.py `--title`, opencode-project-safe.py
+    "<project> <kind> #<number> [guard:<a>-<b>]" (controller_execution.py `--title`, opencode-project-safe.py
     `_root_title_pattern`). The project name and kind must match, not only the number, so another project's
     same-numbered root is not claimed."""
     number = _int_or_none(checkpoint.get('number'))
@@ -4841,7 +4841,7 @@ def _release_view(coord: dict) -> dict:
     qual = coord.get('qualification') if isinstance(coord.get('qualification'), dict) else {}
     request = coord.get('request') if isinstance(coord.get('request'), dict) else None
     tag = _text(coord.get('tag')) or _text(request.get('tag') if request else None)
-    # The controller binds approval to the candidate SHA (autonomy-controller.py). With no candidate there is no phrase
+    # The controller binds approval to the candidate SHA (controller_release_publication.py). With no candidate there is no phrase
     # the controller would accept, so approval is null (item 9): the qualification SHA is never used for it.
     sha = _text(coord.get('candidate'))
     approval = None
