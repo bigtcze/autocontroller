@@ -450,6 +450,11 @@ class RepositoryContractTests(unittest.TestCase):
         vm_refs = {ref for ref in USES.findall(block) if ref.startswith('jdx/mise-action@')}
         self.assertEqual(vm_refs, {pin})
         self.assertIn('npm ci --no-audit --no-fund --ignore-scripts', block)
+        # Both jobs build the GUI and need only Node: a default mise-action install would also install uv and
+        # mypy from mise.toml. Pin that scope in each workflow's mise-action step.
+        for name, job_text in (('release.yml', workflow_text('release.yml')), ('vm-lifecycle.yml', block)):
+            with self.subTest(workflow=name):
+                self.assertRegex(job_text, r'jdx/mise-action@[^\n]*\n\s+with:\n\s+install: true\n(?:[^\n]*\n)*?\s+install_args: node\n')
 
     def test_vm_job_passes_the_packages_directory_to_the_run_step(self):
         block = self._vm_job_steps()
@@ -585,15 +590,17 @@ class RepositoryContractTests(unittest.TestCase):
         mypy_ini.read(ROOT / 'mypy.ini', encoding='utf-8')
         self.assertEqual(mypy_ini['mypy']['follow_imports'], 'silent')
         self.assertNotIn('ignore_missing_imports', mypy_ini['mypy'])
-        files = [name.strip() for name in mypy_ini['mypy']['files'].split(',')]
-        self.assertIn('storage.py', files)
-        # Every checked module must sit in a strict section (disallow_untyped_defs = true), whatever the header lists.
+        # The core check: the checked-file list and the strict section must name the same modules, and the
+        # section header is read as written. A module in one list only fails here; this does not check the
+        # annotations themselves, which mypy checks.
+        self.assertIn('check_untyped_defs', mypy_ini['mypy'])
+        self.assertTrue(mypy_ini.getboolean('mypy', 'check_untyped_defs'))
+        files = {Path(name.strip()).stem for name in mypy_ini['mypy']['files'].split(',')}
         strict = {module.strip() for section in mypy_ini.sections()
                   if section.startswith('mypy-') and mypy_ini.getboolean(section, 'disallow_untyped_defs', fallback=False)
                   for module in section[len('mypy-'):].split(',')}
-        for name in files:
-            with self.subTest(module=name):
-                self.assertIn(Path(name).stem, strict)
+        self.assertIn('storage', files)
+        self.assertEqual(files, strict)
         # The workflow's checks job must verify the web venv before the typecheck step needs it.
         text = workflow_text('regression.yml')
         checks = text[text.index('\n  checks:'):]

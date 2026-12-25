@@ -627,9 +627,9 @@ def connect(path: str | os.PathLike[str], *, readonly: bool = False) -> sqlite3.
 
 
 # --- typed shapes exchanged with the controller (issue #153) ---------------------------------------------------
-# These are checked only inside the checked modules: storage.py's own signatures and producers. autonomy-controller.py's
-# use of them is not checked yet. Rows read from sqlite are dynamic: the loaders that assemble a
-# shape from a column map cast once, at that boundary, and say so in their docstring.
+# Checked: signatures, consumers, and the RetryEntry, Recovery, Backoff and ReleaseCoordinator loaders. The Checkpoint
+# and Marker loaders and the legacy imports build dynamic dicts and cast, so mypy does not check their keys or values.
+# autonomy-controller.py's use is not checked yet.
 TaskPhase = Literal["selection", "code", "repair", "ci", "merge", "postmerge"]
 TaskKind = Literal["selection", "issue", "renovate", "maintenance"]
 ReleasePhase = Literal["create", "prepare", "qualify", "approval", "publish", "verify"]
@@ -911,12 +911,20 @@ class Store:
         rid = row[0]
         # Only keys the controller set come back: an unset column is an absent key, never None (code tests "x" in coord).
         # The controller always writes number and tag (None until set); its other keys are optional.
-        coord: dict[str, Any] = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4], "tag": row[8],
-                 "revision": row[11]}
-        for key, value in (("request_nonce", row[5]), ("baseline", row[6]),
-                           ("candidate", row[7]), ("notes", row[9]), ("notes_reconciled", row[10])):
-            if value is not None:
-                coord[key] = value
+        # Typed: the literal below is checked against ReleaseCoordinator and the refusal against AttributionRefusal.
+        # Only keys the controller set come back: an unset column is an absent key, never None (code tests "x" in coord).
+        coord: ReleaseCoordinator = {"type": row[1], "phase": row[2], "number": row[3], "nonce": row[4],
+                                    "tag": row[8], "revision": row[11]}
+        if row[5] is not None:
+            coord["request_nonce"] = row[5]
+        if row[6] is not None:
+            coord["baseline"] = row[6]
+        if row[7] is not None:
+            coord["candidate"] = row[7]
+        if row[9] is not None:
+            coord["notes"] = row[9]
+        if row[10] is not None:
+            coord["notes_reconciled"] = row[10]
         # The controller creates every coordinator with qualification and request (f8d38da:2319), so both are always returned.
         coord["qualification"] = {"sha": None, "run_id": None, "dispatched_at": None}
         coord["request"] = None
@@ -930,12 +938,12 @@ class Store:
             elif kind == "request":
                 coord["request"] = {"id": comment, "created_at": created, "tag": tag, "sha": sha}
             else:
-                refusal = {"baseline": base, "candidate": cand,
-                           "unattributed": json.loads(unattr) if unattr else []}
+                refusal: AttributionRefusal = {"baseline": base, "candidate": cand,
+                                               "unattributed": json.loads(unattr) if unattr else []}
                 if verified is not None:  # the controller sets verified_main only when it verified one
                     refusal["verified_main"] = verified
                 coord["attribution_refused"] = refusal
-        return cast(ReleaseCoordinator, coord)  # sqlite columns are dynamic; keys follow the loop above
+        return coord
 
     def load_decision(self, project: str) -> dict | None:
         row = self._conn().execute("SELECT d.facts_key, d.outcome, d.facts FROM release_decisions d "

@@ -55,7 +55,8 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   `config.example.json` globals matching the controller's defaults, CI/release
   images digest-pinned with a Renovate docker manager, and `mise.toml` pinning
   ruff, ShellCheck, actionlint, mypy and uv (uv installs mypy through the pipx backend), with `ci` running
-  lint and typecheck, `mypy.ini` keeping its checked-file list and strictness, every tracked sh/bash entry point
+  lint and typecheck, and `mypy.ini` keeping `check_untyped_defs` on and its checked-file list equal to the
+  modules in its strict `disallow_untyped_defs` section (not the annotations themselves, which mypy checks), every tracked sh/bash entry point
   covered by ShellCheck, and absence of personal paths/tokens.
 - **CI matrix**: `.github/workflows/regression.yml` runs syntax checks, one `tests` job per
   group in `scripts/test-groups.txt` (together the full hermetic suite on every PR and `main` push),

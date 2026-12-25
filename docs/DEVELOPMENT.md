@@ -42,7 +42,9 @@ The tests use a simulated GitHub and Engram backend, and mostly a simulated Open
 
 `mise run typecheck` runs mypy (pinned in `mise.toml`; dev/CI only, never a runtime dependency; the `pipx:mypy` backend needs the pinned `uv`). It is incremental: only the modules listed in `mypy.ini` are checked, and new modules join when they are typed. It runs two invocations:
 
-- **Core** (`mypy.ini`): `storage.py`, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. They are checked only inside the checked modules: storage.py's own signatures and producers. autonomy-controller.py's use of them is not checked yet.
+- **Core** (`mypy.ini`): `storage.py`, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. What mypy checks: the signatures and consumers of every shape, and the producers of the RetryEntry, Recovery, Backoff and ReleaseCoordinator loaders. The Checkpoint and Marker loaders and the legacy imports build dynamic dicts and cast, so mypy does not check their keys or values. autonomy-controller.py's use of the shapes is not checked yet.
+
+mypy reports a mistyped TypedDict key on subscript access (`coord["tag"] = ...`), but not in `.get("...")`, which returns `object`.
 - **Web** (`web_app.py`): checked with the private web venv's interpreter (install it with `python3 management.py web-env install`, then `web-env verify`). It is checked for types but its route handlers are not annotated, because FastAPI turns return annotations into response models and that would change `web/openapi.json`. The shared `ERR_*` response maps are typed.
 
 Type checking does not cover the modules below. Imports from them are followed silently, so errors inside them are not reported, and callers inside them are not checked against the shapes:
@@ -52,11 +54,11 @@ Type checking does not cover the modules below. Imports from them are followed s
 
 To move a module into the checked set:
 
-1. List what it still needs: `mise exec -- mypy --disallow-untyped-defs MODULE.py`. Plain `mypy MODULE.py` is not
-   enough: it does not report unannotated functions, so it exits 0 on a module that is not yet typed.
+1. List what it still needs: `mise exec -- mypy --disallow-untyped-defs MODULE.py`. Plain `mypy MODULE.py` does not
+   report unannotated functions, so on a module with none it can exit 0 without checking anything.
 2. Annotate the functions that step 1 lists and fix the type errors it reports. Repeat step 1 until it exits 0.
 3. Add it to `files` in `mypy.ini` and to the strict `[mypy-...]` section header (the one with
-   `disallow_untyped_defs = True`). The contract test fails if a module is in `files` but not in that section.
+   `disallow_untyped_defs = True`). The contract test fails unless `files` and that section name the same modules.
 4. Remove it from the unchecked list above.
 
 Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`, `release_artifacts.py`, `opencode_probe.py`), then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`, and last `autonomy-controller.py`, which adopts the storage shapes at its call sites.
