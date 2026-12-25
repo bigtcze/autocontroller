@@ -202,15 +202,15 @@ class LegacyHoldTests(unittest.TestCase):
 
     def test_a_named_marker_is_never_observed_interrupted_or_cleared(self):
         self.request([self.identity()])
-        with mock.patch.object(self.worker, "observe_pending") as observe, \
-             mock.patch.object(self.worker, "clear_verified_unstarted_marker") as clear, \
-             mock.patch.object(self.worker, "memory_gate") as gate, \
-             mock.patch.object(self.worker, "interrupt_memory_session") as interrupt, \
-             mock.patch.object(self.worker, "ensure_unsafe_group_gone"), \
+        with mock.patch.object(self.worker.execution, "observe_pending") as observe, \
+             mock.patch.object(self.worker.execution, "clear_verified_unstarted_marker") as clear, \
+             mock.patch.object(self.worker.execution, "memory_gate") as gate, \
+             mock.patch.object(self.worker.execution, "interrupt_memory_session") as interrupt, \
+             mock.patch.object(self.worker.execution, "ensure_unsafe_group_gone"), \
              mock.patch.object(self.worker, "reconcile_legacy_workflow_issues"), \
              mock.patch.object(self.worker, "_cycle", side_effect=AssertionError("cycle ran for a held project")) as cycle:
             self.assertEqual(self.worker.one_iteration(), controller_base.QUOTA_POLL_SECONDS)
-            self.assertTrue(self.worker.wrapper_failed(), "a held project defers; it is not a clean failure")
+            self.assertTrue(self.worker.execution.wrapper_failed(), "a held project defers; it is not a clean failure")
         cycle.assert_not_called()
         observe.assert_not_called()
         clear.assert_not_called()
@@ -240,8 +240,8 @@ class LegacyHoldTests(unittest.TestCase):
     def test_a_marker_the_request_does_not_name_is_not_held(self):
         self.request([{**self.identity(), "execution_id": 999999}])  # a different identity: the normal path runs
         self.assertIsNone(self.worker.state.legacy_hold_reason())
-        with mock.patch.object(self.worker, "observe_pending", return_value={"state": "settled"}) as observe:
-            self.worker.wrapper_failed()
+        with mock.patch.object(self.worker.execution, "observe_pending", return_value={"state": "settled"}) as observe:
+            self.worker.execution.wrapper_failed()
         observe.assert_called()
 
     def test_without_a_request_nothing_is_held(self):
@@ -330,9 +330,9 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
     def test_wrapper_failed_with_busy_store_retains_checkpoint_and_returns_true(self):
         cdb.seed_marker(self.worker.state.state_home, self.worker.state.name, {"started": 1.0, "status": "running"})
         busy = storage.StorageBusy("controller database busy: test")
-        with mock.patch.object(self.worker, "observe_pending", side_effect=busy), \
+        with mock.patch.object(self.worker.execution, "observe_pending", side_effect=busy), \
              mock.patch.object(self.worker.state, "notice") as notice:
-            self.assertTrue(self.worker.wrapper_failed(), "a busy store must defer, not report a clean failure")
+            self.assertTrue(self.worker.execution.wrapper_failed(), "a busy store must defer, not report a clean failure")
         notice.assert_called_once()
         self.assertEqual(notice.call_args.args[0], "pending-observation")
 
@@ -341,7 +341,7 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
         busy = storage.StorageBusy("controller database busy: marker read")
         with mock.patch.object(self.worker.state, "has_marker", side_effect=busy), \
              mock.patch.object(self.worker.state, "notice") as notice:
-            self.assertTrue(self.worker.wrapper_failed(), "a busy marker read must defer, not report a clean failure")
+            self.assertTrue(self.worker.execution.wrapper_failed(), "a busy marker read must defer, not report a clean failure")
         self.assertEqual(notice.call_args.args[0], "pending-observation")
 
     def test_failed_boot_cleanup_isolates_a_project_whose_marker_read_fails(self):
@@ -353,8 +353,8 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
         built = {"bad": bad, "good": good}
         with mock.patch.object(self.ctl, "ProjectWorker", side_effect=lambda p, *a: built[p]):
             self.ctl._interrupt_owned_at_failed_boot(["bad", "good"], {}, threading.Event(), threading.Lock())
-        good.interrupt_memory_session.assert_called_once_with()
-        bad.interrupt_memory_session.assert_called_once_with()  # has=True on the failed read: --interrupt-owned decides
+        good.execution.interrupt_memory_session.assert_called_once_with()
+        bad.execution.interrupt_memory_session.assert_called_once_with()  # has=True on the failed read: --interrupt-owned decides
         bad.close.assert_called_once_with()
         good.close.assert_called_once_with()
 
@@ -369,7 +369,7 @@ class BusyStoreDoesNotStopControllerTests(unittest.TestCase):
             return good
         with mock.patch.object(self.ctl, "ProjectWorker", side_effect=build):
             self.ctl._interrupt_owned_at_failed_boot(["broken", "good"], {}, threading.Event(), threading.Lock())
-        good.interrupt_memory_session.assert_called_once_with()
+        good.execution.interrupt_memory_session.assert_called_once_with()
         good.close.assert_called_once_with()
 
     def test_quota_tick_busy_is_in_the_main_loop_catch_set(self):
@@ -478,10 +478,10 @@ class NativeRoleDispatchTests(unittest.TestCase):
         self.assign([])
         with mock.patch.object(self.ctl.subprocess, "Popen", side_effect=AssertionError("a process started")) as popen, \
              mock.patch.object(self.worker.state, "retry", side_effect=AssertionError("a retry was counted")) as retry:
-            rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
+            rc, _tail = self.worker.execution.run_wrapper("prompt", "issue", 12)
             # #127 F3: the role pause uses the shared pause code (76), not the generic defer code (75).
             self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)
-            self.assertTrue(self.worker.wrapper_failed(), "the caller defers: nothing is counted as a failure")
+            self.assertTrue(self.worker.execution.wrapper_failed(), "the caller defers: nothing is counted as a failure")
         popen.assert_not_called()
         retry.assert_not_called()
 
@@ -494,11 +494,11 @@ class NativeRoleDispatchTests(unittest.TestCase):
                                             "model": "fixture/fixture", "title": "held", "status": "running"})
         self.assertTrue(self.worker.state.has_marker())
         stopped = {"state": "stopped", "complete": True}
-        with mock.patch.object(self.worker, "observe_pending", return_value=stopped), \
+        with mock.patch.object(self.worker.execution, "observe_pending", return_value=stopped), \
              mock.patch.object(self.worker.state, "retry", side_effect=AssertionError("a retry was counted")):
-            rc, _tail = self.worker.run_wrapper("prompt", "issue", 12)
+            rc, _tail = self.worker.execution.run_wrapper("prompt", "issue", 12)
             self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)  # #127 F3: the pause code, not the generic 75
-            self.assertTrue(self.worker.wrapper_failed(), "a held marker with unassigned roles is deferred, not failed")
+            self.assertTrue(self.worker.execution.wrapper_failed(), "a held marker with unassigned roles is deferred, not failed")
 
     def test_f3_the_pause_code_is_one_shared_constant(self):
         # The wrapper and the controller use the same number, defined once in managed_runtime.
@@ -514,17 +514,17 @@ class NativeRoleDispatchTests(unittest.TestCase):
                                             "model": "fixture/fixture", "title": "held", "status": "running",
                                             "resume_attempts": 1})
         record = {"task": "issue:12", "phase": "code", "evidence": {"head": "a" * 40, "status": "sig-1"}, "count": 1}
-        self.worker.set_recovery_record(dict(record))
-        before = self.worker.recovery_record()
-        with mock.patch.object(self.worker, "count_recovery_attempt",
+        self.worker.budget.set_recovery_record(dict(record))
+        before = self.worker.budget.recovery_record()
+        with mock.patch.object(self.worker.budget, "count_recovery_attempt",
                                side_effect=AssertionError("a pause was counted as a recovery attempt")), \
-             mock.patch.object(self.worker, "admit_recovery",
+             mock.patch.object(self.worker.budget, "admit_recovery",
                                side_effect=AssertionError("a pause was admitted to the recovery budget")), \
-             mock.patch.object(self.worker, "request_fresh_root",
+             mock.patch.object(self.worker.budget, "request_fresh_root",
                                side_effect=AssertionError("a pause requested a fresh root")):
-            rc, _tail = self.worker.run_wrapper("prompt", "issue", 12, phase="code")
+            rc, _tail = self.worker.execution.run_wrapper("prompt", "issue", 12, phase="code")
         self.assertEqual(rc, self.ctl.managed_runtime.PAUSE_EXIT)
-        self.assertEqual(self.worker.recovery_record(), before, "the pause leaves the recovery budget untouched")
+        self.assertEqual(self.worker.budget.recovery_record(), before, "the pause leaves the recovery budget untouched")
 
     def test_a_default_model_clears_the_pause(self):
         self.assign([], default="fixture/fixture")
@@ -537,7 +537,7 @@ class NativeRoleDispatchTests(unittest.TestCase):
         self.assertEqual(self.worker.state.retry_map(), {}, "the pause counts no retry")
         self.assign(self.ctl.native_agents.ROLES)
         self.assertIsNone(self.worker.state.roles_unassigned_reason())
-        self.assertFalse(self.worker.wrapper_failed(), "a fully assigned project is not deferred by roles")
+        self.assertFalse(self.worker.execution.wrapper_failed(), "a fully assigned project is not deferred by roles")
         self.assertTrue(self.worker.state.project_retry_due("issue:12"), "no backoff holds the run after assignment")
 
     def test_an_unreadable_managed_config_pauses_paid_work_and_names_the_cause(self):

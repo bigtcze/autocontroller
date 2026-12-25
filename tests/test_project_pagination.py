@@ -532,7 +532,7 @@ class WorkerNeitherStartsNorReleases(unittest.TestCase):
                                       threading.Event(), threading.Lock())
         cdb.register_project(temp.name, 'demo', REPO, '/home/example/repositories/repo')
         self.addCleanup(lambda: self.worker.state._db and self.worker.state._db.close())
-        for owner, name in ((self.worker, 'ensure_unsafe_group_gone'), (self.worker.checkout, 'checkout_neutral'),
+        for owner, name in ((self.worker.execution, 'ensure_unsafe_group_gone'), (self.worker.checkout, 'checkout_neutral'),
                             (self.worker, 'bootstrap_gate'), (self.worker, 'reconcile_legacy_workflow_issues')):
             p = patch.object(owner, name, return_value=(True if name == 'checkout_neutral' else False))
             p.start()

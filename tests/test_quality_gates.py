@@ -85,7 +85,7 @@ class Gates(unittest.TestCase):
         def fake_agent(prompt,kind,number,**kw):
             self.agent_calls.append((prompt,kw))
             return self.agent_output
-        stack.enter_context(patch.object(self.w,'run_wrapper',side_effect=fake_agent))
+        stack.enter_context(patch.object(self.w.execution,'run_wrapper',side_effect=fake_agent))
         if not real_ci:
             stack.enter_context(patch.object(controller_github,'pr_ci_state',return_value=ci))
         stack.enter_context(patch.object(controller_github,'main_ci_state',return_value=main))
@@ -300,7 +300,7 @@ class Gates(unittest.TestCase):
         def fake_selection(prompt,kind,number,**kw):
             selection.append(kind)
             return (0,'AUTOCONTROLLER_SELECT_ISSUE #11')
-        with patch.object(self.w,'run_wrapper',side_effect=fake_selection), \
+        with patch.object(self.w.execution,'run_wrapper',side_effect=fake_selection), \
              patch.object(controller_github,'issue_state',return_value='open'), \
              patch.object(self.w.state.project,'item',return_value=self.item), \
              patch.object(self.w,'selector_signature',return_value={}), \
@@ -1047,7 +1047,7 @@ class Gates(unittest.TestCase):
         self.patches()
         with patch.object(controller_github,'gh_json',return_value={}) as post, \
              patch.object(self.w.state,'has_marker',return_value=False), \
-             patch.object(self.w,'settled_pending',return_value=False), \
+             patch.object(self.w.execution,'settled_pending',return_value=False), \
              patch.object(self.w.checkout,'unpushed_work',return_value=False), \
              patch.object(self.w.state,'project_retry_due',return_value=True):
             self.w._cycle('issue',11,URL,None,observed=observed)
@@ -1073,7 +1073,7 @@ class Gates(unittest.TestCase):
                 with patch.object(controller_github,'gh_json',return_value={}) as post, \
                      patch.object(self.w,'review_evidence',return_value=(None,'no review',None)), \
                      patch.object(self.w.state,'has_marker',return_value=False), \
-                     patch.object(self.w,'settled_pending',return_value=False), \
+                     patch.object(self.w.execution,'settled_pending',return_value=False), \
                      patch.object(self.w.checkout,'unpushed_work',return_value=False), \
                      patch.object(self.w.state,'project_retry_due',return_value=True):
                     self.w._cycle('issue',11,URL,None,observed=observed)
@@ -1134,7 +1134,7 @@ class Gates(unittest.TestCase):
         cdb.clear_checkpoint(self.w)
         self.patches()
         # The resume stops at the first paid pass: the new-task transaction has already committed by then.
-        with patch.object(self.w,'run_wrapper',side_effect=ResumedPaidRun) as run, \
+        with patch.object(self.w.execution,'run_wrapper',side_effect=ResumedPaidRun) as run, \
              patch.object(controller_github,'gh_json',return_value={}), \
              patch.object(self.w.checkout,'checkout_state',return_value=('main',False)), \
              patch.object(self.w.checkout,'unpushed_work',return_value=False):

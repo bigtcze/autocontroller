@@ -563,7 +563,7 @@ class ControllerIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             runtime=Mock();runtime.verify.side_effect=m.MemoryError('offline');runtime.failed=Path(tmp)/'failure'
             w=mod.ProjectWorker({'name':'alpha','repo':'own/alpha','directory':tmp,'project_owner':'own','project_number':1},{'state_dir':tmp,'wrapper':'/bin/true','opencode':'/bin/true','_memory_runtime':runtime},threading.Event(),threading.Lock())
-            with patch.object(w,'ensure_unsafe_group_gone') as guard:
+            with patch.object(w.execution,'ensure_unsafe_group_gone') as guard:
                 with self.assertRaises(m.MemoryError):w.one_iteration()
                 guard.assert_not_called()
             self.assertTrue(runtime.failed.exists())

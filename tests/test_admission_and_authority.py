@@ -136,7 +136,7 @@ class ControllerCase(unittest.TestCase):
         self.addCleanup(self.w.close)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        self.p(self.w, 'ensure_unsafe_group_gone')
+        self.p(self.w.execution, 'ensure_unsafe_group_gone')
         self.p(self.w, 'reconcile_legacy_workflow_issues')
         self.p(self.w.checkout, 'checkout_neutral', return_value=True)
         self.p(self.w.checkout, 'checkout_state', return_value=('main', False))
@@ -149,7 +149,7 @@ class ControllerCase(unittest.TestCase):
         self.set_status = self.p(self.w.state.project, 'set_status')
         self.items = self.p(self.w.state.project, 'active_items', return_value=[])
         self.p(m.GitHubProject, 'item', new=project_board_lookup.item_from_active)
-        self.agent = self.p(self.w, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION'))
+        self.agent = self.p(self.w.execution, 'run_wrapper', return_value=(0, 'AUTOCONTROLLER_NO_ACTION'))
         # Offline guard: any GitHub read not explicitly fixture-backed by a test
         # fails loudly instead of reaching the real gh binary.
         self.gh_json = self.p(controller_github, 'gh_json', side_effect=self.unfixtured_gh)

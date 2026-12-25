@@ -92,7 +92,7 @@ class ReviewGate(unittest.TestCase):
         stack.enter_context(patch.object(controller_github, 'gh_api_pages', side_effect=lambda path, **kw: [
             {'sha': self._head_of(path), 'commit': {'message': 'feat: change'}}]))
         stack.enter_context(patch.object(m.subprocess, 'run', side_effect=self._run))
-        stack.enter_context(patch.object(self.w, 'run_wrapper', side_effect=self._agent))
+        stack.enter_context(patch.object(self.w.execution, 'run_wrapper', side_effect=self._agent))
 
     # ----- seams ---------------------------------------------------------------
     def _command(self, argv, **kwargs):

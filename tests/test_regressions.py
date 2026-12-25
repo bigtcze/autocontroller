@@ -17,6 +17,7 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 import controller_base  # noqa: E402
 import controller_github  # noqa: E402
 import controller_protocol  # noqa: E402
+import controller_execution  # noqa: E402
 
 
 def issue(n,status='Backlog'):
@@ -33,7 +34,7 @@ def renovate_pr(number,**kw):
 
 def set_fresh_root(worker, reason):
     """Request a fresh root on the owned task, as the timeout or budget path writes it (keeps any count)."""
-    record = worker.recovery_record() or {'task': 'issue:1', 'phase': 'code', 'evidence': worker.recovery_evidence(), 'count': 0}
+    record = worker.budget.recovery_record() or {'task': 'issue:1', 'phase': 'code', 'evidence': worker.budget.recovery_evidence(), 'count': 0}
     cdb.seed_recovery(worker, {**record, 'fresh_root_due': reason})
 
 
@@ -76,7 +77,7 @@ class Regressions(unittest.TestCase):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
         cdb.seed_retry(self.w,'issue:1',{'until':time.time()+500})
         cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w.execution,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.state.project,'active_items',return_value=[]):
             value=self.w.one_iteration()
             self.assertGreater(value,100)
@@ -85,7 +86,7 @@ class Regressions(unittest.TestCase):
     def test_pending_recovers_when_retry_due(self):
         cdb.seed_checkpoint(self.w,{'kind':'issue','number':1,'url':issue(1)['url']})
         cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
+        with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w.execution,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,'_cycle') as cycle, \
              patch.object(self.w.state.project,'active_items',return_value=[]):
             self.w.one_iteration();cycle.assert_called_once()
 
@@ -118,7 +119,7 @@ class Regressions(unittest.TestCase):
 
     def test_closed_unmerged_pr_is_dismissed_not_successfully_merged(self):
         pr=renovate_pr(8,state='closed')
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper') as run, \
+        with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w.execution,'run_wrapper') as run, \
              self.assertLogs('autonomous-dev',level='INFO') as logs:
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertIn('WITHOUT merge',' '.join(logs.output))
@@ -127,7 +128,7 @@ class Regressions(unittest.TestCase):
 
     def test_open_pr_proceeds_to_review_but_not_done(self):
         pr=renovate_pr(8)
-        with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w,'run_wrapper',return_value=(0,'')), \
+        with patch.object(self.w,'related_pr',return_value=pr),patch.object(self.w.execution,'run_wrapper',return_value=(0,'')), \
              patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('renovate',8,'https://github.com/own/repo/pull/8',None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
@@ -148,24 +149,24 @@ class Regressions(unittest.TestCase):
         cdb.seed_checkpoint(self.w,{'kind':'renovate','number':5,'url':'https://github.com/own/repo/pull/5','phase':'code'})
         cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
         with patch.object(self.w,'related_pr',return_value=renovate_pr(5)), \
-             patch.object(self.w,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
-             patch.object(self.w,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
+             patch.object(self.w.execution,'observe_pending',return_value={'state':'stopped','evidence':[],'text':''}), \
+             patch.object(self.w.execution,'run_wrapper',return_value=(78,'Agent not found: orchestrator')):
             self.w._cycle('renovate',5,'https://github.com/own/repo/pull/5',None)
             self.assertTrue(self.w.state.has_marker())
             self.assertGreater(self.w.state.retry_map()['renovate:5']['until'],time.time()+500)
             self.assertFalse(self.w.state.quota_blocked())
 
     def test_quota_text_without_native_observation_does_not_block(self):
-        with patch.object(self.w,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w.checkout,'checkout_neutral',return_value=True):
+        with patch.object(self.w,'related_pr',return_value=None),patch.object(controller_github,'issue_state',return_value='open'),patch.object(self.w.execution,'run_wrapper',return_value=(78,'HTTP 429 rate limit exceeded')),patch.object(controller_github,'command',return_value=''),patch.object(self.w.checkout,'checkout_neutral',return_value=True):
             self.w._cycle('issue',9,issue(9)['url'],None)
             self.assertFalse(self.w.state.quota_blocked())
 
     def test_process_group_liveness_ignores_ended_process(self):
         child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(0.2)'],start_new_session=True)
         self.addCleanup(lambda: child.poll() is None and child.kill())
-        self.assertTrue(self.w.group_alive(child.pid))
+        self.assertTrue(self.w.execution.group_alive(child.pid))
         child.wait(timeout=4)
-        self.assertFalse(self.w.group_alive(child.pid))
+        self.assertFalse(self.w.execution.group_alive(child.pid))
 
     def test_postmerge_gate_uses_the_configured_workflow_and_names_it(self):
         self.w.state.cfg['required_workflow']='ci.yml'
@@ -246,47 +247,47 @@ class FreshRootFlagTests(unittest.TestCase):
             return self._Proc()
         with patch.object(m.subprocess,'Popen',side_effect=launch), \
              patch.object(m.subprocess,'run') as run, \
-             patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
+             patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+             patch.object(self.w.execution,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
             run.return_value=subprocess.CompletedProcess([],0,'','')
-            rc,_=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=timeout)
+            rc,_=self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=timeout)
         return rc
 
     def test_timeout_of_a_recovery_run_sets_the_flag(self):
         self.assertEqual(self.run_once(marker=True),124)
-        self.assertTrue((self.w.fresh_root_due() is not None))
+        self.assertTrue((self.w.budget.fresh_root_due() is not None))
 
     def test_timeout_of_the_initial_run_does_not_set_the_flag(self):
         self.assertEqual(self.run_once(marker=False),124)
-        self.assertFalse((self.w.fresh_root_due() is not None), 'no recovery marker means a plain retry, not a fresh root')
+        self.assertFalse((self.w.budget.fresh_root_due() is not None), 'no recovery marker means a plain retry, not a fresh root')
 
     def test_stop_during_a_recovery_run_does_not_set_the_flag(self):
         self.assertEqual(self.run_once(marker=True,stop_during=True),124)
-        self.assertFalse((self.w.fresh_root_due() is not None), 'controller shutdown is not a recovery timeout')
+        self.assertFalse((self.w.budget.fresh_root_due() is not None), 'controller shutdown is not a recovery timeout')
 
     def test_failed_retire_defers_the_fresh_root_and_keeps_the_flag(self):
         set_fresh_root(self.w,'timeout')
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],2,'','not verified')) as run, \
-             patch.object(m.subprocess,'Popen') as popen, patch.object(self.w,'memory_gate'), \
+             patch.object(m.subprocess,'Popen') as popen, patch.object(self.w.execution,'memory_gate'), \
              patch.object(self.w.state,'env',return_value={}):
-            rc,tail=self.w.run_wrapper('PROMPT','issue',1)
+            rc,tail=self.w.execution.run_wrapper('PROMPT','issue',1)
         self.assertEqual(rc,75)
         self.assertIn('fresh root deferred',tail)
         self.assertFalse(popen.called, 'no fresh root may start while the old root is unverified')
-        self.assertTrue((self.w.fresh_root_due() is not None))
+        self.assertTrue((self.w.budget.fresh_root_due() is not None))
         self.assertIn('--retire-timed-out-root',run.call_args.args[0])
 
     def test_checkout_refused_retire_in_selection_keeps_the_timeout_request(self):
         """#260: exit 3 (stopped root, unsafe checkout) only drops the request in a recovery phase; selection keeps it."""
         set_fresh_root(self.w,'timeout')
-        refused=subprocess.CompletedProcess([],m.RETIRE_CHECKOUT_REFUSED,'','checkout needs repair first')
+        refused=subprocess.CompletedProcess([],controller_execution.RETIRE_CHECKOUT_REFUSED,'','checkout needs repair first')
         with patch.object(m.subprocess,'run',return_value=refused), patch.object(m.subprocess,'Popen') as popen, \
-             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
-            rc,tail=self.w.run_wrapper('PROMPT','issue',1,phase='selection')
+             patch.object(self.w.execution,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
+            rc,tail=self.w.execution.run_wrapper('PROMPT','issue',1,phase='selection')
         self.assertEqual(rc,75)
         self.assertIn('previous root not verified inactive',tail)
         self.assertFalse(popen.called, 'no run may start while the timed-out root is kept')
-        self.assertEqual(self.w.fresh_root_due(),'timeout','the selection phase keeps the timeout request')
+        self.assertEqual(self.w.budget.fresh_root_due(),'timeout','the selection phase keeps the timeout request')
 
     def test_quota_or_other_exit_during_a_recovery_run_returns_its_rc_and_sets_no_flag(self):
         """A recovery run that exits on its own (quota text in the log) keeps its rc, never the timeout path."""
@@ -297,19 +298,19 @@ class FreshRootFlagTests(unittest.TestCase):
             def wait(self,timeout=None): return self.rc
         for rc in (1,78):
             with self.subTest(rc=rc):
-                self.w.set_recovery_record(None)
+                self.w.budget.set_recovery_record(None)
                 cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'running','title':'t'})
                 def fake_popen(argv,cwd=None,env=None,stdout=None,stderr=None,start_new_session=None,*,rc=rc,**kw):
                     stdout.write('HTTP 429 Too Many Requests: quota reached\n')
                     return Exited(rc,stdout)
                 with patch.object(m.subprocess,'Popen',side_effect=fake_popen), \
                      patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
-                     patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-                     patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
-                    got,tail=self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+                     patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+                     patch.object(self.w.execution,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
+                    got,tail=self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
                 self.assertEqual(got,rc)
                 self.assertIn('429',tail)
-                self.assertFalse((self.w.fresh_root_due() is not None), 'a non-timeout exit never requests a fresh root')
+                self.assertFalse((self.w.budget.fresh_root_due() is not None), 'a non-timeout exit never requests a fresh root')
 
     def _run_recording_agent(self):
         """Run run_wrapper once; the fake agent process records 'agent' in self.events when it would start."""
@@ -319,9 +320,9 @@ class FreshRootFlagTests(unittest.TestCase):
             return self._Proc()
         with patch.object(m.subprocess,'Popen',side_effect=popen), \
              patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
-             patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
-            return self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
+             patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+             patch.object(self.w.execution,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
+            return self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
 
     def test_commit_hook_is_installed_before_the_agent_starts(self):
         self._run_recording_agent()
@@ -338,10 +339,10 @@ class FreshRootFlagTests(unittest.TestCase):
         set_fresh_root(self.w,'timeout')
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
              patch.object(m.subprocess,'Popen',return_value=self._Proc()) as popen, \
-             patch.object(self.w,'drain_group'), patch.object(self.w,'prune_logs'), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
-            self.w.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
-        self.assertFalse((self.w.fresh_root_due() is not None))
+             patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+             patch.object(self.w.execution,'memory_gate'), patch.object(self.w.state,'env',return_value={}):
+            self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=1)
+        self.assertFalse((self.w.budget.fresh_root_due() is not None))
         self.assertTrue(popen.called)
 
 
@@ -412,9 +413,9 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
-             patch.object(worker.state,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
-             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker.state,'env',return_value={}):
-            rc,_=worker.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+             patch.object(worker.state,'quota_blocked',return_value=False), patch.object(worker.execution,'drain_group'), \
+             patch.object(worker.execution,'prune_logs'), patch.object(worker.execution,'memory_gate'), patch.object(worker.state,'env',return_value={}):
+            rc,_=worker.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
         self.assertEqual(rc,1)
         return prompts[-1]
 
@@ -453,9 +454,9 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'Popen',side_effect=fake_popen), patch.object(m.subprocess,'run',side_effect=fake_run), \
-             patch.object(worker.state,'quota_blocked',return_value=False), patch.object(worker,'drain_group'), \
-             patch.object(worker,'prune_logs'), patch.object(worker,'memory_gate'), patch.object(worker.state,'env',return_value={}):
-            return worker.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+             patch.object(worker.state,'quota_blocked',return_value=False), patch.object(worker.execution,'drain_group'), \
+             patch.object(worker.execution,'prune_logs'), patch.object(worker.execution,'memory_gate'), patch.object(worker.state,'env',return_value={}):
+            return worker.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
 
     def run_admitted(self,worker):
         rc,_=self.fake_wrapper_run(worker,admit=True)
@@ -490,8 +491,8 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.assertTrue(prompt.endswith('PROMPT'),'the original work prompt is kept after the context')
         self.assertEqual((self.repo/'notes.txt').read_text(),'uncommitted\n','dirty changes survive the replacement')
         self.assertEqual(self._identity(),checkpoint_before,'task identity and checkpoint are unchanged')
-        self.assertFalse((self.w.recovery_record() is not None),'the count is reset once the fresh root is admitted')
-        self.assertFalse((self.w.fresh_root_due() is not None))
+        self.assertFalse((self.w.budget.recovery_record() is not None),'the count is reset once the fresh root is admitted')
+        self.assertFalse((self.w.budget.fresh_root_due() is not None))
 
     def test_material_evidence_change_resets_the_count_and_forces_no_fresh_root(self):
         self.run_recovery(self.w)
@@ -500,7 +501,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         prompt=self.run_recovery(self.w)
         self.assertEqual(self.retires,[],'a new commit is material progress: the root is not replaced')
         self.assertNotIn('Recovery context',prompt)
-        self.assertEqual(self.w.recovery_record()['count'],1,'the new signature restarts the count at 1')
+        self.assertEqual(self.w.budget.recovery_record()['count'],1,'the new signature restarts the count at 1')
 
     def test_active_root_is_never_counted_or_retired(self):
         """An active owned root is waited on: no reconciliation, no recovery count, no retirement.
@@ -508,34 +509,34 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         Seeds a real count first, so an implementation that counted or retired an active root would change it.
         """
         cdb.seed_recovery(self.w,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':1})
-        before=self.w.recovery_record()
+        before=self.w.budget.recovery_record()
         with patch.object(self.w.state,'quota_blocked',return_value=False),patch.object(self.w,'_cycle') as cycle, \
-             patch.object(self.w,'run_wrapper') as run, \
-             patch.object(self.w,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
+             patch.object(self.w.execution,'run_wrapper') as run, \
+             patch.object(self.w.execution,'observe_pending',return_value={'state':'active','evidence':[],'text':''}), \
              patch.object(self.w.state.project,'active_items',return_value=[]), \
-             patch.object(self.w,'memory_gate'), patch.object(self.w,'ensure_unsafe_group_gone'):
+             patch.object(self.w.execution,'memory_gate'), patch.object(self.w.execution,'ensure_unsafe_group_gone'):
             self.assertEqual(self.w.one_iteration(),controller_base.QUOTA_POLL_SECONDS)
         cycle.assert_not_called()
         run.assert_not_called()
-        self.assertEqual(self.w.recovery_record(),before,'an active root leaves the recovery count untouched')
-        self.assertFalse((self.w.fresh_root_due() is not None))
+        self.assertEqual(self.w.budget.recovery_record(),before,'an active root leaves the recovery count untouched')
+        self.assertFalse((self.w.budget.fresh_root_due() is not None))
         self.assertEqual(self.retires,[],'an active root is never retired')
 
     def test_refused_wrapper_admission_does_not_count_as_an_attempt(self):
         """Finding 3: a run the wrapper refuses (no resume_attempts increment) is not a recovery attempt."""
-        self.w.set_recovery_record(None)
+        self.w.budget.set_recovery_record(None)
         self.run_refused(self.w)
         self.run_refused(self.w)
         self.run_refused(self.w)
-        record=(self.w.recovery_record() or {})
+        record=(self.w.budget.recovery_record() or {})
         self.assertEqual(record.get('count',0),0,'refused admissions never count, however many run')
         self.assertEqual(self.retires,[],'refusals alone never force a fresh root')
-        self.assertFalse((self.w.fresh_root_due() is not None))
+        self.assertFalse((self.w.budget.fresh_root_due() is not None))
 
     def test_admitted_turn_counts_even_when_the_run_returns_nonzero(self):
         """Finding 3 counterpart: the wrapper's own resume_attempts increment is what counts."""
         self.run_admitted(self.w)
-        self.assertEqual(self.w.recovery_record()['count'],1)
+        self.assertEqual(self.w.budget.recovery_record()['count'],1)
 
     def test_retire_refused_budget_flag_is_dropped_and_the_next_run_is_a_same_root_recovery(self):
         """Finding 2: when the budget-created fresh-root flag cannot be retired, it is dropped with the budget reset.
@@ -546,20 +547,20 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         self.retire_refused=True
         rc=self.run_admitted_expect_rc(self.w)
         self.assertEqual(rc,75,'the refused retirement defers this admission only')
-        self.assertFalse((self.w.fresh_root_due() is not None),'the budget-created flag is dropped')
-        self.assertFalse((self.w.recovery_record() is not None) and (self.w.recovery_record() or {}).get('count',0)>0,
+        self.assertFalse((self.w.budget.fresh_root_due() is not None),'the budget-created flag is dropped')
+        self.assertFalse((self.w.budget.recovery_record() is not None) and (self.w.budget.recovery_record() or {}).get('count',0)>0,
                          'the budget is reset')
         self.retire_refused=False
         self.assertEqual(self.run_admitted(self.w),1,'the same root gets another recovery continuation')
-        self.assertEqual(self.w.recovery_record()['count'],1)
+        self.assertEqual(self.w.budget.recovery_record()['count'],1)
 
     def test_retire_refused_timeout_flag_from_issue_85_is_kept_unchanged(self):
         """The #85 timeout flag keeps its behaviour: a refused retirement keeps it."""
-        self.w.set_recovery_record(None)
+        self.w.budget.set_recovery_record(None)
         set_fresh_root(self.w,'timeout')
         self.retire_refused=True
         self.assertEqual(self.run_admitted_expect_rc(self.w),75)
-        self.assertTrue((self.w.fresh_root_due() is not None),'a timeout flag is never dropped by the budget path')
+        self.assertTrue((self.w.budget.fresh_root_due() is not None),'a timeout flag is never dropped by the budget path')
 
     def test_timeout_request_survives_changed_evidence_and_admit_recovery(self):
         """A timeout fresh-root request is an independent obligation: a changed-evidence reset must not drop it.
@@ -568,13 +569,13 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         fresh-root-due file survived these resets). Mutation check: dropping carry_timeout_request from admit_recovery
         makes fresh_root_due() None below and this test fails.
         """
-        ev = self.w.recovery_evidence()
+        ev = self.w.budget.recovery_evidence()
         cdb.seed_recovery(self.w, {'task': 'issue:1', 'phase': 'code', 'evidence': ev, 'count': 1})
         set_fresh_root(self.w, 'timeout')
         (self.repo / 'agent-work.txt').write_text('agent wrote this during the timed-out run')
-        self.w.admit_recovery('issue', 1, 'code')
-        self.assertEqual(self.w.fresh_root_due(), 'timeout', 'the changed-evidence reset keeps the timeout request')
-        self.assertEqual(self.w.recovery_record()['count'], 0, 'the count still restarts for the new evidence')
+        self.w.budget.admit_recovery('issue', 1, 'code')
+        self.assertEqual(self.w.budget.fresh_root_due(), 'timeout', 'the changed-evidence reset keeps the timeout request')
+        self.assertEqual(self.w.budget.recovery_record()['count'], 0, 'the count still restarts for the new evidence')
         self.retire_refused = False
         self.run_refused(self.w)  # run_wrapper reads fresh_root_due(): the retire path must run for the timeout request
         self.assertEqual(len(self.retires), 1, 'the existing retire path runs before the fresh root')
@@ -583,16 +584,16 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
         """The budget clear drops a budget request and its count, but never a timeout request."""
         cdb.seed_recovery(self.w, {'task': 'issue:1', 'phase': 'code', 'evidence': {'head': 'x', 'status': 'y'},
                                    'count': 2, 'fresh_root_due': 'timeout'})
-        self.w.clear_recovery_budget()
-        self.assertEqual(self.w.fresh_root_due(), 'timeout')
-        self.assertEqual(self.w.recovery_record()['count'], 0)
+        self.w.budget.clear_recovery_budget()
+        self.assertEqual(self.w.budget.fresh_root_due(), 'timeout')
+        self.assertEqual(self.w.budget.recovery_record()['count'], 0)
 
     def test_completing_the_code_phase_clears_a_stale_fresh_root_flag_and_budget(self):
         """Finding 8: code→ci clears both the flag and the budget record."""
         cdb.seed_recovery(self.w,{'task':'issue:1','phase':'code','evidence':{'head':'x','status':'y'},'count':2,'fresh_root_due':'budget'})
-        self.w.clear_recovery_budget()
-        self.assertFalse((self.w.fresh_root_due() is not None))
-        self.assertFalse((self.w.recovery_record() is not None))
+        self.w.budget.clear_recovery_budget()
+        self.assertFalse((self.w.budget.fresh_root_due() is not None))
+        self.assertFalse((self.w.budget.recovery_record() is not None))
 
     def test_stopped_root_with_complete_evidence_advances_without_a_paid_turn(self):
         pr={'number':7,'state':'open','draft':False,'merged_at':None,'base':{'ref':'main'},'head':{'sha':'a'*40}}
@@ -604,7 +605,7 @@ class SameRootRecoveryBudgetTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv,0,'','')
             return real_run(argv,**kw)
         with patch.object(m.subprocess,'run',side_effect=fake_run),patch.object(self.w,'related_pr',return_value=pr), \
-             patch.object(self.w,'code_evidence_complete',return_value=True),patch.object(self.w,'run_wrapper') as run, \
+             patch.object(self.w,'code_evidence_complete',return_value=True),patch.object(self.w.execution,'run_wrapper') as run, \
              patch.object(self.w.state,'quota_blocked',return_value=False):
             self.w._cycle('issue',1,self.url,None,observed={'state':'stopped','evidence':[],'text':''})
         run.assert_not_called()

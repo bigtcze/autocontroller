@@ -15,7 +15,7 @@ import guard_settlement
 # How long --interrupt-owned waits for the owned sessions to drain before failing closed.
 INTERRUPT_DRAIN_SECONDS = 30
 # --retire-timed-out-root exit code: the root is stopped and kept, but the checkout is detached or mid-operation.
-# autonomy-controller.py keeps the same value (RETIRE_CHECKOUT_REFUSED); it imports nothing from this file.
+# controller_execution.py keeps the same value (RETIRE_CHECKOUT_REFUSED); it imports nothing from this file.
 RETIRE_CHECKOUT_REFUSED = 3
 
 

@@ -60,7 +60,8 @@ for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle_base
              'lifecycle_snapshot', 'lifecycle_legacy', 'lifecycle_project_recovery', 'lifecycle_engram', 'lifecycle_units',
              'lifecycle_diagnostics', 'lifecycle_removal', 'lifecycle_transition', 'lifecycle', 'release_artifacts', 'memory',
              'controller_base', 'controller_github', 'controller_protocol', 'controller_config', 'controller_quota',
-             'controller_activation', 'controller_state', 'controller_checkout', 'controller_stall'):
+             'controller_activation', 'controller_state', 'controller_checkout', 'controller_stall',
+             'controller_recovery', 'controller_recovery_request', 'controller_execution'):
     __import__(name)
     print('import ok:', name)
 for file, name in (('autonomy-controller.py', 'autonomy_controller_smoke'), ('onboarding.py', 'onboarding_smoke')):

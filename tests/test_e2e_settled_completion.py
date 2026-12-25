@@ -391,7 +391,7 @@ class RejectionReasonTests(SettledBase):
                                     self.finish_pr_code(issue, pr=False), fresh])
         self.world.script_resume('alpha', 'code', [{'git': [['switch', '-q', 'main']]}])
         self.drive('alpha', 2)  # selection; coding, rejected because it has no PR
-        self.world.worker('alpha').request_fresh_root('timeout')
+        self.world.worker('alpha').budget.request_fresh_root('timeout')
         self.drive('alpha', 1)  # fresh root: opens the PR, detaches HEAD, then needs a reconciliation turn
         old, new = [s['session_id'] for s in self.sessions('code')]
         self.assertEqual(self.resumes_into(old), [])
@@ -607,14 +607,14 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         self.world.set_active_polls('ses_timed_out_root', 0)
         op._execution(self.world.e2e, 'ses_timed_out_root', 'interrupted', reason='user')  # stopped, not active
         self.seed_marker('ses_timed_out_root', title=title)
-        worker.request_fresh_root('timeout')
+        worker.budget.request_fresh_root('timeout')
         before = self.controller_state()
         root = self.marker_doc()['session_id']
         sessions_before = len(self.sessions('code'))
         resumes_before = len(self.resumes_into_any())
         self.expire_retries('alpha')
         self.drive('alpha', 1)  # due: the refused retire drops the timeout request and starts no turn
-        self.assertFalse(worker.fresh_root_due() is not None, 'the refused timeout request is dropped')
+        self.assertFalse(worker.budget.fresh_root_due() is not None, 'the refused timeout request is dropped')
         self.assertTrue(self.pending_marker().exists(), 'the root is stopped but kept: marker preserved')
         self.assertEqual(self.marker_doc()['session_id'], root, 'no fresh root replaces it')
         self.assertEqual(len(self.sessions('code')), sessions_before, 'no new root session')
@@ -652,7 +652,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         title = f'alpha code #{issue} [guard:timeout-2]'
         self.seed_root('ses_active_root', title=title, active_polls=-1, ignore_interrupts=True)
         self.seed_marker('ses_active_root', title=title)
-        worker.request_fresh_root('timeout')
+        worker.budget.request_fresh_root('timeout')
         before = self.controller_state()
         sessions_before = len(self.sessions('code'))
         rc, out = self.direct('--retire-timed-out-root', quota=True)  # the controller's mode: refuses from the observation
@@ -661,7 +661,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         self.assertTrue(self.pending_marker().exists(), 'the marker is preserved')
         self.expire_retries('alpha')
         self.drive('alpha', 1)
-        self.assertEqual(worker.fresh_root_due(), 'timeout', 'the timeout request is kept')
+        self.assertEqual(worker.budget.fresh_root_due(), 'timeout', 'the timeout request is kept')
         self.assertEqual(self.marker_doc()['session_id'], 'ses_active_root', 'the marker and root are kept')
         self.assertEqual(len(self.sessions('code')), sessions_before, 'no fresh root is started')
         self.assertEqual(self.resumes_into_any(), [], 'nothing is resumed')
@@ -685,7 +685,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         marker['resume_attempts'] = 2  # the old root's two admitted turns, as the issue describes
         self.pending_marker().write_text(json.dumps(marker, sort_keys=True), encoding='utf-8')
         self.assertEqual(self.marker_doc()['resume_attempts'], 2, 'the old root carries a nonzero count before replacement')
-        worker.request_fresh_root('timeout')
+        worker.budget.request_fresh_root('timeout')
         self.world.script_resume('alpha', 'code', [{'root_final': self.FINAL}])  # the one recovery turn leaves HEAD detached
         self.assertEqual(cdb.read_retries(worker), {}, 'no backoff before the replaced root runs')
         self.drive('alpha', 1)  # retire the old root; the fresh root opens the PR and needs one reconciliation turn
@@ -761,7 +761,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         marker = self.marker_doc()
         marker.update(session_allocated=False, requested_title=f'alpha code #{issue}')
         self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
-        self.assertEqual(worker.observe_pending()['state'], 'unstarted', 'a never-allocated root is reported unstarted')
+        self.assertEqual(worker.execution.observe_pending()['state'], 'unstarted', 'a never-allocated root is reported unstarted')
         self.world.script('alpha', [{'git': self.CASES['detached'][1], 'root_final': self.FINAL,
                                      'output': 'repaired the checkout'}])
         self.drive('alpha', 2)
@@ -785,7 +785,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         marker = self.marker_doc()
         marker.update(session_allocated=False, requested_title=f'alpha code #{issue}', started=time.time() - 20000)
         self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
-        self.assertEqual(self.world.worker('alpha').observe_pending()['state'], 'unstarted')
+        self.assertEqual(self.world.worker('alpha').execution.observe_pending()['state'], 'unstarted')
         self.world.script('alpha', [{'git': self.CASES['detached'][1], 'root_final': self.FINAL,
                                      'output': 'repaired the checkout'}])
         self.drive('alpha', 2)

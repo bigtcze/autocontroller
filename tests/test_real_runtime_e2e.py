@@ -779,7 +779,7 @@ class QuotaGateTests(_Base):
              'poll_seconds': 300}, threading.Event(), threading.Lock())
         self.addCleanup(worker.close)
         with mock.patch.dict(os.environ, self.rt.wrapper_env()):
-            worker.observe_pending()
+            worker.execution.observe_pending()
         self.assertTrue(worker.state.quota_blocked(), 'the recorded quota failure blocks paid work')
         self.assertIn('project:alpha', cdb.read_quota(self.rt.base / 'controller.db')['sources'])
 

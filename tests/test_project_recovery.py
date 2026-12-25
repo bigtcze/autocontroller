@@ -165,9 +165,9 @@ class ProcessingTests(RecoveryBase):
             return subprocess.CompletedProcess(argv, rc, '', 'not verified' if rc else '')
 
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
-             patch.object(self.worker, 'observe_pending', return_value={'state': observed, 'evidence': [], 'text': ''}), \
+             patch.object(self.worker.execution, 'observe_pending', return_value={'state': observed, 'evidence': [], 'text': ''}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False):
-            self.worker.process_recovery_request()
+            self.worker.requests.process_recovery_request()
         return calls
 
     def test_running_group_is_stopped_then_interrupted_retired_and_resumed_same_task(self):
@@ -204,7 +204,7 @@ class ProcessingTests(RecoveryBase):
         self.assertTrue(cp['retry_same_task'])
         self.assertEqual(self.retries(), {}, 'the task retry entry is cleared')
         self.assertEqual(self.worker.state.worker_ready(), 0, 'the local worker backoff is cleared')
-        self.assertIsNone(self.worker.recovery_record(), 'the obsolete fresh-root/budget record is cleared')
+        self.assertIsNone(self.worker.budget.recovery_record(), 'the obsolete fresh-root/budget record is cleared')
         self.assertEqual(self.result()['status'], 'completed')
         self.assertFalse(self.request_path().exists())
 
@@ -249,18 +249,18 @@ class ProcessingTests(RecoveryBase):
                 return child.wait(timeout=timeout)
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.execution, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
-             patch.object(self.worker, 'request_fresh_root') as fresh:
-            rc, _ = self.worker.run_wrapper('PROMPT', 'issue', 7)
+             patch.object(self.worker.execution, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
+             patch.object(self.worker.budget, 'request_fresh_root') as fresh:
+            rc, _ = self.worker.execution.run_wrapper('PROMPT', 'issue', 7)
         self.assertEqual(rc, 0, 'the run was not stopped by the request')
         self.assertEqual(child.wait(timeout=60), 0, 'the running group ended normally, not by a signal')
         retry.assert_not_called()
         fresh.assert_not_called()
         self.assertTrue(self.request_path().exists(), 'the request is still pending for processing')
         with patch.object(m.subprocess, 'run') as run_call, patch.object(self.worker.state, 'quota_blocked', return_value=False):
-            self.worker.process_recovery_request()
+            self.worker.requests.process_recovery_request()
         run_call.assert_not_called()
         self.assertEqual(self.result()['status'], 'rejected')
         self.assertIn('a new run started after the request', self.result()['message'])
@@ -335,9 +335,9 @@ class ProcessingTests(RecoveryBase):
 
         calls = []
         with patch.object(m.subprocess, 'run', side_effect=clear), \
-             patch.object(self.worker, 'observe_pending', return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
+             patch.object(self.worker.execution, 'observe_pending', return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False):
-            self.worker.process_recovery_request()
+            self.worker.requests.process_recovery_request()
         self.assertEqual(calls, ['--clear-unstarted'], 'no interrupt or retire for a root that never started')
         self.assertEqual(self.result()['status'], 'completed')
         self.assertFalse(self.worker.state.has_marker())
@@ -348,13 +348,13 @@ class ProcessingTests(RecoveryBase):
         dead.wait()
         self.seed_live_marker(dead.pid)
         self.submit()
-        with patch.object(self.worker, 'honest_outcome_message', wraps=self.worker.honest_outcome_message), \
+        with patch.object(self.worker.requests, 'honest_outcome_message', wraps=self.worker.requests.honest_outcome_message), \
              patch.object(m.subprocess, 'run', side_effect=lambda argv, **kw: (
                  cdb.release_marker(self.state, NAME) if argv[-1] == '--retire-timed-out-root' else None,
                  subprocess.CompletedProcess(argv, 0, '', ''))[1]), \
-             patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
+             patch.object(self.worker.execution, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
              patch.object(self.worker.state, 'quota_blocked', side_effect=ValueError('invalid quota state')):
-            self.worker.process_recovery_request()
+            self.worker.requests.process_recovery_request()
         self.assertEqual(self.result()['status'], 'completed')
         self.assertIn('shared gates could not be read', self.result()['message'])
         self.assertTrue(cdb.read_checkpoint(self.worker)['retry_same_task'])
@@ -375,7 +375,7 @@ class ProcessingTests(RecoveryBase):
         self.submit()
         self.worker.state.stop.set()
         with patch.object(m.subprocess, 'run') as run_call:
-            self.worker.process_recovery_request()
+            self.worker.requests.process_recovery_request()
         run_call.assert_not_called()
         self.assertTrue(self.request_path().exists())
         self.assertIsNone(self.result())
@@ -418,9 +418,9 @@ class PendingDeadlineUnitTests(RecoveryBase):
 
         states = iter(observed)
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
-             patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
+             patch.object(self.worker.execution, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False):
-            self.assertEqual(self.worker.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
+            self.assertEqual(self.worker.execution.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
         return calls
 
     def test_recovery_turn_start_is_the_attempt_start_not_the_original_started(self):
@@ -479,10 +479,10 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.seed_pending()
         with patch.object(m.subprocess, 'run', side_effect=fake_run), \
              patch.object(self.worker.stall, 'stall_check', return_value=reason), \
-             patch.object(self.worker, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
+             patch.object(self.worker.execution, 'observe_pending', side_effect=lambda: {'state': next(states), 'evidence': [], 'text': ''}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'terminate_guard_group', return_value=None):
-            self.assertEqual(self.worker.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
+             patch.object(self.worker.execution, 'terminate_guard_group', return_value=None):
+            self.assertEqual(self.worker.execution.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
         return calls
 
     def test_verified_stall_interrupts_retires_and_records_one_retry_with_the_reason(self):
@@ -497,7 +497,7 @@ class ModelStallRecoveryTests(RecoveryBase):
         self.seed_pending()
         with patch.object(m.subprocess, 'run') as run, patch.object(self.worker.stall, 'stall_check', return_value=None), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False):
-            self.assertEqual(self.worker.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
+            self.assertEqual(self.worker.execution.enforce_pending_deadline(), controller_base.QUOTA_POLL_SECONDS)
         run.assert_not_called()
         self.assertTrue(self.worker.state.has_marker())
 
@@ -519,10 +519,10 @@ class ModelStallRecoveryTests(RecoveryBase):
         with patch.object(m.subprocess, 'run', side_effect=lambda argv, **k: calls.append(argv[-1]) or
                           subprocess.CompletedProcess(argv, 2, '', '')), \
              patch.object(self.worker.stall, 'stall_check') as stall, \
-             patch.object(self.worker, 'terminate_guard_group', return_value='guard pid unknown'), \
+             patch.object(self.worker.execution, 'terminate_guard_group', return_value='guard pid unknown'), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False):
             with self.assertRaises(m.ControllerError):
-                self.worker.enforce_pending_deadline()
+                self.worker.execution.enforce_pending_deadline()
         stall.assert_not_called()
         self.assertEqual(calls, [])
 
@@ -773,12 +773,12 @@ class WrapperInterruptionTests(RecoveryBase):
                 return child.wait(timeout=timeout)
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.execution, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
-             patch.object(self.worker, 'request_fresh_root') as fresh:
+             patch.object(self.worker.execution, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
+             patch.object(self.worker.budget, 'request_fresh_root') as fresh:
             with self.assertRaises(controller_base.RecoveryInterrupted):
-                self.worker.run_wrapper('PROMPT', 'issue', 7)
+                self.worker.execution.run_wrapper('PROMPT', 'issue', 7)
         retry.assert_not_called()
         fresh.assert_not_called()
         self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was terminated')
@@ -807,14 +807,14 @@ class WrapperInterruptionTests(RecoveryBase):
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
              patch.object(m.subprocess, 'run', side_effect=fake_run) as run, \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.execution, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
-             patch.object(self.worker, 'request_fresh_root') as fresh, \
+             patch.object(self.worker.execution, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
+             patch.object(self.worker.budget, 'request_fresh_root') as fresh, \
              patch.object(self.worker.stall, 'stall_check', return_value='model request msg-1 in ses-rw idle 900s'), \
-             patch.object(self.worker, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}):
+             patch.object(self.worker.execution, 'observe_pending', return_value={'state': 'stopped', 'evidence': [], 'text': ''}):
             with self.assertRaises(controller_base.StallRecovered):
-                self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
+                self.worker.execution.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
         self.assertIsNotNone(child.wait(timeout=60), 'the wrapper group was stopped')
         wrapper_calls = [c.args[0][-1] for c in run.call_args_list if c.args[0][1:2] == [self.worker.state.wrapper]]
         self.assertEqual(wrapper_calls, ['--interrupt-owned', '--retire-timed-out-root'])
@@ -863,14 +863,14 @@ class WrapperInterruptionTests(RecoveryBase):
         with patch.object(m.subprocess, 'Popen', side_effect=spawn), \
              patch.object(m.subprocess, 'run') as run, \
              patch.object(controller_activation, 'drain_requested', side_effect=lambda *a, **k: drain_live['on']), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.execution, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
-             patch.object(self.worker, 'request_fresh_root') as fresh, \
+             patch.object(self.worker.execution, 'drain_group'), patch.object(self.worker.state, 'retry') as retry, \
+             patch.object(self.worker.budget, 'request_fresh_root') as fresh, \
              patch.object(self.worker.stall, 'stall_check', return_value='model request msg-1 in ses-kw idle 900s'), \
-             patch.object(self.worker, 'stop_and_retire_pending') as tail:
+             patch.object(self.worker.execution, 'stop_and_retire_pending') as tail:
             try:
-                rc, _ = self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
+                rc, _ = self.worker.execution.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
             except controller_base.StallRecovered as exc:
                 # Without the S7 guard the stall is recovered: the assertions below then name the wrong behaviour.
                 self.fail(f'a stop or drain during the kill wait must not be recovered as a stall: {exc}')
@@ -898,11 +898,11 @@ class WrapperInterruptionTests(RecoveryBase):
 
     def test_pending_request_starts_no_new_run(self):
         self.submit()
-        with patch.object(m.subprocess, 'Popen') as popen, patch.object(self.worker, 'memory_gate'), \
+        with patch.object(m.subprocess, 'Popen') as popen, patch.object(self.worker.execution, 'memory_gate'), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
              patch.object(self.worker.state, 'retry') as retry:
             with self.assertRaises(controller_base.RecoveryInterrupted):
-                self.worker.run_wrapper('PROMPT', 'issue', 7)
+                self.worker.execution.run_wrapper('PROMPT', 'issue', 7)
         popen.assert_not_called()
         retry.assert_not_called()
 
@@ -924,7 +924,7 @@ class WrapperInterruptionTests(RecoveryBase):
             def wait(self_inner, timeout=None):
                 return child.wait(timeout=timeout)
 
-        real = self.worker.recovery_binding_matches
+        real = self.worker.mailbox.recovery_binding_matches
         outcomes = iter([m.storage.StorageError('database is locked')])
 
         def flaky(request):
@@ -933,29 +933,29 @@ class WrapperInterruptionTests(RecoveryBase):
             return real(request)
 
         with patch.object(m.subprocess, 'Popen', return_value=Proc()), \
-             patch.object(self.worker, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
+             patch.object(self.worker.execution, 'memory_gate'), patch.object(self.worker.state, 'env', return_value={}), \
              patch.object(self.worker.state, 'quota_blocked', return_value=False), \
-             patch.object(self.worker, 'drain_group'), \
-             patch.object(self.worker, 'recovery_binding_matches', side_effect=flaky):
+             patch.object(self.worker.execution, 'drain_group'), \
+             patch.object(self.worker.mailbox, 'recovery_binding_matches', side_effect=flaky):
             with self.assertRaises(controller_base.RecoveryInterrupted):
-                self.worker.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
+                self.worker.execution.run_wrapper('PROMPT', 'issue', 7, timeout_seconds=60)
         self.assertIsNotNone(child.wait(timeout=60), 'a failed check was retried, so the group was still stopped')
 
     def test_unremovable_entry_is_reported_once_and_never_spins(self):
         # A directory at recovery.request cannot be unlinked: one rejected result, then it is ignored until it changes.
         self.request_path().parent.mkdir(parents=True, exist_ok=True)
         self.request_path().mkdir()
-        self.assertTrue(self.worker.recovery_request_pending())
-        self.worker.process_recovery_request()
+        self.assertTrue(self.worker.mailbox.recovery_request_pending())
+        self.worker.requests.process_recovery_request()
         self.assertTrue(self.request_path().is_dir(), 'the directory is left in place')
         first = self.result()
         self.assertEqual(first['status'], 'rejected')
-        self.assertFalse(self.worker.recovery_request_pending(), 'the same unremovable entry is not pending again')
+        self.assertFalse(self.worker.mailbox.recovery_request_pending(), 'the same unremovable entry is not pending again')
         # A second pass does not reprocess it: the recorded result is untouched.
-        with patch.object(self.worker, 'write_recovery_result') as write, \
-             patch.object(self.worker, 'read_recovery_request') as read:
-            if self.worker.recovery_request_pending():
-                self.worker.process_recovery_request()
+        with patch.object(self.worker.mailbox, 'write_recovery_result') as write, \
+             patch.object(self.worker.mailbox, 'read_recovery_request') as read:
+            if self.worker.mailbox.recovery_request_pending():
+                self.worker.requests.process_recovery_request()
         write.assert_not_called()
         read.assert_not_called()
         self.assertEqual(self.result(), first)
@@ -981,7 +981,7 @@ class WrapperInterruptionTests(RecoveryBase):
         with patch.object(self.worker, 'validate'), \
              patch.object(self.worker.state, 'worker_ready', return_value=0), \
              patch.object(self.worker, 'one_iteration', side_effect=interrupted_once), \
-             patch.object(self.worker, 'process_recovery_request', side_effect=process), \
+             patch.object(self.worker.requests, 'process_recovery_request', side_effect=process), \
              patch.object(self.worker.state, 'worker_pause') as pause, \
              patch.object(self.worker, '_idle_wait', side_effect=lambda s: calls.append(('wait', s))):
             self.worker.run()

@@ -179,7 +179,7 @@ class WorkerTests(unittest.TestCase):
         self.assertGreater(self.w.state.retry_map()["issue:3"]["until"],600)
         self.assertEqual(self.w.state.retry_map()["issue:3"]["failures"],1)
     def test_idle_does_not_spawn_opencode(self):
-        with patch.object(self.w.state,"quota_blocked",return_value=False),patch.object(self.w.state.project,"active_items",return_value=[]),patch.object(controller_github,"renovate_prs",return_value=[]),patch.object(self.w,"run_wrapper") as wrapper:
+        with patch.object(self.w.state,"quota_blocked",return_value=False),patch.object(self.w.state.project,"active_items",return_value=[]),patch.object(controller_github,"renovate_prs",return_value=[]),patch.object(self.w.execution,"run_wrapper") as wrapper:
             self.assertEqual(self.w.one_iteration(),self.w.idle_poll_seconds())
             wrapper.assert_not_called()
 
@@ -209,7 +209,7 @@ class WorkerTests(unittest.TestCase):
     def test_pending_cycle_recovery_first(self):
         cdb.seed_checkpoint(self.w,{"kind":"issue","number":3,"url":"https://github.com/example-owner/example-project/issues/3"})
         cdb.seed_marker(self.w.state.state_home,self.w.state.name,{'status':'resuming','session_id':'ses-test'})
-        with patch.object(self.w.state,"quota_blocked",return_value=False),patch.object(self.w,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.state.project,"active_items") as items:
+        with patch.object(self.w.state,"quota_blocked",return_value=False),patch.object(self.w.execution,'observe_pending',return_value={'state':'settled','evidence':[],'text':''}),patch.object(self.w,"_cycle") as cycle,patch.object(self.w.state.project,"active_items") as items:
             self.w.one_iteration()
             cycle.assert_called_once()
             items.assert_not_called()  # a verified checkpoint does not depend on the board
@@ -221,17 +221,17 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(restarted.close)
         self.assertTrue(restarted.state.quota_blocked())
     def test_run_cycle_no_auto_done_if_issue_remains_open(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(0,"")),patch.object(controller_github,"issue_state",return_value="open"),patch.object(self.w.state,"retry") as retry:
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper",return_value=(0,"")),patch.object(controller_github,"issue_state",return_value="open"),patch.object(self.w.state,"retry") as retry:
             self.w._cycle("issue",7,"https://github.com/example-owner/example-project/issues/7",None)
             retry.assert_called_once()
     def test_closed_issue_without_verified_pr_never_sets_done(self):
         item=issue(7,"In Progress")
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper") as run,patch.object(controller_github,"issue_state",return_value="closed"),patch.object(self.w.state.project,"set_status") as setter,patch.object(self.w.checkout,"checkout_neutral",return_value=True):
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper") as run,patch.object(controller_github,"issue_state",return_value="closed"),patch.object(self.w.state.project,"set_status") as setter,patch.object(self.w.checkout,"checkout_neutral",return_value=True):
             self.w._cycle("issue",7,item["url"],item)
             run.assert_not_called()
             setter.assert_not_called()
     def test_ordinary_failure_text_does_not_create_quota_block(self):
-        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(controller_github,"issue_state",return_value="open"):
+        with patch.object(self.w,"related_pr",return_value=None),patch.object(self.w.execution,"run_wrapper",return_value=(78,"429 rate limit in source fixture")),patch.object(controller_github,"issue_state",return_value="open"):
             self.w._cycle("issue",7,"url",None)
         self.assertFalse(self.w.state.quota_blocked())
 

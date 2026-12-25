@@ -46,6 +46,7 @@ EXECUTABLE_PROGRAM_FILES = ('guard_api.py', 'guard_sessions.py', 'guard_checkout
                             'controller_base.py', 'controller_github.py', 'controller_protocol.py',
                             'controller_config.py', 'controller_quota.py', 'controller_activation.py',
                             'controller_state.py', 'controller_checkout.py', 'controller_stall.py',
+                            'controller_recovery.py', 'controller_recovery_request.py', 'controller_execution.py',
                             'autonomy-controller.py')
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
                       'autocontroller-web.service', 'web-requirements.txt', 'runtime.lock.json', 'LICENSE',

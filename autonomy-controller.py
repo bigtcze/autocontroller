@@ -17,7 +17,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import shutil
 import signal
 import subprocess
@@ -47,6 +46,9 @@ import controller_activation
 import controller_state
 import controller_checkout
 import controller_stall
+import controller_recovery
+import controller_recovery_request
+import controller_execution
 
 # The interface other programs load from this file by path (onboarding.py, lifecycle_release.py, management.py).
 # The controller itself calls the owning module, so patching one of these names does not change the controller.
@@ -109,7 +111,7 @@ def _interrupt_owned_at_failed_boot(workers, config, stop, quota_lock) -> None:
 def _interrupt_at_failed_boot(worker) -> None:
     """Interrupt one project's marker-proven session at a failed boot; a failure stays with that project."""
     try:
-        worker.interrupt_memory_session()
+        worker.execution.interrupt_memory_session()
     except Exception:
         controller_base.LOG.critical("%s: interruption at failed boot raised; checkpoint retained", worker.state.name, exc_info=True)
 
@@ -117,9 +119,6 @@ def _interrupt_at_failed_boot(worker) -> None:
 # A PR check wait longer than this is diagnosed by one code pass; it is a diagnostic interval, never a deadline.
 CI_WAIT_ASSESS_SECONDS = 3600
 CI_WAIT_FINDINGS_CAP = 1500
-# --retire-timed-out-root exit code (issue #260): the wrapper verified the recovery root stopped but kept its marker
-# because the checkout is detached or mid-operation. Must match RETIRE_CHECKOUT_REFUSED in guard_pending.py.
-RETIRE_CHECKOUT_REFUSED = 3
 # Outcome of an AI-free Renovate merge task given back to selection before any agent ran on it (issue #230).
 RENOVATE_REQUEUED = "renovate-requeued"
 # Renovate's own configuration PRs (onboarding, config migration) are not dependency updates.
@@ -161,19 +160,15 @@ class ProjectWorker:
         self.state=controller_state.WorkerState(cfg,global_cfg,stop,quota_lock)
         self.checkout=controller_checkout.Checkout(self.state)
         self.stall=controller_stall.StallWatch(self.state)
+        self.budget=controller_recovery.RecoveryBudget(self.state,self.checkout)
+        self.mailbox=controller_recovery_request.RecoveryMailbox(self.state)
+        self.execution=controller_execution.Execution(self.state,self.checkout,self.stall,self.budget,self.mailbox)
+        self.requests=controller_recovery_request.RecoveryRequests(self.state,self.mailbox,self.execution)
         self.park_poll=controller_activation.PARK_POLL_SECONDS
         self.interval=int(global_cfg.get("poll_seconds",300))
         self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan during a quota block (issue #230)
-        self.current=None
-        # Set by run_wrapper when its run's AI failure repeats an already-reported failure of the same root (the
-        # availability check had succeeded in between). Only such a repeat is a project-level failure.
-        self.repeated_ai_failure=False
-        # Set by run_wrapper when its run admitted a same-root recovery turn (issue #258): an unrepaired checkout after
-        # that turn takes the retry backoff, not a deferral.
-        self.recovery_turn_admitted=False
         # Why the current pass rejected the phase result; set by code_evidence_complete (issue #256).
         self.phase_rejection=""
-        self.stuck_recovery_identity=None  # mailbox entry we could not remove: ignored until its identity changes
         self.release_ci_wait=False  # set by a pass that is waiting on CI or native publication (issue #166)
         # Set only while this worker is idle because of a drain request (never inside an iteration).
         self.parked=threading.Event()
@@ -233,9 +228,9 @@ class ProjectWorker:
         retry_kwargs = dict(until=until, deferred=True, reason=f"deferred: {reason}")
         branch, dirty = self.checkout.checkout_state()
         safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.checkout.unpushed_work()
-                and not (self.state.has_marker() and not self.settled_pending()))
-        if safe and self.settled_pending():
-            safe = self.release_settled()
+                and not (self.state.has_marker() and not self.execution.settled_pending()))
+        if safe and self.execution.settled_pending():
+            safe = self.execution.release_settled()
         if safe:
             try:
                 self.checkout.cleanup_checkout()
@@ -259,245 +254,6 @@ class ProjectWorker:
             raise controller_base.ControllerError(f"Cannot read base branch head of {self.state.repo}")
         return head
 
-    def start_repair_env(self) -> dict:
-        """Issue #258: the wrapper may start a run on a detached HEAD or an unfinished Git operation only when the owned
-        checkpoint is in a recovery phase (code or repair) and owns a PR (`pr_number`, which includes Renovate's merge
-        checkpoint once its PR is in repair). Any other checkpoint is refused, with no repair env."""
-        owned = self.state.load_checkpoint()
-        if owned.get("phase") in self.RECOVERY_PHASES and owned.get("pr_number"):
-            return {"AUTONOMY_REPAIR_CHECKOUT": "1"}
-        return {}
-
-    def observe_pending(self) -> dict:
-        """Reconcile only wrapper-owned native state, never ordinary agent output."""
-        raw=controller_github.command([sys.executable,self.state.wrapper,"--observe-pending"],cwd=self.state.directory,
-                    env={**self.state.env(),**self.start_repair_env()},timeout=90)
-        try:
-            observation=json.loads(raw)
-            if not isinstance(observation,dict) or observation.get("state") not in {
-                    "active","unresolved","stopped","settled","unstarted"}:
-                raise ValueError("bad state")
-            evidence=observation["evidence"]
-            if not isinstance(evidence,list) or not isinstance(observation.get("text",""),str):
-                raise ValueError("bad payload")
-            attempt_id=observation.get("attempt_id")
-            reports,unresolved,malformed=[],[],[]
-            unresolved_ids=observation.get("unresolved_identities", [])
-            malformed_ids=observation.get("malformed_identities", [])
-            if (not isinstance(unresolved_ids,list) or
-                    any(not isinstance(identity,str) or not identity for identity in unresolved_ids) or
-                    not isinstance(malformed_ids,list) or
-                    any(not isinstance(identity,str) or not identity for identity in malformed_ids)):
-                raise ValueError("bad quota identity classifications")
-            unresolved.extend(unresolved_ids)
-            malformed.extend(malformed_ids)
-            if (evidence or unresolved or malformed) and (not isinstance(attempt_id,str) or not attempt_id):
-                raise ValueError("quota observation is not attempt-scoped")
-            for row in evidence:
-                session,turn=row["session_id"],row["turn_id"]
-                identity=f"{session}/{turn}"
-                if (not all(isinstance(part,str) and part for part in (session,turn)) or
-                        not isinstance(row.get("error_type"),str) or not row["error_type"] or
-                        type(row.get("malformed_variant", False)) is not bool):
-                    raise ValueError("bad native quota evidence")
-                if row.get("malformed_variant"):
-                    # A malformed variant is fail-closed and never attributable to any model.
-                    malformed.append(identity)
-                    continue
-                model=ai_quota.ref_identity({"providerID":row.get("provider_id"),"id":row.get("model_id"),
-                                             "variant":row.get("variant")})
-                if model is None:
-                    unresolved.append(identity)
-                else:
-                    reports.append({"model":model,"terminal_id":identity})
-        except (ValueError,TypeError,KeyError) as exc:
-            raise controller_base.ControllerError("Invalid OpenCode pending observation; checkpoint retained") from exc
-        source=f"project:{self.state.name}"
-        changed=False
-        if evidence or unresolved or malformed:
-            changed=self.state.quota.report_project_observation(source,attempt_id,reports,unresolved,
-                                                           malformed=malformed,resolves_legacy=True)
-        if evidence:
-            checkpoint=self.state.load_checkpoint()
-            if checkpoint and not checkpoint.get("retry_same_task"):
-                checkpoint["retry_same_task"]=True
-                self.state.save_checkpoint(checkpoint)
-        if changed:
-            named=sorted({controller_quota._sanitized_error_type(row["error_type"]) for row in evidence})
-            detail=f" ({', '.join(named)})" if named else ""
-            controller_base.LOG.warning("%s: owned OpenCode AI execution failed%s; new AI work is paused until the availability check succeeds",
-                        self.state.name,detail)
-        return observation
-
-    def enforce_pending_deadline(self) -> int:
-        """Stop and retire an owned pending attempt whose wall-clock budget expired.
-
-        Returns the poll cadence. The attempt start is the marker's last_resume (a recovery turn the wrapper admitted)
-        else its started time; polling, restarts and adoption do not move it. The budget is the one run_wrapper applies.
-        An unverified stop or retire raises ControllerError and keeps the checkpoint and marker. A verified retire whose
-        same-task resume record fails raises RecoveryStateUpdateFailed (the retirement may already have released the
-        marker, so nothing is claimed as retained). Either way no new work starts; the run loop backs off.
-        """
-        if self.state.stop.is_set() or controller_activation.drain_requested(self.state.state_home, self.state.lock_path):
-            return controller_base.QUOTA_POLL_SECONDS
-        checkpoint = self.state.load_checkpoint()
-        marker = self.state.marker()
-        if not checkpoint or marker is None:
-            return controller_base.QUOTA_POLL_SECONDS
-        key = f"{checkpoint['kind']}:{checkpoint['number']}"
-        try:
-            if checkpoint.get("kind") == "selection":
-                budget = int(self.state.global_cfg.get("selection_timeout_seconds", 900))
-            else:
-                budget = int(self.state.global_cfg.get("cycle_timeout_seconds", 14400))
-            start = marker.get("last_resume") if marker.get("last_resume") is not None else marker.get("started")
-            if not isinstance(start, (int, float)) or isinstance(start, bool) or not 0 < start < float("inf"):
-                self.state.notice("pending-deadline", "owned OpenCode execution has no valid start time; deadline not enforced, checkpoint retained")
-                return controller_base.QUOTA_POLL_SECONDS
-            if time.time() - start < budget:
-                # Progress never extends the absolute budget: only a verified model stall may end the attempt early.
-                stall = self.stall.stall_check()
-                if stall is None:
-                    return controller_base.QUOTA_POLL_SECONDS
-                notice_key = "model-stall"
-                notice_text = f"owned OpenCode model request stalled; stopping it: {stall}"
-                reason = stall
-            else:
-                notice_key = "pending-deadline"
-                notice_text = f"owned OpenCode execution exceeded its {budget}s deadline; stopping it"
-                reason = f"OpenCode deadline of {budget}s exceeded; owned root stopped and retired"
-        except (controller_base.ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            self.state.notice("pending-deadline-failed", "owned execution could not be stopped or retired; "
-                                                   "checkpoint and marker retained, no new work")
-            raise controller_base.ControllerError(f"owned execution could not be stopped or retired: {str(exc)[:200]}") from exc
-        self.stop_and_retire_pending(checkpoint, key, marker, reason, notice_key=notice_key, notice_text=notice_text)
-        return controller_base.QUOTA_POLL_SECONDS
-
-    def stop_and_retire_pending(self, checkpoint: dict, key: str, marker: dict, reason: str, *,
-                                notice_key: str, notice_text: str) -> None:
-        """Shared tail of the deadline and the model-stall recovery: stop the group, interrupt, re-observe, retire.
-
-        A settled re-observation wins: nothing is retired and reconciliation takes over. Otherwise the same-task resume
-        is recorded and the retry backoff is set with the given reason. Raises as enforce_pending_deadline documents.
-        """
-        try:
-            self.state.notice(notice_key, notice_text)
-            guard_problem = self.terminate_guard_group(marker)
-            if guard_problem:
-                raise controller_base.ControllerError(guard_problem)
-            self.interrupt_owned_execution()
-            if self.observe_pending()["state"] == "settled":
-                # Normal completion won the race: nothing is retired, reconciliation takes over.
-                return
-            self.retire_root()
-        except (controller_base.ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            self.state.notice(f"{notice_key}-failed", "owned execution could not be stopped or retired; "
-                                                "checkpoint and marker retained, no new work")
-            raise controller_base.ControllerError(f"owned execution could not be stopped or retired: {str(exc)[:200]}") from exc
-        try:
-            # The root is verifiably retired: the next pass starts a fresh root for the same task after the backoff.
-            self.state.save_checkpoint({**checkpoint, "retry_same_task": True})
-            self.state.retry(key, reason, min_seconds=900)
-        except (controller_base.ControllerError, storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
-            # Honest: the old root is already retired; only the same-task resume record failed (as the operator path).
-            self.state.notice(f"{notice_key}-failed", "owned root retired but the same-task resume could not be recorded")
-            raise controller_base.RecoveryStateUpdateFailed(f"owned root retired; same-task resume not recorded: {str(exc)[:160]}") from exc
-
-    def wrapper_failed(self) -> bool:
-        """Return whether failure handling must defer to the already-owned execution."""
-        try:
-            if self.state.legacy_hold_reason():
-                return True  # defer to the held V1.1 session: never observed here, and not a clean failure
-            if self.state.roles_unassigned_reason():
-                # #127 F/D1: run_wrapper refuses with 76 (PAUSE_EXIT) before it starts anything, held marker or not. The refusal is a
-                # pause, so it is deferred whatever a held marker would observe (a stopped root is not a failure here).
-                return True
-            if not self.state.has_marker():
-                return bool(self.state.quota_blocked() or controller_activation.drain_requested(self.state.state_home,self.state.lock_path))
-            observation=self.observe_pending()
-        except (controller_base.ControllerError,storage.StorageError,sqlite3.Error):
-            self.state.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
-            return True
-        if self.repeated_ai_failure and observation["state"] not in {"active","settled"}:
-            # A repeated project failure is a real retry: the caller records it once, and the checkpoint, marker and root stay.
-            return False
-        if (self.recovery_turn_admitted and not self.state.quota_blocked() and observation["state"]=="settled"
-                and observation.get("repository_problem")):
-            # Issue #258: a recovery turn settled but left the checkout unsafe. Nothing else will change it, so the caller
-            # records the exponential retry backoff (the paid turn waits for it) instead of deferring the same turn again.
-            return False
-        return self.state.quota_blocked() or observation["state"] in {"active","settled","unresolved"}
-
-    def prune_logs(self):
-        """Bound persistent cycle logs by age, count and total bytes."""
-        folder=self.state.pdir/"logs"
-        if not folder.exists(): return
-        keep_count=int(self.state.global_cfg.get("log_keep_count",200))
-        max_age=int(self.state.global_cfg.get("log_keep_days",30))*86400
-        max_bytes=int(self.state.global_cfg.get("log_max_bytes",2*1024*1024*1024))
-        now=time.time();total=0
-        logs=sorted((p for p in folder.glob("*.log") if p.is_file() and not p.is_symlink()),
-                    key=lambda p:p.stat().st_mtime,reverse=True)
-        for index,path in enumerate(logs):
-            size=path.stat().st_size
-            if index>0 and (index>=keep_count or now-path.stat().st_mtime>max_age or total+size>max_bytes):
-                path.unlink(missing_ok=True)
-            else:
-                total+=size
-
-    @staticmethod
-    def group_alive(pgid:int)->bool:
-        """Linux /proc check: ignore zombies, but never overlap live children."""
-        for proc in Path("/proc").iterdir():
-            if not proc.name.isdigit():
-                continue
-            try:
-                raw=(proc/"stat").read_text()
-                fields=raw.rsplit(") ",1)[1].split()
-                if int(fields[2])==pgid and fields[0] not in ("Z","X"):
-                    return True
-            except (FileNotFoundError,ProcessLookupError):
-                continue
-            except (PermissionError,IndexError,ValueError) as exc:
-                raise controller_base.FatalWorkerError(f"Cannot safely inspect process group {pgid}: {exc}") from exc
-        return False
-
-    def drain_group(self,pgid:int,grace:int=30):
-        deadline=time.monotonic()+int(self.state.global_cfg.get("drain_timeout_seconds",600))
-        while self.group_alive(pgid) and time.monotonic()<deadline and not self.state.stop.is_set():
-            self.state.stop.wait(2)
-        if not self.group_alive(pgid):
-            return
-        controller_base.LOG.warning("%s process group %s still active; stopping descendants",self.state.name,pgid)
-        try: os.killpg(pgid,signal.SIGTERM)
-        except ProcessLookupError: pass
-        end=time.monotonic()+grace
-        while self.group_alive(pgid) and time.monotonic()<end:
-            time.sleep(0.5)
-        if self.group_alive(pgid):
-            try: os.killpg(pgid,signal.SIGKILL)
-            except ProcessLookupError: pass
-            time.sleep(1)
-        if self.group_alive(pgid):
-            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            with self.state.db.write() as tx:
-                tx.set_runtime(self.state.name,{"unsafe_pgid":pgid,"unsafe_boot_id":boot})
-            raise controller_base.FatalWorkerError(f"{self.state.name}: live process group {pgid} survived SIGKILL; refusing new work")
-
-    def ensure_unsafe_group_gone(self):
-        runtime=self.state.db.load_runtime(self.state.name)
-        if not runtime.get("unsafe_pgid"):
-            return
-        try:
-            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        except OSError as exc:
-            raise controller_base.FatalWorkerError("Cannot determine boot ID for unsafe process group") from exc
-        if runtime.get("unsafe_boot_id")==boot and self.group_alive(int(runtime["unsafe_pgid"])):
-            raise controller_base.FatalWorkerError(f"Process group {runtime['unsafe_pgid']} still alive; no new task allowed")
-        with self.state.db.write() as tx:
-            tx.set_runtime(self.state.name,{"unsafe_pgid":None,"unsafe_boot_id":None})
-        self.state.notice("unsafe-cleared","previous unsafe process group is gone; resuming",warning=False)
-
     def load_selector_idle(self) -> dict:
         """The orchestrator no-action idle state ``{signature, review_after}``, or {} when none."""
         runtime = self.state.db.load_runtime(self.state.name)
@@ -512,457 +268,6 @@ class ProjectWorker:
             tx.set_runtime(self.state.name, {
                 "selector_signature": None if signature is None else json.dumps(signature, sort_keys=True),
                 "selector_review_after": review_after})
-
-    def set_memory_interrupt(self, pending: bool):
-        with self.state.db.write() as tx:
-            tx.set_runtime(self.state.name,{"memory_interrupt_pending":1 if pending else 0})
-
-    def interrupt_memory_session(self):
-        # #127 V2 2d (G1): a V1.1 marker the pending retirement request names is never interrupted here, on any path
-        # (failed boot, a running cycle's stop, or one_iteration). The hold check runs before any flag or wrapper call.
-        if self.state.legacy_hold_reason():
-            return
-        if not self.state.has_marker():
-            self.set_memory_interrupt(False)
-            return
-        self.set_memory_interrupt(True)
-        try:
-            result=subprocess.run([sys.executable,self.state.wrapper,"--interrupt-owned"],cwd=self.state.directory,
-                                  env=self.state.env(),capture_output=True,text=True,timeout=45)
-            if result.returncode: raise controller_base.ControllerError("OpenCode interrupt not verified")
-        except Exception as exc:
-            controller_base.LOG.critical("%s: cannot verify interruption of owned OpenCode session; checkpoint retained: %s",self.state.name,exc)
-            self.set_memory_interrupt(True)
-            return
-        self.set_memory_interrupt(False)
-
-    def memory_gate(self):
-        if self.state.stop.is_set():
-            raise controller_base.ControllerError("Controller stopping; no new work")
-        runtime=self.state.global_cfg.get("_memory_runtime")
-        if runtime is not None:
-            try:
-                # Waits out bounded recovery (issue #134); admission is paused while it runs.
-                if not runtime.verify(self.state.stop): raise controller_base.ControllerError("Controller stopping; no new work")
-            except learning.MemoryError:
-                learning.record_failure(runtime.failed)  # untagged: an integrity or exhausted failure is never transient
-                raise
-
-    @property
-    def recovery_request_path(self) -> Path:
-        return lifecycle.recovery_paths(self.state.state_home,self.state.name)[0]
-
-    def recovery_entry_identity(self):
-        """(st_ino, st_mtime_ns, st_size) of the mailbox entry, or None when absent or unreadable."""
-        try:
-            st=os.lstat(self.recovery_request_path)
-        except OSError:
-            return None
-        return (st.st_ino,st.st_mtime_ns,st.st_size)
-
-    def recovery_request_pending(self) -> bool:
-        """True when a request entry (of any validity) exists and is not one this worker already failed to remove.
-
-        An entry that could not be removed is remembered by identity (inode, mtime, size). It stays non-pending until
-        its identity changes, so run() and _idle_wait never spin on it.
-        """
-        try:
-            if not os.path.lexists(self.recovery_request_path):
-                return False
-        except OSError:
-            return False
-        identity=self.recovery_entry_identity()
-        return identity is None or identity!=self.stuck_recovery_identity
-
-    def write_recovery_result(self, nonce: str|None, status: str, message: str):
-        """Shared result writer (lifecycle.write_recovery_result). A write failure is logged and never raised."""
-        try:
-            lifecycle.write_recovery_result(self.state.state_home,self.state.name,nonce,status,message)
-        except (OSError,lifecycle.LifecycleError) as exc:
-            controller_base.LOG.warning("%s: recovery result not written: %s",self.state.name,exc)
-
-    def read_recovery_request(self) -> tuple[dict|None,str|None]:
-        """Shared strict reader (lifecycle.read_recovery_request): (request, None) or (None, bounded reason)."""
-        return lifecycle.read_recovery_request(self.state.state_home,self.state.name)
-
-    def request_stops_wrapper(self) -> bool|None:
-        """True only for a strictly valid request whose binding matches the live task now. Never raises.
-
-        A malformed, stale or mismatched request never stops a running execution: it is rejected later, with
-        nothing interrupted. None means the check itself failed (e.g. a busy database); the caller retries it.
-        """
-        try:
-            request,_=self.read_recovery_request()
-            return request is not None and self.recovery_binding_matches(request) is None
-        except (controller_base.ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError):
-            return None
-
-    def recovery_binding_matches(self, request: dict) -> str|None:
-        """None when the request still binds to the live task (and marker); otherwise a bounded rejection reason."""
-        checkpoint=self.state.load_checkpoint()
-        if not checkpoint:
-            return "no unfinished task"
-        task=request["task"]
-        if (checkpoint.get("kind"),checkpoint.get("number"))!=(task["kind"],task["number"]):
-            return "task changed"
-        if float(checkpoint.get("started") or 0)!=float(task["started"]):
-            return "task was re-created"
-        marker=self.state.marker()
-        bound=request.get("execution")
-        if bound is None:
-            # Bound to "no execution": any marker now is a new run that started after the request.
-            if marker is not None:
-                return "execution changed (a new run started after the request)"
-            return None
-        if marker is None:
-            return "execution finished"
-        # Stable fields only: started is required; the guard fills in session_id/title after the marker exists, so
-        # those are compared only when the request recorded a non-null value.
-        if float(marker.get("started") or 0)!=float(bound["started"] or 0):
-            return "execution changed"
-        for field in ("session_id","title"):
-            if bound.get(field) is not None and marker.get(field)!=bound[field]:
-                return "execution changed"
-        return None
-
-    def guard_owned(self, pid: int) -> bool:
-        """True only when pid leads its own group and belongs to this project (environ name and cwd). Never raises."""
-        try:
-            if os.getpgid(pid)!=pid:
-                return False
-            environ=Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            if f"AUTONOMY_PROJECT_NAME={self.state.name}".encode() not in environ:
-                return False
-            return Path(f"/proc/{pid}/cwd").resolve()==self.state.directory.resolve()
-        except OSError:
-            return False
-
-    def terminate_guard_group(self, marker: dict) -> str|None:
-        """Stop a live guard process group (pgid == pid) without the drain wait. None when gone; a reason when not verified.
-
-        Liveness is lifecycle.guard_liveness (the shared rule: pid, boot_id, then the guard's cmdline). 'unknown' fails
-        closed; only a 'live' verdict is signalled. Never signals our own running wrapper (self.current).
-        """
-        pid=marker.get("pid")
-        if not isinstance(pid,int) or isinstance(pid,bool) or pid<=0:
-            return "guard pid unknown; execution not verified" if marker.get("status")!="settled" else None
-        if self.current is not None and self.current.pid==pid:
-            return "guard is the current wrapper process"
-        verdict=lifecycle.guard_liveness(marker)
-        if verdict=="unknown":
-            return "guard liveness not verified"
-        if verdict!="live":
-            return None
-        # Pid reuse must not reach another project's guard: the group leader, the project name in its environment, and
-        # its working directory must all match before any signal. An unreadable value fails closed, never as "gone".
-        if not self.guard_owned(pid):
-            return "guard ownership not verified"
-        for sig,wait in ((signal.SIGTERM,10),(signal.SIGKILL,5)):
-            try: os.killpg(pid,sig)
-            except ProcessLookupError: pass
-            except PermissionError: return "guard group not signalable; not verified stopped"
-            deadline=time.monotonic()+wait
-            while self.group_alive(pid) and time.monotonic()<deadline:
-                time.sleep(0.5)
-            if not self.group_alive(pid):
-                return None
-        return "guard process group survived SIGKILL; not verified stopped"
-
-    def process_recovery_request(self):
-        """Process one pending operator request. Never raises: every outcome is recorded in recovery.result.
-
-        Called only from run(), inside its try block after the one-time startup validate (directly, or on the pass after
-        RecoveryInterrupted makes the loop continue). A request is never processed while the controller is stopping.
-
-        Order: stop a live guard group (fail closed), --interrupt-owned (rc 0 required), then retire_root(). Any failure
-        keeps the checkpoint and marker and leaves retry/backoff untouched. Shared quota, drain, GitHub cooldowns and
-        review/CI evidence are never touched here.
-        """
-        if self.state.stop.is_set():
-            return  # shutdown: leave the request pending for the next controller start
-        request,reason=self.read_recovery_request()
-        if request is None:
-            self.write_recovery_result(None,"rejected",f"request rejected: {reason}")
-            self.consume_recovery_request(None)
-            return
-        nonce=request["nonce"]
-        self.write_recovery_result(nonce,"in-progress","recovery accepted; verifying the bound task")
-        try:
-            self._process_bound_request(request)
-        except controller_base.RecoveryStateUpdateFailed as exc:
-            controller_base.LOG.critical("%s: recovery stopped the old execution but the checkpoint update failed: %s",self.state.name,exc)
-            self.write_recovery_result(nonce,"failed",f"recovery failed: {str(exc)[:240]}")
-        except (controller_base.ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
-            controller_base.LOG.warning("%s: recovery failed, checkpoint and marker retained: %s",self.state.name,exc)
-            self.write_recovery_result(nonce,"failed",f"recovery failed; checkpoint and marker kept: {str(exc)[:200]}")
-        finally:
-            self.consume_recovery_request(nonce)
-
-    def _process_bound_request(self, request: dict):
-        nonce=request["nonce"]
-        rejection=self.recovery_binding_matches(request)
-        if rejection:
-            self.write_recovery_result(nonce,"rejected",f"request rejected: {rejection}; nothing was interrupted or changed")
-            return
-        if self.state.legacy_hold_reason():
-            self.write_recovery_result(nonce,"rejected","request rejected: the project's V1.1 session is named by the "
-                                       "pending retirement request; nothing was interrupted or changed")
-            return
-        marker=self.state.marker()
-        if marker is not None:
-            observed=self.observe_pending()
-            if observed["state"]=="settled":
-                # Nothing is interrupted or retired. Only the local retry and backoff are cleared, so reconciliation
-                # is not delayed by them; the checkpoint, marker and recovery record are left to reconciliation.
-                checkpoint=self.state.load_checkpoint()
-                if checkpoint:
-                    self.state.clear_retry(f"{checkpoint['kind']}:{checkpoint['number']}")
-                self.state.worker_success()
-                self.write_recovery_result(nonce,"completed",self.honest_outcome_message(
-                    "work already completed; reconciliation takes over, nothing interrupted"))
-                return
-            guard_problem=self.terminate_guard_group(marker)
-            if guard_problem:
-                raise controller_base.ControllerError(guard_problem)
-            if observed["state"]=="unstarted":
-                # No turn was admitted (the session id may be preallocated). The wrapper's --clear-unstarted re-verifies
-                # that nothing ran and only then removes the marker; a stopped guard may already have removed it.
-                if self.state.has_marker():
-                    self.clear_unstarted_marker()
-                self._resume_same_task(nonce,"no OpenCode turn had started; marker cleared and the same task resumes")
-                return
-            self.interrupt_owned_execution()
-            self.retire_root()
-            self._resume_same_task(nonce,"owned execution stopped and retired; same task resumes with a fresh root")
-            return
-        self._resume_same_task(nonce,"no execution was running; same task resumes")
-
-    def _resume_same_task(self, nonce: str, detail: str):
-        """Only after a verified stop: keep the checkpoint, resume the same task, clear local retry/backoff only."""
-        try:
-            checkpoint=self.state.load_checkpoint()
-            checkpoint["retry_same_task"]=True
-            # One transaction: the same-task resume, the cleared recovery record and the local retry/backoff agree.
-            with self.state.db.write() as tx:
-                tx.save_checkpoint(self.state.name,{k: v for k, v in checkpoint.items() if k != "revision"})
-                tx.set_recovery(self.state.name,None)
-                tx.clear_retry(self.state.name,checkpoint["kind"],int(checkpoint["number"]))
-                tx.set_backoff(self.state.name,failures=0,until=0.0,reason="")
-        except (storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
-            # The old execution is already stopped (and its root retired when one existed): never claim it was kept.
-            raise controller_base.RecoveryStateUpdateFailed(f"recovery step done (any old root is already retired); checkpoint update failed: {str(exc)[:160]}") from exc
-        message=self.honest_outcome_message(detail)
-        self.write_recovery_result(nonce,"completed",message)
-
-    def honest_outcome_message(self, detail: str) -> str:
-        """Say what is still blocked. Recovery never claims development resumed while a shared gate holds."""
-        blockers=[]
-        try:
-            if self.state.quota_blocked(): blockers.append("the shared AI availability check is pending")
-            if controller_activation.drain_requested(self.state.state_home,self.state.lock_path): blockers.append("a live drain is requested")
-            runtime=self.state.db.load_runtime(self.state.name)
-            if runtime.get("unsafe_pgid"): blockers.append("an unsafe process group is pending")
-            if runtime.get("memory_interrupt_pending"): blockers.append("a memory interrupt is pending")
-        except (controller_base.ControllerError,storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError):
-            # Best effort only: the recovery already happened, so this read never turns the outcome into a failure.
-            return f"{detail}; shared gates could not be read, so development may still be blocked"
-        if blockers:
-            return f"{detail}; development is still blocked: {', '.join(blockers)}"
-        return f"{detail}; the task resumes on the next pass"
-
-    def consume_recovery_request(self, nonce: str|None):
-        """Remove the request file after its outcome is recorded. Only the file with this nonce is removed."""
-        identity=self.recovery_entry_identity()
-        try:
-            current,_=self.read_recovery_request()
-            # Remove a malformed file, or the valid file with this nonce. A newer valid request stays for its own pass.
-            if current is None or nonce is None or current.get("nonce")==nonce:
-                self.recovery_request_path.unlink(missing_ok=True)
-        except OSError as exc:
-            # The entry stays: remember its identity so passes and waits do not spin on it. A changed entry is pending.
-            self.stuck_recovery_identity=identity
-            controller_base.LOG.warning("%s: recovery request not removed (ignored until it changes): %s",self.state.name,exc)
-
-    def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
-        """One process group per cycle. Preserve wrapper checkpoint on termination."""
-        self.repeated_ai_failure=False
-        self.recovery_turn_admitted=False
-        if self.state.quota_blocked() or self.state.stop.is_set() or controller_activation.drain_requested(self.state.state_home,self.state.lock_path):
-            return 75,"paid project dispatch deferred"
-        if self.state.roles_unassigned_reason():
-            # #127 slice 2 B1: no paid run while a native role has no model. Nothing is started, so nothing is retried.
-            return managed_runtime.PAUSE_EXIT,"paid project dispatch deferred: native roles without a model"
-        if self.recovery_request_pending():
-            # No new run while an operator request waits: nothing was started, so no retry or handoff applies.
-            raise controller_base.RecoveryInterrupted("operator recovery request pending; no new run started")
-        self.checkout.ensure_commit_hook()
-        logdir=self.state.pdir/"logs"
-        logdir.mkdir(parents=True,exist_ok=True,mode=0o700)
-        name=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+f"-{kind}-{number}-{time.time_ns()}.log"
-        logfile=logdir/name
-        env=self.state.env()
-        env["AUTONOMY_PHASE"]=phase
-        env.update(self.start_repair_env())
-        self.memory_gate()
-        recovering=self.state.has_marker()
-        budgeted=recovering and phase in self.RECOVERY_PHASES
-        if budgeted:
-            self.admit_recovery(kind,number,phase)
-        if self.fresh_root_due():
-            # A recovery root timed out or proved ineffective: retire it (interrupt + verify) before any fresh root.
-            retired=None
-            try:
-                retired=subprocess.run([sys.executable,self.state.wrapper,"--retire-timed-out-root"],cwd=self.state.directory,
-                                       env=self.state.env(),capture_output=True,text=True,timeout=90)
-                if retired.returncode: raise controller_base.ControllerError("timed-out root not retired")
-                controller_base.LOG.info("%s: timed-out project recovery marker retired before fresh admission",self.state.name)
-            except Exception as exc:
-                # Exit 3 (#260): the root is stopped but the checkout is unsafe. A recovery phase repairs it on the same root.
-                checkout_refused=(retired is not None and retired.returncode==RETIRE_CHECKOUT_REFUSED
-                                  and phase in self.RECOVERY_PHASES)
-                if self.fresh_flag_is_budget() or checkout_refused:
-                    # The request cannot be satisfied yet. Dropping the flag and the count lets the next admission
-                    # continue the same root, which can repair the checkout.
-                    self.set_recovery_record(None)
-                    controller_base.LOG.warning("%s: fresh-root request refused; budget reset, same-root recovery continues: %s",self.state.name,exc)
-                    return 75,"fresh-root request refused; budget reset, same-root recovery retried"
-                controller_base.LOG.critical("%s: timed-out recovery root not verified inactive; fresh root deferred, checkpoint retained: %s",self.state.name,exc)
-                return 75,"previous root not verified inactive; fresh root deferred, checkpoint retained"
-            recovering=self.state.has_marker()
-            budgeted=False  # the retired root is gone: this admission is a fresh root, not a recovery attempt
-            # Only a replaced root carries the failure context; the record is consumed either way.
-            prompt=self.consume_recovery_context(kind,number)+prompt
-        elif not recovering:
-            self.set_recovery_record(None)
-        # Read after any retirement, so a replaced root's turns are compared with its own count (the fresh root starts at 0).
-        attempts_before=self.state.resume_attempts()
-        if budgeted and self.phase_rejection:
-            # A same-root recovery prompt is the wrapper's own, so the work prompt's feedback never reaches it.
-            # A fresh root is not budgeted: it has the reason in its work prompt, and the wrapper checks its own state.
-            env["AUTOCONTROLLER_PHASE_REJECTION"]=self.phase_rejection
-        if self.state.global_cfg.get("_memory_runtime") is not None and phase != "selection":
-            token=learning.grant(self.state.state_home,self.state.pdir,self.state.repo,kind,number,self.state.has_marker())
-            instructions=learning.instruction(self.state.pdir,token)
-            env["AUTOCONTROLLER_LEARNING_INSTRUCTIONS"]=instructions
-            prompt+=instructions
-        # Failure identities already reported for this run's root before the spawn: the basis of the repeat test.
-        marker_before=self.state.marker() or {}
-        root_id=marker_before.get("session_id") if isinstance(marker_before.get("session_id"),str) else None
-        before=self.state.quota.project_failures(f"project:{self.state.name}",root_id) if root_id else frozenset()
-        with logfile.open("w",encoding="utf-8") as output:
-            os.chmod(logfile,0o600)
-            oc_args = [sys.executable,self.state.wrapper,"run","--auto"]
-            if self.state.global_cfg.get("agent","orchestrator"):
-                oc_args += ["--agent",str(self.state.global_cfg.get("agent","orchestrator"))]
-            oc_args += ["--title",f"{self.state.name} {kind} #{number}",prompt]
-            process=subprocess.Popen(oc_args,cwd=self.state.directory,env=env,stdout=output,stderr=subprocess.STDOUT,
-                                     start_new_session=True)
-            controller_base.LOG.info("%s starting %s #%s pid=%s log=%s",self.state.name,kind,number,process.pid,logfile)
-            self.current=process
-            deadline=time.monotonic()+int(timeout_seconds or self.state.global_cfg.get("cycle_timeout_seconds",14400))
-            stopped=False
-            # The cause is decided once, when the loop stops the group, and branched on afterwards. Re-reading the clock
-            # after the kill wait could misread an operator request as a timeout (or the reverse).
-            stop_cause=None
-            stall_reason=None
-            try:
-                request_seen=None  # identity of the last request entry evaluated; re-evaluated only when it changes
-                operator_verdict=False
-                while process.poll() is None:
-                    if stop_cause is None:
-                        if self.state.stop.is_set():
-                            stop_cause="stop"
-                        else:
-                            identity=self.recovery_entry_identity() if self.recovery_request_pending() else None
-                            if identity is not None and identity!=request_seen:
-                                verdict=self.request_stops_wrapper()
-                                if verdict is not None:  # a failed check is retried on the next tick, not cached
-                                    request_seen=identity
-                                    operator_verdict=verdict
-                            if operator_verdict:
-                                stop_cause="operator"
-                        if stop_cause is None and time.monotonic()>deadline:
-                            stop_cause="deadline"
-                        if stop_cause is None:
-                            stall=self.stall.stall_check()
-                            if stall is not None and not self.state.stop.is_set():  # a stop that arrived meanwhile wins
-                                stall_reason=stall
-                                stop_cause="stall"
-                    if stop_cause is not None:
-                        stopped=True
-                        try: os.killpg(process.pid,signal.SIGTERM)
-                        except ProcessLookupError: pass
-                        try: process.wait(timeout=30)
-                        except subprocess.TimeoutExpired:
-                            try: os.killpg(process.pid,signal.SIGKILL)
-                            except ProcessLookupError: pass
-                            process.wait()
-                        break
-                    self.state.stop.wait(1)
-                rc=process.wait()
-                self.drain_group(process.pid)
-            finally:
-                self.current=None
-            if stop_cause=="operator":
-                # Operator interruption: the group is stopped, and no failure, retry, handoff or fresh-root path runs.
-                # The request itself is processed by run() (see RecoveryInterrupted).
-                self.prune_logs()
-                raise controller_base.RecoveryInterrupted("operator recovery request")
-            if not self.state.has_marker():
-                self.stall.stall_close()  # the owned execution ended: its event stream is no longer needed (issue #162)
-            if self.state.global_cfg.get("_memory_runtime") is not None and not self.state.has_marker():
-                self.clear_memory_grant()
-            # A failed run reports its evidence before anything is counted. The first failure of a root closes the
-            # gate for its own verification and costs nothing; only a repeat of an already-reported failure is a
-            # project failure (flag). An observation that cannot be verified counts nothing.
-            observation_failed=False
-            if rc and stop_cause in (None,"deadline") and not self.state.stop.is_set() \
-                    and not controller_activation.drain_requested(self.state.state_home,self.state.lock_path) and self.state.has_marker():
-                try:
-                    self.observe_pending()
-                    new=(self.state.quota.project_failures(f"project:{self.state.name}",root_id)-before) if before else frozenset()
-                    self.repeated_ai_failure=bool(before) and bool(new)
-                except (controller_base.ControllerError,storage.StorageError,sqlite3.Error) as exc:
-                    observation_failed=True
-                    controller_base.LOG.warning("%s: AI failure observation not verified; nothing counted: %s",self.state.name,str(exc)[:200])
-            # Only a turn the wrapper admitted is an attempt: it increments resume_attempts on the marker. A refusal
-            # (quota evidence changed, root not stopped, API outage, live guard) changes nothing and counts nothing.
-            self.recovery_turn_admitted=self.state.resume_attempts()>attempts_before
-            if budgeted and self.recovery_turn_admitted and not self.state.stop.is_set() \
-                    and not controller_activation.drain_requested(self.state.state_home,self.state.lock_path) and not observation_failed \
-                    and (not self.state.quota_blocked() or self.repeated_ai_failure):
-                self.count_recovery_attempt(kind,number,phase)
-            if stop_cause=="stall" and (self.state.stop.is_set() or controller_activation.drain_requested(self.state.state_home,self.state.lock_path)):
-                # A stop or drain arrived while the group was being killed: the stall is not recovered here. The
-                # ordinary stopped path below returns rc 124 and keeps the marker for the next pass.
-                stop_cause="stop"
-            if stop_cause=="stall":
-                # Model stall: the group is stopped; the shared tail retires the root and records one retry. Callers
-                # then see StallRecovered (a RecoveryInterrupted), so no second retry, handoff or fresh root runs.
-                self.prune_logs()
-                checkpoint=self.state.load_checkpoint()
-                marker=self.state.marker()
-                if not checkpoint or marker is None:
-                    raise controller_base.ControllerError("model stall recovery has no checkpoint or marker; nothing retired, no new work")
-                self.stop_and_retire_pending(checkpoint,f"{checkpoint['kind']}:{checkpoint['number']}",marker,stall_reason,
-                                             notice_key="model-stall",
-                                             notice_text=f"owned OpenCode model request stalled; stopping it: {stall_reason}")
-                raise controller_base.StallRecovered(stall_reason)
-            if stopped:
-                self.prune_logs()
-                if recovering and not self.state.stop.is_set() and self.state.has_marker():
-                    # A recovery execution timed out: the next run starts a fresh root instead of resuming it.
-                    self.request_fresh_root("timeout")
-                if self.state.stop.is_set() and self.state.global_cfg.get("_memory_runtime") is not None:
-                    self.interrupt_memory_session()
-                return 124,"terminated or timed out; checkpoint retained"
-        self.memory_gate()
-        # The log is read only for bounded error classification, not sent to journal.
-        with logfile.open("rb") as stream:
-            stream.seek(max(0,logfile.stat().st_size-128*1024))
-            tail=stream.read().decode("utf-8",errors="replace")
-        self.prune_logs()
-        return rc,tail
 
     def selector_signature(self, board: list[dict]) -> dict:
         """Snapshot of the Project board and admitted Issues, using only GitHub, no AI.
@@ -1060,17 +365,17 @@ class ProjectWorker:
                     checkpoint["selection_head"]=self.checkout.checkout_head()
                     checkpoint["selection_snapshot"]=json.dumps(self.selection_snapshot(self.actionable_issues(board)),sort_keys=True)
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.run_wrapper(prompt,"selection",0,phase="selection",
+                rc,tail=self.execution.run_wrapper(prompt,"selection",0,phase="selection",
                                          timeout_seconds=int(self.state.global_cfg.get("selection_timeout_seconds",900)))
                 if rc:
                     if rc==managed_runtime.PAUSE_EXIT:
                         return  # #127 F3: a role or model pause is never a failure, backoff or budget
-                    if not self.state.stop.is_set() and not self.wrapper_failed():
+                    if not self.state.stop.is_set() and not self.execution.wrapper_failed():
                         self.state.retry(key,f"orchestrator selection exited {rc}",min_seconds=900)
                     return
-            if self.state.has_marker() and (not self.settled_pending() or not self.selection_evidence_complete(
+            if self.state.has_marker() and (not self.execution.settled_pending() or not self.selection_evidence_complete(
                     tail,checkpoint.get("selection_head"))):
-                if not (self.settled_pending() and self.state.resume_attempts()):
+                if not (self.execution.settled_pending() and self.state.resume_attempts()):
                     return  # the next pass can reconcile the same root
                 # A recovery turn already ran and settled. Go on to the decision check, so a missing decision takes the
                 # retry backoff below instead of buying another recovery turn on every pass.
@@ -1080,7 +385,7 @@ class ProjectWorker:
             if final_text is None and log_blocker and self.state.has_marker():
                 # Blocker lines count only in the agent's final message (issue #150).
                 try:
-                    final_text=self.observed_answer(self.observe_pending(),lambda _text: True)
+                    final_text=self.observed_answer(self.execution.observe_pending(),lambda _text: True)
                 except controller_base.GitHubRateLimited:
                     raise
                 except controller_base.ControllerError as exc:
@@ -1102,11 +407,11 @@ class ProjectWorker:
                 self.state.retry(key,str(exc),min_seconds=900)
                 if self.state.has_marker():
                     # A settled session that gave no valid decision is not resumed again: the next attempt is a fresh selection.
-                    self.release_settled(reconciling=False)
+                    self.execution.release_settled(reconciling=False)
                 return
         # Post or adopt the blocker comments once the decision is durable and before it is applied (issue #150).
         self.publish_pending_blockers(board)
-        if self.state.has_marker() and not self.release_settled():
+        if self.state.has_marker() and not self.execution.release_settled():
             return
         if checkpoint["decision"]=="none":
             signature=self.selector_signature(self.actionable_issues(board))
@@ -1332,50 +637,6 @@ class ProjectWorker:
                 return text
         return None
 
-    def clear_unstarted_marker(self) -> None:
-        """Ask the wrapper to remove an unstarted marker. Its verified checks decide; a refusal raises ControllerError."""
-        controller_github.command([sys.executable,self.state.wrapper,"--clear-unstarted"],cwd=self.state.directory,env=self.state.env(),timeout=90)
-
-    def clear_verified_unstarted_marker(self) -> bool:
-        """Retry the same task only after the guard proves no turn was admitted."""
-        if not self.state.has_marker():
-            return False
-        marker=self.state.marker() or {}
-        if marker.get("status")!="starting" or marker.get("session_id"):
-            return False
-        try:
-            self.clear_unstarted_marker()
-        except controller_base.ControllerError as exc:
-            self.state.notice("unstarted-marker",f"pre-session recovery probe deferred: {str(exc)[:200]}")
-            return False
-        self.state.notice("unstarted-cleared","verified no OpenCode session exists; retrying original task",warning=False)
-        return True
-
-    def settled_pending(self) -> bool:
-        return self.state.has_marker() and (self.state.marker() or {}).get("status")=="settled"
-
-    def release_settled(self, *, reconciling: bool = True) -> bool:
-        """Remove a settled wrapper marker after the wrapper re-verified the same root. Failure keeps it.
-
-        `reconciling=False` is for a closed Issue, where the checkpoint is dropped instead of reconciled.
-        """
-        try:
-            controller_github.command([sys.executable,self.state.wrapper,"--release-settled"],cwd=self.state.directory,env=self.state.env(),timeout=120)
-        except controller_base.ControllerError as exc:
-            tail = "reconciling in the same root session" if reconciling else "backing off before the next attempt"
-            self.state.notice("settled-release",f"settled cycle release refused; {tail}: {str(exc)[:1600]}")
-            return False
-        if self.state.global_cfg.get("_memory_runtime") is not None:
-            self.clear_memory_grant()
-        return True
-
-    def clear_memory_grant(self):
-        """Drop the project's memory grant row. A failure is logged, never raised: a stale row is rotated by the next grant."""
-        try:
-            with self.state.db.write() as tx: tx.set_memory_grant(self.state.name,None)
-        except (storage.StorageError,sqlite3.Error):
-            controller_base.LOG.exception("%s: cannot clear the memory grant; the next grant rotates it",self.state.name)
-
     def selection_evidence_complete(self, tail: str, head_before: str | None) -> bool:
         """Read-only selection: a valid decision, a neutral checkout and an unchanged HEAD."""
         try:
@@ -1426,147 +687,6 @@ class ProjectWorker:
         self.phase_rejection=" ".join("; ".join(problems).split())[:1500].encode("utf-8","replace").decode()
         return False
 
-    # Same-root recovery budget (issue #92). The record lives in controller.db, so it survives restarts.
-    RECOVERY_PHASES = ("code", "repair")
-    RECOVERY_FRESH_AFTER = 2
-
-    def clear_recovery_budget(self):
-        """Forget the budget: its count and a budget-made fresh-root request. A timeout request is kept (a
-        separate obligation that the retire path consumes). Called when the phase advances or a budget is refused."""
-        record=self.recovery_record()
-        if record and record.get("fresh_root_due")=="timeout":
-            self.set_recovery_record({**record,"count":0})
-            return
-        self.set_recovery_record(None)
-
-    def fresh_flag_is_budget(self) -> bool:
-        record = self.recovery_record()
-        return bool(record) and record.get("fresh_root_due") == "budget"
-
-    def fresh_root_due(self) -> str | None:
-        """'timeout' or 'budget' when a fresh root was requested for the owned task, else None."""
-        record = self.recovery_record()
-        return record.get("fresh_root_due") if record else None
-
-    def request_fresh_root(self, reason: str) -> bool:
-        """Record a fresh-root request ('timeout' | 'budget') on the owned task's recovery row. False when no owned task.
-
-        Without a record (a timed-out recovery that was never budgeted) a neutral record for the owned task is created.
-        With no owned task the request is skipped and logged: a timeout path never raises.
-        """
-        record = self.recovery_record()
-        if not record:
-            checkpoint = self.state.load_checkpoint()
-            if not checkpoint:
-                # Every wrapper execution is owned by the project's unfinished task (the marker needs one), so this is
-                # reached only when that task finished concurrently. Nothing to retire: skip, as the flag-file path did.
-                controller_base.LOG.warning("%s: fresh-root request (%s) skipped: no owned task", self.state.name, reason)
-                return False
-            record = {"task": f"{checkpoint.get('kind')}:{checkpoint.get('number')}",
-                      "phase": checkpoint.get("phase"), "evidence": {"head": None, "status": None}, "count": 0}
-        with self.state.db.write() as tx:
-            tx.set_recovery(self.state.name, {**record, "fresh_root_due": reason})
-        return True
-
-    @staticmethod
-    def carry_timeout_request(record: dict | None, previous: dict | None) -> dict | None:
-        """Keep a pending timeout fresh-root request across a count reset (the old fresh-root-due file survived resets).
-
-        Only a 'timeout' request is carried. A 'budget' request is not: its count is what the reset clears.
-        """
-        if previous and previous.get("fresh_root_due") == "timeout":
-            if record is None:
-                # Unreadable evidence cannot be stored with the request: keep the request, with no evidence to match.
-                return {"task": previous.get("task"), "phase": previous.get("phase"), "evidence": None, "count": 0,
-                        "fresh_root_due": "timeout"}
-            return {**record, "fresh_root_due": "timeout"}
-        return record
-
-    def recovery_evidence(self) -> dict | None:
-        """Authoritative, deterministic failure evidence: checkout HEAD and a digest of the porcelain status.
-
-        Agent wording, polls, elapsed time and restarts are deliberately not part of it. None means unreadable
-        (the caller fails closed and counts nothing).
-        """
-        head = self.checkout.checkout_head()
-        try:
-            status = controller_github.command(["git", "-C", str(self.state.directory), "status", "--porcelain=v1"])
-        except controller_base.ControllerError:
-            return None
-        if head is None:
-            return None
-        return {"head": head, "status": hashlib.sha256(status.encode("utf-8")).hexdigest()}
-
-    def recovery_record(self) -> dict | None:
-        return self.state.db.load_recovery(self.state.name)
-
-    def set_recovery_record(self, record: dict | None):
-        with self.state.db.write() as tx:
-            tx.set_recovery(self.state.name, record)
-
-    def admit_recovery(self, kind: str, number: int, phase: str):
-        """Before a same-root recovery run: force fresh-root recovery after repeated ineffective attempts.
-
-        The record counts attempts for one task, phase and evidence signature. Any change of phase or evidence
-        restarts the count at zero. Only a repeat over unchanged evidence with the threshold reached requests
-        the fresh root, which the existing retirement path then performs.
-        """
-        task = f"{kind}:{number}"
-        evidence = self.recovery_evidence()
-        record = self.recovery_record()
-        if evidence is None:
-            # Unreadable evidence resets the count, but a timeout request is an independent obligation: keep it.
-            self.set_recovery_record(self.carry_timeout_request(None, record))
-            return
-        if (not record or record.get("task") != task or record.get("phase") != phase
-                or record.get("evidence") != evidence):
-            self.set_recovery_record(self.carry_timeout_request(
-                {"task": task, "phase": phase, "evidence": evidence, "count": 0}, record))
-            return
-        if int(record.get("count", 0)) >= self.RECOVERY_FRESH_AFTER:
-            self.request_fresh_root("budget")
-
-    def count_recovery_attempt(self, kind: str, number: int, phase: str):
-        """Called after an admitted same-root recovery run returned without a controller stop, drain or quota deferral.
-
-        Unchanged evidence over the attempt is ineffective (count + 1). Changed evidence is material progress and
-        starts a new count at zero for the new signature. Unreadable evidence resets the record (fail closed).
-        """
-        record = self.recovery_record()
-        if not record or record.get("task") != f"{kind}:{number}" or record.get("phase") != phase:
-            return
-        evidence = self.recovery_evidence()
-        if evidence is None or evidence != record.get("evidence"):
-            fresh = {"task": f"{kind}:{number}", "phase": phase, "evidence": evidence, "count": 0}
-            self.set_recovery_record(self.carry_timeout_request(fresh if evidence is not None else None, record))
-            return
-        record["count"] = int(record.get("count", 0)) + 1
-        self.set_recovery_record(record)
-
-    def consume_recovery_context(self, kind: str, number: int) -> str:
-        """Called once a fresh root has replaced the timed-out one: resets the count and returns bounded context."""
-        record = self.recovery_record()
-        self.set_recovery_record(None)
-        if not record or record.get("task") != f"{kind}:{number}":
-            return ""
-        count = int(record.get("count", 0))
-        if count < self.RECOVERY_FRESH_AFTER:
-            return ""
-        reason = str(self.state.retry_map().get(f"{kind}:{number}", {}).get("reason") or "").strip()[:250]
-        return ("Recovery context: the previous OpenCode root for this task made no verified progress after "
-                f"{count} recovery attempts" + (f"; last retry reason: {reason}" if reason else "")
-                + ". Pursue an alternative authorized approach and verify the phase evidence before finishing.\n\n")
-
-    def interrupt_owned_execution(self):
-        """Interrupt the owned execution through the wrapper (rc 0 required). Raises ControllerError when unverified."""
-        # command() raises ControllerError on any nonzero rc or timeout: an unverified interrupt never reaches retire.
-        controller_github.command([sys.executable,self.state.wrapper,"--interrupt-owned"],cwd=self.state.directory,env=self.state.env(),timeout=90)
-
-    def retire_root(self):
-        """Retire the timed-out or positively stopped recovery root through the wrapper. Raises when unverified."""
-        controller_github.command([sys.executable, self.state.wrapper, "--retire-timed-out-root"],
-                cwd=self.state.directory, env=self.state.env(), timeout=90)
-
     def stopped_root_complete(self, observed: dict | None, kind: str, number: int, pr: dict | None) -> bool:
         """A stopped (not settled) root whose phase evidence is already complete needs no paid turn.
 
@@ -1581,7 +701,7 @@ class ProjectWorker:
         if not self.code_evidence_complete(kind, number, pr, observed):
             return False
         try:
-            self.retire_root()
+            self.execution.retire_root()
         except controller_base.ControllerError as exc:
             self.state.notice(f"stopped-root:{kind}:{number}", f"stopped root not retired; recovery continues: {str(exc)[:200]}")
             return False
@@ -3572,7 +2692,7 @@ class ProjectWorker:
         return True
 
     def complete_checkpoint(self, kind: str, number: int, item: dict | None):
-        self.memory_gate()
+        self.execution.memory_gate()
         if self.is_bootstrap(kind,number):
             # This function is called only after green merged-base CI and checkout cleanup.
             checkpoint=self.state.load_checkpoint()
@@ -4115,7 +3235,7 @@ class ProjectWorker:
             return False
 
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
-        self.memory_gate()
+        self.execution.memory_gate()
         self.phase_rejection=""
         key=f"{kind}:{number}"
         checkpoint=self.migrate_legacy_review(self.state.load_checkpoint() or None)
@@ -4137,7 +3257,7 @@ class ProjectWorker:
         if item is not None and item["status"].lower() not in ("in progress", "review"):
             self.state.project.set_status(item,"In Progress")
         phase=checkpoint.get("phase","code")
-        if phase=="ci" and self.state.has_marker() and not self.release_settled():
+        if phase=="ci" and self.state.has_marker() and not self.execution.release_settled():
             return
         if (self.state.quota_blocked() and (not observed or observed["state"]!="settled")
                 and phase not in QUOTA_RECONCILED_PHASES):
@@ -4218,13 +3338,13 @@ class ProjectWorker:
                 # checks; a stopped one is retired through the wrapper, which verifies the root is inactive; an unstarted
                 # one is cleared through the wrapper, which verifies nothing ever ran. Any failure records a backoff and
                 # keeps the marker. Active and unresolved markers never get here.
-                if self.settled_pending():
-                    if not self.release_settled(reconciling=False):
+                if self.execution.settled_pending():
+                    if not self.execution.release_settled(reconciling=False):
                         self.state.retry(key,"settled marker on closed Issue not released",min_seconds=900,hold_settled=True)
                         return
                 elif observed and observed["state"]=="unstarted" and self.state.has_marker():
                     try:
-                        self.clear_unstarted_marker()
+                        self.execution.clear_unstarted_marker()
                     except controller_base.ControllerError as exc:
                         self.state.notice(f"closed-unstarted-root:{number}",
                                     f"unstarted marker on closed Issue not cleared; backing off: {str(exc)[:200]}")
@@ -4232,7 +3352,7 @@ class ProjectWorker:
                         return
                 elif observed and observed["state"]=="stopped" and self.state.has_marker():
                     try:
-                        self.retire_root()
+                        self.execution.retire_root()
                     except controller_base.ControllerError as exc:
                         self.state.notice(f"closed-stopped-root:{number}",
                                     f"stopped marker on closed Issue not retired; backing off: {str(exc)[:200]}")
@@ -4288,12 +3408,12 @@ class ProjectWorker:
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
                 if checkpoint.pop("review_evidence",None) is not None or self.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.run_wrapper(prompt,kind,number)
+                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase_rejection=self.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
-                    defer=self.wrapper_failed()
+                    defer=self.execution.wrapper_failed()
                     if not defer or (rc==124 and not self.state.quota_blocked()):
                         # Only an ordinary, marker-less failure on a neutral checkout can hand off.
                         handoff=(not checkpoint.get("retry_same_task") and not checkpoint.get("repairing")
@@ -4323,14 +3443,14 @@ class ProjectWorker:
             if self.state.has_marker():
                 # Release the settled marker before the CI checkpoint is saved, so a crash in between cannot leave a
                 # completed, verified pass that would be re-run.
-                complete=self.settled_pending() and self.code_evidence_complete(kind,number,pr)
+                complete=self.execution.settled_pending() and self.code_evidence_complete(kind,number,pr)
                 if not complete:
-                    if self.settled_pending():
+                    if self.execution.settled_pending():
                         # Settled but unproven: drop the completion so the same root reconciles on the next pass.
                         clear_agent_completion(checkpoint)
                         self.state.save_checkpoint(checkpoint)
                     return
-                if not self.release_settled():
+                if not self.execution.release_settled():
                     return  # retry the deterministic release, not the completed agent pass
             if not pr or pr.get("state") != "open":
                 clear_agent_completion(checkpoint)
@@ -4361,7 +3481,7 @@ class ProjectWorker:
             checkpoint.update(phase="ci",pr_number=pr["number"],retry_same_task=True)
             checkpoint.pop("review_feedback",None)
             self.state.save_checkpoint(checkpoint)
-            self.clear_recovery_budget()
+            self.budget.clear_recovery_budget()
             if blocked is None:
                 self.state.clear_retry(key)
                 return
@@ -4510,7 +3630,7 @@ class ProjectWorker:
             if method not in ("squash","merge","rebase"):
                 raise controller_base.ControllerError("Unsupported merge method")
             # GitHub enforces branch protection; no --admin or bypass flags.
-            self.memory_gate()
+            self.execution.memory_gate()
             body=self.checkout.merge_body(pr,method)
             merge_argv=["gh","pr","merge",str(pr["number"]),"--repo",self.state.repo,f"--{method}"]
             if body is not None:
@@ -4625,12 +3745,12 @@ class ProjectWorker:
                     return
                 if checkpoint.pop("review_evidence",None) is not None or self.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.run_wrapper(prompt,kind,number,phase="repair")
+                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase="repair",phase_rejection=self.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
-                    if not self.wrapper_failed():
+                    if not self.execution.wrapper_failed():
                         self.state.retry(key,f"Main CI repair exited {rc}",min_seconds=900)
                     return
                 # Persist the completed pass before the GitHub reads below, so a throttle resumes without relaunching.
@@ -4641,14 +3761,14 @@ class ProjectWorker:
                 remember_agent_completion(checkpoint,"repair")
                 self.state.save_checkpoint(checkpoint)
             if self.state.has_marker():
-                complete=self.settled_pending() and self.code_evidence_complete(kind,number,repair_candidate)
+                complete=self.execution.settled_pending() and self.code_evidence_complete(kind,number,repair_candidate)
                 if not complete:
-                    if self.settled_pending():
+                    if self.execution.settled_pending():
                         clear_agent_completion(checkpoint)
                         self.state.save_checkpoint(checkpoint)
                     return
                 # Release before the CI checkpoint is saved (crash window), as in the code phase.
-                if not self.release_settled():
+                if not self.execution.release_settled():
                     return  # retry the deterministic release, not the completed agent pass
             if not repair_candidate:
                 clear_agent_completion(checkpoint)
@@ -4686,12 +3806,12 @@ class ProjectWorker:
     def one_iteration(self):
         if self.state.legacy_hold_reason():
             return controller_base.QUOTA_POLL_SECONDS  # a V1.1 marker the request names: no memory gate, no observe, no interrupt
-        self.memory_gate()
+        self.execution.memory_gate()
         if self.state.db.load_runtime(self.state.name).get("memory_interrupt_pending"):
-            self.interrupt_memory_session()
+            self.execution.interrupt_memory_session()
             if self.state.db.load_runtime(self.state.name).get("memory_interrupt_pending"):
                 raise controller_base.ControllerError("Previous memory outage session interruption remains unverified")
-        self.ensure_unsafe_group_gone()
+        self.execution.ensure_unsafe_group_gone()
         # Do not race a pre-existing controller during staged migration.
         for service in self.state.cfg.get("conflicting_services",[]):
             legacy=subprocess.run(["systemctl","--user","is-active","--quiet",service],
@@ -4712,12 +3832,12 @@ class ProjectWorker:
             if not checkpoint:
                 raise controller_base.ControllerError(f"{self.state.name}: pending wrapper marker but no task checkpoint; refusing new task")
             try:
-                observed=self.observe_pending()
+                observed=self.execution.observe_pending()
             except controller_base.ControllerError:
                 self.state.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
                 return controller_base.QUOTA_POLL_SECONDS
             if observed["state"] in {"active","unresolved"}:
-                return self.enforce_pending_deadline()
+                return self.execution.enforce_pending_deadline()
         blocked=self.state.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
             if checkpoint and checkpoint.get("phase") in QUOTA_RECONCILED_PHASES:
@@ -4741,7 +3861,7 @@ class ProjectWorker:
         if not blocked:
             if (observed and observed["state"]=="unstarted" and
                     not (self.state.marker() or {}).get("session_id")):
-                if not self.clear_verified_unstarted_marker():
+                if not self.execution.clear_verified_unstarted_marker():
                     return controller_base.QUOTA_POLL_SECONDS
                 observed=None
         # One-time legacy reconciliation, before any paid run or checkpoint cycle in this pass. Quota-blocked passes
@@ -4853,7 +3973,7 @@ class ProjectWorker:
         deadline=time.monotonic()+max(1,seconds)
         while not self.state.stop.is_set():
             left=deadline-time.monotonic()
-            if left<=0 or controller_activation.drain_requested(self.state.state_home, self.state.lock_path) or self.recovery_request_pending(): return
+            if left<=0 or controller_activation.drain_requested(self.state.state_home, self.state.lock_path) or self.mailbox.recovery_request_pending(): return
             self.state.stop.wait(min(5,left))
 
     def run(self):
@@ -4883,8 +4003,8 @@ class ProjectWorker:
                     self.state.notice("validated","GitHub Project and checkout validated",warning=False)
                 # Operator recovery: after the one-time startup validate (so startup readiness is not held by it),
                 # before the persisted backoff and the one_iteration gates.
-                if self.recovery_request_pending():
-                    self.process_recovery_request()
+                if self.mailbox.recovery_request_pending():
+                    self.requests.process_recovery_request()
                     continue
                 remaining=self.state.worker_ready()
                 if remaining>0:

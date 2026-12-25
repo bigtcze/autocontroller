@@ -29,6 +29,7 @@ import controller_base  # noqa: E402
 import controller_github  # noqa: E402
 import controller_quota  # noqa: E402
 import controller_state  # noqa: E402
+import controller_execution  # noqa: E402
 
 # The same controller module object the fake raises from, so ControllerError classes match.
 ctl = eg.ctl
@@ -2573,8 +2574,8 @@ class DevelopmentFirstScheduling(CoordinatorHarness):
         # Checkout, bootstrap, memory and the selector are not under test. Queued tickets stay queued.
         for owner, name, value in ((self.worker.checkout, 'checkout_neutral', True),
                             (self.worker, 'bootstrap_gate', False),
-                            (self.worker, 'memory_gate', None),
-                            (self.worker, 'ensure_unsafe_group_gone', None),
+                            (self.worker.execution, 'memory_gate', None),
+                            (self.worker.execution, 'ensure_unsafe_group_gone', None),
                             (self.worker, 'select_next_issue', None)):
             patcher = mock.patch.object(owner, name, return_value=value)
             patcher.start()
@@ -3059,8 +3060,8 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         # Checkout, bootstrap, memory and the selector are not under test. Queued work stays queued.
         for owner, name, value in ((self.worker.checkout, 'checkout_neutral', True),
                             (self.worker, 'bootstrap_gate', False),
-                            (self.worker, 'memory_gate', None),
-                            (self.worker, 'ensure_unsafe_group_gone', None),
+                            (self.worker.execution, 'memory_gate', None),
+                            (self.worker.execution, 'ensure_unsafe_group_gone', None),
                             (self.worker, 'select_next_issue', None)):
             patcher = mock.patch.object(owner, name, return_value=value)
             patcher.start()
@@ -3183,7 +3184,7 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
                 return 0, f'AUTOCONTROLLER_SELECT_ISSUE #{eligible}\n'
             raise AssertionError(f'unexpected wrapper session {kind}')
         ai_before = self.ai_count()
-        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, side_effect=scripted_selector):
+        with mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True, side_effect=scripted_selector):
             self.worker.one_iteration()
         self.assertEqual(len(selections), 1, 'development selection still runs while the verify fails')
         self.assertEqual(self.ai_count(), ai_before, 'no release decision call is made while work is open')
@@ -3197,8 +3198,8 @@ class ReleaseVerifyAndBlockerLabelScenario(CoordinatorHarness):
         # As _stub_gates, but the real selector runs (through a scripted run_wrapper) so a selection is observable.
         for owner, name, value in ((self.worker.checkout, 'checkout_neutral', True),
                             (self.worker, 'bootstrap_gate', False),
-                            (self.worker, 'memory_gate', None),
-                            (self.worker, 'ensure_unsafe_group_gone', None)):
+                            (self.worker.execution, 'memory_gate', None),
+                            (self.worker.execution, 'ensure_unsafe_group_gone', None)):
             patcher = mock.patch.object(owner, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -3782,7 +3783,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._legacy_parked_for(n)
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
         runs = []
-        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+        with mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             self.worker.one_iteration()
         self.assertTrue(self._issue_closed(n), 'the legacy hold is closed in the one_iteration pass')
@@ -3812,7 +3813,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             return real_command(argv, **kwargs)
         with mock.patch.object(controller_state.WorkerState, 'quota_blocked', return_value=True), \
                 mock.patch.object(controller_github, 'command', side_effect=counting_command), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no agent run on a blocked pass')):
             self.worker.one_iteration()
         self.assertEqual([[a for a in c if a.startswith('repos/')] for c in calls],
@@ -3828,7 +3829,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._legacy_parked_for(n)
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
         runs = []
-        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+        with mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             self.worker.one_iteration()
         self.assertTrue(self._issue_closed(n))
@@ -3841,14 +3842,14 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._due_feature()
         n = self._legacy_disabled_issue()
         self.worker.state.release_cfg['enabled'] = False
-        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+        with mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True, return_value=(0, '')):
             self.worker.one_iteration()
         self.assertTrue(self._issue_closed(n), 'the legacy hold is closed even with release disabled')
 
     def test_completed_legacy_reconciliation_is_not_repeated_on_the_next_pass(self):
         self._due_feature()
         self._legacy_disabled_issue()
-        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+        with mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True, return_value=(0, '')):
             self.worker.one_iteration()
         calls = []
         real = controller_github.gh_api_pages
@@ -3857,7 +3858,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             calls.append(path)
             return real(path, *a, **k)
         with mock.patch.object(controller_github, 'gh_api_pages', side_effect=counting), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True, return_value=(0, '')):
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True, return_value=(0, '')):
             self.worker.one_iteration()
         self.assertFalse([p for p in calls if 'creator=' in p and 'release-blocker' in p],
                          'a completed reconciliation makes no legacy listing call on later passes')
@@ -3869,7 +3870,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self.store.set_workflow(REPO, 'release.yml', state='disabled_manually')
         self.store.fail_next('issue close %d' % n)      # the first close attempt fails
         runs = []
-        with mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+        with mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             with self.assertRaises(ctl.ControllerError):
                 self.worker.one_iteration()
@@ -3911,10 +3912,10 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
             cdb.release_marker(worker.state.state_home,worker.state.name)
             return True
         runs = []
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True, side_effect=release), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'release_settled', autospec=True, side_effect=release), \
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             self.worker.one_iteration()
         self.assertEqual(released, [True], 'the settled marker is released through the wrapper once')
@@ -3942,12 +3943,12 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                 releases.append(argv)
                 raise ctl.ControllerError('root changed')
             return real_command(argv, **kwargs)
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'settled', 'evidence': [], 'text': ''}), \
                 mock.patch.object(controller_github, 'command', side_effect=refuse_only_the_release), \
-                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'retire_root', autospec=True,
                                   side_effect=AssertionError('a settled marker is never retired')), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no run on a refused release')):
             self.worker.one_iteration()
             self.worker.one_iteration()
@@ -3964,13 +3965,13 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         self._closed_hand_issue_with_checkpoint()
         cdb.seed_marker(self.worker.state.state_home,self.worker.state.name,{'status': 'running', 'session_id': 'ses-1'})
         retired = []
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'retire_root', autospec=True,
                                   side_effect=lambda w: (retired.append(True), cdb.release_marker(w.state.state_home,w.state.name))), \
-                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'release_settled', autospec=True,
                                   side_effect=AssertionError('a stopped marker is never settled-released')), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run')):
             self.worker.one_iteration()
         self.assertEqual(retired, [True], 'the stopped root is retired once')
@@ -3981,11 +3982,11 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         # Item 3 failure path: a refused retirement keeps the marker and records a backoff.
         n = self._closed_hand_issue_with_checkpoint()
         cdb.seed_marker(self.worker.state.state_home,self.worker.state.name,{'status': 'running', 'session_id': 'ses-1'})
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'retire_root', autospec=True,
                                   side_effect=ctl.ControllerError('sessions still active')), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run')):
             self.worker.one_iteration()
         self.assertTrue(self.worker.state.has_marker(), 'the marker is kept when retirement is refused')
@@ -3996,10 +3997,10 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         # release_settled must never be called. Dropping the guard makes this test fail.
         self._closed_hand_issue_with_checkpoint()
         cdb.seed_marker(self.worker.state.state_home,self.worker.state.name,{'status': 'running', 'session_id': 'ses-1'})
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'stopped', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True, return_value=None), \
-                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'retire_root', autospec=True, return_value=None), \
+                mock.patch.object(controller_execution.Execution, 'release_settled', autospec=True,
                                   side_effect=AssertionError('release_settled must not run for a stopped marker')):
             self.worker.one_iteration()
 
@@ -4017,12 +4018,12 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                 cdb.release_marker(self.worker.state.state_home,self.worker.state.name)
                 return ''
             return real_command(argv, **kwargs)
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
                 mock.patch.object(controller_github, 'command', side_effect=clear_as_the_wrapper_does), \
-                mock.patch.object(ctl.ProjectWorker, 'retire_root', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'retire_root', autospec=True,
                                   side_effect=AssertionError('an unstarted marker is never retired')), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run')):
             self.worker.one_iteration()
         self.assertEqual(len(cleared), 1, 'the wrapper clears the marker once')
@@ -4040,10 +4041,10 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
                 attempts.append(argv)
                 raise ctl.ControllerError('Session may exist; refusing marker removal')
             return real_command(argv, **kwargs)
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'unstarted', 'evidence': [], 'text': ''}), \
                 mock.patch.object(controller_github, 'command', side_effect=refuse_the_clear), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=AssertionError('no paid run on a refused clear')):
             self.worker.one_iteration()
         self.assertEqual(len(attempts), 1, 'the wrapper clear is attempted once and refused')
@@ -4058,9 +4059,9 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         cdb.seed_checkpoint(self.worker, {'kind': 'issue', 'number': n, 'url': f'https://github.com/{REPO}/issues/{n}',
                                                   'phase': 'code', 'started': 1.0})
         cdb.seed_marker(self.worker.state.state_home,self.worker.state.name,{'status': 'running', 'session_id': 'ses-1'})
-        with mock.patch.object(ctl.ProjectWorker, 'observe_pending',
+        with mock.patch.object(controller_execution.Execution, 'observe_pending',
                                return_value={'state': 'active', 'evidence': [], 'text': ''}), \
-                mock.patch.object(ctl.ProjectWorker, 'release_settled', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'release_settled', autospec=True,
                                   side_effect=AssertionError('an active marker is never released')):
             self.worker.one_iteration()
         self.assertTrue(self.worker.state.has_marker())
@@ -4140,7 +4141,7 @@ class ReleaseWorkflowReadiness(CoordinatorHarness):
         runs = []
         with mock.patch.object(controller_github, 'gh_api_pages', side_effect=listing), \
                 mock.patch.object(ctl.ProjectWorker, 'select_next_issue', side_effect=AssertionError('no selection')), \
-                mock.patch.object(ctl.ProjectWorker, 'run_wrapper', autospec=True,
+                mock.patch.object(controller_execution.Execution, 'run_wrapper', autospec=True,
                                   side_effect=lambda *a, **k: runs.append(a) or (0, '')):
             with self.assertRaises(ctl.ControllerError):
                 self.worker.one_iteration()

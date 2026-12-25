@@ -1065,7 +1065,7 @@ class WorkerRateLimitTests(unittest.TestCase):
              mock.patch.object(self.worker, "is_bootstrap", return_value=False), \
              mock.patch.object(self.worker, "route_divergence", return_value=False), \
              mock.patch.object(self.worker, "review_gate", return_value=False), \
-             mock.patch.object(self.worker, "run_wrapper") as wrapper, \
+             mock.patch.object(self.worker.execution, "run_wrapper") as wrapper, \
              mock.patch.object(gapi.API, "_runner", no_real_gh), \
              mock.patch.dict(gapi.API.cooldowns, cooldown):
             with self.assertRaises(ctl.GitHubRateLimited):

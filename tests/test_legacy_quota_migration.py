@@ -112,7 +112,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             'session_id': 'ses_1', 'turn_id': 'msg_1', 'provider_id': MODEL[0],
             'model_id': MODEL[1], 'variant': MODEL[2], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
         with patch.object(controller_github, 'command', return_value=json.dumps(observation)):
-            w.observe_pending()
+            w.execution.observe_pending()
         state = db_state(self.path)
         self.assertFalse(state.get('legacy_blocked'), 'evidence attributes the legacy block')
         self.assertEqual(w.state.quota.models(), [MODEL], 'and makes that model the only pending probe')
@@ -149,7 +149,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                            'attempt_id': 'ses_root', 'complete': True,
                            'unresolved_identities': identities}
             with patch.object(controller_github, 'command', return_value=json.dumps(observation)):
-                w.observe_pending()
+                w.execution.observe_pending()
             w.state.quota.tick(adapter)
             if poll == 0:
                 self.assertEqual(len(adapter.submissions), 1)

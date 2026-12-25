@@ -449,7 +449,7 @@ class AiFailureCallerTests(RealWrapperBase):
         return self.world.worker('alpha').state.retry_map().get(key)
 
     def _count(self):
-        return int((self.world.worker('alpha').recovery_record() or {}).get('count', 0))
+        return int((self.world.worker('alpha').budget.recovery_record() or {}).get('count', 0))
 
     def test_code_phase_first_failure_costs_nothing_then_repeat_after_probe_is_one_retry(self):
         self.world.add_project('alpha', R, 1)
@@ -576,7 +576,7 @@ class AiFailureRepairCallerTests(RealWrapperBase):
         self.assertFalse(self.world.worker('alpha').state.quota_blocked())
 
     def _count(self):
-        return int((self.world.worker('alpha').recovery_record() or {}).get('count', 0))
+        return int((self.world.worker('alpha').budget.recovery_record() or {}).get('count', 0))
 
     def test_repair_first_failure_costs_nothing_and_repeat_is_exactly_one_retry(self):
         self.world.add_project('alpha', R, 1)

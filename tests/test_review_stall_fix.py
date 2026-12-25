@@ -64,7 +64,7 @@ class ReviewTransition(unittest.TestCase):
         def agent(prompt,*args,**kwargs):
             self.prompts.append(prompt)
             return 0,'legacy or new OMO session completed'
-        stack.enter_context(patch.object(self.w,'run_wrapper',side_effect=agent))
+        stack.enter_context(patch.object(self.w.execution,'run_wrapper',side_effect=agent))
         return stack
 
     def test_old_review_checkpoint_becomes_fresh_omo_workflow(self):
@@ -96,7 +96,7 @@ class ReviewTransition(unittest.TestCase):
     def test_legacy_pending_review_is_drained_before_new_agent_work(self):
         self.checkpoint(pending={'status':'resuming','session_id':'ses-review'})
         self.patches()
-        with patch.object(self.w,'run_wrapper',side_effect=lambda prompt,*args,**kw:(self.prompts.append(prompt),cdb.release_marker(self.w.state.state_home,self.w.state.name),(0,'Old read-only reviewer output'))[-1]):
+        with patch.object(self.w.execution,'run_wrapper',side_effect=lambda prompt,*args,**kw:(self.prompts.append(prompt),cdb.release_marker(self.w.state.state_home,self.w.state.name),(0,'Old read-only reviewer output'))[-1]):
             self.w._cycle('issue',68,URL,None)
         saved=cdb.read_checkpoint(self.w)
         self.assertEqual(saved['phase'],'code')
@@ -119,14 +119,14 @@ class ReviewTransition(unittest.TestCase):
         def agent(prompt,*a,**k):
             self.pr['body']='Production Docker image not built by current CI'
             return 0,'oracle reviewed wording correction'
-        with patch.object(self.w,'run_wrapper',side_effect=agent):
+        with patch.object(self.w.execution,'run_wrapper',side_effect=agent):
             self.w._cycle('issue',68,URL,None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
 
     def test_new_code_commit_is_allowed(self):
         self.checkpoint('code',feedback='Fix Docker test')
         self.patches()
-        with patch.object(self.w,'run_wrapper',side_effect=lambda *a,**k:(self.pr['head'].__setitem__('sha',NEW),(0,'done'))[-1]):
+        with patch.object(self.w.execution,'run_wrapper',side_effect=lambda *a,**k:(self.pr['head'].__setitem__('sha',NEW),(0,'done'))[-1]):
             self.w._cycle('issue',68,URL,None)
         self.assertEqual(cdb.read_checkpoint(self.w)['phase'],'ci')
 

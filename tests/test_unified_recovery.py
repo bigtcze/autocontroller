@@ -274,7 +274,7 @@ class LegacyRestoredCheckpointTests(UnifiedRecoveryBase):
                 patch.object(controller_github, 'renovate_prs', return_value=[]), \
                 patch.object(self.worker.state, 'quota_blocked', return_value=False), \
                 patch.object(self.worker.checkout, 'checkout_neutral', return_value=True), \
-                patch.object(self.worker, 'run_wrapper', side_effect=record_then_stop):
+                patch.object(self.worker.execution, 'run_wrapper', side_effect=record_then_stop):
             self.worker._cycle('issue', 12, URL, None)
         return seen
 
