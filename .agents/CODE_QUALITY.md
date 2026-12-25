@@ -28,9 +28,10 @@
 - Preserve external interfaces listed in `.agents/PRODUCT_SCOPE.md`.
 - Static analysis: `scripts/check-syntax.sh` (byte-compile, `bash -n`, JSON
   validation). Ruff (version pinned in `mise.toml`, config in `ruff.toml`,
-  correctness rule set) runs via `mise run lint` and in `mise run ci`. Do not
-  add other linters, or widen Ruff rules into style churn, without an Issue;
-  do not reformat unrelated code.
+  correctness rule set), ShellCheck (shell scripts and entry points) and
+  actionlint (workflows, with ShellCheck on `run:` steps) run via `mise run lint`
+  and in `mise run ci` (issue #155). Do not add other linters, or widen Ruff
+  rules into style churn, without an Issue; do not reformat unrelated code.
 - Comments explain safety reasons and invariants, not history.
 
 ## Module size and cohesion

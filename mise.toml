@@ -3,11 +3,13 @@
 # Python is deliberately NOT pinned by mise: the product targets the
 # distribution python3 (>= 3.11) that the supported OS images provide, and the
 # offline runner refuses anything older. Do not add a [tools] python entry.
-# ruff is a dev/CI-only lint tool, pinned exactly; it is never a runtime dependency.
+# ruff, ShellCheck and actionlint are dev/CI-only lint tools, pinned exactly; they are never runtime dependencies.
 min_version = "2026.1.0"
 
 [tools]
 ruff = "0.17.8"
+shellcheck = "0.12.0"
+actionlint = "1.7.12"
 # Node is dev/CI/build-only tooling for the web GUI (web/). It is never a runtime dependency of the controller or
 # the web service; the release output is static files in web/dist.
 node = "26.15.1"
@@ -17,8 +19,14 @@ description = "Byte-compile, shell-syntax and JSON checks"
 run = "bash scripts/check-syntax.sh"
 
 [tasks.lint]
-description = "Ruff lint (pinned; development/CI only, not a runtime dependency)"
-run = "ruff check"
+description = "Ruff lint, ShellCheck on shell scripts and actionlint on workflows (pinned; development/CI only, not runtime dependencies)"
+# actionlint runs ShellCheck on workflow `run:` steps only when `shellcheck` is on PATH and silently skips it otherwise,
+# so ShellCheck runs first as its own command: a missing tool fails the task here.
+run = [
+  "ruff check",
+  "shellcheck install.sh managed-runtime-shell scripts/*.sh vmtest/guest/gh vmtest/guest/opencode",
+  "actionlint",
+]
 
 [tasks.test]
 description = "Full offline regression suite in an isolated HOME with blocking shims"

@@ -18,15 +18,15 @@ Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts 
 ## Local checks
 
 ```sh
-mise run ci                   # syntax checks + Ruff lint + full offline regression suite + web GUI checks
-mise run lint                 # Ruff only (version pinned in mise.toml; config in ruff.toml)
+mise run ci                   # syntax checks + lint + full offline regression suite + web GUI checks
+mise run lint                 # Ruff, ShellCheck and actionlint (versions pinned in mise.toml; Ruff config in ruff.toml, actionlint config in .github/actionlint.yaml)
 mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
-bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff lint)
+bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff, ShellCheck or actionlint)
 bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
 bash scripts/offline-tests.sh settled  # one static test group, same environment (names in scripts/test-groups.txt)
 ```
 
-Without `mise`, you can run the syntax checks and the test suite, but not Ruff. Ruff needs `mise run lint` or a pinned `ruff`. The first `mise` tool install needs network access. The test suite itself runs offline.
+Without `mise`, you can run the syntax checks and the test suite, but not Ruff, ShellCheck or actionlint. Those need `mise run lint` or pinned copies of the tools. The first `mise` tool install needs network access. The test suite itself runs offline.
 
 `scripts/offline-tests.sh` with no argument runs `python3 -m unittest discover -s tests -v`. With a group name (`settled`, `active`, `real-runtime`, `onboarding-web` or `rest`) it runs only that group's modules, verbose, with the same test ids. The groups are whole modules in `scripts/test-groups.txt`; `rest` is every other `tests/test_*.py`. They are balanced from measured CI module times. The script rejects an unknown group or extra arguments before running anything. Each run uses:
 

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -566,14 +567,40 @@ class RepositoryContractTests(unittest.TestCase):
         every = sorted(p.stem for p in (ROOT / 'tests').glob('test_*.py'))
         self.assertEqual(sorted(ids), every)
 
-    def test_mise_pins_ruff_exactly_and_ci_runs_lint_syntax_and_test(self):
+    def test_mise_pins_lint_tools_exactly_and_ci_runs_lint_syntax_and_test(self):
         mise = tomllib.loads((ROOT / 'mise.toml').read_text(encoding='utf-8'))
-        self.assertRegex(mise['tools']['ruff'], r'^\d+\.\d+\.\d+$')
+        for tool in ('ruff', 'shellcheck', 'actionlint'):
+            with self.subTest(tool=tool):
+                self.assertRegex(mise['tools'][tool], r'^\d+\.\d+\.\d+$')
         self.assertTrue({'lint', 'syntax', 'test', 'web'} <= set(mise['tasks']['ci']['depends']))
+        # ShellCheck must run before actionlint: actionlint skips its ShellCheck integration when shellcheck is absent.
+        self.assertEqual([command.split()[0] for command in mise['tasks']['lint']['run']],
+                         ['ruff', 'shellcheck', 'actionlint'])
         # npm ci alone accepts a stale nested install (Issue #190); npm ls --all must follow it so the web check fails.
         run = mise['tasks']['web']['run']
         self.assertIn('npm ls --all', run)
         self.assertEqual(run.index('npm ls --all'), run.index('npm ci --no-audit --no-fund') + 1)
+
+    def test_every_tracked_sh_or_bash_file_is_a_shellcheck_argument(self):
+        # Extensionless launchers count: a tracked file whose first line is a sh/bash shebang must be covered by the
+        # lint task's ShellCheck arguments (globs expanded against ROOT), so a new entry point cannot be skipped.
+        mise = tomllib.loads((ROOT / 'mise.toml').read_text(encoding='utf-8'))
+        checked = set()
+        for command in mise['tasks']['lint']['run']:
+            words = shlex.split(command)
+            if words[0] == 'shellcheck':
+                for argument in words[1:]:
+                    checked.update(relative(p) for p in ROOT.glob(argument))
+        shebang = re.compile(r'#!\s*(\S*/)?(env\s+)?(ba)?sh\b')
+        shell_files = set()
+        for path in tracked_like_files():
+            text = read_text(path)
+            if text is not None and shebang.match(text.split('\n', 1)[0]):
+                shell_files.add(relative(path))
+        # Guard against a vacuous pass: the known entry points must be found and must be checked.
+        self.assertTrue({'install.sh', 'managed-runtime-shell', 'scripts/check-syntax.sh'} <= shell_files)
+        self.assertTrue({'install.sh', 'managed-runtime-shell', 'vmtest/guest/gh'} <= checked)
+        self.assertEqual(sorted(shell_files - checked), [])
 
 
 class SyntaxScriptTests(unittest.TestCase):

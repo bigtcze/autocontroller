@@ -1,0 +1,6 @@
+# actionlint configuration (discovered automatically under .github/; run via `mise run lint`).
+self-hosted-runner:
+  labels:
+    # ubuntu-26.04 is a GitHub-hosted image newer than the labels built into actionlint 1.7.12.
+    # Remove this entry once the pinned actionlint knows the label.
+    - ubuntu-26.04
