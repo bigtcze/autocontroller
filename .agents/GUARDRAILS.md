@@ -17,6 +17,11 @@
   real outcome. Distinguish inherited defects from regressions.
 - Do not touch the installed production controller or real managed projects
   from this checkout (see `AGENTS.md`).
+- Sign off every commit you make with the configured identity of the checkout
+  (`git commit -s`). Do not change the checkout's `user.name` or `user.email`.
+- Sign-offs: never add a `Signed-off-by` for another person, never change the
+  checkout's `user.name` or `user.email` to create one, and never rewrite pushed
+  history to add one. Keep existing sign-offs.
 - No releases, tags or deployments by agents; only the controller/owner publish
   through `.github/workflows/release.yml`.
 - Product, security and engineering contracts (`.agents/`, `AGENTS.md`,

@@ -3,6 +3,8 @@ from contextlib import ExitStack
 from pathlib import Path
 import importlib.util
 import json
+import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -32,7 +34,15 @@ class Gates(unittest.TestCase):
         root=Path(tmp.name)
         cfg={'name':'demo','repo':'org/demo','directory':str(root/'checkout'),
              'project_owner':'org','project_number':1}
-        (root/'checkout').mkdir()
+        # A real repo with a local identity: the merge path signs off as the checkout's configured operator. Git
+        # gives GIT_COMMITTER_* precedence over config, so the offline runner's exported identity is cleared here.
+        identity=patch.dict(os.environ)
+        identity.start();self.addCleanup(identity.stop)
+        for name in ('GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL'):
+            os.environ.pop(name,None)
+        subprocess.run(['git','init','-q',str(root/'checkout')],check=True)
+        subprocess.run(['git','-C',str(root/'checkout'),'config','user.name','Example Operator'],check=True)
+        subprocess.run(['git','-C',str(root/'checkout'),'config','user.email','operator@example.invalid'],check=True)
         self.w=m.ProjectWorker(cfg,{'state_dir':str(root/'state'),'opencode':'oc','wrapper':'wrapper'},
                                threading.Event(),threading.Lock())
         cdb.assign_roles(cdb.register_project(root/'state','demo','org/demo',root/'checkout'))
@@ -45,6 +55,7 @@ class Gates(unittest.TestCase):
         self.item={'number':11,'status':'In Progress','item_id':'item','url':URL}
         self.agent_calls=[]
         self.merge_calls=[]
+        self.merge_bodies=[]  # stdin body of each `gh pr merge` (--body-file -), None when GitHub's default stands
         self.merge_rejects=None  # optional callable(pr): may mutate self.pr, then raise
         self.agent_output=(0,'Orchestrator: fixer completed; oracle reviewed, no blockers')
 
@@ -57,11 +68,18 @@ class Gates(unittest.TestCase):
             cp['review_evidence']={'sha':ready,'tree':'t'*40,'session':'ses_oracle','root':'ses_root','outcome':'approve'}
         self.w.save_checkpoint(cp)
 
-    def patches(self,ci='passed',main='passed',real_related=False,real_ci=False):
+    def patches(self,ci='passed',main='passed',real_related=False,real_ci=False,commits=None):
         stack=ExitStack();self.addCleanup(stack.close)
         if not real_related:
             stack.enter_context(patch.object(self.w,'related_pr',side_effect=lambda *a:dict(self.pr)))
         stack.enter_context(patch.object(m,'pr_data',side_effect=lambda *a:dict(self.pr)))
+        # The PR's commit list (pulls/{n}/commits). Default: one commit, the current head (read at call time).
+        def listed(path,**kw):
+            if commits is not None: return list(commits)
+            return [{'sha':self.pr['head']['sha'],'commit':{'message':'feat: change'}}]
+        stack.enter_context(patch.object(m,'gh_api_pages',side_effect=listed))
+        stack.enter_context(patch.object(m,'gh_json',side_effect=lambda *a,**kw:{'data':{'repository':{'pullRequest':{
+            'viewerMergeBodyText':'Default body\n'}}}}))
         def fake_agent(prompt,kind,number,**kw):
             self.agent_calls.append((prompt,kw))
             return self.agent_output
@@ -72,6 +90,7 @@ class Gates(unittest.TestCase):
         def fake_command(argv,**kwargs):
             if argv[:3]==['gh','pr','merge']:
                 self.merge_calls.append(argv)
+                self.merge_bodies.append(kwargs.get('input'))
                 if self.merge_rejects:
                     self.merge_rejects(self.pr)
                 self.pr.update(state='closed',merged_at='2026-11-24T10:00:00Z',merge_commit_sha=MERGE)
@@ -98,6 +117,66 @@ class Gates(unittest.TestCase):
         self.assertEqual(len(self.agent_calls),1)
         self.assertEqual(self.merge_calls[0][-1],SHA)
         self.assertIn('--match-head-commit',self.merge_calls[0])
+        # Squash: the body arrives on stdin (not argv) with GitHub's default body and the operator's sign-off.
+        self.assertIn('--body-file',self.merge_calls[0])
+        self.assertNotIn('--body',self.merge_calls[0])
+        self.assertEqual(self.merge_bodies[0],'Default body\n\nSigned-off-by: Example Operator <operator@example.invalid>\n')
+
+    CONTRIBUTORS=[{'sha':'a1'*20,'commit':{'message':'feat: first\n\nSigned-off-by: First <first@example.invalid>\n'}},
+                  {'sha':SHA,'commit':{'message':'fix: second\n\nSigned-off-by: Second <second@example.invalid>\n'
+                                                 'Signed-off-by: Example Operator <operator@example.invalid>\n'}}]
+    OPERATOR='Signed-off-by: Example Operator <operator@example.invalid>'
+
+    def merge_once(self,method,commits=None):
+        self.w.cfg['merge_method']=method
+        self.stage('merge',ready_sha=SHA);self.patches(commits=commits)
+        self.w._cycle('issue',11,URL,None)
+
+    def assert_merge(self,flag,body,method):
+        self.assertEqual(len(self.merge_calls),1)
+        argv=self.merge_calls[0]
+        self.assertIn(flag,argv,method)
+        self.assertEqual(argv[-2:],['--match-head-commit',SHA],method)
+        self.assertEqual(self.merge_bodies[0],body,method)
+
+    # squash: contributors' sign-offs in commit order, the operator once and last, on GitHub's default body.
+    def test_squash_body_keeps_contributors_in_order_and_the_operator_once_last(self):
+        self.merge_once('squash',commits=self.CONTRIBUTORS)
+        self.assert_merge('--squash',"Default body\n\nSigned-off-by: First <first@example.invalid>\n"
+                                     "Signed-off-by: Second <second@example.invalid>\n"+self.OPERATOR+"\n",'squash')
+
+    # merge: GitHub's default body plus the operator only; the original commits keep their own sign-offs.
+    def test_merge_body_is_the_default_plus_the_operator_only(self):
+        self.merge_once('merge',commits=self.CONTRIBUTORS)
+        self.assert_merge('--merge','Default body\n\n'+self.OPERATOR+'\n','merge')
+
+    # rebase: no body and no identity needed; GitHub replays the commits with their own sign-offs.
+    def test_rebase_sends_no_body_and_needs_no_operator_identity(self):
+        git=lambda *a:subprocess.run(['git','-C',str(self.w.directory),*a],check=True)
+        git('config','--local','--unset','user.email');git('config','--local','--unset','user.name')
+        self.merge_once('rebase',commits=self.CONTRIBUTORS)
+        self.assert_merge('--rebase',None,'rebase')
+        self.assertNotIn('--body-file',self.merge_calls[0])
+
+    def test_missing_identity_stops_a_squash_before_the_merge_call(self):
+        git=lambda *a:subprocess.run(['git','-C',str(self.w.directory),*a],check=True)
+        git('config','--local','--unset','user.email');git('config','--local','--unset','user.name')
+        self.stage('merge',ready_sha=SHA);self.patches(commits=self.CONTRIBUTORS)
+        with self.assertRaises(m.ControllerError):self.w._cycle('issue',11,URL,None)
+        self.assertEqual(self.merge_calls,[])
+
+    def test_commit_list_without_the_head_stops_a_squash_before_the_merge_call(self):
+        self.stage('merge',ready_sha=SHA)
+        self.patches(commits=[{'sha':'b2'*20,'commit':{'message':'feat: other\n'}}])
+        with self.assertRaises(m.ControllerError):self.w._cycle('issue',11,URL,None)
+        self.assertEqual(self.merge_calls,[])
+
+    def test_commit_list_at_the_250_limit_stops_a_squash_before_the_merge_call(self):
+        listed=[{'sha':f'{i:040x}','commit':{'message':'feat: x\n'}} for i in range(m.MERGE_COMMITS_LIMIT-1)]+[
+            {'sha':SHA,'commit':{'message':'feat: head\n'}}]
+        self.stage('merge',ready_sha=SHA);self.patches(commits=listed)
+        with self.assertRaises(m.ControllerError):self.w._cycle('issue',11,URL,None)
+        self.assertEqual(self.merge_calls,[])
 
     def test_ci_pending_under_an_hour_records_clock_and_never_spawns_ai(self):
         self.stage('ci');self.patches(ci='pending')

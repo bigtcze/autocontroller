@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from onboarding_harness import World, OWNER, ORG, classic_protection  # noqa: E402
+from onboarding_harness import World, OWNER, ORG, USER_ID, classic_protection  # noqa: E402
 from onboarded_fixture import onboarded_project_entry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +107,10 @@ class HappyPathTests(OnboardingCase):
         self.assertEqual(r.rc, 0, r.stderr)
         self.assertEqual(self.w.remote_commits(OWNER, 'empty', 'trunk'), 1)
         self.assertEqual(self.w.remote_branch_count(OWNER, 'empty'), 1)
+        # The seed commit is made with `git commit -s` as the checkout's identity, which onboarding sets from the
+        # authenticated account: no public name or email, so the login and the noreply address.
+        self.assertIn(f'Signed-off-by: {OWNER} <{USER_ID}+{OWNER}@users.noreply.github.com>\n',
+                      self.w.remote_head_message(OWNER, 'empty', 'trunk'))
         self.assert_success_state(repo, OWNER, 'trunk')
         self.assert_checkout(repo, 'trunk')
 
@@ -115,6 +119,8 @@ class HappyPathTests(OnboardingCase):
         r = self.onboard(f'{ORG}/empty')
         self.assertEqual(r.rc, 0, r.stderr)
         self.assertEqual(self.w.remote_commits(ORG, 'empty', 'trunk'), 1)
+        self.assertIn(f'Signed-off-by: {OWNER} <{USER_ID}+{OWNER}@users.noreply.github.com>\n',
+                      self.w.remote_head_message(ORG, 'empty', 'trunk'))
         self.assert_success_state(f'{ORG}/empty', ORG, 'trunk')
 
 

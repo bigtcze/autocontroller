@@ -1189,12 +1189,12 @@ class CrashRecoveryTests(E2EBase):
         """Apply `gh pr merge` in the fake GitHub, then raise as if the response was lost."""
         original = self.gh.run_gh
 
-        def lossy(argv, actor='controller'):
+        def lossy(argv, actor='controller', input=None):
             if argv[1:3] == ['pr', 'merge'] and actor == 'controller' and not getattr(self, '_lost', False):
                 self._lost = True
-                original(argv, actor=actor)  # GitHub accepted and applied the merge
+                original(argv, actor=actor, input=input)  # GitHub accepted and applied the merge
                 raise ew.ctl.ControllerError(f'Command rc=1: {argv}: connection reset after merge')
-            return original(argv, actor=actor)
+            return original(argv, actor=actor, input=input)
 
         self.gh.run_gh = lossy
         self.addCleanup(setattr, self.gh, 'run_gh', original)
@@ -1328,6 +1328,12 @@ class RenovateDeterministicMergeTests(E2EBase):
     def setUp(self):
         super().setUp()
         self.world.add_project('alpha', R, 1)
+        # Git gives GIT_COMMITTER_* precedence over config; the offline runner exports them, so clear them here so the
+        # checkout's own operator identity is the one signed off.
+        env=unittest.mock.patch.dict(os.environ)
+        env.start();self.addCleanup(env.stop)
+        for key in ('GIT_COMMITTER_NAME','GIT_COMMITTER_EMAIL','GIT_AUTHOR_NAME','GIT_AUTHOR_EMAIL'):
+            os.environ.pop(key,None)
 
     def _original(self, rows, *, head=RENOVATE_HEAD, ref='renovate/dep', **kwargs) -> int:
         kwargs.setdefault('commits', [eg.renovate_commit(head)])
@@ -1473,10 +1479,10 @@ class RenovateDeterministicMergeTests(E2EBase):
         changes = [lambda: self.gh.set_mergeable_state(R, pr, 'blocked'),
                    lambda: self.gh.set_head(R, pr, SHA_FIX, [eg.renovate_commit(SHA_FIX)])]
         for change in changes:
-            def racing(argv, actor='controller', change=change):
+            def racing(argv, actor='controller', input=None, change=change):
                 if argv[:3] == ['gh', 'pr', 'merge']:
                     change()
-                return original(argv, actor=actor)
+                return original(argv, actor=actor, input=input)
             self.gh.run_gh = racing
             self.restart().one_iteration()
             self.gh.run_gh = original
@@ -1490,8 +1496,8 @@ class RenovateDeterministicMergeTests(E2EBase):
         original = self.gh.run_gh
         self.addCleanup(setattr, self.gh, 'run_gh', original)
 
-        def lossy(argv, actor='controller'):
-            out = original(argv, actor=actor)
+        def lossy(argv, actor='controller', input=None):
+            out = original(argv, actor=actor, input=input)
             if argv[:3] == ['gh', 'pr', 'merge']:
                 raise ew.ctl.ControllerError('connection reset after merge')
             return out
@@ -1538,6 +1544,25 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.drive('alpha', 1)
         self.assertEqual(self.checkpoint()['phase'], 'code', 'a green repair PR still needs Oracle evidence')
         self.assertEqual(len(self.merges()), 1)
+
+    OPERATOR_LINE = 'Signed-off-by: Example Operator <operator@example.invalid>'
+    SQUASH_DEFAULT = 'Github default squash body.\n\nCo-authored-by: Ann <ann@example.invalid>\n'
+
+    def _merge_body(self, pr: int) -> str:
+        """The stored merge message without its title subject: the body the controller sent on stdin."""
+        sha = self.gh.pr(R, pr)['merge_commit_sha']
+        return self.gh.read()['repos'][R]['merge_messages'][sha]['message'].partition('\n\n')[2]
+
+    def test_squash_merge_carries_the_operator_sign_off_once_and_keeps_co_authored_by(self):
+        pr = self._original(self.GREEN, default_body=self.SQUASH_DEFAULT)
+        self.world.projects['alpha']['merge_method'] = 'squash'
+        self.drive('alpha', 1)
+        merge = self.merges()[0]
+        self.assertIn('--squash', merge)
+        self.assertIn('--body-file', merge)
+        self.assertEqual(merge[-2:], ['--match-head-commit', RENOVATE_HEAD])
+        self.assertEqual(self._merge_body(pr), self.SQUASH_DEFAULT + self.OPERATOR_LINE + '\n')
+        self.assertEqual(self._merge_body(pr).count(self.OPERATOR_LINE), 1)
 
 
 class QuotaBlockedReconcileTests(E2EBase):

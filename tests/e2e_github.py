@@ -56,18 +56,19 @@ def notes_reply(prompt: str) -> str:
     return 'Notes for this release.\n\n## Fixes\n' + '\n'.join(lines) + '\n'
 
 
-def renovate_commit(sha: str) -> dict:
+def renovate_commit(sha: str, message: str = 'chore(deps): update dependency example to v2') -> dict:
     """A PR commit row as GitHub reports one created and signed through the API by the Renovate App."""
     return {'sha': sha, 'author': dict(RENOVATE_USER), 'parents': [{'sha': '0' * 40}],
             'committer': {'login': 'web-flow', 'type': 'User', 'id': 19864447},
-            'commit': {'verification': {'verified': True, 'reason': 'valid'}}}
+            'commit': {'message': message, 'verification': {'verified': True, 'reason': 'valid'}}}
 
 
-def pushed_commit(sha: str, user: dict | None = None) -> dict:
-    """A PR commit row for an ordinary unsigned `git push`; `user` is whatever account the free-text email maps to."""
+def pushed_commit(sha: str, user: dict | None = None, message: str = 'feat: change') -> dict:
+    """A PR commit row for an ordinary unsigned `git push`; `user` is whatever account the free-text email maps to.
+    `message` is the full commit message as the commits listing returns it (trailers included)."""
     user = user or {'login': 'example-dev', 'type': 'User', 'id': 3003}
     return {'sha': sha, 'author': dict(user), 'committer': dict(user), 'parents': [{'sha': '0' * 40}],
-            'commit': {'verification': {'verified': False, 'reason': 'unsigned'}}}
+            'commit': {'message': message, 'verification': {'verified': False, 'reason': 'unsigned'}}}
 
 
 def _sha(*parts: str) -> str:
@@ -264,8 +265,9 @@ class FakeGitHub:
 
     def add_pr(self, repo: str, *, title: str, body: str, head_sha: str, head_repo: str | None = None,
                head_ref: str = 'feature', user: dict | None = None, draft: bool = False,
-               commits: list[dict] | None = None) -> int:
-        """Without `commits` the head is an ordinary pushed commit, so a Renovate PR is not the original candidate."""
+               commits: list[dict] | None = None, default_body: str | None = None) -> int:
+        """Without `commits` the head is an ordinary pushed commit, so a Renovate PR is not the original candidate.
+        `default_body` is GitHub's default squash/merge body for this PR (the fake's stand-in otherwise)."""
         def change(d):
             r = d['repos'][repo]
             n = max([int(k) for k in r['prs']] + [int(k) for k in r['issues']] + [0]) + 1
@@ -279,6 +281,8 @@ class FakeGitHub:
                                 'labels': [], 'checks': {}, 'html_url': f'https://github.com/{repo}/pull/{n}'}
             if commits is not None:
                 r['prs'][str(n)]['commits'] = commits
+            if default_body is not None:
+                r['prs'][str(n)]['default_body'] = default_body
             return n
         return self._txn(change)
 
@@ -456,8 +460,8 @@ class FakeGitHub:
         return self.read()['repos'][repo]['tags'].get(tag)
 
     # ----- gh dispatch ----------------------------------------------------------
-    def run_gh(self, argv: list[str], actor: str = 'controller') -> str:
-        """Return stdout for a gh invocation, or raise ControllerError like the real helper."""
+    def run_gh(self, argv: list[str], actor: str = 'controller', input: str | None = None) -> str:
+        """Return stdout for a gh invocation, or raise ControllerError like the real helper. `input` is stdin."""
         if argv[:1] != ['gh']:
             raise UnmodelledCall(f'not a gh call: {argv[:3]}')
         if self._outage_active():
@@ -469,7 +473,7 @@ class FakeGitHub:
                 # Recorded before dispatch so refused attempts are counted too.
                 d['mutations'].append({'argv': argv, 'actor': actor, 'refused': False})
             try:
-                return ('ok', self._dispatch(d, argv, mutating, actor))
+                return ('ok', self._dispatch(d, argv, mutating, actor, input))
             except ctl.ControllerError as exc:
                 if mutating:
                     d['mutations'][-1]['refused'] = True
@@ -501,7 +505,7 @@ class FakeGitHub:
             return '--method' in argv and argv[argv.index('--method') + 1] in ('POST', 'PATCH', 'PUT', 'DELETE')
         return False
 
-    def _dispatch(self, d: dict, argv: list[str], mutating: bool, actor: str) -> str:
+    def _dispatch(self, d: dict, argv: list[str], mutating: bool, actor: str, input: str | None = None) -> str:
         if mutating and self._take_fault(d, argv):
             # A transient failure: the request never applied, so the state is unchanged.
             raise ctl.ControllerError(f"Command rc=1: {' '.join(argv)}: HTTP 503 (transient)")
@@ -523,7 +527,7 @@ class FakeGitHub:
                 d['repos'][repo].setdefault('reopens', {}).setdefault(argv[3], []).append(self._tick(d))
             return ''
         if argv[1:3] == ['pr', 'merge']:
-            return self._merge(d, argv)
+            return self._merge(d, argv, input)
         if argv[1:3] == ['pr', 'create']:
             return self._agent_pr_create(d, argv, actor)
         if argv[1:3] == ['pr', 'ready']:
@@ -618,11 +622,15 @@ class FakeGitHub:
                             'labels': [], 'checks': {}, 'html_url': f'https://github.com/{repo}/pull/{n}'}
         return f'https://github.com/{repo}/pull/{n}'
 
-    def _merge(self, d: dict, argv: list[str]) -> str:
+    def _merge(self, d: dict, argv: list[str], input: str | None = None) -> str:
         repo = argv[argv.index('--repo') + 1]
         n = str(argv[3])
         pr = d['repos'][repo]['prs'][n]
         expected = argv[argv.index('--match-head-commit') + 1]
+        if '--body-file' in argv and argv[argv.index('--body-file') + 1] != '-':
+            raise UnmodelledCall(f'merge body must come from stdin: {argv}')
+        if '--body' in argv or '-b' in argv:
+            raise UnmodelledCall(f'merge body must not travel on argv: {argv}')
         if pr['state'] != 'open' or pr['draft']:
             raise ctl.ControllerError(f'Command rc=1: {argv}: PR not mergeable (closed or draft)')
         if expected != pr['head']['sha']:
@@ -633,6 +641,16 @@ class FakeGitHub:
         if not any(c.get('name') == 'required' and c.get('bucket') == 'pass' for c in checks):
             raise ctl.ControllerError(f'Command rc=1: {argv}: required status check not passing')
         merge_sha = _sha('merge', repo, n, pr['head']['sha'])
+        method = argv[argv.index(next(a for a in argv if a in ('--squash', '--merge', '--rebase')))][2:]
+        # Stored so tests can read the resulting message: GitHub's body/subject plus the stdin body. Rebase has no
+        # body: its commits keep their own messages.
+        commits = pr.get('commits') or [pushed_commit(pr['head']['sha'])]
+        if method == 'rebase':
+            message = '\n\n'.join(c['commit']['message'] for c in commits)
+        else:
+            subject = pr.get('title', 'merge')
+            message = subject + '\n\n' + (input or '')
+        d['repos'][repo].setdefault('merge_messages', {})[merge_sha] = {'method': method, 'message': message}
         d['repos'][repo]['main_sha'] = merge_sha
         # A squash/merge commit carries the head tree onto the default branch.
         trees = d['repos'][repo].setdefault('trees', {})
@@ -1038,6 +1056,17 @@ class FakeGitHub:
             return self._project_items_page(d, argv)
         if 'projectItems(' in query:
             return self._issue_project_items(d, argv)
+        if 'viewerMergeBodyText' in query:
+            # GitHub's default merge body for the viewer and method; a stand-in with the repository's own shape.
+            repo = f"{self._gql_arg(argv, 'owner')}/{self._gql_arg(argv, 'repo')}"
+            number = self._gql_arg(argv, 'number')
+            pr = d['repos'].get(repo, {}).get('prs', {}).get(number)
+            if pr is None:
+                return {'data': {'repository': {'pullRequest': None}}}
+            method = self._gql_arg(argv, 'method')
+            # A PR may give its own GitHub default body (for example a Renovate squash body with its co-author line).
+            body = pr.get('default_body') or f'Default {method.lower()} body for {repo}#{number}\n'
+            return {'data': {'repository': {'pullRequest': {'viewerMergeBodyText': body}}}}
         owner, repo_name = self._gql_arg(argv, 'owner'), self._gql_arg(argv, 'repo')
         number = int(self._gql_arg(argv, 'number'))
         full = f'{owner}/{repo_name}'
@@ -1167,7 +1196,7 @@ def patch_targets(store: FakeGitHub):
     """
     def command_fn(argv, **kwargs):
         if argv[:1] == ['gh']:
-            return store.run_gh(list(argv), actor='controller')
+            return store.run_gh(list(argv), actor='controller', input=kwargs.get('input'))
         return _REAL_COMMAND(argv, **kwargs)
 
     def run_fn(argv, *args, **kwargs):

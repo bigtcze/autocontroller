@@ -232,7 +232,7 @@ def create_checkout(repo, branch, directory, user):
         run('git','symbolic-ref','HEAD',f'refs/heads/{branch}',cwd=directory)
         (directory/'README.md').write_text(f'# {repo.split("/")[1]}\n\nRepository initialized for its standardization PR.\n')
         run('git','add','--','README.md',cwd=directory)
-        run('git','commit','-m','Initialize empty repository',cwd=directory)
+        run('git','commit','-s','-m','Initialize empty repository',cwd=directory)
         # No force; a concurrent first push wins and setup fails closed.
         run('git','push','--set-upstream','origin',f'HEAD:refs/heads/{branch}',cwd=directory)
     elif not refs and local_head:

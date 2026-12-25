@@ -75,7 +75,7 @@ Each entry in `projects[]` describes one repository. Onboarding writes every key
 | `project_number` | required | Number of the dedicated GitHub Project. |
 | `required_check` | `required` | Status check that must pass before a PR merges. |
 | `required_workflow` | `required.yml` | Workflow whose run on the merged `main` commit must pass before a task completes (and before a release). |
-| `merge_method` | `squash` | `squash`, `merge` or `rebase`. Any other value stops the merge. |
+| `merge_method` | `squash` | `squash`, `merge` or `rebase`. Any other value stops the merge. `squash` and `merge` add the operator's `Signed-off-by` to the message; `rebase` cannot, because GitHub replays the commits as they are. See [DCO sign-off](ARCHITECTURE.md#dco-sign-off). |
 | `bootstrap_issue` | `0` | Issue that establishes the repository contract. The controller runs it first until its completion is verified. Absent or `0` means no bootstrap gate. Onboarding always writes it. |
 | `standard_version` | written by onboarding | Golden Standard version the bootstrap targets. |
 | `conflicting_services` | `[]` (optional) | systemd user units that must not be active while this project runs. |

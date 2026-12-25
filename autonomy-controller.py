@@ -39,6 +39,7 @@ import native_agents
 import release_policy as releases
 import memory as learning
 import bootstrap_policy as bootstrap
+import dco
 import github_api
 import storage
 from opencode_probe import ProbeAdapter
@@ -883,6 +884,56 @@ def renovate_prs(repo:str)->list[dict]:
                   key=lambda p:(p.get("created_at") or "",p["number"]))
 
 
+MERGE_COMMITS_LIMIT = 250  # the pulls/{n}/commits endpoint returns at most 250 commits
+
+
+def merge_message_body(repo: str, pr: dict, method: str, checkout: Path, operator: str | None) -> str | None:
+    """Merge body with DCO sign-offs for `method`, or None when the method lets GitHub's default message stand.
+
+    squash: the PR commits' sign-offs (in order) plus the operator, on GitHub's default body. merge: GitHub's default
+    body plus the operator (the original commits keep their own). rebase: no body is sent and the operator is not
+    needed, because GitHub replays the commits with their messages, sign-offs included, and an operator sign-off cannot
+    be added without rewriting external commits.
+    """
+    if method == "rebase":
+        return None
+    if not operator:
+        raise ControllerError("DCO sign-off for the merge needs the operator's identity")
+    number = pr["number"]
+    default_body = _viewer_merge_body(repo, number, method)
+    if method == "merge":
+        return dco.operator_body(checkout, default_body=default_body, operator=operator)
+    commits = gh_api_pages(f"repos/{repo}/pulls/{number}/commits?per_page=100")
+    head = str((pr.get("head") or {}).get("sha") or "")
+    if len(commits) >= MERGE_COMMITS_LIMIT:
+        raise ControllerError(f"PR #{number} has {len(commits)} or more commits; the commit list may be truncated, "
+                              "refusing to squash without losing sign-offs")
+    if not any(str(c.get("sha") or "") == head for c in commits):
+        raise ControllerError(f"PR #{number} commit list does not contain its head {head[:12]}; refusing to merge")
+    messages = []
+    for commit in commits:
+        message = (commit.get("commit") or {}).get("message")
+        if not isinstance(message, str):
+            raise ControllerError(f"PR #{number} commit list has no message for {str(commit.get('sha'))[:12]}")
+        messages.append(message)
+    return dco.merge_body(checkout, default_body=default_body, commit_messages=messages, operator=operator)
+
+
+def _viewer_merge_body(repo: str, number: int, method: str) -> str:
+    """GitHub's own default merge body for the viewer and method (honours the repository's message setting)."""
+    owner, name = repo.split("/", 1)
+    query = ("query($owner:String!,$repo:String!,$number:Int!,$method:PullRequestMergeMethod!){"
+             "repository(owner:$owner,name:$repo){pullRequest(number:$number){"
+             "viewerMergeBodyText(mergeType:$method)}}}")
+    payload = gh_json("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={name}",
+                      "-F", f"number={number}", "-f", f"method={method.upper()}")
+    text = ((((payload.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("viewerMergeBodyText")
+            if isinstance(payload, dict) and not payload.get("errors") else None)
+    if not isinstance(text, str):
+        raise ControllerError(f"GitHub did not return the default merge body for PR #{number}")
+    return text
+
+
 def pr_data(repo: str, number: int, *, merged_fork_ok: bool = False) -> dict:
     """One PR. A fork head is refused, except for a merged PR when `merged_fork_ok` (release facts only): such a PR
     is simply not a verified Renovate PR, since releases.renovate_pr is False for any fork head."""
@@ -1290,6 +1341,7 @@ Roles:
 {renovate_guidance}
 Rules:
 - Work only in this existing checkout. Do not clone, create git worktrees, or modify any other project. No controller/runtime edits.
+- Commit with `git commit -s` using the configured Git identity; do not change user.name or user.email. Keep existing Signed-off-by lines, never add one for another person, and never rewrite pushed history to add one.
 - Do not deliberately saturate shared host CPU, memory or disk I/O for diagnostics or tests. Normal builds and tests are unaffected; simulate faults and delays deterministically instead of creating artificial resource pressure.
 - Create ad-hoc temporary files, directories and scripts with `mktemp`; never reuse globally named temporary helpers across projects.
 - These two shared-host rules apply to all roles; include them explicitly in every subagent assignment, including retries and reviews.
@@ -2595,6 +2647,25 @@ class ProjectWorker:
             self.stuck_recovery_identity=identity
             LOG.warning("%s: recovery request not removed (ignored until it changes): %s",self.name,exc)
 
+    def ensure_commit_hook(self):
+        """Require the operator's identity, then install or refresh the managed DCO hook before an agent may commit."""
+        try:
+            dco.operator_identity(self.directory)
+            status=dco.install_commit_hook(self.directory)
+        except dco.DcoError as exc:
+            raise ControllerError(f"{self.name}: DCO sign-off: {exc}") from exc
+        if status.startswith("skipped:"):
+            self.notice("dco-hook-skipped",f"{status}; checkout {self.directory}",warning=False)
+
+    def merge_body(self,pr:dict,method:str)->str|None:
+        """The merge message body for `method`. Only squash and merge need the operator's identity; a missing one stops
+        the merge before the merge call. Identity and body failures are ControllerErrors like the other merge gates."""
+        try:
+            operator=None if method=="rebase" else dco.operator_identity(self.directory)
+            return merge_message_body(self.repo,pr,method,self.directory,operator)
+        except dco.DcoError as exc:
+            raise ControllerError(f"PR #{pr['number']}: DCO sign-off for the merge: {exc}") from exc
+
     def run_wrapper(self,prompt:str,kind:str,number:int,phase:str="code",timeout_seconds:int|None=None)->tuple[int,str]:
         """One process group per cycle. Preserve wrapper checkpoint on termination."""
         self.repeated_ai_failure=False
@@ -2607,6 +2678,7 @@ class ProjectWorker:
         if self.recovery_request_pending():
             # No new run while an operator request waits: nothing was started, so no retry or handoff applies.
             raise RecoveryInterrupted("operator recovery request pending; no new run started")
+        self.ensure_commit_hook()
         logdir=self.pdir/"logs"
         logdir.mkdir(parents=True,exist_ok=True,mode=0o700)
         name=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+f"-{kind}-{number}-{time.time_ns()}.log"
@@ -5546,8 +5618,7 @@ class ProjectWorker:
             f"PR #{number} is {reason}; GitHub refuses to merge head {head[:12]} "
             f"into {base}. Reconcile the EXISTING PR branch with current origin/{base} "
             f"using ordinary Git and GitHub CLI: `git fetch origin`, then merge "
-            f"origin/{base} into the PR branch (or `gh pr update-branch` when it is only "
-            "behind and clean), resolve conflicts preserving legitimate work, run the tests "
+            f"origin/{base} into the PR branch locally, resolve conflicts preserving legitimate work, run the tests "
             "and push normally. Never force-push, admin-merge, disable protection or create a "
             f"duplicate PR. {note} The new head needs a NEW independent `oracle` review. If a "
             "conflict cannot be resolved safely, keep or mark the PR draft and report the "
@@ -6415,9 +6486,14 @@ class ProjectWorker:
                 raise ControllerError("Unsupported merge method")
             # GitHub enforces branch protection; no --admin or bypass flags.
             self.memory_gate()
+            body=self.merge_body(pr,method)
+            merge_argv=["gh","pr","merge",str(pr["number"]),"--repo",self.repo,f"--{method}"]
+            if body is not None:
+                # The body travels on stdin (--body-file -), never on argv. The head pin stays last.
+                merge_argv+=["--body-file","-"]
+            merge_argv+=["--match-head-commit",sha]
             try:
-                command(["gh","pr","merge",str(pr["number"]),"--repo",self.repo,
-                         f"--{method}","--match-head-commit",sha],timeout=180)
+                command(merge_argv,timeout=180,input=body)
             except GitHubRateLimited:
                 raise
             except ControllerError as exc:

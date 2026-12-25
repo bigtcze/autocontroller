@@ -95,6 +95,7 @@ The nine-call row measures the release-decision preparation/preflight path only:
 
 Live GitHub and AI behaviour is not verified by automated checks, and no live run is required for a release. The release gate is the regression suite, the disposable VM suite (see [VM_TESTING.md](VM_TESTING.md)) and the rules in `.agents/RELEASE_QUALITY.md`. The items below stay honest limitations:
 
+- DCO sign-off against live GitHub: the squash and merge bodies from `viewerMergeBodyText`, and `gh pr merge --body-file -` with its stdin body. The offline fakes model both; no live merge was observed. After the first live squash merge, check the trailers on the merged commit with `git log -1 --format='%(trailers:key=Signed-off-by)' origin/main`.
 - Onboarding against live GitHub: device authorization, Project creation, branch protection and rulesets, merge methods, and the plan limits assumed in [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) section 6.
 - Live OpenCode sessions, the real Renovate App, provider quotas and model behaviour. Issue #91's native quota-evidence collection, shared persistent state and serialized neutral-probe recovery are covered only by offline doubles; no live paid quota probe or provider recovery has been performed or is required for release validation.
 - Real Engram releases beyond the pinned `engram` v3.9.0 bundle. The VM suite installs that one pinned release through `install.sh` (`managed_runtime.py runtime install`, SHA256 verified); other Engram releases are not exercised.
