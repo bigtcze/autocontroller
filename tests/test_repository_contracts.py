@@ -864,6 +864,11 @@ class ControllerModuleContractTests(unittest.TestCase):
                 if isinstance(node, ast.Attribute):
                     self.assertNotEqual(node.attr, 'spec_from_file_location', f'{name}:{node.lineno} loads a file by path')
                 self.assertNotIn('importlib.util', self.imported(node), name)
+                if isinstance(node, ast.Call):  # import_module('autonomy-controller'), runpy.run_path(ROOT / '...'), ...
+                    loaded = {c.value for arg in (*node.args, *(k.value for k in node.keywords)) for c in ast.walk(arg)
+                              if isinstance(c, ast.Constant)}
+                    self.assertFalse(loaded & {self.ENTRY, 'autonomy-controller'},
+                                     f'{name}:{node.lineno} names the entry point in a call')
 
     def test_parts_are_imported_whole_and_only_at_module_level(self):
         for name, tree in {**self.parts, 'entry point': self.entry}.items():
@@ -891,15 +896,20 @@ class ControllerModuleContractTests(unittest.TestCase):
         # The controller calls the owning module, so such a patch would change nothing. onboarding.py does call through
         # the entry point (`o.c`), and so does lifecycle_release.controller(); those handles are not listed here.
         moved = {t.id for node in self.entry.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute)
-                 and isinstance(node.value.value, ast.Name) and node.value.value.id in self.parts for t in node.targets}
+                 and isinstance(node.value.value, ast.Name) and node.value.value.id in self.parts for t in node.targets
+                 if isinstance(t, ast.Name) and t.id == node.value.attr}
+        handles = {'m', 'mod', 'ctl', 'controller'}
         self.assertIn('gh_json', moved)
         for path in (ROOT / 'tests').glob('*.py'):
             for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
                 # patch.object(m, 'x'), a helper such as self.p(m, 'x'), setattr, or a (m, 'x', ...) table row.
                 items = node.args if isinstance(node, ast.Call) else node.elts if isinstance(node, ast.Tuple) else []
                 if (len(items) > 1 and isinstance(items[1], ast.Constant) and items[1].value in moved
-                        and ast.unparse(items[0]).split('.')[-1] in {'m', 'mod', 'ctl', 'controller'}):
+                        and ast.unparse(items[0]).split('.')[-1] in handles):
                     self.fail(f'{path.name}:{node.lineno} patches {items[1].value} on the entry point; patch its part')
+                if (isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) and node.attr in moved
+                        and ast.unparse(node.value).split('.')[-1] in handles):
+                    self.fail(f'{path.name}:{node.lineno} assigns {node.attr} on the entry point; assign it on its part')
 
 
 class V1_1_1FixtureContractTests(unittest.TestCase):

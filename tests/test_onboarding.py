@@ -366,7 +366,7 @@ class ReleaseBlockerLabelTests(unittest.TestCase):
 class OnboardingThrottleTests(unittest.TestCase):
     def test_auth_status_throttle_stays_typed_and_noninteractive_git_setup_is_budgeted(self):
         throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
-        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', side_effect=throttle), \
+        with patch.dict(o.os.environ, {'PATH': o.os.environ['PATH']}, clear=True), patch.object(o.c, 'gh_call', side_effect=throttle), \
              patch.object(o, 'run') as run, patch.object(o.c, 'command') as command:
             with self.assertRaises(o.c.GitHubRateLimited):
                 o.authorize()
@@ -516,17 +516,19 @@ class ProtectionStateTests(unittest.TestCase):
 
     def test_over_limit_rules_collection_refuses_truncated_selection(self):
         pages=[[{'type':'other'}]*1001]
-        with patch.object(o,'gh',return_value={'protected':False}), patch.object(o.c,'gh_json',return_value=pages):
+        with patch.object(o,'gh',return_value={'protected':False}), patch.object(controller_github,'gh_json',return_value=pages):
             with self.assertRaises(ValueError) as caught:
                 o.protection_state('org/demo','main','required',False)
         self.assertIn('Owner action',str(caught.exception))
         self.assertIsInstance(caught.exception.__cause__,o.c.ControllerError)
+        self.assertIn('exceeds safety limit',str(caught.exception.__cause__))
 
     def test_non_list_page_refuses(self):
-        with patch.object(o,'gh',return_value={'protected':False}), patch.object(o.c,'gh_json',return_value=[{'type':'x'}]):
+        with patch.object(o,'gh',return_value={'protected':False}), patch.object(controller_github,'gh_json',return_value=[{'type':'x'}]):
             with self.assertRaises(ValueError) as caught:
                 o.protection_state('org/demo','main','required',False)
         self.assertIn('Owner action',str(caught.exception))
+        self.assertIn('non-array page',str(caught.exception.__cause__))
 
     def test_classic_enforced_is_not_blocked_by_broken_rules_response(self):
         # Item 5: classic enforcement is decided first, so an unrelated ambiguous rules response cannot block it.
@@ -712,7 +714,7 @@ class EnsureRequiredCheckTests(unittest.TestCase):
         def gh(*args):
             return summaries[0]
         with patch.object(o,'gh',side_effect=gh), patch.object(o.c,'gh_api_pages',return_value=[]), \
-             patch.dict(o.os.environ,{},clear=True), \
+             patch.dict(o.os.environ,{'PATH':o.os.environ['PATH']},clear=True), \
              patch.object(o.subprocess,'run',side_effect=o.subprocess.TimeoutExpired(['gh'],120)):
             with self.assertRaises(ValueError) as caught:
                 o.ensure_required_check('org/demo','main','required',{'admin':True},ask=ask)
@@ -727,7 +729,7 @@ class EnsureRequiredCheckTests(unittest.TestCase):
             if '/rulesets?' in path: raise o.c.ControllerError('rc=1: listing failed')
             return []
         with patch.object(o,'gh',side_effect=gh), patch.object(o.c,'gh_api_pages',side_effect=pages), patch.object(o.subprocess,'run') as run, \
-             patch.dict(o.os.environ,{},clear=True):
+             patch.dict(o.os.environ,{'PATH':o.os.environ['PATH']},clear=True):
             with self.assertRaises(ValueError) as caught:
                 o.ensure_required_check('org/demo','main','required',{'admin':True},ask=ask)
         self.assertIn('Owner action',str(caught.exception))
