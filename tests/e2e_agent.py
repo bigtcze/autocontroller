@@ -19,10 +19,10 @@ Every session appends one record to `<state>/e2e/invocations.jsonl`. It never ta
 model, network, gh or OpenCode server.
 """
 import fcntl
+import itertools
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess
 import sys
@@ -99,16 +99,25 @@ def clear_unstarted_quota(project: str) -> int:
 
 
 def learning_grant_from_instructions(instructions: str) -> tuple[Path, str] | None:
-    """Return (memory.py path, grant path, token) parsed from the controller's instruction text.
+    """Return (memory.py path, grant path, token) parsed from the controller's instruction text, or None.
 
-    The controller writes `python3 <ROOT>/memory.py --grant <G> --token <T>` (memory.instruction).
-    The paths and token are shlex-quoted only when needed; parse each piece with shlex.
+    The controller writes `python3 <ROOT>/memory.py --grant <G> --token <T>` (memory.instruction), with each
+    path shlex-quoted only when needed. Only the five shell words after the first `python3 ` are read, lazily,
+    so later prose is never tokenised. Malformed text, including an unclosed quotation mark, returns None.
     """
-    match = re.search(r"python3 ((?:'[^']*'|\"[^\"]*\"|\S)+) --grant ((?:'[^']*'|\"[^\"]*\"|\S)+) --token (\S+)",
-                      instructions)
-    if not match:
+    start = instructions.find('python3 ')
+    if start < 0:
         return None
-    script, grant, token = (shlex.split(match.group(1))[0], shlex.split(match.group(2))[0], match.group(3))
+    lexer = shlex.shlex(instructions[start + len('python3 '):], posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ''  # a '#' in a path is not a comment
+    try:
+        words = list(itertools.islice(lexer, 5))
+    except ValueError:  # an unclosed quotation mark
+        return None
+    if len(words) != 5 or words[1] != '--grant' or words[3] != '--token':
+        return None
+    script, _, grant, _, token = words
     return Path(script), grant, token
 
 
