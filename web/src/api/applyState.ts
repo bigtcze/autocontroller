@@ -29,6 +29,23 @@ export function acceptApply(queryClient: QueryClient, baseline: string | null) {
   queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, { awaiting: false, launched: true, baseline });
 }
 
+/**
+ * An apply this session did not launch is running (a reload, the CLI, or another tab). Adopt it, so its outcome is shown
+ * and its data refreshed. Only an `applying` record is adopted: an `applied` or `failed` record that is already written
+ * stays a past outcome, so it cannot turn into a false "no outcome".
+ */
+export function adoptRunningApply(queryClient: QueryClient, status: StatusResponse) {
+  const record = applyRecord(status);
+  if (record?.status !== 'applying') {
+    return;
+  }
+  queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({
+    ...(previous ?? NO_INTENT),
+    launched: true,
+    baseline: recordKey(status),
+  }));
+}
+
 /** The outcome of an accepted Apply was shown: stop comparing against its baseline. */
 export function settleApply(queryClient: QueryClient) {
   queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), launched: false, baseline: null }));

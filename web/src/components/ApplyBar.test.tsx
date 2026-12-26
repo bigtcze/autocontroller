@@ -162,6 +162,25 @@ describe('app-wide Apply bar', () => {
     expect(await screen.findByText(/^Applied\. Applied 1 change\.$/)).toBeTruthy();
   });
 
+  it('adopts an apply already running when the page loads, then shows its outcome and refetches the data', async () => {
+    // A reload (or the CLI, or another tab) started the apply: this session launched nothing, so it has no baseline.
+    let finished = false;
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(finished
+        ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } })
+        : status({ apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' } } })),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Applying all pending changes/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: APPLY })).toBeNull();
+
+    // The running apply finishes. The bar polls faster while it runs, so the outcome arrives without a reload.
+    finished = true;
+    expect(await screen.findByText(/^Applied\. Applied 1 change\.$/, {}, { timeout: 8000 })).toBeTruthy();
+    expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(1);
+  });
+
   it('shows a refused launch as an error and re-reads status, with no success', async () => {
     mockApi({
       ...SIGNED_IN,

@@ -3,7 +3,7 @@ import { Box, Button, Group, Stack } from '@mantine/core';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { applyActive, applyView, recordKey, settleApply, useApplyIntent } from '../api/applyState';
+import { adoptRunningApply, applyActive, applyView, recordKey, settleApply, useApplyIntent } from '../api/applyState';
 import { LIVE_POLL_MS, POLL_MS, useApply, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
 
@@ -59,6 +59,15 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   const snapshot = status.isError ? undefined : status.data;
   const view = applyView(snapshot, intent);
   const doneMessage = view.kind === 'done' ? view.message : null;
+
+  // An apply this session did not launch (a reload, the CLI, or another tab) is running: adopt it, so its outcome is
+  // shown and its data refreshed when it finishes.
+  const adoptable = view.kind === 'running' && !intent.launched && snapshot !== undefined;
+  useEffect(() => {
+    if (adoptable && snapshot !== undefined) {
+      adoptRunningApply(queryClient, snapshot);
+    }
+  }, [adoptable, snapshot, queryClient]);
 
   // A finished apply: refresh every query it can change, then stop comparing against its baseline.
   useEffect(() => {
