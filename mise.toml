@@ -1,4 +1,6 @@
-# Local and CI entry points. Everything here is offline.
+# Local and CI entry points. The test suite is offline. The README screenshot tasks (`readme-images*`) are the
+# exception that needs the Node tooling and a Chromium download on first install, and they serve the built web/dist on
+# loopback only (docs/DEVELOPMENT.md, "README screenshots").
 #
 # Python is deliberately NOT pinned by mise: the product targets the
 # distribution python3 (>= 3.11) that the supported OS images provide, and the
@@ -79,6 +81,20 @@ run = [
   "mypy --python-executable \"$(python3 -c 'import pathlib, management as m; print(m.python_of(m.web_venv_dir(pathlib.Path(\".\").resolve())))')\" web_app.py",
 ]
 
+# README screenshots (web/e2e/readme-images.spec.ts): the check compares the production build (web/dist, built by
+# `web`) with docs/images. It depends on `web` so the npm install and build run once, in order, never racing.
+[tasks.readme-images]
+description = "README screenshot check: fails when docs/images differs from the built Overview or an embed is missing (local and CI)"
+depends = ["web"]
+dir = "web"
+run = ["npx playwright install --only-shell chromium", "npx playwright test"]
+
+[tasks.readme-images-update]
+description = "Local only: regenerate the README screenshots in docs/images from the built Overview; review the PNGs before committing"
+depends = ["web"]
+dir = "web"
+run = ["npx playwright install --only-shell chromium", "npx playwright test --update-snapshots=changed"]
+
 [tasks.ci]
 description = "Everything the required PR check runs"
-depends = ["syntax", "lint", "format-check", "typecheck", "test", "web"]
+depends = ["syntax", "lint", "format-check", "typecheck", "test", "web", "readme-images"]

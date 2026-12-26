@@ -1,11 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Group, Paper, SimpleGrid, Stack, Table, Text, Title, Button, Badge } from '@mantine/core';
+import { Box, Group, Paper, SimpleGrid, Stack, Table, Text, Title, Button, Badge } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
-import { StatusBadge } from '../components/StatusBadge';
+import { StatusBadge, isKnownStatus } from '../components/StatusBadge';
 import type { ProjectSummary, StatusResponse } from '../api/client';
 
 /**
@@ -123,15 +123,22 @@ export function OverviewPage() {
             <Table.ScrollContainer minWidth={320}>
               <Table verticalSpacing="xs" striped={false} highlightOnHover>
                 <Table.Tbody>
-                  {projects.data.projects.map((project) => (
-                    <Table.Tr key={project.name}>
-                      <Table.Td><Text size="sm" fw={500}>{project.name}</Text></Table.Td>
-                      <Table.Td><Text size="sm" ff="monospace" c="dimmed">{project.repo ?? t('overview.noRepo')}</Text></Table.Td>
-                      <Table.Td>
-                        <StatusBadge kind="project" value={projectState(status.data, project)} />
-                      </Table.Td>
-                    </Table.Tr>
-                  ))}
+                  {projects.data.projects.map((project) => {
+                    const state = projectState(status.data, project);
+                    return (
+                      <Table.Tr key={project.name}>
+                        <Table.Td><Text size="sm" fw={500}>{project.name}</Text></Table.Td>
+                        <Table.Td><Text size="sm" ff="monospace" c="dimmed">{project.repo ?? t('overview.noRepo')}</Text></Table.Td>
+                        <Table.Td>
+                          {/* A known state keeps its label width in a narrow column (no "R…"). Raw text such as
+                              "WAITING until …" may still truncate, as it does everywhere else. */}
+                          <Box miw={isKnownStatus('project', state) ? 'max-content' : undefined}>
+                            <StatusBadge kind="project" value={state} />
+                          </Box>
+                        </Table.Td>
+                      </Table.Tr>
+                    );
+                  })}
                 </Table.Tbody>
               </Table>
             </Table.ScrollContainer>

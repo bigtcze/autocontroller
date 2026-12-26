@@ -294,9 +294,11 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn('scripts/offline-tests.sh', '\n'.join(run_bodies(steps['Full offline regression suite'])))
         self.assertIn('scripts/compat-smoke.sh', '\n'.join(run_bodies(steps['Compatibility smoke'])))
         # The syntax, lint/web and test-group jobs stay unconditional: the full hermetic suite runs on every PR and push.
+        # Every `if:` in these jobs, as a plain key or after `- ` at any indent: a job-level one would skip the job.
         for job in ('syntax', 'tests', 'checks'):
             with self.subTest(job=job):
-                self.assertNotIn('if:', job_block(text, job))
+                conditions = re.findall(r'(?m)^\s*(?:-\s+)?if:\s*(.*)$', job_block(text, job))
+                self.assertEqual(conditions, ['failure()'] if job == 'checks' else [])
 
     def test_pr_and_main_run_the_full_suite_once_and_release_is_the_only_full_caller(self):
         required = workflow_text('required.yml')
@@ -624,7 +626,12 @@ class RepositoryContractTests(unittest.TestCase):
         for tool in ('ruff', 'shellcheck', 'actionlint', 'uv', 'pipx:mypy'):
             with self.subTest(tool=tool):
                 self.assertRegex(mise['tools'][tool], r'^\d+\.\d+\.\d+$')
-        self.assertTrue({'lint', 'syntax', 'typecheck', 'test', 'web'} <= set(mise['tasks']['ci']['depends']))
+        self.assertTrue({'lint', 'syntax', 'typecheck', 'test', 'web', 'readme-images'} <= set(mise['tasks']['ci']['depends']))
+        # The README screenshot check runs in the required checks job too, reusing the dist that `web` built there.
+        checks_job = workflow_text('regression.yml')
+        checks_job = checks_job[checks_job.index('\n  checks:'):]
+        self.assertIn('npx playwright test', checks_job)
+        self.assertLess(checks_job.index('run: mise run web'), checks_job.index('npx playwright test'))
         # Type checking (issue #153) is dev/CI only: its tools are pinned here, and the core invocation is driven by
         # mypy.ini, whose checked-file list and strictness must not drift silently.
         typecheck = mise['tasks']['typecheck']['run']

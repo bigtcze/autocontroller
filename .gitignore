@@ -4,6 +4,7 @@
 /web/node_modules/
 /web/tools/openapi/node_modules/
 /web/dist/
+/web/test-results/
 /onboarding.lock
 /lifecycle.lock
 __pycache__/
