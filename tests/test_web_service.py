@@ -1775,15 +1775,25 @@ class SlicePlusWebTests(WebTestBase):
             conn.close()
 
     def test_gui_serves_only_files_inside_dist_and_never_the_secret_outside_it(self):
-        # B4: web_app.gui serves install_root/web/dist. Traversal (raw, unnormalized) and a symlink out of dist must
-        # return index.html, never the secret; unknown API paths are JSON 404; with no dist the install page is served.
+        # B4 / #279: web_app.gui serves install_root/web/dist. Containment is checked on the resolved path before any file
+        # access. Traversal (raw, unnormalized), absolute paths, a sibling directory sharing the prefix and symlinks (file,
+        # directory, loop, index.html) that leave dist must return index.html or the install page, never the secret.
+        # Unknown API paths are JSON 404; with no dist the install page is served.
         root, server = self.fixture_install()
         (root / 'secret.txt').write_text('do not serve me', encoding='utf-8')
         dist = root / 'web' / 'dist'
         dist.mkdir(parents=True)
         (dist / 'index.html').write_text('<!doctype html>index', encoding='utf-8')
         (dist / 'app.js').write_text('console.log(1)', encoding='utf-8')
+        (dist / 'assets').mkdir()
+        (dist / 'assets' / 'x.js').write_text('console.log(2)', encoding='utf-8')
+        (dist / 'alias.js').symlink_to(dist / 'app.js')
         (dist / 'escape.txt').symlink_to(root / 'secret.txt')
+        (dist / 'linkdir').symlink_to(root)
+        (dist / 'loop').symlink_to(dist / 'loop')
+        sibling = root / 'web' / 'dist-other'
+        sibling.mkdir()
+        (sibling / 'leak.txt').write_text('do not serve me', encoding='utf-8')
 
         def raw_get(path):
             conn = http.client.HTTPConnection('127.0.0.1', server.port, timeout=REQUEST_TIMEOUT)
@@ -1796,23 +1806,34 @@ class SlicePlusWebTests(WebTestBase):
                 conn.close()
 
         self.assertEqual(raw_get('/app.js'), (200, b'console.log(1)'))
+        self.assertEqual(raw_get('/assets/x.js'), (200, b'console.log(2)'))
+        self.assertEqual(raw_get('/alias.js'), (200, b'console.log(1)'))
+        self.assertEqual(raw_get('/projects/example'), (200, b'<!doctype html>index'))
         status, body = raw_get('/')
         self.assertEqual((status, body), (200, b'<!doctype html>index'))
         for path in ('/../secret.txt', '/%2e%2e/secret.txt', '/..%2fsecret.txt', '/escape.txt', '/%00', '/a%00b.js',
-                     '/' + 'a' * 300):
+                     '/' + 'a' * 300, '/' + str(root / 'secret.txt'), '/../dist-other/leak.txt',
+                     '/linkdir/secret.txt', '/loop', '/loop/x.js'):
             with self.subTest(path=path):
                 status, body = raw_get(path)
                 self.assertEqual(status, 200)
                 self.assertNotIn(b'do not serve me', body)
                 self.assertEqual(body, b'<!doctype html>index')
-        status, body = raw_get('/api/whatever')
-        self.assertEqual(status, 404)
-        self.assertEqual(json.loads(body)['error'], 'not_found')
+        for path in ('/api', '/api/whatever', '/api/v1/unknown'):
+            with self.subTest(path=path):
+                status, body = raw_get(path)
+                self.assertEqual(status, 404)
+                self.assertEqual(json.loads(body)['error'], 'not_found')
 
+        # index.html itself is a symlink out of dist: never the secret, and the install page as if index were missing.
         (dist / 'index.html').unlink()
-        (dist / 'app.js').unlink()
-        (dist / 'escape.txt').unlink()
-        dist.rmdir()
+        (dist / 'index.html').symlink_to(root / 'secret.txt')
+        status, body = raw_get('/')
+        self.assertEqual(status, 200)
+        self.assertIn(b'not installed', body)
+        self.assertNotIn(b'do not serve me', body)
+
+        shutil.rmtree(dist)  # does not follow the symlinks inside dist
         status, body = raw_get('/')
         self.assertEqual(status, 200)
         self.assertIn(b'not installed', body)
