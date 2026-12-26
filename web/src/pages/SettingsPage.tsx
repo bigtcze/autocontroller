@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
 import { Accordion, Button, Group, NumberInput, Select, Stack, Switch, Text, TextInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
+import { useQueryClient } from '@tanstack/react-query';
 import { failureNotice } from '../api/failureNotice';
 import { useReplaceSettings, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
@@ -26,6 +26,7 @@ export function SettingsPage() {
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
   const settings = useSettings();
+
   if (settings.isPending) {
     return <LoadingState />;
   }

@@ -105,10 +105,12 @@ describe('app-wide Apply bar', () => {
   });
 
   it('shows the recorded failure with a retry, and does not report success', async () => {
+    // The controller is stopped, so the failure stays visible (a settled controller would hide it).
     let applied = false;
     const { calls } = mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(status({
+        controller: { running: false },
         pending: { config: true, roles: false, providers: false },
         apply: applied
           ? { record: { status: 'failed', message: 'The runtime health check failed.', at: '2026-12-26T10:00:00Z' }, unit: { state: 'inactive' } }
@@ -123,8 +125,10 @@ describe('app-wide Apply bar', () => {
     await userEvent.click(await screen.findByRole('button', { name: APPLY }));
     expect(await screen.findByText(/The last apply failed: The runtime health check failed\./)).toBeTruthy();
     expect(screen.queryByText(/^Applied\./)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
-    expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(1);
+
+    // Retry launches a second apply. The retry is the only way to run it again.
+    await userEvent.click(screen.getByRole('button', { name: 'Retry Apply' }));
+    await waitFor(() => expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(2));
   });
 
   it('stays running after the launch until a fresh status is read, never showing no-outcome from the stale snapshot', async () => {
@@ -188,15 +192,69 @@ describe('app-wide Apply bar', () => {
     expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(1);
   });
 
-  it('shows a refused launch as an error and re-reads status, with no success', async () => {
+  it.each([
+    // A save at rest, then an outside apply (the CLI) that starts and ends between two polls: its record is newer than
+    // the save, so it covers the save and the prompt goes.
+    { label: 'outside apply after the save', before: { record: null }, covers: true },
+    // An apply was already running when the save was made: it may not include the save, so the prompt must stay.
+    { label: 'apply already running at save time', before: { record: { status: 'applying', message: 'applying', at: 't0' } }, covers: false },
+  ])('after a save, an outside apply clears the prompt only when it began after the save ($label)', async ({ before, covers }) => {
+    // The save reports pending, but the status flags read false (the controller is stopped), so only the save can ask.
+    let outsideApplied = false;
     mockApi({
       ...SIGNED_IN,
-      'GET /api/v1/status': () => json(status({ pending: { config: true, roles: false, providers: false } })),
-      'POST /api/v1/apply': () => apiError(409, 'busy'),
+      'GET /api/v1/status': () => json(outsideApplied
+        ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't9' }, unit: { state: 'inactive' } } })
+        : status({ pending: { config: false, roles: false, providers: false }, apply: { record: before.record, unit: { state: 'inactive' } } })),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'PATCH /api/v1/settings': () => json({ revision: 'rev-2', config: { projects: [] } }),
+    });
+    renderApp(<App />, '/settings');
+    const poll = await screen.findByLabelText(/Idle check interval/);
+    await userEvent.clear(poll);
+    await userEvent.type(poll, '600');
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
+    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+
+    // The outside apply starts and finishes between polls: the status now reports a newer applied record and no pending
+    // change. A status read that sees it is forced the way the app does after a write (a second save invalidates
+    // status), because the idle poll is 15 s and the test cannot wait for it.
+    outsideApplied = true;
+    await userEvent.clear(poll);
+    await userEvent.type(poll, '900');
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
+    if (covers) {
+      await waitFor(() => expect(screen.queryByRole('button', { name: APPLY })).toBeNull());
+    } else {
+      expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+    }
+  });
+
+  it('shows a refused launch as an error, then clears it when an outside apply is confirmed applied', async () => {
+    // This tab's launch is refused (409 busy) because a CLI apply has started. The bar then adopts that running apply and
+    // confirms its outcome. The refusal must not survive beside "Applied": adoption and confirmation clear it.
+    // phase: 'before' (the bar still reads a pending change), 'running' (the CLI apply is seen), 'done' (it finished).
+    let phase: 'before' | 'running' | 'done' = 'before';
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(phase === 'before'
+        ? status({ pending: { config: true, roles: false, providers: false } })
+        : phase === 'running'
+          ? status({ pending: { config: true, roles: false, providers: false }, apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'inactive' } } })
+          : status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } })),
+      'POST /api/v1/apply': () => {
+        phase = 'running';
+        return apiError(409, 'busy');
+      },
     });
     renderApp(<App />, '/projects');
     await userEvent.click(await screen.findByRole('button', { name: APPLY }));
-    expect(await screen.findByText('Another change is in progress. Wait a moment and retry.')).toBeTruthy();
-    expect(screen.queryByText(/^Applied\./)).toBeNull();
+    // The bar adopts the running apply in the same pass that shows the refusal, and adoption resets the refusal. So the
+    // refusal is not on screen while the running apply is adopted, and it never sits beside the outcome either.
+    expect(await screen.findByText(/outcome is not recorded/, {}, { timeout: 8000 })).toBeTruthy();
+    expect(screen.queryByText('Another change is in progress. Wait a moment and retry.')).toBeNull();
+    phase = 'done';
+    expect(await screen.findByText(/^Applied\. Applied 1 change\.$/, {}, { timeout: 8000 })).toBeTruthy();
+    expect(screen.queryByText('Another change is in progress. Wait a moment and retry.')).toBeNull();
   });
 });

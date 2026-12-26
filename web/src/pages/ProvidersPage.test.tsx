@@ -390,7 +390,7 @@ describe('deferred apply notices while the controller runs', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
     expect(await screen.findByText('Provider saved. It takes effect after Apply, because the controller is running.')).toBeTruthy();
 
-    // Exactly one Apply control on the screen, and a second click while it runs does not launch again.
+    // Exactly one Apply control on the screen. One click launches exactly one apply (asserted below).
     const apply = await screen.findByRole('button', { name: 'Apply all pending changes' });
     expect(screen.getAllByRole('button', { name: 'Apply all pending changes' })).toHaveLength(1);
     await userEvent.click(apply);
@@ -398,6 +398,24 @@ describe('deferred apply notices while the controller runs', () => {
     expect(await screen.findByText(/^Applied\. Applied 1 change\.$/)).toBeTruthy();
     expect(applyCalls).toBe(1);
     expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(1);
+  });
+
+  it('on a narrow screen, the open AI Providers drawer shows exactly one Apply control', async () => {
+    // The layout bar is covered while the drawer is open, so the drawer's own bar is the only Apply on screen.
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = (query: string) => ({ ...realMatchMedia(query), matches: query.includes('max-width') });
+    try {
+      renderProviders({
+        'GET /api/v1/status': () => json({ ...STATUS, pending: { config: true, roles: false, providers: false } }),
+        'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      });
+      await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+      await userEvent.click(await screen.findByRole('button', { name: 'Connections' }));
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(await screen.findAllByRole('button', { name: 'Apply all pending changes' })).toHaveLength(1);
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
   });
 
   it('says the advanced JSON save takes effect after Apply when the write is pending', async () => {

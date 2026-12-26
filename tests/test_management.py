@@ -3906,6 +3906,18 @@ class UpdateLaunchTests(unittest.TestCase):
                 mgmt.rollback_launch(self.install, False)
         self.assertEqual(self.launched(), [])
 
+    def test_apply_launch_refuses_while_lifecycle_lock_is_held_and_allows_a_retry_once_free(self):
+        # A CLI apply holds lifecycle.lock with its unit inactive: the unit check alone would launch a second apply
+        # that queues behind it. A free lock (an interrupted apply) must still allow the retry.
+        import fcntl
+        with open(self.install / 'lifecycle.lock', 'a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaises(mgmt.SettingsBusy):
+                mgmt.apply_launch(self.install)
+            self.assertEqual(self.launched(), [])
+        mgmt.apply_launch(self.install)
+        self.assertEqual(len(self.launched()), 1)
+
     def test_an_unreadable_update_unit_state_refuses_the_apply_launch_fail_closed(self):
         self.states['autocontroller-update.service'] = None
         with self.assertRaisesRegex(mgmt.ApplyBusy, 'cannot be read'):

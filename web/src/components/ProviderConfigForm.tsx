@@ -221,9 +221,8 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
               cancelLabel={t('providers.cancel')}
               loading={remove.isPending}
               onConfirm={() => remove.mutate(undefined, {
-                onSuccess: (removed) => {
-                  setMessage(removed.pending_apply === true ? t('providers.deletedPendingApply') : t('providers.deleted'));
-                },
+                onSuccess: (removed) => setMessage(removed.pending_apply === true
+                  ? t('providers.deletedPendingApply') : t('providers.deleted')),
                 onError: (failure) => setError(errorText(failure, t)),
               })}
             />

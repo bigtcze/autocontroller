@@ -3,7 +3,7 @@ import { Box, Button, Group, Stack } from '@mantine/core';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { adoptRunningApply, applyActive, applyView, recordKey, settleApply, useApplyIntent } from '../api/applyState';
+import { adoptRunningApply, applyActive, applyView, clearCoveredSave, recordKey, settleApply, useApplyIntent } from '../api/applyState';
 import { LIVE_POLL_MS, POLL_MS, useApply, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
 
@@ -68,17 +68,26 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   useEffect(() => {
     if (adoptable && snapshot !== undefined) {
       adoptRunningApply(queryClient, snapshot);
+      apply.reset();
     }
-  }, [adoptable, snapshot, queryClient]);
+  }, [adoptable, snapshot, queryClient, apply]);
+
+  // An outside apply that started and finished between two polls still covers this session's save.
+  useEffect(() => {
+    if (snapshot !== undefined) {
+      clearCoveredSave(queryClient, snapshot);
+    }
+  }, [snapshot, queryClient, intent]);
 
   // A finished apply: refresh every query it can change, then stop comparing against its baseline.
   useEffect(() => {
     if (doneMessage !== null) {
       settleApply(queryClient);
+      apply.reset();
       setOutcome({ tone: 'ok', text: `${t('apply.done')} ${doneMessage}` });
       void queryClient.invalidateQueries();
     }
-  }, [doneMessage, queryClient, t]);
+  }, [doneMessage, queryClient, t, apply]);
 
   // A "done" line is for the apply just finished. Once another prompt or problem is shown it is cleared, so it cannot
   // come back later. `idle` keeps it: the settled view after a success is idle by design.

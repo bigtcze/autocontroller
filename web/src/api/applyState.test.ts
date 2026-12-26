@@ -62,11 +62,17 @@ describe('applyView', () => {
     expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'unknown' } } }), launched).kind).toBe('unknown');
   });
 
-  it('shows a fresh failure with its message', () => {
+  it('shows a fresh failure with its message while the controller is not settled, as after a reload', () => {
     const launched: ApplyIntent = { awaiting: false, launched: true, baseline: String(APPLIED.at) };
-    expect(applyView(status({ apply: { record: FAILED, unit: { state: 'inactive' } } }), launched)).toEqual({
-      kind: 'failed', message: 'systemd refused the unit.',
-    });
+    const stopped = status({ controller: { running: false }, apply: { record: FAILED, unit: { state: 'inactive' } } });
+    expect(applyView(stopped, launched)).toEqual({ kind: 'failed', message: 'systemd refused the unit.' });
+  });
+
+  it('does not keep a fresh failure once the controller is settled, the same as after a reload', () => {
+    const launched: ApplyIntent = { awaiting: false, launched: true, baseline: String(APPLIED.at) };
+    const settled = status({ apply: { record: FAILED, unit: { state: 'inactive' } } });
+    expect(applyView(settled, launched).kind).toBe('idle');
+    expect(applyView(settled, IDLE).kind).toBe('idle');
   });
 
   it('keeps an old failure visible after a reload until the controller is settled', () => {

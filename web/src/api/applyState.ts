@@ -7,14 +7,47 @@ import type { StatusResponse } from './client';
  * stopped, or runtime not live). `launched`: an Apply was accepted here; `baseline` is the apply record seen just
  * before it, and only a record that changed from it is that Apply's outcome.
  */
-export type ApplyIntent = { awaiting: boolean; launched: boolean; baseline: string | null };
+export type ApplyIntent = {
+  awaiting: boolean; launched: boolean; baseline: string | null;
+  /** The apply record identity seen when the save was made (null: none). Only an apply that began after it covers it. */
+  savedAt?: string | null;
+  /** The save was made while an apply was already running: that apply may not include the save, so it cannot clear it. */
+  savedDuringApply?: boolean;
+};
 
 export const APPLY_INTENT_KEY = ['apply', 'intent'] as const;
 const NO_INTENT: ApplyIntent = { awaiting: false, launched: false, baseline: null };
 
-/** A saved change needs Apply. Every write the UI tells the operator to apply calls this. */
+/**
+ * A saved change needs Apply. Every write the UI tells the operator to apply calls this. The cached status at save time
+ * says which apply (if any) was already in progress, so a later outside apply can be matched to this save (see
+ * coversSave). Without a cached snapshot the save is recorded as covered by nothing: it is cleared only by a later
+ * apply that is seen to start and finish after the save.
+ */
 export function markApplyNeeded(queryClient: QueryClient) {
-  queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), awaiting: true }));
+  const atSave = queryClient.getQueryData<StatusResponse>(['status']);
+  queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({
+    ...(previous ?? NO_INTENT),
+    awaiting: true,
+    savedAt: atSave === undefined ? null : recordKey(atSave),
+    savedDuringApply: atSave !== undefined && applyActive(atSave),
+  }));
+}
+
+/**
+ * Whether an apply that is already finished covers a save this session made. True only for an `applied` record that is
+ * newer than the one seen at save time, with no apply running when the save was made, and every pending flag exactly
+ * false. A record of an apply that started before the save cannot clear it, and `unknown` flags never do.
+ */
+export function coversSave(status: StatusResponse, intent: ApplyIntent): boolean {
+  const record = applyRecord(status);
+  if (!intent.awaiting || record?.status !== 'applied' || intent.savedDuringApply === true) {
+    return false;
+  }
+  if (intent.savedAt === undefined || recordKey(status) === intent.savedAt) {
+    return false;
+  }
+  return Object.values(status.pending).every((value) => value === false);
 }
 
 /** A write answered `pending_apply: true` (the runtime or controller applies it later). Other answers change nothing. */
@@ -49,6 +82,17 @@ export function adoptRunningApply(queryClient: QueryClient, status: StatusRespon
 /** The outcome of an accepted Apply was shown: stop comparing against its baseline. */
 export function settleApply(queryClient: QueryClient) {
   queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), launched: false, baseline: null }));
+}
+
+/**
+ * An outside apply (the CLI, or another tab) finished and covers this session's save: clear the prompt. Called when the
+ * bar sees a finished apply. The save's own Apply is cleared by acceptApply/settleApply path, not here.
+ */
+export function clearCoveredSave(queryClient: QueryClient, status: StatusResponse) {
+  const intent = queryClient.getQueryData<ApplyIntent>(APPLY_INTENT_KEY) ?? NO_INTENT;
+  if (coversSave(status, intent)) {
+    queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), awaiting: false }));
+  }
 }
 
 /** The apply intent of this session. It never fetches; the save and apply paths set it. */
@@ -149,8 +193,11 @@ export function applyView(status: StatusResponse | undefined, intent: ApplyInten
   if (fresh && record?.status === 'applied') {
     return { kind: 'done', message: record.message };
   }
+  // A failure is shown until the controller is settled, the same as after a reload (the unlaunched branch above): once
+  // settled, it is not a current problem, so the bar falls back to the pending state.
   if (fresh && record?.status === 'failed') {
-    return { kind: 'failed', message: record.message };
+    return controllerSettled(status) ? (needed ? { kind: 'needed' } : { kind: 'idle' })
+      : { kind: 'failed', message: record.message };
   }
   if (record?.status === 'applying') {
     return { kind: 'interrupted' };

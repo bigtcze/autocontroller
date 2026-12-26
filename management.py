@@ -4374,7 +4374,11 @@ def _transient_launch(unit_base: str, command: list[str], busy_label: str, *, de
 
 def apply_launch(install_root: Path) -> dict:
     """POST apply: start `onboarding.py apply --yes` in a transient user unit so it survives a web restart.
-    #127 R4: refused (409 busy) while a version transition is pending, before the unit starts."""
+    #127 R4: refused (409 busy) while a version transition is pending, before the unit starts. A CLI apply holds
+    lifecycle.lock while it runs and its unit is inactive, so the unit check alone would accept a second apply that
+    would queue behind it. The lock is probed without waiting, so the refusal is immediate and nothing is written."""
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
+        raise SettingsBusy('an apply, update, rollback or uninstall holds lifecycle.lock; retry later')
     _refuse_transition_pending(install_root)
     return _transient_launch(APPLY_UNIT, [SYSTEM_PYTHON, str(install_root / 'onboarding.py'), 'apply', '--yes'], 'an apply',
                              deadline=time.monotonic() + WEB_BUDGET_SECONDS)
