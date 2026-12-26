@@ -21,6 +21,9 @@ from opencode_probe import ProbeAdapter  # noqa: E402
 from ai_quota import paid_admission  # noqa: E402
 import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
+import controller_github  # noqa: E402
+import controller_quota  # noqa: E402
+import controller_worker  # noqa: E402
 
 MODEL = ('acme', 'model-x', 'default')
 LEGACY = {'until': 1, 'recorded_at': 10, 'failures': 2}
@@ -95,12 +98,12 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         self.assertEqual(db_state(self.path)['legacy'], {'until': 1, 'failures': 2, 'recorded_at': 10})
 
     def worker(self, *, resolver=None):
-        w = m.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
+        w = controller_worker.ProjectWorker(self.cfg, self.gl, threading.Event(), threading.Lock())
         self.addCleanup(w.close)
         if resolver is not None:
-            w.quota = m.quota_coordinator(self.state, self.lock, legacy_model_resolver=resolver)
-            self.addCleanup(w.quota.close)
-        w.pdir.mkdir(parents=True, exist_ok=True)
+            w.state.quota = controller_quota.quota_coordinator(self.state, self.lock, legacy_model_resolver=resolver)
+            self.addCleanup(w.state.quota.close)
+        w.state.pdir.mkdir(parents=True, exist_ok=True)
         return w
 
     def test_owned_observed_quota_evidence_attributes_legacy_block_to_its_model(self):
@@ -109,12 +112,12 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                        'evidence': [{
             'session_id': 'ses_1', 'turn_id': 'msg_1', 'provider_id': MODEL[0],
             'model_id': MODEL[1], 'variant': MODEL[2], 'error_type': 'provider.rate-limit', 'unresolved': False}]}
-        with patch.object(m, 'command', return_value=json.dumps(observation)):
-            w.observe_pending()
+        with patch.object(controller_github, 'command', return_value=json.dumps(observation)):
+            w.execution.observe_pending()
         state = db_state(self.path)
         self.assertFalse(state.get('legacy_blocked'), 'evidence attributes the legacy block')
-        self.assertEqual(w.quota.models(), [MODEL], 'and makes that model the only pending probe')
-        self.assertTrue(w.quota_blocked(), 'admission stays closed until the probe succeeds')
+        self.assertEqual(w.state.quota.models(), [MODEL], 'and makes that model the only pending probe')
+        self.assertTrue(w.state.quota_blocked(), 'admission stays closed until the probe succeeds')
 
     def test_large_unresolved_owned_tree_snapshot_repeats_across_worker_restarts_with_one_probe(self):
         rows = [{'session_id': f'ses_child_{i}', 'turn_id': f'msg_{i}',
@@ -146,19 +149,19 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             observation = {'state': 'unresolved', 'text': '', 'evidence': observed_rows,
                            'attempt_id': 'ses_root', 'complete': True,
                            'unresolved_identities': identities}
-            with patch.object(m, 'command', return_value=json.dumps(observation)):
-                w.observe_pending()
-            w.quota.tick(adapter)
+            with patch.object(controller_github, 'command', return_value=json.dumps(observation)):
+                w.execution.observe_pending()
+            w.state.quota.tick(adapter)
             if poll == 0:
                 self.assertEqual(len(adapter.submissions), 1)
-                self.assertTrue(w.quota_blocked())
+                self.assertTrue(w.state.quota_blocked())
                 with paid_admission(self.path) as allowed:
                     self.assertFalse(allowed)
         self.assertEqual(len(adapter.submissions), 1)
         state = db_state(self.path)
         self.assertEqual(len(state['sources']['project:app']['identities']), 40)
         self.assertFalse(state.get('unresolved'))
-        self.assertFalse(w.quota_blocked())
+        self.assertFalse(w.state.quota_blocked())
         with paid_admission(self.path) as allowed:
             self.assertTrue(allowed)
 
@@ -169,10 +172,10 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             seen.append(True)
             return MODEL
         w = self.worker(resolver=resolver)
-        self.assertEqual(w.quota.tick(adapter, allow_mutation=lambda: True), 'submitted')
+        self.assertEqual(w.state.quota.tick(adapter, allow_mutation=lambda: True), 'submitted')
         self.assertEqual(seen, [True])
         self.assertEqual(adapter.submissions[0][0], MODEL)
-        self.assertTrue(w.quota_blocked())
+        self.assertTrue(w.state.quota_blocked())
         # Resolver success is a probe generation, not a clear: nothing is cleared yet.
         self.assertTrue(db_state(self.path).get('models'))
 
@@ -180,10 +183,10 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         high = ('acme', 'model-x', 'high')
         adapter = FakeAdapter()
         w = self.worker(resolver=lambda: high)
-        self.assertEqual(w.quota.tick(adapter, allow_mutation=lambda: True), 'submitted')
+        self.assertEqual(w.state.quota.tick(adapter, allow_mutation=lambda: True), 'submitted')
         self.assertEqual(adapter.submissions[0][0], high)
-        self.assertEqual(w.quota.models(), [high], 'only the configured variant is probed')
-        self.assertTrue(w.quota_blocked())
+        self.assertEqual(w.state.quota.models(), [high], 'only the configured variant is probed')
+        self.assertTrue(w.state.quota_blocked())
 
     def test_legacy_block_resolver_none_or_raise_stays_blocked_with_no_probe(self):
         def raising():
@@ -194,9 +197,9 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
                                            'probe': None, 'legacy_blocked': True, 'legacy': LEGACY})
                 adapter = FakeAdapter()
                 w = self.worker(resolver=resolver)
-                self.assertEqual(w.quota.tick(adapter, allow_mutation=lambda: True), 'blocked')
+                self.assertEqual(w.state.quota.tick(adapter, allow_mutation=lambda: True), 'blocked')
                 self.assertEqual(adapter.calls, [])
-                self.assertTrue(w.quota_blocked())
+                self.assertTrue(w.state.quota_blocked())
 
     def test_expired_legacy_deadline_alone_never_admits_or_probes(self):
         write_db_state(self.path, {'schema': 1, 'models': {}, 'sources': {}, 'unresolved': {},
@@ -205,9 +208,9 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
         adapter = FakeAdapter()
         w = self.worker()
         with patch.object(m.time, 'time', return_value=10 ** 12):
-            self.assertEqual(w.quota.tick(adapter), 'blocked')
+            self.assertEqual(w.state.quota.tick(adapter), 'blocked')
         self.assertEqual(adapter.calls, [])
-        self.assertTrue(w.quota_blocked())
+        self.assertTrue(w.state.quota_blocked())
 
     def test_production_quota_gate_resolves_paid_agent_model_and_probes_it(self):
         # Exercise the real main() construction helper, not a test-injected resolver.
@@ -226,7 +229,7 @@ class LegacyQuotaMigrationTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps({'location': location, 'data': data}), '')
         # ProbeAdapter reads its private location; the state home must exist and be private.
         with patch('opencode_probe.subprocess.run', side_effect=fake_cli):
-            quota, _adapter = m.quota_gate(self.state, config, workers, self.lock)
+            quota, _adapter = controller_quota.quota_gate(self.state, config, workers, self.lock)
             self.assertIsNotNone(quota.legacy_model_resolver)
             adapter = FakeAdapter()
             self.assertEqual(quota.tick(adapter, allow_mutation=lambda: True), 'submitted')

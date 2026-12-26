@@ -12,6 +12,7 @@ import time
 import unittest
 import unittest.mock
 from pathlib import Path
+import controller_stall  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('stall_controller', str(ROOT / 'autonomy-controller.py'))
@@ -55,46 +56,46 @@ def http_provider(**settings):
 class ThresholdTests(unittest.TestCase):
     def test_native_defaults_and_explicit_longer_timeouts(self):
         # Every threshold carries one controller poll of grace (60 s), so OpenCode's own timeout lands first.
-        self.assertEqual(m.stall_threshold(http_provider()), ('http', 960))
-        self.assertEqual(m.stall_threshold(http_provider(transport='websocket')), ('websocket', 1860))
-        self.assertEqual(m.stall_threshold(http_provider(chunkTimeout=1_200_000)), ('http', 1260))
-        self.assertEqual(m.stall_threshold(http_provider(transport='websocket', chunkTimeout=2_400_000)),
+        self.assertEqual(controller_stall.stall_threshold(http_provider()), ('http', 960))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(transport='websocket')), ('websocket', 1860))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(chunkTimeout=1_200_000)), ('http', 1260))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(transport='websocket', chunkTimeout=2_400_000)),
                          ('websocket', 2460))
         # A shorter explicit value never shortens the native default.
-        self.assertEqual(m.stall_threshold(http_provider(headerTimeout=60_000)), ('http', 960))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(headerTimeout=60_000)), ('http', 960))
 
     def test_absent_settings_is_the_http_default_and_a_non_dict_is_unclassifiable(self):
-        self.assertEqual(m.stall_threshold({'id': 'x'}), ('http', 960))
-        self.assertIsNone(m.stall_threshold({'id': 'x', 'settings': 'bad'}))
-        self.assertIsNone(m.stall_threshold({'id': 'x', 'settings': None}))
+        self.assertEqual(controller_stall.stall_threshold({'id': 'x'}), ('http', 960))
+        self.assertIsNone(controller_stall.stall_threshold({'id': 'x', 'settings': 'bad'}))
+        self.assertIsNone(controller_stall.stall_threshold({'id': 'x', 'settings': None}))
 
     def test_tls_forces_http_only_when_truthy(self):
-        self.assertEqual(m.stall_threshold(http_provider(transport='websocket', tls=True)), ('http', 960))
-        self.assertEqual(m.stall_threshold(http_provider(transport='websocket', tls=False)), ('websocket', 1860))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(transport='websocket', tls=True)), ('http', 960))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(transport='websocket', tls=False)), ('websocket', 1860))
 
     def test_tls_object_with_cert_and_key_is_http_and_anything_else_is_unclassifiable(self):
         tls = {'cert': 'c.pem', 'key': 'k.pem'}
-        self.assertEqual(m.stall_threshold(http_provider(transport='websocket', tls=tls)), ('http', 960))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(transport='websocket', tls=tls)), ('http', 960))
         for bad in ({'cert': 'c.pem'}, {'cert': '', 'key': 'k.pem'}, {'cert': 1, 'key': 'k'}, 'yes', 0):
             with self.subTest(tls=bad):
-                self.assertIsNone(m.stall_threshold(http_provider(tls=bad)))
+                self.assertIsNone(controller_stall.stall_threshold(http_provider(tls=bad)))
 
     def test_disabled_or_unknown_settings_are_unclassifiable(self):
         for settings in ({'chunkTimeout': False}, {'headerTimeout': False}, {'transport': 'carrier-pigeon'},
                          {'tls': 'yes'}, {'chunkTimeout': 'soon'}, {'chunkTimeout': True}):
             with self.subTest(settings=settings):
-                self.assertIsNone(m.stall_threshold(http_provider(**settings)))
-        self.assertIsNone(m.stall_threshold({'id': 'openai', 'settings': 'bad'}))
-        self.assertIsNone(m.stall_threshold(None))
+                self.assertIsNone(controller_stall.stall_threshold(http_provider(**settings)))
+        self.assertIsNone(controller_stall.stall_threshold({'id': 'openai', 'settings': 'bad'}))
+        self.assertIsNone(controller_stall.stall_threshold(None))
 
     def test_disabled_whole_request_timeout_keeps_the_native_default(self):
-        self.assertEqual(m.stall_threshold(http_provider(timeout=False)), ('http', 960))
+        self.assertEqual(controller_stall.stall_threshold(http_provider(timeout=False)), ('http', 960))
 
 
 class MonitorTests(unittest.TestCase):
     def monitor(self, clock=None):
         clock = clock or Clock()
-        monitor = m.ModelStallMonitor(['unused'], cwd=Path('.'), env={}, clock=clock)
+        monitor = controller_stall.ModelStallMonitor(['unused'], cwd=Path('.'), env={}, clock=clock)
         self.addCleanup(monitor.close)
         monitor.feed(CONNECTED)
         return monitor, clock
@@ -102,7 +103,7 @@ class MonitorTests(unittest.TestCase):
     @staticmethod
     def threshold(provider_id):
         """Stands in for the worker's provider lookup: every test provider is a plain HTTP stream."""
-        return m.stall_threshold(http_provider())
+        return controller_stall.stall_threshold(http_provider())
 
     def start_request(self, monitor, sid=SID, req=REQ, provider='openai'):
         monitor.feed(frame('session.step.started', sessionID=sid, assistantMessageID=req,
@@ -123,7 +124,7 @@ class MonitorTests(unittest.TestCase):
         monitor.feed(CONNECTED)
         monitor.feed(frame('session.step.started', sessionID=SID, assistantMessageID=REQ,
                            model={'providerID': 'socket', 'id': 'gpt'}))
-        ws = lambda p: m.stall_threshold(http_provider(transport='websocket'))
+        ws = lambda p: controller_stall.stall_threshold(http_provider(transport='websocket'))
         wait(monitor, clock, 1859)
         self.assertIsNone(monitor.candidate({SID}, ws))
         wait(monitor, clock, 1)
@@ -227,13 +228,13 @@ class ReaderTests(unittest.TestCase):
         # Round-3 should-fix: the replaced process group must be stopped even when the replacement Popen raises. The
         # first process is real and running; the second ensure() after a silent interval fails to start.
         clock = Clock()
-        monitor = m.ModelStallMonitor([sys.executable, '-c', 'import time; time.sleep(60)'],
+        monitor = controller_stall.ModelStallMonitor([sys.executable, '-c', 'import time; time.sleep(60)'],
                                       cwd=Path('.'), env={}, clock=clock)
         self.addCleanup(monitor.close)
         monitor.ensure()
         first = monitor.proc
         self.assertIsNone(first.poll(), 'the first stream is running')
-        clock.now += m.STALL_SILENCE_SECONDS + 1
+        clock.now += controller_stall.STALL_SILENCE_SECONDS + 1
 
         def failing_popen(*args, **kwargs):
             raise OSError('simulated spawn failure')
@@ -258,7 +259,7 @@ class ReaderTests(unittest.TestCase):
         # S-b: the process is alive but has sent nothing for longer than the silence limit, so it may be wedged. The
         # next ensure() replaces it (a new generation, a new baseline); a fresh, non-silent process is kept.
         clock = Clock()
-        monitor = m.ModelStallMonitor([sys.executable, '-c', 'import time; time.sleep(60)'],
+        monitor = controller_stall.ModelStallMonitor([sys.executable, '-c', 'import time; time.sleep(60)'],
                                       cwd=Path('.'), env={}, clock=clock)
         self.addCleanup(monitor.close)
         monitor.ensure()
@@ -267,7 +268,7 @@ class ReaderTests(unittest.TestCase):
         monitor.ensure()  # not silent yet: kept
         self.assertIs(monitor.proc, first)
         self.assertEqual(monitor.generation, 1)
-        clock.now += m.STALL_SILENCE_SECONDS + 1  # silent beyond the limit while the process still runs
+        clock.now += controller_stall.STALL_SILENCE_SECONDS + 1  # silent beyond the limit while the process still runs
         monitor.ensure()
         self.assertIsNot(monitor.proc, first, 'a silent live stream is replaced')
         self.assertEqual(monitor.generation, 2)
@@ -288,7 +289,7 @@ class ReaderTests(unittest.TestCase):
                          'time.sleep(60)\n')
             path = script.name
         self.addCleanup(Path(path).unlink, missing_ok=True)
-        monitor = m.ModelStallMonitor([sys.executable, path], cwd=Path('.'), env={}, clock=Clock())
+        monitor = controller_stall.ModelStallMonitor([sys.executable, path], cwd=Path('.'), env={}, clock=Clock())
         self.addCleanup(monitor.close)
         monitor.ensure()
         for _ in range(200):
@@ -306,7 +307,7 @@ class ReaderTests(unittest.TestCase):
             script.write('sys.stdout.flush()\n')
             path = script.name
         self.addCleanup(Path(path).unlink, missing_ok=True)
-        monitor = m.ModelStallMonitor([sys.executable, path], cwd=Path('.'), env={}, clock=Clock())
+        monitor = controller_stall.ModelStallMonitor([sys.executable, path], cwd=Path('.'), env={}, clock=Clock())
         self.addCleanup(monitor.close)
         monitor.ensure()
         for _ in range(200):

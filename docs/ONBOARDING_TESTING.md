@@ -37,7 +37,7 @@ A fault is `{"match": [tokens], "mode": "before" | "after", "rc": N, "once": boo
 
 `tests/onboarding_harness.py` builds one `World` per test:
 
-- **Install root**: a temporary copy of `onboarding.py`, `autonomy-controller.py`,
+- **Install root**: a temporary copy of `onboarding.py`, `autonomy-controller.py`, `controller_*.py`,
   `bootstrap_policy.py`, `github_api.py`, `dco.py`, `release_policy.py`, `release_artifacts.py`, `lifecycle*.py`, `memory.py`, `config.example.json`
   and `standards/`. Onboarding writes `config.json` and `onboarding.lock` here,
   never in the checkout.

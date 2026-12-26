@@ -8,6 +8,10 @@ from unittest import mock
 
 spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
+import native_agents  # noqa: E402
+import controller_parts  # noqa: E402
+import controller_config  # noqa: E402
+import controller_protocol  # noqa: E402
 
 PROJECT = {'project_owner': 'org', 'project_number': 7}
 OTHER_PROJECT = {'project_owner': 'example-owner', 'project_number': 2}
@@ -25,13 +29,13 @@ class FollowUpProjectIdentity(unittest.TestCase):
         }
         for name, (args, kwargs) in cases.items():
             with self.subTest(path=name):
-                p = mod.work_prompt(*args, **kwargs, **PROJECT)
+                p = controller_protocol.work_prompt(*args, **kwargs, **PROJECT)
                 self.assertIn('owner `org`, number 7', p)
                 self.assertIn('item-add 7 --owner org', p)
 
     def test_project_identity_is_per_repository_not_shared(self):
-        mine = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
-        other = mod.work_prompt('example-owner/beta', 'issue', 42, ISSUE_URL, **OTHER_PROJECT)
+        mine = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        other = controller_protocol.work_prompt('example-owner/beta', 'issue', 42, ISSUE_URL, **OTHER_PROJECT)
         self.assertIn(ISSUE_URL, mine)
         self.assertIn('owner `org`, number 7', mine)
         self.assertIn('owner `example-owner`, number 2', other)
@@ -40,7 +44,7 @@ class FollowUpProjectIdentity(unittest.TestCase):
         self.assertNotIn('item-add 7 --owner org', other)
 
     def test_membership_check_uses_project_id_and_native_issue_url(self):
-        p = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
         self.assertIn('with GraphQL', p)
         self.assertIn('node(id:', p)
         self.assertIn('configured Project ID', p)
@@ -53,19 +57,19 @@ class FollowUpProjectIdentity(unittest.TestCase):
         self.assertNotIn('--limit 1000', p)
 
     def test_follow_up_blocker_rule_uses_the_configured_label(self):
-        p = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, blocker_label='ship-blocker', **PROJECT)
+        p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, blocker_label='ship-blocker', **PROJECT)
         self.assertIn('ship-blocker', p)
         self.assertNotIn('`release-blocker`', p)
-        default = mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        default = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
         self.assertIn('release-blocker', default)
 
     def test_missing_project_identity_fails_closed(self):
         with self.assertRaises(TypeError):
-            mod.work_prompt('org/project', 'issue', 42, ISSUE_URL)
+            controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL)
         with self.assertRaises(TypeError):
-            mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, project_owner='org')
+            controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, project_owner='org')
         with self.assertRaises(TypeError):
-            mod.work_prompt('org/project', 'issue', 42, ISSUE_URL, project_number=7)
+            controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, project_number=7)
 
 
 class ReviewWorkflowContract(unittest.TestCase):
@@ -75,13 +79,13 @@ class ReviewWorkflowContract(unittest.TestCase):
     """
 
     def prompt(self, kind='issue', **kwargs):
-        return ' '.join(mod.work_prompt('org/project', kind, 42, 'url', **PROJECT, **kwargs).split())
+        return ' '.join(controller_protocol.work_prompt('org/project', kind, 42, 'url', **PROJECT, **kwargs).split())
 
     def test_deferral_contract_is_code_phase_only_and_absent_from_repair_prompts(self):
         # N1: the repair phase has no deferral handling, so its prompt must not advertise the contract line.
         code = self.prompt()
         self.assertIn('AUTOCONTROLLER_TASK_DEFERRED: until=', code)
-        repair = ' '.join(mod.work_prompt('org/project', 'issue', 42, 'url', repair_for=21, **PROJECT).split())
+        repair = ' '.join(controller_protocol.work_prompt('org/project', 'issue', 42, 'url', repair_for=21, **PROJECT).split())
         self.assertNotIn('AUTOCONTROLLER_TASK_DEFERRED', repair)
         self.assertIn('never request human action', repair)
 
@@ -114,7 +118,7 @@ class ReviewWorkflowContract(unittest.TestCase):
     def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
         # One source (native_agents.ORACLE_OUTCOME_CONTRACT): the oracle, the orchestrator delegation rule and the
         # final-review brief carry it verbatim, and no alternate verdict format is written anywhere.
-        na = mod.native_agents
+        na = native_agents
         contract = na.ORACLE_OUTCOME_CONTRACT
         self.assertIn(contract, na.PROMPTS['oracle'])
         self.assertIn(contract, na.PROMPTS['orchestrator'])
@@ -141,7 +145,7 @@ class NativeRolePrompts(unittest.TestCase):
     """Prompts describe the native roles and the subagent protocol, with no OMO or 'Mr. Orchestrator' wording (#118)."""
 
     def test_work_prompt_names_native_roles_and_the_subagent_protocol(self):
-        p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
+        p=controller_protocol.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
         self.assertNotRegex(p,r'OMO|Mr\. Orchestrator|Oh My')
         for needle in ('`subagent`','`<background-result>`','sessionID','`task_status`','`task_cancel`',
                        '`designer`','`explorer`','`fixer`','`oracle`'):
@@ -150,14 +154,14 @@ class NativeRolePrompts(unittest.TestCase):
         self.assertRegex(p,r'explorer`[^\n]*search')
 
     def test_selection_prompt_keeps_the_output_contract_and_drops_omo_wording(self):
-        p=mod.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
+        p=controller_protocol.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
         self.assertNotRegex(p,r'OMO|Mr\. Orchestrator|Oh My')
         self.assertIn('AUTOCONTROLLER_SELECT_ISSUE #123',p)
         self.assertIn('AUTOCONTROLLER_NO_ACTION',p)
 
     def test_admitted_issue_needing_migration_and_contract_update_is_selectable(self):
         """Prompt-contract only: proves the triage text sent to the orchestrator, not how a model actually selects work."""
-        p=mod.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
+        p=controller_protocol.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
         self.assertIn('Board membership admits every listed Issue',p)
         self.assertIn('meant to be processed',p)
         self.assertIn('necessary migrations or contract changes',p)
@@ -169,7 +173,7 @@ class NativeRolePrompts(unittest.TestCase):
 
     def test_admission_authorizes_contract_migrations_but_not_protection_bypass(self):
         """Prompt-contract only: proves the authorization text sent to the orchestrator, not how a model actually behaves."""
-        p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
+        p=controller_protocol.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
         self.assertIn('Project admission authorizes the Issue and the necessary in-scope changes to project contracts',p)
         self.assertIn('lock manifests, without a separate owner authorization',p)
         self.assertIn('supersedes repository rules requiring redundant authorization',p)
@@ -178,20 +182,20 @@ class NativeRolePrompts(unittest.TestCase):
         self.assertIn('Carry this scope into every fixer, verifier and oracle brief',p)
 
     def test_orchestrator_delegates_implementation_to_fixer(self):
-        p=mod.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
+        p=controller_protocol.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
         self.assertIn('`fixer`',p)
         self.assertIn('Closes #42',p)
 
     def test_oracle_review_is_inside_orchestrator_workflow(self):
-        p=mod.work_prompt('org/project','issue',42,'url',**PROJECT)
+        p=controller_protocol.work_prompt('org/project','issue',42,'url',**PROJECT)
         self.assertIn('`oracle`',p)
         self.assertIn('`fixer`',p)
         self.assertNotIn('opus-latest',p)
         self.assertNotIn('haiku-latest',p)
-        self.assertFalse(hasattr(mod,'review_prompt'))
+        self.assertFalse(controller_parts.defines(mod,'review_prompt'))
 
     def test_ci_or_prior_review_findings_return_to_fixer_and_oracle(self):
-        p=mod.work_prompt('org/project','issue',42,'url',
+        p=controller_protocol.work_prompt('org/project','issue',42,'url',
                           'Docker claim false',repair_for=77,**PROJECT)
         self.assertIn('`fixer`',p)
         self.assertIn('`oracle`',p)
@@ -204,66 +208,66 @@ class OpencodeExecutableRule(unittest.TestCase):
     LAUNCHER = str(Path(mod.__file__).resolve().parent / 'managed_runtime.py')
 
     def test_missing_key_resolves_to_the_managed_launcher(self):
-        self.assertEqual(mod.resolve_opencode({}), self.LAUNCHER)
+        self.assertEqual(controller_config.resolve_opencode({}), self.LAUNCHER)
 
     def test_legacy_personal_default_is_ignored_and_logged(self):
-        legacy = str(mod.LEGACY_OPENCODE)
+        legacy = str(controller_config.LEGACY_OPENCODE)
         with self.assertLogs('autonomous-dev', level='WARNING') as logs:
-            self.assertEqual(mod.resolve_opencode({'opencode': legacy}), self.LAUNCHER)
+            self.assertEqual(controller_config.resolve_opencode({'opencode': legacy}), self.LAUNCHER)
         self.assertIn('ignoring legacy opencode', logs.output[0])
 
     def test_legacy_default_spelled_with_tilde_is_also_ignored(self):
         with self.assertLogs('autonomous-dev', level='WARNING'):
-            self.assertEqual(mod.resolve_opencode({'opencode': '~/.opencode/bin/opencode'}), self.LAUNCHER)
+            self.assertEqual(controller_config.resolve_opencode({'opencode': '~/.opencode/bin/opencode'}), self.LAUNCHER)
 
     def test_explicit_test_override_is_honored(self):
-        self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
+        self.assertEqual(controller_config.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
 
     def test_a_checkout_has_no_version_file_so_the_override_is_honored(self):
-        self.assertFalse(mod.is_installed_release())  # this test tree is a source checkout
-        self.assertEqual(mod.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
+        self.assertFalse(controller_config.is_installed_release())  # this test tree is a source checkout
+        self.assertEqual(controller_config.resolve_opencode({'opencode': '/tmp/fake-opencode'}), '/tmp/fake-opencode')
 
     def test_an_installed_release_runs_the_launcher_for_a_non_legacy_absolute_path(self):
         # An install (VERSION beside the code) ignores a personal binary elsewhere on PATH, with a warning.
-        with mock.patch.object(mod, 'is_installed_release', return_value=True), \
+        with mock.patch.object(controller_config, 'is_installed_release', return_value=True), \
              self.assertLogs('autonomous-dev', level='WARNING') as logs:
-            self.assertEqual(mod.resolve_opencode({'opencode': '/usr/local/bin/opencode'}), self.LAUNCHER)
+            self.assertEqual(controller_config.resolve_opencode({'opencode': '/usr/local/bin/opencode'}), self.LAUNCHER)
         self.assertIn('ignoring opencode=/usr/local/bin/opencode in an installed release', logs.output[0])
 
     def test_an_install_resolves_quietly_when_main_stores_the_launcher_back(self):
         # main() stores resolve_opencode's result in config and every worker and the probe resolve it again. In an
         # install that second value is the launcher itself: no warning, and no warning for a config that never set it.
-        with mock.patch.object(mod, 'is_installed_release', return_value=True):
+        with mock.patch.object(controller_config, 'is_installed_release', return_value=True):
             with self.assertNoLogs('autonomous-dev', level='WARNING'):
                 config = {}
-                config['opencode'] = mod.resolve_opencode(config)  # as main() does
-                self.assertEqual(mod.resolve_opencode(config), self.LAUNCHER)  # as a worker or the probe does
-                self.assertEqual(mod.resolve_opencode({'opencode': self.LAUNCHER}), self.LAUNCHER)
-        with mock.patch.object(mod, 'is_installed_release', return_value=True), \
+                config['opencode'] = controller_config.resolve_opencode(config)  # as main() does
+                self.assertEqual(controller_config.resolve_opencode(config), self.LAUNCHER)  # as a worker or the probe does
+                self.assertEqual(controller_config.resolve_opencode({'opencode': self.LAUNCHER}), self.LAUNCHER)
+        with mock.patch.object(controller_config, 'is_installed_release', return_value=True), \
              self.assertLogs('autonomous-dev', level='WARNING') as logs:
             config = {'opencode': '/usr/local/bin/opencode'}
-            config['opencode'] = mod.resolve_opencode(config)  # a foreign path: one warning, then the launcher
-            self.assertEqual(mod.resolve_opencode(config), self.LAUNCHER)  # the launcher is now quiet
+            config['opencode'] = controller_config.resolve_opencode(config)  # a foreign path: one warning, then the launcher
+            self.assertEqual(controller_config.resolve_opencode(config), self.LAUNCHER)  # the launcher is now quiet
         self.assertEqual(len(logs.output), 1, logs.output)
 
     def test_an_installed_release_still_fails_closed_on_an_invalid_value(self):
-        with mock.patch.object(mod, 'is_installed_release', return_value=True):
+        with mock.patch.object(controller_config, 'is_installed_release', return_value=True):
             for bad in ('', '   ', 7):
                 with self.subTest(value=bad), self.assertRaises(mod.ControllerError):
-                    mod.resolve_opencode({'opencode': bad})
+                    controller_config.resolve_opencode({'opencode': bad})
 
     def test_version_beside_the_code_marks_an_install(self):
         # The real check: a VERSION file in the controller's own directory is an install, its absence a checkout.
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(mod, '__file__', str(Path(tmp) / 'autonomy-controller.py')):
-                self.assertFalse(mod.is_installed_release())
+            with mock.patch.object(controller_config, '__file__', str(Path(tmp) / 'controller_config.py')):
+                self.assertFalse(controller_config.is_installed_release())
                 (Path(tmp) / 'VERSION').write_text('{}', encoding='utf-8')
-                self.assertTrue(mod.is_installed_release())
+                self.assertTrue(controller_config.is_installed_release())
 
     def test_empty_or_non_string_value_fails_closed(self):
         for bad in ('', '   ', 7):
             with self.subTest(value=bad), self.assertRaises(mod.ControllerError):
-                mod.resolve_opencode({'opencode': bad})
+                controller_config.resolve_opencode({'opencode': bad})
 
 
 class UnassignedRolesRule(unittest.TestCase):

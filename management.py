@@ -2307,7 +2307,7 @@ def _session_doc(install_root: Path, session_id: str) -> dict:
 
 def _is_ticket_root(title: str | None, project: str, checkpoint: dict) -> bool:
     """True when the session's title is the controller's guarded root for the checkpoint: exactly
-    "<project> <kind> #<number> [guard:<a>-<b>]" (autonomy-controller.py `--title`, opencode-project-safe.py
+    "<project> <kind> #<number> [guard:<a>-<b>]" (controller_execution.py `--title`, opencode-project-safe.py
     `_root_title_pattern`). The project name and kind must match, not only the number, so another project's
     same-numbered root is not claimed."""
     number = _int_or_none(checkpoint.get('number'))
@@ -3044,13 +3044,23 @@ def config_revision(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+_CONTROLLER = None
+
+
 def _controller_module():
-    """autonomy-controller.py loaded once, for its validate_config (the one config rule)."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('autocontroller_settings', PROGRAM_ROOT / 'autonomy-controller.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    """autonomy-controller.py loaded once, for its validate_config (the one config rule).
+
+    Cached: its controller_*.py parts stay in sys.modules, so loading the file again after an update would pair a new
+    entry point with the old parts in a web process that has not restarted.
+    """
+    global _CONTROLLER
+    if _CONTROLLER is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('autocontroller_settings', PROGRAM_ROOT / 'autonomy-controller.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CONTROLLER = module
+    return _CONTROLLER
 
 
 CREDENTIAL_WORDS = frozenset({'KEY', 'APIKEY', 'AUTH', 'AUTHORIZATION', 'BEARER', 'COOKIE', 'PASSPHRASE', 'PWD',
@@ -4831,7 +4841,7 @@ def _release_view(coord: dict) -> dict:
     qual = coord.get('qualification') if isinstance(coord.get('qualification'), dict) else {}
     request = coord.get('request') if isinstance(coord.get('request'), dict) else None
     tag = _text(coord.get('tag')) or _text(request.get('tag') if request else None)
-    # The controller binds approval to the candidate SHA (autonomy-controller.py). With no candidate there is no phrase
+    # The controller binds approval to the candidate SHA (controller_release_publication.py). With no candidate there is no phrase
     # the controller would accept, so approval is null (item 9): the qualification SHA is never used for it.
     sha = _text(coord.get('candidate'))
     approval = None

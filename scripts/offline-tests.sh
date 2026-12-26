@@ -43,7 +43,7 @@ chmod 700 -- "$TMP" "$TMP/home"
 # controller/OpenCode/Engram state. The suite is often run from a shell that is itself
 # inside a controller-managed OpenCode session, so the ambient AUTOCONTROLLER_*,
 # AUTONOMY_*, OPENCODE_*, OPENCODE and ENGRAM_* variables are removed too. Otherwise
-# ProjectWorker.env() (which copies os.environ) would pass them into the fake agent
+# WorkerState.env() (which copies os.environ) would pass them into the fake agent
 # (for example AUTOCONTROLLER_LEARNING_INSTRUCTIONS would give a selection session a
 # learning grant). The E2E tests also remove these prefixes per test (see E2EBase).
 export HOME="$TMP/home"

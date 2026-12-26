@@ -327,6 +327,7 @@ class World:
         is committed instead; its archives must be registered by the test. v1_runtime=True models a release from before
         the runtime lock: its committed program list has no runtime.lock.json, so its PROGRAM.json does not declare one.
         """
+        label = text  # `text` is replaced below; every program file carries the release's own label
         for name in ra.EXECUTABLE_PROGRAM_FILES:
             if name == 'release_artifacts.py':
                 # A release must declare real lists, so the staged set can be read and validated.
@@ -360,7 +361,7 @@ class World:
                 (self.src_repo / name).write_text(storage_text, encoding='utf-8')
                 continue
             body = 'SCHEMA_READ_WRITE = (1, 2, 3, 4, 5, 6)\n' if name == 'storage.py' else ''
-            (self.src_repo / name).write_text(f'# {name} {text}\n{body}')
+            (self.src_repo / name).write_text(f'# {name} {label}\n{body}')
         for name in ra.DATA_PROGRAM_FILES:
             if name == 'runtime.lock.json':
                 continue  # a lock is JSON and only present when runtime_lock is given (below)

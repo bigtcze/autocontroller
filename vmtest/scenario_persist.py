@@ -248,7 +248,7 @@ def _no_model_session(ctx) -> None:
 
     Two independent checks, both fail-closed:
     - the controller journal has no 'starting ... #' line (a paid run is logged at that point,
-      autonomy-controller.py `ProjectWorker.run_wrapper`);
+      controller_execution.py `Execution.run_wrapper`);
     - the managed runtime's session list (GET /api/session through the pinned launcher, the same read-only
       call the wrapper uses) is empty. An unreadable or malformed answer counts as a failure.
     """

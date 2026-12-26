@@ -20,6 +20,7 @@ ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
 import lifecycle as lc  # noqa: E402
 import lifecycle_service  # noqa: E402
+import controller_activation  # noqa: E402
 
 
 class _Event:
@@ -40,8 +41,8 @@ class StaleRequestTest(unittest.TestCase):
         self.state = base / 'state'
         self.state.mkdir(mode=0o700)
         self.lock = base / 'lifecycle.lock'
-        self.request = self.state / ctl.DRAIN_REQUEST
-        self.ready = self.state / ctl.DRAIN_READY
+        self.request = self.state / controller_activation.DRAIN_REQUEST
+        self.ready = self.state / controller_activation.DRAIN_READY
         ctl.json_atomic(self.request, {'nonce': 'n1', 'requested_at': time.time()})
 
     def hold(self):
@@ -52,36 +53,36 @@ class StaleRequestTest(unittest.TestCase):
         return handle
 
     def test_request_without_lock_file_is_stale(self):
-        self.assertTrue(ctl.read_drain_request(self.state, self.lock)['stale'])
-        self.assertFalse(ctl.drain_requested(self.state, self.lock))
+        self.assertTrue(controller_activation.read_drain_request(self.state, self.lock)['stale'])
+        self.assertFalse(controller_activation.drain_requested(self.state, self.lock))
 
     def test_request_with_unheld_lock_file_is_stale(self):
         self.lock.touch()
-        self.assertFalse(ctl.drain_requested(self.state, self.lock))
+        self.assertFalse(controller_activation.drain_requested(self.state, self.lock))
 
     def test_request_is_live_while_the_updater_holds_the_lock(self):
         self.hold()
-        self.assertTrue(ctl.drain_requested(self.state, self.lock))
-        self.assertEqual(ctl.read_drain_request(self.state, self.lock)['nonce'], 'n1')
+        self.assertTrue(controller_activation.drain_requested(self.state, self.lock))
+        self.assertEqual(controller_activation.read_drain_request(self.state, self.lock)['nonce'], 'n1')
 
     def test_stale_request_never_parks_or_publishes_ready(self):
-        ctl.sync_drain_ready(self.state, [Parked()], self.lock)
+        controller_activation.sync_drain_ready(self.state, [Parked()], self.lock)
         self.assertFalse(self.ready.exists())
 
     def test_live_request_publishes_ready_for_parked_workers(self):
         self.hold()
-        ctl.sync_drain_ready(self.state, [Parked()], self.lock)
+        controller_activation.sync_drain_ready(self.state, [Parked()], self.lock)
         self.assertEqual(json.loads(self.ready.read_text())['nonce'], 'n1')
 
     def test_probe_releases_the_lock_it_takes_for_a_stale_check(self):
         self.lock.touch()
-        ctl.lifecycle_lock_held(self.lock)
+        controller_activation.lifecycle_lock_held(self.lock)
         handle = self.lock.open('a')
         self.addCleanup(handle.close)
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)  # would raise if the probe leaked its lock
 
     def test_probe_never_creates_a_missing_lock_file(self):
-        ctl.lifecycle_lock_held(self.lock)
+        controller_activation.lifecycle_lock_held(self.lock)
         self.assertFalse(self.lock.exists())
 
 

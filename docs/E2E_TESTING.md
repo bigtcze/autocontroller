@@ -42,7 +42,7 @@ rm -rf -- "$H"
 | `tests/test_e2e_settled_completion.py` | 63 tests (issue #49; issue #258 unsafe-checkout recovery in `UnsafeCheckoutRecoveryTests`) through the real wrapper and real controller: a clean code run or selection skips the reconciliation turn and is released only after the controller's own evidence check; every unverified case (pending or late descendant, failed or non-`stop` root, missing or draft PR, selection without a decision, API outage during the probe, crash-left settled marker) reconciles the same root once; a selection that leaves the checkout dirty keeps its settled marker and the next pass applies its decision in one recovery turn; a selection that leaves the checkout detached keeps the marker, and each recovery turn the wrapper refuses to release ("Repository is not ready after recovery") is spaced by the exponential retry backoff, but its number is not bounded: turns continue until an operator switches the checkout back to the base branch (a selection has no task branch); an evidence-check failure keeps the marker with no resume; a branch without an upstream fails closed into one same-root reconciliation; `--release-settled` refusals; memory-grant cleanup; a selection recovery turn keeps its settled marker, so its human-input blocker is posted once, and one without a decision is backed off (issue #150). Described in the "Settled completion fast path" row below |
 | `tests/test_controller_candidate.py`, `tests/test_lifecycle_v1_updater.py` | Not E2E-harness modules. Candidate-mode activation and the real v1.0.0 updater (see [VALIDATION.md](VALIDATION.md)). The E2E suite runs against the activated `controller.db` in its private state directory. |
 | `tests/e2e_world.py` | Disposable world: temp state, bare remotes, real git clones, transport patch, memory socket guard, external-access guard. `World(tmp, real_wrapper=True)` selects the real wrapper; `E2E_ENGRAM_BINARY` selects the Engram binary |
-| `tests/e2e_github.py` | Stateful, multi-repo, thread-safe **GitHub service double** patched at the `gh` argv level (loaded from `autonomy-controller.py` by path) |
+| `tests/e2e_github.py` | Stateful, multi-repo, thread-safe **GitHub service double** patched at the `gh` argv level (in `controller_github.py`) |
 | `tests/e2e_agent.py` | **Scripted step engine** (`perform_step`), shared by the scripted wrapper double and the fake OpenCode. Learning operations go through the real `memory.cli()` launcher |
 | `tests/e2e_real_wrapper.py` | Launcher that loads `opencode-project-safe.py` by path and runs its `main()`. Only timing is shortened: `QUIET_SECONDS=0` and `time.sleep` capped at 0.05 s. The `--interrupt-owned` drain deadline (`INTERRUPT_DRAIN_SECONDS`) stays the product's 30 s, so every test that expects a drain to succeed keeps it. Only a test that expects the drain to fail sets `AUTONOMY_E2E_SHORT_DRAIN`, which makes the deadline 2 s and keeps that failure fast |
 | `tests/e2e_opencode.py` | **Fake OpenCode V2 CLI** used only by the real wrapper: `api` discovery, session list/get, interrupt, `run --title`, `run --session`, and a stateful active-session model (owned root, nested descendants, foreign roots, poll-driven lifetimes, interrupts, persisted API faults). Unmodelled forms exit 97 |
@@ -99,7 +99,7 @@ Each Issue #4 scenario, the tests that cover it, and what is simulated.
 ### Maintenance due rule, as tested
 
 The controller starts a maintenance release only when all of these hold (from
-`autonomy-controller.py` `release_facts` and `release_policy.gate_decision`):
+`controller_release_facts.py` `release_facts` and `release_policy.gate_decision`):
 
 - release is enabled and there is a baseline release;
 - the baseline is at least `maintenance_days` old (default 14);
@@ -222,7 +222,7 @@ launcher. The token comparison itself happens inside `memory.cli()`.
   test it appears in depends on GC timing. It does not fail the suite. It is not fixed
   here because product code is out of scope for this PR.
 - Inherited and latent, not introduced by this PR (product code, out of scope here):
-  - `ProjectWorker.env()` (`autonomy-controller.py`) copies `os.environ`, then
+  - `WorkerState.env()` (`controller_state.py`) copies `os.environ`, then
     overwrites `AUTONOMY_PROJECT_ROOT`, `AUTONOMY_PROJECT_NAME`,
     `AUTONOMY_PENDING_MARKER` and `AUTONOMY_OPENCODE`. `run_wrapper` then overwrites
     `AUTONOMY_PHASE`. Other `AUTONOMY_*` names pass through unchanged.

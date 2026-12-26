@@ -32,6 +32,8 @@ ROOT_FILES = ('onboarding.py', 'autonomy-controller.py', 'bootstrap_policy.py', 
               'config.example.json')
 # The lifecycle_*.py parts that lifecycle.py imports eagerly (#158); a fixture tree needs every one of them.
 ROOT_FILES += tuple(sorted(p.name for p in Path(__file__).resolve().parent.parent.glob('lifecycle_*.py')))
+# The same for the controller_*.py parts that autonomy-controller.py imports (#157).
+ROOT_FILES += tuple(sorted(p.name for p in Path(__file__).resolve().parent.parent.glob('controller_*.py')))
 TIMEOUT = 120
 
 

@@ -42,14 +42,14 @@ The tests use a simulated GitHub and Engram backend, and mostly a simulated Open
 
 `mise run typecheck` runs mypy (pinned in `mise.toml`; dev/CI only, never a runtime dependency; the `pipx:mypy` backend needs the pinned `uv`). It is incremental: only the modules listed in `mypy.ini` are checked, and new modules join when they are typed. It runs two invocations:
 
-- **Core** (`mypy.ini`): `storage.py` and its `storage_*.py` parts, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in the `storage_*.py` domain modules, exported by `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. Inside the checked modules, mypy checks the signatures and consumers of every shape, and the RetryEntry, Recovery, Backoff and ReleaseCoordinator loaders. The Checkpoint and Marker loaders and the legacy imports build dynamic dicts and cast, so mypy does not check their keys or values. autonomy-controller.py's use of the shapes is not checked yet.
+- **Core** (`mypy.ini`): `storage.py` and its `storage_*.py` parts, `github_api.py`, `ai_quota.py`, `release_policy.py`, `native_agents.py`, `state_copy.py`, `dco.py` and `bootstrap_policy.py`. Every function in these modules must be annotated (`disallow_untyped_defs`). The controller's storage shapes are TypedDicts in the `storage_*.py` domain modules, exported by `storage.py` (`Checkpoint`, `RetryEntry`, `Recovery`, `Backoff`, `Marker`, `ReleaseCoordinator`, `ProjectEntry`), with `Literal` for closed sets. Inside the checked modules, mypy checks the signatures and consumers of every shape, and the RetryEntry, Recovery, Backoff and ReleaseCoordinator loaders. The Checkpoint and Marker loaders and the legacy imports build dynamic dicts and cast, so mypy does not check their keys or values. the controller's use of the shapes is not checked yet.
 - **Web** (`web_app.py`): checked with the private web venv's interpreter (install it with `python3 management.py web-env install`, then `web-env verify`). It is checked for types but its route handlers are not annotated, because FastAPI turns return annotations into response models and that would change `web/openapi.json`. The shared `ERR_*` response maps are typed.
 
 mypy reports a mistyped TypedDict key on subscript access (`coord["tag"] = ...`), but not a mistyped key in `.get("...")`.
 
 Type checking does not cover the modules below. Imports from them are followed silently, so errors inside them are not reported, and callers inside them are not checked against the shapes:
 
-- `autonomy-controller.py`, `opencode-project-safe.py`, the `guard_*.py` and `lifecycle_*.py` modules, `lifecycle.py`, `management.py`, `memory.py`, `onboarding.py`, `managed_runtime.py`, `opencode_probe.py`, `release_artifacts.py`, `task_tools.py` and `ast_grep_tools.py`;
+- `autonomy-controller.py`, `opencode-project-safe.py`, the `controller_*.py`, `guard_*.py` and `lifecycle_*.py` modules, `lifecycle.py`, `management.py`, `memory.py`, `onboarding.py`, `managed_runtime.py`, `opencode_probe.py`, `release_artifacts.py`, `task_tools.py` and `ast_grep_tools.py`;
 - `tests/`, `scripts/` and `vmtest/`.
 
 To move a module into the checked set:
@@ -62,7 +62,7 @@ To move a module into the checked set:
    the contract test compares them exactly.
 4. Remove it from the unchecked list above.
 
-Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`, `release_artifacts.py`, `opencode_probe.py`), then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`, and last `autonomy-controller.py`, which adopts the storage shapes at its call sites.
+Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`, `release_artifacts.py`, `opencode_probe.py`), then `memory.py`, `managed_runtime.py`, `lifecycle.py` and `management.py`, and last `autonomy-controller.py` with its `controller_*.py` parts, which adopts the storage shapes at its call sites.
 
 ## Test suites
 

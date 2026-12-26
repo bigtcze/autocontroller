@@ -36,7 +36,7 @@ AGENTS_RULE = (
 )
 
 # The final-review output contract (issue #171). Single source: the Oracle prompt, the Orchestrator's delegation
-# bullet and the controller's work prompt all embed this text, and autonomy-controller.py's OUTCOME_LINE regex
+# bullet and the controller's work prompt all embed this text, and controller_protocol.py's OUTCOME_LINE regex
 # matches exactly the line it names. It overrides any other verdict format a delegator requests.
 ORACLE_OUTCOME_CONTRACT = (
     'Final-review output contract (it overrides any other verdict format a delegator requests): '

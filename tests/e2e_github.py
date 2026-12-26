@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location('e2e_ctl', str(ROOT / 'autonomy-controller.py'))
 ctl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ctl)
+import controller_base  # noqa: E402
+import controller_github  # noqa: E402
 
 REQUIRED_WORKFLOW = 'required.yml'
 # Live GitHub: `projectV2` exists only under `... on ProjectV2Owner`, never directly on RepositoryOwner.
@@ -482,7 +484,7 @@ class FakeGitHub:
         status, value = self._txn(change)
         if status == 'error':
             if isinstance(value, _GhFailure):
-                raise ctl.GhCommandFailed(value.message, value.stdout)
+                raise controller_base.GhCommandFailed(value.message, value.stdout)
             raise ctl.ControllerError(str(value))
         if self._lose_responses and self._is_mutating(argv) and self._lose_responses[0] in ' '.join(argv):
             # The write committed on GitHub, but the HTTP response never reached the controller.
@@ -1208,5 +1210,5 @@ def patch_targets(store: FakeGitHub):
 
 
 # Captured once at import, before any test patches them, so patching is never nested.
-_REAL_COMMAND = ctl.command
+_REAL_COMMAND = controller_github.command
 _REAL_RUN = subprocess.run

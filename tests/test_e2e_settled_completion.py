@@ -17,6 +17,9 @@ import controller_db as cdb
 import e2e_world as ew
 from test_e2e_active_sessions import ActiveSessionBase, WRAPPER_RC_BLOCKED, pr_action
 from test_e2e_controller import R, SHA_ISSUE
+import controller_github  # noqa: E402
+import controller_state  # noqa: E402
+import controller_gates  # noqa: E402
 
 ORACLE_APPROVE = {'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head',
                   'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}
@@ -57,14 +60,14 @@ class NormalCompletionTests(SettledBase):
         issue = self.add_backlog('Feature checkpoint crash window')
         self.selection_then_code(issue, self.finish_pr_code(issue), resume_plans=[{}])
         self.drive('alpha', 1)
-        save = ew.ctl.ProjectWorker.save_checkpoint
+        save = controller_state.WorkerState.save_checkpoint
 
         def fail_ci(worker, checkpoint):
             if checkpoint.get('phase') == 'ci':
                 raise RuntimeError('simulated crash before CI checkpoint')
             save(worker, checkpoint)
 
-        with patch.object(ew.ctl.ProjectWorker, 'save_checkpoint', fail_ci):
+        with patch.object(controller_state.WorkerState, 'save_checkpoint', fail_ci):
             with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
                 self.drive('alpha', 1)
         checkpoint = self.checkpoint()
@@ -158,7 +161,7 @@ class ReconciliationFallbackTests(SettledBase):
         self.selection_then_code(issue, self.finish_pr_code(issue, pr=False), resume_plans=[{}])
         self.drive('alpha', 1)  # selection
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        related_pr = ew.ctl.ProjectWorker.related_pr
+        related_pr = controller_gates.Gates.related_pr
         calls = 0
 
         def throttle_after_wrapper(worker, *args, **kwargs):
@@ -168,7 +171,7 @@ class ReconciliationFallbackTests(SettledBase):
                 raise throttle
             return related_pr(worker, *args, **kwargs)
 
-        with patch.object(ew.ctl.ProjectWorker, 'related_pr', throttle_after_wrapper):
+        with patch.object(controller_gates.Gates, 'related_pr', throttle_after_wrapper):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
                 self.drive('alpha', 1)  # pre-wrapper lookup succeeds; settled evidence lookup throttles
         self.assertEqual(calls, 2)
@@ -389,7 +392,7 @@ class RejectionReasonTests(SettledBase):
                                     self.finish_pr_code(issue, pr=False), fresh])
         self.world.script_resume('alpha', 'code', [{'git': [['switch', '-q', 'main']]}])
         self.drive('alpha', 2)  # selection; coding, rejected because it has no PR
-        self.world.worker('alpha').request_fresh_root('timeout')
+        self.world.worker('alpha').budget.request_fresh_root('timeout')
         self.drive('alpha', 1)  # fresh root: opens the PR, detaches HEAD, then needs a reconciliation turn
         old, new = [s['session_id'] for s in self.sessions('code')]
         self.assertEqual(self.resumes_into(old), [])
@@ -411,8 +414,8 @@ class RejectionReasonTests(SettledBase):
         worker = self.world.worker('alpha')
 
         def git(*argv):
-            ew.ctl.command(['git', '-C', str(worker.directory), *argv])
-        real = ew.ctl.command
+            controller_github.command(['git', '-C', str(worker.state.directory), *argv])
+        real = controller_github.command
         pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
 
         def failing(*names):
@@ -420,27 +423,27 @@ class RejectionReasonTests(SettledBase):
                 if any(name in argv for name in names):
                     raise ew.ctl.ControllerError('simulated Git failure')
                 return real(argv, *args, **kwargs)
-            return patch.object(ew.ctl, 'command', run)
+            return patch.object(controller_github, 'command', run)
         for names in (('rev-list',), ('rev-list', 'for-each-ref')):  # a synced branch whose check cannot be read
             with self.subTest(names=names), failing(*names), self.assertRaises(ew.ctl.ControllerError):
-                worker.code_evidence_complete('issue', 1, pr)
-            self.assertEqual(worker.phase_rejection, '')
+                worker.gates.code_evidence_complete('issue', 1, pr)
+            self.assertEqual(worker.gates.phase_rejection, '')
         git('commit', '-q', '--allow-empty', '-m', 'local only')
-        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
-        self.assertIn('commits that are not pushed', worker.phase_rejection)
+        self.assertFalse(worker.gates.code_evidence_complete('issue', 1, pr))
+        self.assertIn('commits that are not pushed', worker.gates.phase_rejection)
         git('update-ref', '-d', 'refs/remotes/origin/main')
-        self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
-        self.assertIn('branch main has no usable upstream', worker.phase_rejection)
+        self.assertFalse(worker.gates.code_evidence_complete('issue', 1, pr))
+        self.assertIn('branch main has no usable upstream', worker.gates.phase_rejection)
 
     def test_reason_quoting_an_undecodable_file_name_can_be_stored_and_sent(self):
         from unittest.mock import patch
 
         worker = self.world.worker('alpha')
         pr = {'number': 1, 'state': 'open', 'draft': False, 'head': {'sha': SHA_ISSUE}}
-        with patch.object(worker, 'review_evidence', return_value=(None, 'file x\udcff\ndiffers', None)):
-            self.assertFalse(worker.code_evidence_complete('issue', 1, pr))
-        self.assertIn('file x? differs', worker.phase_rejection)
-        worker.phase_rejection.encode('utf-8')
+        with patch.object(worker.gates, 'review_evidence', return_value=(None, 'file x\udcff\ndiffers', None)):
+            self.assertFalse(worker.gates.code_evidence_complete('issue', 1, pr))
+        self.assertIn('file x? differs', worker.gates.phase_rejection)
+        worker.gates.phase_rejection.encode('utf-8')
 
     def test_unavailable_review_listing_starts_no_recovery_turn(self):
         from unittest.mock import patch
@@ -448,7 +451,7 @@ class RejectionReasonTests(SettledBase):
         issue = self.add_backlog('Feature infrastructure')
         self.selection_then_code(issue, self.finish_pr_code(issue, descendants=[]), resume_plans=[{}])
         self.drive('alpha', 2)  # selection; coding (settled, no oracle review)
-        with patch.object(ew.ctl.ProjectWorker, 'review_evidence',
+        with patch.object(controller_gates.Gates, 'review_evidence',
                           side_effect=ew.ctl.ControllerError('OpenCode review listing unavailable')):
             with self.assertRaises(ew.ctl.ControllerError):
                 self.drive('alpha', 1)
@@ -594,7 +597,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
             for argv in self.CASES[case][0]:
                 self.git(*argv)
             checkpoint = {k: v for k, v in self.checkpoint().items() if k != 'revision'}
-            worker.save_checkpoint({**checkpoint, 'phase': 'code'})  # a recovery phase that still owns the PR
+            worker.state.save_checkpoint({**checkpoint, 'phase': 'code'})  # a recovery phase that still owns the PR
         else:
             cdb.seed_checkpoint(worker, {
                 'kind': 'issue', 'number': issue, 'url': f'https://github.com/{R}/issues/{issue}', 'phase': 'code'})
@@ -605,14 +608,14 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         self.world.set_active_polls('ses_timed_out_root', 0)
         op._execution(self.world.e2e, 'ses_timed_out_root', 'interrupted', reason='user')  # stopped, not active
         self.seed_marker('ses_timed_out_root', title=title)
-        worker.request_fresh_root('timeout')
+        worker.budget.request_fresh_root('timeout')
         before = self.controller_state()
         root = self.marker_doc()['session_id']
         sessions_before = len(self.sessions('code'))
         resumes_before = len(self.resumes_into_any())
         self.expire_retries('alpha')
         self.drive('alpha', 1)  # due: the refused retire drops the timeout request and starts no turn
-        self.assertFalse(worker.fresh_root_due() is not None, 'the refused timeout request is dropped')
+        self.assertFalse(worker.budget.fresh_root_due() is not None, 'the refused timeout request is dropped')
         self.assertTrue(self.pending_marker().exists(), 'the root is stopped but kept: marker preserved')
         self.assertEqual(self.marker_doc()['session_id'], root, 'no fresh root replaces it')
         self.assertEqual(len(self.sessions('code')), sessions_before, 'no new root session')
@@ -650,7 +653,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         title = f'alpha code #{issue} [guard:timeout-2]'
         self.seed_root('ses_active_root', title=title, active_polls=-1, ignore_interrupts=True)
         self.seed_marker('ses_active_root', title=title)
-        worker.request_fresh_root('timeout')
+        worker.budget.request_fresh_root('timeout')
         before = self.controller_state()
         sessions_before = len(self.sessions('code'))
         rc, out = self.direct('--retire-timed-out-root', quota=True)  # the controller's mode: refuses from the observation
@@ -659,7 +662,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         self.assertTrue(self.pending_marker().exists(), 'the marker is preserved')
         self.expire_retries('alpha')
         self.drive('alpha', 1)
-        self.assertEqual(worker.fresh_root_due(), 'timeout', 'the timeout request is kept')
+        self.assertEqual(worker.budget.fresh_root_due(), 'timeout', 'the timeout request is kept')
         self.assertEqual(self.marker_doc()['session_id'], 'ses_active_root', 'the marker and root are kept')
         self.assertEqual(len(self.sessions('code')), sessions_before, 'no fresh root is started')
         self.assertEqual(self.resumes_into_any(), [], 'nothing is resumed')
@@ -683,7 +686,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         marker['resume_attempts'] = 2  # the old root's two admitted turns, as the issue describes
         self.pending_marker().write_text(json.dumps(marker, sort_keys=True), encoding='utf-8')
         self.assertEqual(self.marker_doc()['resume_attempts'], 2, 'the old root carries a nonzero count before replacement')
-        worker.request_fresh_root('timeout')
+        worker.budget.request_fresh_root('timeout')
         self.world.script_resume('alpha', 'code', [{'root_final': self.FINAL}])  # the one recovery turn leaves HEAD detached
         self.assertEqual(cdb.read_retries(worker), {}, 'no backoff before the replaced root runs')
         self.drive('alpha', 1)  # retire the old root; the fresh root opens the PR and needs one reconciliation turn
@@ -703,7 +706,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         from unittest.mock import patch
 
         self.reach_ci_then_break('operation')
-        real_command = ew.ctl.command
+        real_command = controller_github.command
         bad_reports = {
             'nonzero exit': ew.ctl.ControllerError('Command rc=2: --checkout-problem: simulated'),
             'non-JSON': '{not json',
@@ -717,7 +720,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
                         raise _report
                     return _report
                 return real_command(argv, *args, **kwargs)
-            with self.subTest(report=name), patch.object(ew.ctl, 'command', fake):
+            with self.subTest(report=name), patch.object(controller_github, 'command', fake):
                 with self.assertRaises(ew.ctl.ControllerError):
                     self.drive('alpha', 1)
                 self.assertEqual(self.checkpoint()['phase'], 'ci', 'the phase is kept')
@@ -759,7 +762,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         marker = self.marker_doc()
         marker.update(session_allocated=False, requested_title=f'alpha code #{issue}')
         self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
-        self.assertEqual(worker.observe_pending()['state'], 'unstarted', 'a never-allocated root is reported unstarted')
+        self.assertEqual(worker.execution.observe_pending()['state'], 'unstarted', 'a never-allocated root is reported unstarted')
         self.world.script('alpha', [{'git': self.CASES['detached'][1], 'root_final': self.FINAL,
                                      'output': 'repaired the checkout'}])
         self.drive('alpha', 2)
@@ -783,7 +786,7 @@ class UnsafeCheckoutRecoveryTests(SettledBase):
         marker = self.marker_doc()
         marker.update(session_allocated=False, requested_title=f'alpha code #{issue}', started=time.time() - 20000)
         self.pending_marker().write_text(json.dumps(marker), encoding='utf-8')
-        self.assertEqual(self.world.worker('alpha').observe_pending()['state'], 'unstarted')
+        self.assertEqual(self.world.worker('alpha').execution.observe_pending()['state'], 'unstarted')
         self.world.script('alpha', [{'git': self.CASES['detached'][1], 'root_final': self.FINAL,
                                      'output': 'repaired the checkout'}])
         self.drive('alpha', 2)
@@ -797,7 +800,7 @@ class RepairFastPathTests(SettledBase):
     """B2: the repair phase's fast path (gate at the repair call site)."""
 
     def seed_repair_checkpoint(self, original_pr: int) -> None:
-        self.world.worker('alpha').save_checkpoint({
+        self.world.worker('alpha').state.save_checkpoint({
             'kind': 'issue', 'number': 1, 'url': 'https://github.com/example-owner/alpha/issues/1',
             'phase': 'repair', 'pr_number': original_pr, 'repairing': True,
             'review_feedback': 'Fix failing main CI', 'retry_same_task': True})
@@ -857,7 +860,7 @@ class RepairFastPathTests(SettledBase):
                                     'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                     'descendants': [ORACLE_APPROVE], 'output': 'repair opened'}])
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        with patch.object(ew.ctl, 'repair_pr', side_effect=throttle):
+        with patch.object(controller_github, 'repair_pr', side_effect=throttle):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
                 self.drive('alpha', 1)
         cp = self.checkpoint()
@@ -1000,7 +1003,7 @@ class EvidenceFaultTests(SettledBase):
         from unittest.mock import patch
 
         def fault():
-            return patch.object(ew.ctl.ProjectWorker, 'review_evidence',
+            return patch.object(controller_gates.Gates, 'review_evidence',
                                 side_effect=ew.ctl.ControllerError('GitHub commit read failed'))
         r = self._evidence_fault_pass(patch_target=fault)
         self.assertEqual(r['marker'], 'settled', 'the settled marker is kept')
@@ -1020,7 +1023,7 @@ class EvidenceFaultTests(SettledBase):
         sessions_before = len(self.sessions())
         resumes_before = len([r for r in self.log_rows() if r.get('kind') == 'resume'])
         throttle = ew.ctl.GitHubRateLimited('core', time.time() + 60, 'primary')
-        with patch.object(ew.ctl.ProjectWorker, 'review_evidence', side_effect=throttle):
+        with patch.object(controller_gates.Gates, 'review_evidence', side_effect=throttle):
             with self.assertRaises(ew.ctl.GitHubRateLimited):
                 self.drive('alpha', 1)
         self.assertEqual(len(self.sessions()), sessions_before + 1, 'one wrapper run completed')
@@ -1244,7 +1247,7 @@ class SelectionRecoveryTurn(SettledBase):
                             recovery={'output': 'AUTOCONTROLLER_NO_ACTION'})
         self.drive('alpha', 2)
         worker = self.world.worker('alpha')
-        notice = worker.db.load_notices('alpha').get('selection-blocker-unconfirmed')
+        notice = worker.state.db.load_notices('alpha').get('selection-blocker-unconfirmed')
         self.assertIsNotNone(notice, 'the unconfirmed blocker is noticed')
         self.assertIn('blocker', notice['message'])
         self.assertEqual(len(self.sessions('selection')), 1, 'one paid selection')
@@ -1255,7 +1258,7 @@ class SelectionRecoveryTurn(SettledBase):
         self.assertFalse(self.pending_marker().exists(), 'the settled marker is released')
 
     def worker_rows(self, name: str) -> dict:
-        return self.world.worker(name).db.load_blockers(name)
+        return self.world.worker(name).state.db.load_blockers(name)
 
 
 if __name__ == '__main__':

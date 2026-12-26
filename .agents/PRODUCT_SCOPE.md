@@ -18,7 +18,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   one-time import of existing open Issues authored by the owner, members or
   collaborators, mandatory bootstrap Issue, config write, service enablement;
   `status`, `logs`, `doctor`, `memory`, `start`, `stop`, `add`.
-- **Controller** (`autonomy-controller.py`): one worker per repository, one
+- **Controller** (`autonomy-controller.py`, `controller_*.py`): one worker per repository, one
   active task per repository; checkpoint recovery; mandatory bootstrap gate;
   verified Renovate PRs first, with untouched green ones merged without an agent
   (issue #230); orchestrator-driven backlog selection from Project
@@ -115,6 +115,6 @@ is explicit; see `.agents/SECURITY.md`), bypassing protections.
   (bound to the controller pid and start ticks; required by update/rollback health checks),
   and the drain state files `state/drain.request`
   and `state/drain.ready` (the same names in the lifecycle parts and
-  `autonomy-controller.py`); the config keys `update_repository` and
+  `controller_activation.py`); the config keys `update_repository` and
   `release.blocker_label`; the archive layout `autocontroller-<tag>/` with its
   `VERSION` and `MANIFEST.sha256` files; and the `release-blocker` label (used for controller repair Issues, not as a release gate).

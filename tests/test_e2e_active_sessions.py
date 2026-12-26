@@ -690,7 +690,7 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
             self.worker = worker
 
         def exists(self):
-            return self.worker.fresh_root_due() is not None
+            return self.worker.budget.fresh_root_due() is not None
 
     def fresh_flag(self):
         return self._FreshRootRequest(self.world.worker('alpha'))
@@ -824,7 +824,7 @@ class FreshRootAfterRecoveryTimeoutTests(ActiveSessionBase):
         self.world.set_active_polls(root, 0)
         self.world.set_active_polls(self.world_child_id('explore'), 0)
         self.pending_marker().unlink()
-        self.world.worker('alpha').request_fresh_root('timeout')
+        self.world.worker('alpha').budget.request_fresh_root('timeout')
         self.expire_retries('alpha')
 
         self.world.cycle_timeout_seconds = 60
@@ -885,9 +885,9 @@ class PendingDeadlineTests(ActiveSessionBase):
         worker = self.world.worker('alpha')
         # The world's worker strips AUTONOMY_* from os.environ around each iteration, so the opt-in is added to this
         # worker's wrapper environment instead (every wrapper call uses self.env()).
-        worker_env = worker.env
-        with patch.object(worker, 'env', lambda: {**worker_env(), 'AUTONOMY_E2E_SHORT_DRAIN': '1'}), \
-             patch.object(worker, 'retire_root', wraps=worker.retire_root) as retire, \
+        worker_env = worker.state.env
+        with patch.object(worker.state, 'env', lambda: {**worker_env(), 'AUTONOMY_E2E_SHORT_DRAIN': '1'}), \
+             patch.object(worker.execution, 'retire_root', wraps=worker.execution.retire_root) as retire, \
              self.assertRaises(ew.ctl.ControllerError):
             worker.one_iteration()
         retire.assert_not_called()  # retirement is never attempted without a verified interrupt

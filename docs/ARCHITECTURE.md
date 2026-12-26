@@ -4,7 +4,7 @@ This page describes how AutoController is put together and which behaviours are 
 
 ## Components
 
-- **Controller (`autonomy-controller.py`).** A stdlib-only Python process, one worker per enabled project. It selects work, drives agent sessions, waits on GitHub state, enforces merge and release gates, and records checkpoints and retries.
+- **Controller (`autonomy-controller.py`, `controller_*.py`).** A stdlib-only Python process, one worker per enabled project. It selects work, drives agent sessions, waits on GitHub state, enforces merge and release gates, and records checkpoints and retries. `autonomy-controller.py` is the entry point; the parts hold one concern each (see [Controller modules](#controller-modules)).
 - **Safe wrapper (`opencode-project-safe.py`, `guard_*.py`).** Runs one OpenCode session for a project through the managed launcher, records its session and settles its result. The guard logic lives in the `guard_*.py` modules (see [Guard modules](#guard-modules)).
 - **Onboarding (`onboarding.py`).** Interactive setup of GitHub authorization, the repository, the dedicated Project, the required-check gate, the bootstrap Issue and the config.
 - **Web service (`management.py`, `web_app.py`, `autocontroller-web.service`).** An optional local HTTP API for status, diagnostics, recovery requests, logs, settings, native roles and `apply`. `management.py` is stdlib-only and holds the logic; `web_app.py` is a FastAPI adapter in a private hash-pinned venv. It reuses the lifecycle locks and helpers, and the controller does not depend on it. See [WEB.md](WEB.md).
@@ -243,6 +243,37 @@ Foreground work is not visible in the SSE state after a reconnect, a first conne
 ## State storage
 
 All controller state lives in one SQLite database, `state/controller.db` (mode 0600; `state/` is 0700). `storage.py` is its public interface and callers import only that module (see [Storage modules](#storage-modules)). Callers use typed operations: reads go through `Store`, and writes go through `with store.write() as tx:`, which runs one `BEGIN IMMEDIATE` transaction per call. Connections are per thread and use `foreign_keys=ON`, `synchronous=FULL`, `busy_timeout=5000` and `journal_mode=WAL`. Read-only opens (`status`, `doctor`, `remove` checks) use a `mode=ro` URI and never migrate or write. *Enforced.*
+
+### Controller modules
+
+`autonomy-controller.py` is the entry point. It keeps the command line, the controller lock, startup, activation, the failed-boot interruption and shutdown, and it re-exports the few names that `onboarding.py`, `lifecycle_release.py` and `management.py` load from it by path. The `controller_*.py` parts beside it hold the rest, one concern each. The module-level imports between parts have no cycles, no part imports the entry point, and every part is loaded when the entry point loads, so a running controller never picks up a part from a newer release. Parts ship before the entry point, each after the parts it imports. Cross-module use is module-qualified (`controller_github.gh_json(...)`), so a patch targets the module that owns a name; patching a re-exported name on the entry point does not change the controller.
+
+Each `ProjectWorker` builds one object per concern and passes it the objects it needs in its constructor. They share one `WorkerState`, which opens the project's `Store` on first use. No component holds a reference to `ProjectWorker`.
+
+| Module | Responsibility |
+| --- | --- |
+| `controller_base.py` | The logger, common paths, the error types and private JSON files |
+| `controller_github.py` | `gh` calls, the Project board, and issue, pull request, CI, tag and release reads |
+| `controller_protocol.py` | The prompts the controller sends and the strict parsing of agent answers |
+| `controller_config.py` | `config.json` validation, the OpenCode executable and the one-time OMO role import |
+| `controller_quota.py` | Shared AI availability: the quota tick, the production gate and the release model identity |
+| `controller_activation.py` | lifecycle.lock, the drain handshake and the readiness marker of the running controller |
+| `controller_state.py` | `WorkerState`: identity, configuration, checkpoint, retries, notices and pauses of one project |
+| `controller_checkout.py` | `Checkout`: neutrality, unpushed work, the commit hook and cleanup |
+| `controller_stall.py` | `StallWatch`: detection of a stalled model request |
+| `controller_recovery.py` | `RecoveryBudget`: progress evidence, attempt count and fresh-root requests of one owned task |
+| `controller_recovery_request.py` | `RecoveryMailbox` and `RecoveryRequests`: the operator recovery request file and its processing |
+| `controller_execution.py` | `Execution`: start, observation, interruption and retirement of the owned agent execution |
+| `controller_gates.py` | `Gates`: code, review, clarification, Renovate and CI evidence for one owned pull request |
+| `controller_tasks.py` | `Tasks`: start, defer, restore, migrate and complete an owned task |
+| `controller_selection.py` | `Selection`: the Issue snapshot, the choice, blockers and authorized replies |
+| `controller_release_decision.py` | `ReleaseDecision`: tool-free release model runs and the parsed answer |
+| `controller_release_facts.py` | `ReleaseFacts`: the baseline release, unreleased pull requests and their attribution |
+| `controller_release_workflow.py` | `ReleaseWorkflow`: the state of the release workflow and the repair Issues for a broken one |
+| `controller_release_ticket.py` | `ReleaseTicket`: discovery, creation, admission, holds and stored state of the coordinator Issue |
+| `controller_release_publication.py` | `ReleasePublication`: tag and notes, qualification, approval, publication and verification |
+| `controller_release.py` | `ReleaseCoordinator`: when a release is due and which phase runs next |
+| `controller_worker.py` | `ProjectWorker`: wires the components, one iteration of work and the pause between iterations |
 
 ### Guard modules
 

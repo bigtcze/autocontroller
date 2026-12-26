@@ -9,7 +9,7 @@ Writes are staged next to the destination and atomically replaced.
 `operation` is the only place that takes lifecycle.lock (blocking) and onboarding.lock together. It is taken by
 update and rollback (lifecycle.py), uninstall and remove (lifecycle_removal), recover (lifecycle_transition) and the
 onboarding apply (onboarding.py). Other takers: `_create_fresh_database` (lifecycle_database) and the controller's
-activation (autonomy-controller.py), both non-blocking; onboarding.py also takes onboarding.lock directly.
+activation (controller_activation.py), both non-blocking; onboarding.py also takes onboarding.lock directly.
 `_lifecycle_lock_held` only probes."""
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ def _read_json(path: Path):
 def _lifecycle_lock_held(lock: Path) -> bool:
     """Read-only probe: True only while an operation holds lifecycle.lock. Never creates the file.
 
-    Mirrors autonomy-controller.lifecycle_lock_held: a missing file is not held.
+    Mirrors controller_activation.lifecycle_lock_held: a missing file is not held.
     """
     try:
         fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW)

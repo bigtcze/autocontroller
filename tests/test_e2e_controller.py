@@ -19,6 +19,11 @@ import e2e_world as ew
 import storage
 from controller_db import ensure_db, read_quota
 import controller_db as cdb
+import controller_github  # noqa: E402
+import controller_state  # noqa: E402
+import controller_release  # noqa: E402
+import controller_release_decision  # noqa: E402
+import controller_worker  # noqa: E402
 
 R = 'example-owner/alpha'
 SHA_ISSUE = 'c1' * 20
@@ -843,7 +848,7 @@ class IdleReadCostTests(E2EBase):
     def _gh_calls_of_one_pass(self) -> list:
         """gh CLI invocations of one `one_iteration` pass (the seams used by ProjectWorker)."""
         calls = []
-        fake_command, fake_run = ew.ctl.command, ew.ctl.subprocess.run
+        fake_command, fake_run = controller_github.command, ew.ctl.subprocess.run
 
         def command(argv, **kwargs):
             if argv[:1] == ['gh']:
@@ -855,7 +860,7 @@ class IdleReadCostTests(E2EBase):
                 calls.append(list(argv))
             return fake_run(argv, *args, **kwargs)
 
-        with unittest.mock.patch.object(ew.ctl, 'command', new=command), \
+        with unittest.mock.patch.object(controller_github, 'command', new=command), \
              unittest.mock.patch.object(ew.ctl.subprocess, 'run', new=run):
             self.expire_retries('alpha')
             self.world.worker('alpha').one_iteration()
@@ -940,7 +945,7 @@ class ReleaseWhileBugWorkTests(E2EBase):
             if not pending:
                 raise AssertionError(f'unscripted ai_text call: {title}')
             return pending.pop(0)
-        patch = unittest.mock.patch.object(ew.ctl.ProjectWorker, 'ai_text', autospec=True, side_effect=fake_ai)
+        patch = unittest.mock.patch.object(controller_release_decision.ReleaseDecision, 'ai_text', autospec=True, side_effect=fake_ai)
         patch.start()
         self.addCleanup(patch.stop)
         return calls
@@ -970,12 +975,12 @@ class ReleaseWhileBugWorkTests(E2EBase):
         ai_before_work = len(ai)
         # Contract: release_step never runs while engineering work (a non-coordinator item) is open.
         open_release_calls = []
-        real_release_step = ew.ctl.ProjectWorker.release_step
+        real_release_step = controller_release.ReleaseCoordinator.release_step
         def spy_release_step(worker, items, ai_allowed=True):
             if any(i['number'] != number and i['status'] != 'Done' for i in items):
                 open_release_calls.append([i['number'] for i in items])
             return real_release_step(worker, items, ai_allowed=ai_allowed)
-        self.enterContext(unittest.mock.patch.object(ew.ctl.ProjectWorker, 'release_step', spy_release_step))
+        self.enterContext(unittest.mock.patch.object(controller_release.ReleaseCoordinator, 'release_step', spy_release_step))
 
         # A new bug Issue is admitted. The next iterations run the normal work session.
         bug = self.gh.add_issue(R, title='Bug: crash', body='Fix the crash', project='example-owner/1',
@@ -1145,7 +1150,7 @@ class CheckpointAndQuotaTests(E2EBase):
         self.world.script('alpha', [{'output': 'HTTP 429 quota exceeded', 'rc': 1}])
         self.world.script('beta', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
         self.drive('alpha', 1)
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
         self.drive('beta', 1)
         self.assertEqual([s['project'] for s in self.sessions()], ['alpha', 'beta'])
 
@@ -1162,7 +1167,7 @@ class CheckpointAndQuotaTests(E2EBase):
         self.assertIsNotNone(marker_row(), 'the failed dispatch retains its marker until it is verified')
         checkpoint = self.checkpoint()
         self.assertEqual((checkpoint['kind'], checkpoint['number']), ('issue', issue))
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
         first_code = self.sessions('code')[0]
 
         # During ordinary error backoff, even a verified unstarted marker must not re-admit the task.
@@ -1234,7 +1239,7 @@ class CrashRecoveryTests(E2EBase):
         worker = self.restart()
         clock = [1_000.0]
         attempts = []
-        fake_command = ew.ctl.command
+        fake_command = controller_github.command
         api = ew.ctl.github_api
 
         def runner(argv, **kwargs):
@@ -1252,7 +1257,7 @@ class CrashRecoveryTests(E2EBase):
 
         def command(argv, **kwargs):
             if argv[:3] == ['gh', 'pr', 'merge']:
-                rc, out, error = ew.ctl.gh_call(argv, **kwargs)
+                rc, out, error = controller_github.gh_call(argv, **kwargs)
                 self.fail(f'expected a typed GitHub throttle, got rc={rc}: {out} {error}')
             return fake_command(argv, **kwargs)
 
@@ -1260,16 +1265,16 @@ class CrashRecoveryTests(E2EBase):
         state = ensure_db(self.world.state / storage.DB_NAME)
         budget_store = storage.Store(state)
         self.addCleanup(budget_store.close)
-        budget.configure(budget_store, stop=worker.stop)
-        with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(ew.ctl, 'command', command):
+        budget.configure(budget_store, stop=worker.state.stop)
+        with unittest.mock.patch.object(api, 'API', budget), unittest.mock.patch.object(controller_github, 'command', command):
             with self.assertRaises(ew.ctl.GitHubRateLimited) as caught:
                 worker.one_iteration()
         self.assertTrue(caught.exception.dispatched)
         self.assertEqual(self.checkpoint(), checkpoint)
         self.assertEqual(cdb.read_retries(worker), {})
-        self.assertEqual(worker.db.load_backoff('alpha')['failures'], 0)
+        self.assertEqual(worker.state.db.load_backoff('alpha')['failures'], 0)
         # A GitHub rate limit must not write any AI quota state into controller.db: the quota stays the empty open state.
-        quota = read_quota(worker.state_home / storage.DB_NAME, {}) or {}
+        quota = read_quota(worker.state.state_home / storage.DB_NAME, {}) or {}
         self.assertFalse(quota.get("legacy_blocked"))
         self.assertEqual(quota.get("models"), {})
         self.assertEqual(quota.get("sources"), {})
@@ -1280,12 +1285,12 @@ class CrashRecoveryTests(E2EBase):
         restored = api.Budget(clock=lambda: clock[0], runner=runner)
         restored_store = storage.Store(state)
         self.addCleanup(restored_store.close)
-        restored.configure(restored_store, stop=worker.stop)
+        restored.configure(restored_store, stop=worker.state.stop)
         self.assertEqual(restored.cooldowns['secondary']['until'], 1_060.0)
         clock[0] = 1_061.0
         merge_sha = self.gh.pr(R, pr)['merge_commit_sha']
         self.gh.set_run(R, merge_sha, 'completed', 'success')
-        with unittest.mock.patch.object(api, 'API', restored), unittest.mock.patch.object(ew.ctl, 'command', command):
+        with unittest.mock.patch.object(api, 'API', restored), unittest.mock.patch.object(controller_github, 'command', command):
             worker.one_iteration()
             self.assertEqual(self.checkpoint()['phase'], 'postmerge')
             worker.one_iteration()
@@ -1344,10 +1349,10 @@ class RenovateDeterministicMergeTests(E2EBase):
         return pr
 
     def _route(self, pr: int) -> str:
-        return self.restart().renovate_route(pr, ew.ctl.gh_json('api', f'repos/{R}/pulls/{pr}'))
+        return self.restart().gates.renovate_route(pr, controller_github.gh_json('api', f'repos/{R}/pulls/{pr}'))
 
     def _blocked(self):
-        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+        return unittest.mock.patch.object(controller_state.WorkerState, 'quota_blocked', return_value=True)
 
     def _finish_green_main(self, pr: int):
         self.gh.set_run(R, self.gh.pr(R, pr)['merge_commit_sha'], 'completed', 'success')
@@ -1440,19 +1445,19 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertEqual(self.checkpoint()['phase'], 'code')
         self.assertIn('evidence', self.checkpoint()['review_feedback'])
         # Even after the task is handed off, the PR stays in the normal workflow.
-        self.restart().finish_checkpoint('agent-exit-handoff')
+        self.restart().state.finish_checkpoint('agent-exit-handoff')
         self.assertEqual(self._route(pr), 'agent')
         self.assertEqual(self.merges(), [])
 
     def test_change_before_the_merge_call_drops_the_stale_decision(self):
-        real_cycle = ew.ctl.ProjectWorker._cycle
+        real_cycle = controller_worker.ProjectWorker._cycle
         pr = self._original(self.GREEN)
 
         def run(change):
             def cycle(worker, *args, **kwargs):
                 change()  # after selection found it mergeable, before the merge phase reads it
                 return real_cycle(worker, *args, **kwargs)
-            with unittest.mock.patch.object(ew.ctl.ProjectWorker, '_cycle', cycle):
+            with unittest.mock.patch.object(controller_worker.ProjectWorker, '_cycle', cycle):
                 self.restart().one_iteration()
             self.assertIsNone(self.checkpoint())
             self.assertEqual((self.merges(), self.sessions()), ([], []))
@@ -1571,7 +1576,7 @@ class QuotaBlockedReconcileTests(E2EBase):
     worker, so the patch is class-wide for the duration of each `with` block."""
 
     def _blocked(self):
-        return unittest.mock.patch.object(ew.ctl.ProjectWorker, 'quota_blocked', return_value=True)
+        return unittest.mock.patch.object(controller_state.WorkerState, 'quota_blocked', return_value=True)
 
     def _ready_pr(self) -> int:
         self.world.add_project('alpha', R, 1)
@@ -1649,7 +1654,7 @@ class FakeChecksExitCodeTests(E2EBase):
             done = ew.eg.checks_result(self.gh, list(argv))
             self.assertEqual(done.returncode, code, f'gh pr checks exit for {bucket}')
             with unittest.mock.patch.object(ew.ctl.subprocess, 'run', return_value=done):
-                self.assertEqual(ew.ctl.pr_ci_state(R, pr), state, f'controller state for {bucket}')
+                self.assertEqual(controller_github.pr_ci_state(R, pr), state, f'controller state for {bucket}')
 
 
 class WorkerRunLoopOutageTests(E2EBase):
@@ -1666,7 +1671,7 @@ class WorkerRunLoopOutageTests(E2EBase):
         gcfg = self.world.global_cfg()
         gcfg.update(retry_max_seconds=2, poll_seconds=1)
         stop = threading.Event()
-        worker = ew.ctl.ProjectWorker(cfg, gcfg, stop, self.world.quota_lock)
+        worker = controller_worker.ProjectWorker(cfg, gcfg, stop, self.world.quota_lock)
         self.world._workers.append(worker)  # closed by world.close_workers in cleanup
         # run() validates the checkout once before its first iteration. The E2E checkouts live in
         # the temp tree (outside DEFAULT_ROOT), so validation is skipped here on purpose and the
@@ -1680,13 +1685,13 @@ class WorkerRunLoopOutageTests(E2EBase):
             deadline = __import__('time').monotonic() + 60
             seen = []
             while __import__('time').monotonic() < deadline and len(seen) < 3:
-                state = worker.db.load_backoff('alpha')
+                state = worker.state.db.load_backoff('alpha')
                 if state['failures'] and (not seen or state['failures'] > seen[-1]):
                     seen.append(state['failures'])
                 __import__('time').sleep(0.2)
             self.assertGreaterEqual(len(seen), 2, f'backoff must grow across retries, saw {seen}')
             self.assertEqual(seen, sorted(seen), 'the failure count only grows during an outage')
-            self.assertGreater(worker.db.load_backoff('alpha')['failures'], 0,
+            self.assertGreater(worker.state.db.load_backoff('alpha')['failures'], 0,
                                'the backoff is persisted in controller.db while GitHub is down')
             self.assertEqual(self.sessions(), [], 'no AI session starts during the outage')
         finally:

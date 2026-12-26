@@ -9,6 +9,8 @@ import lifecycle_base
 import bootstrap_policy as b
 import project_board_lookup
 import controller_db as cdb
+import controller_github
+import controller_worker  # noqa: E402
 import management
 
 # The authenticated account onboarding runs as (the shape authorize() returns).
@@ -200,11 +202,11 @@ class OnboardingTests(unittest.TestCase):
         from subprocess import CompletedProcess
         p=CompletedProcess([],0,stdout='[]',stderr='')
         with patch.object(o.c.subprocess,'run',return_value=p):
-            self.assertEqual(o.c.pr_ci_state('org/demo',1),'pending')
-            self.assertEqual(o.c.pr_ci_state('org/demo',1,missing_is_failed=True),'failed')
-        with patch.object(o.c,'gh_json',return_value={'workflow_runs':[]}):
-            self.assertEqual(o.c.main_ci_state('org/demo','a'*40),'pending')
-            self.assertEqual(o.c.main_ci_state('org/demo','a'*40,missing_is_failed=True),'failed')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',1),'pending')
+            self.assertEqual(controller_github.pr_ci_state('org/demo',1,missing_is_failed=True),'failed')
+        with patch.object(controller_github,'gh_json',return_value={'workflow_runs':[]}):
+            self.assertEqual(controller_github.main_ci_state('org/demo','a'*40),'pending')
+            self.assertEqual(controller_github.main_ci_state('org/demo','a'*40,missing_is_failed=True),'failed')
     def test_url_rejects_non_github_and_paths(self):
         self.assertEqual(o.repo_url('https://github.com/Owner/project.git'),'Owner/project')
         self.assertEqual(o.repo_url('https://github.com/Owner/project/'),'Owner/project')
@@ -319,14 +321,14 @@ class OnboardingTests(unittest.TestCase):
         import threading
         with tempfile.TemporaryDirectory() as tmp:
             cfg={'name':'demo','repo':'org/demo','directory':'/tmp/demo','project_owner':'org','project_number':1,'bootstrap_issue':42,'standard_version':'1'}
-            w=o.c.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
+            w=controller_worker.ProjectWorker(cfg,{'state_dir':tmp,'wrapper':'/tmp/wrapper','opencode':'/tmp/opencode'},threading.Event(),threading.Lock())
             self.addCleanup(w.close)
             cdb.register_project(Path(tmp),'demo','org/demo','/tmp/demo')  # production activates controller.db first
-            w.reconcile_legacy_workflow_issues=lambda: None  # one-time legacy reconciliation: see test_release_coordinator.py
+            w.workflow.reconcile_legacy_workflow_issues=lambda: None  # one-time legacy reconciliation: see test_release_coordinator.py
             item={'number':42,'status':'Todo','url':'https://github.com/org/demo/issues/42','item_id':'1'}
-            with patch.object(w,'checkout_neutral',return_value=True),patch.object(w,'ensure_unsafe_group_gone'),patch.object(w.project,'active_items',return_value=[item]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(o.c,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(o.c,'renovate_prs') as renovate:
+            with patch.object(w.checkout,'checkout_neutral',return_value=True),patch.object(w.execution,'ensure_unsafe_group_gone'),patch.object(w.state.project,'active_items',return_value=[item]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(controller_github,'issue_state',return_value='open'),patch.object(w,'_cycle') as cycle,patch.object(controller_github,'renovate_prs') as renovate:
                 w.one_iteration();cycle.assert_called_once_with('issue',42,item['url'],item);renovate.assert_not_called()
-            with patch.object(w.project,'active_items',return_value=[]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(w,'_cycle') as cycle:
+            with patch.object(w.state.project,'active_items',return_value=[]),patch.object(o.c.GitHubProject,'item',new=project_board_lookup.item_from_active),patch.object(w,'_cycle') as cycle:
                 self.assertTrue(w.bootstrap_gate());cycle.assert_not_called()
             cdb.seed_runtime(w,{'bootstrap_issue':42,'bootstrap_version':'1','bootstrap_commit':'a'*40})
             self.assertFalse(w.bootstrap_gate())
@@ -365,16 +367,19 @@ class ReleaseBlockerLabelTests(unittest.TestCase):
 class OnboardingThrottleTests(unittest.TestCase):
     def test_auth_status_throttle_stays_typed_and_noninteractive_git_setup_is_budgeted(self):
         throttle = o.c.GitHubRateLimited('core', 2000000000, 'test')
-        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', side_effect=throttle), \
+        with patch.dict(o.os.environ, {'PATH': o.os.environ['PATH']}, clear=True), patch.object(o.c, 'gh_call', side_effect=throttle), \
              patch.object(o, 'run') as run, patch.object(o.c, 'command') as command:
             with self.assertRaises(o.c.GitHubRateLimited):
                 o.authorize()
         run.assert_not_called()
         command.assert_not_called()
 
-        with patch.dict(o.os.environ, {}, clear=True), patch.object(o.c, 'gh_call', return_value=(0, '', '')) as status, \
-             patch.object(o.c, 'command', side_effect=['X-OAuth-Scopes: repo, project, workflow', '',
-                                                        '{"login":"example-owner","id":1}']) as command, \
+        # onboarding calls c.command itself, and controller_github.command through c.gh_json: one mock for both. PATH is
+        # kept, so a call that escapes the mocks still meets the offline shims.
+        command = Mock(side_effect=['X-OAuth-Scopes: repo, project, workflow', '', '{"login":"example-owner","id":1}'])
+        with patch.dict(o.os.environ, {'PATH': o.os.environ['PATH']}, clear=True), \
+             patch.object(o.c, 'gh_call', return_value=(0, '', '')) as status, \
+             patch.object(o.c, 'command', command), patch.object(controller_github, 'command', command), \
              patch.object(o, 'run') as run:
             self.assertEqual(o.authorize()['id'], 1)
         status.assert_called_once_with(['gh', 'auth', 'status', '--hostname', 'github.com'], timeout=30)
@@ -512,17 +517,19 @@ class ProtectionStateTests(unittest.TestCase):
 
     def test_over_limit_rules_collection_refuses_truncated_selection(self):
         pages=[[{'type':'other'}]*1001]
-        with patch.object(o,'gh',return_value={'protected':False}), patch.object(o.c,'gh_json',return_value=pages):
+        with patch.object(o,'gh',return_value={'protected':False}), patch.object(controller_github,'gh_json',return_value=pages):
             with self.assertRaises(ValueError) as caught:
                 o.protection_state('org/demo','main','required',False)
         self.assertIn('Owner action',str(caught.exception))
         self.assertIsInstance(caught.exception.__cause__,o.c.ControllerError)
+        self.assertIn('exceeds safety limit',str(caught.exception.__cause__))
 
     def test_non_list_page_refuses(self):
-        with patch.object(o,'gh',return_value={'protected':False}), patch.object(o.c,'gh_json',return_value=[{'type':'x'}]):
+        with patch.object(o,'gh',return_value={'protected':False}), patch.object(controller_github,'gh_json',return_value=[{'type':'x'}]):
             with self.assertRaises(ValueError) as caught:
                 o.protection_state('org/demo','main','required',False)
         self.assertIn('Owner action',str(caught.exception))
+        self.assertIn('non-array page',str(caught.exception.__cause__))
 
     def test_classic_enforced_is_not_blocked_by_broken_rules_response(self):
         # Item 5: classic enforcement is decided first, so an unrelated ambiguous rules response cannot block it.
@@ -708,7 +715,7 @@ class EnsureRequiredCheckTests(unittest.TestCase):
         def gh(*args):
             return summaries[0]
         with patch.object(o,'gh',side_effect=gh), patch.object(o.c,'gh_api_pages',return_value=[]), \
-             patch.dict(o.os.environ,{},clear=True), \
+             patch.dict(o.os.environ,{'PATH':o.os.environ['PATH']},clear=True), \
              patch.object(o.subprocess,'run',side_effect=o.subprocess.TimeoutExpired(['gh'],120)):
             with self.assertRaises(ValueError) as caught:
                 o.ensure_required_check('org/demo','main','required',{'admin':True},ask=ask)
@@ -723,7 +730,7 @@ class EnsureRequiredCheckTests(unittest.TestCase):
             if '/rulesets?' in path: raise o.c.ControllerError('rc=1: listing failed')
             return []
         with patch.object(o,'gh',side_effect=gh), patch.object(o.c,'gh_api_pages',side_effect=pages), patch.object(o.subprocess,'run') as run, \
-             patch.dict(o.os.environ,{},clear=True):
+             patch.dict(o.os.environ,{'PATH':o.os.environ['PATH']},clear=True):
             with self.assertRaises(ValueError) as caught:
                 o.ensure_required_check('org/demo','main','required',{'admin':True},ask=ask)
         self.assertIn('Owner action',str(caught.exception))

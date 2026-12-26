@@ -204,14 +204,14 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
 
         worker = self.world.worker('alpha')
         probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
         self.assertEqual(len(probe.submits), 1)
         # A persisted probe can be reconciled after a controller restart; do not resend the paid turn.
         probe.terminal = True
         restarted = self.world.worker('alpha')
-        self.assertEqual(restarted.quota.tick(probe), 'cleared')
+        self.assertEqual(restarted.state.quota.tick(probe), 'cleared')
         self.assertEqual(len(probe.submits), 1)
-        self.assertFalse(restarted.quota_blocked())
+        self.assertFalse(restarted.state.quota_blocked())
 
         self.expire_retries('alpha')
         self.world.script_resume('alpha', 'code', [{}])
@@ -227,17 +227,17 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
                                                            "id": "fixture-model", "variant": "  "})
         worker = self.world.worker('alpha')
-        self.assertTrue(worker.quota_blocked())
+        self.assertTrue(worker.state.quota_blocked())
         state = read_quota(self.world.state / storage.DB_NAME)
         source = state['sources']['project:alpha']
         self.assertTrue(source['malformed'])
         self.assertIn('ses_', source['malformed'][0])
         probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-default', terminal=True)
-        self.assertEqual(worker.quota.tick(probe), 'blocked')
+        self.assertEqual(worker.state.quota.tick(probe), 'blocked')
         self.assertEqual(probe.submits, [], 'a malformed variant is never probed or cleared')
         restarted = self.world.worker('alpha')
-        self.assertTrue(restarted.quota_blocked())
-        self.assertEqual(restarted.quota.tick(probe), 'blocked')
+        self.assertTrue(restarted.state.quota_blocked())
+        self.assertEqual(restarted.state.quota.tick(probe), 'blocked')
         self.assertFalse([row for row in self.rows('resume') if row['phase'] == 'code'])
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
@@ -245,16 +245,16 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         issue = self._select_and_trip_quota(terminal_model={"providerID": "fixture-provider",
                                                            "id": "fixture-model", "variant": "high"})
         worker = self.world.worker('alpha')
-        self.assertTrue(worker.quota_blocked())
+        self.assertTrue(worker.state.quota_blocked())
         gate = read_quota(self.world.state / storage.DB_NAME)
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
         self.assertIn(['fixture-provider', 'fixture-model', 'high'], attributed)
         probe = self.Probe(('fixture-provider', 'fixture-model', 'high'), 'turn-high')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
         self.assertEqual(len(probe.submits), 1)
         probe.terminal = True
-        self.assertEqual(worker.quota.tick(probe), 'cleared')
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertEqual(worker.state.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
         self.expire_retries('alpha')
         self.world.script_resume('alpha', 'code', [{}])
         self.drive('alpha', 1)
@@ -263,21 +263,21 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
     def test_model_less_native_quota_probe_resolves_then_real_wrapper_recovers_once(self):
         issue = self._select_and_trip_quota(terminal_model={})
         worker = self.world.worker('alpha')
-        self.assertTrue(worker.quota_blocked())
+        self.assertTrue(worker.state.quota_blocked())
         self.assertEqual(len([row for row in self.rows('resume') if row['phase'] == 'code']), 0)
 
-        worker.quota.legacy_model_resolver = lambda: None
-        worker.quota._resolve_legacy()
-        self.assertTrue(worker.quota_blocked(), 'resolver None keeps admission closed')
+        worker.state.quota.legacy_model_resolver = lambda: None
+        worker.state.quota._resolve_legacy()
+        self.assertTrue(worker.state.quota_blocked(), 'resolver None keeps admission closed')
 
-        worker.quota.legacy_model_resolver = lambda: ('fixture-provider', 'fixture-model', 'default')
-        worker.quota._resolve_legacy()
+        worker.state.quota.legacy_model_resolver = lambda: ('fixture-provider', 'fixture-model', 'default')
+        worker.state.quota._resolve_legacy()
         probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-resolved')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
-        self.assertTrue(worker.quota_blocked(), 'probe is pending, so gate is not prematurely open')
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
+        self.assertTrue(worker.state.quota_blocked(), 'probe is pending, so gate is not prematurely open')
         probe.terminal = True
-        self.assertEqual(worker.quota.tick(probe), 'cleared')
-        self.assertFalse(worker.quota_blocked())
+        self.assertEqual(worker.state.quota.tick(probe), 'cleared')
+        self.assertFalse(worker.state.quota_blocked())
         # The resolver model, not a guess, is what the native terminal was attributed to.
         gate = read_quota(self.world.state / storage.DB_NAME)
         attributed = [row for source in gate['sources'].values() for row in source.get('identities', {}).values()]
@@ -296,7 +296,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
     def test_absent_preallocation_retries_same_id_under_real_scheduler(self):
         issue = self._select_and_trip_quota()
         worker = self.world.worker('alpha')
-        self.assertTrue(worker.quota_blocked())
+        self.assertTrue(worker.state.quota_blocked())
         self.assertTrue(self.pending_marker().exists())
         marker = json.loads(self.pending_marker().read_text())
         # Simulate wrapper death after durable marker commit but before the POST.
@@ -313,10 +313,10 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
 
         probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
         worker = self.world.worker('alpha')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
-        self.assertTrue(worker.quota_blocked())
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
+        self.assertTrue(worker.state.quota_blocked())
         probe.terminal = True
-        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertEqual(worker.state.quota.tick(probe), 'cleared')
         self.expire_retries('alpha')
         self.world.script('alpha', [{'output': 'retry same preallocated prompt'}])
         worker = self.world.worker('alpha')
@@ -334,7 +334,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
     def test_child_quota_blocks_other_workers_before_any_coding_recovery(self):
         self._select_and_trip_quota(child=True)
         worker = self.world.worker('alpha')
-        self.assertEqual(worker.quota.models(), [('fixture-provider', 'fixture-model', 'default')])
+        self.assertEqual(worker.state.quota.models(), [('fixture-provider', 'fixture-model', 'default')])
         self.assertTrue(self.pending_marker().exists())
         self.assertEqual([row['phase'] for row in self.rows('resume')], ['selection'])
         self.world.add_project('beta', 'example-owner/beta', 2)
@@ -348,9 +348,9 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self._select_and_trip_quota()
         worker = self.world.worker('alpha')
         probe = self.Probe(('fixture-provider', 'fixture-model', 'default'), 'turn-probe')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
         probe.terminal = True
-        self.assertEqual(worker.quota.tick(probe), 'cleared')
+        self.assertEqual(worker.state.quota.tick(probe), 'cleared')
         # Removing the project snapshot after a successful global probe must not
         # authorize the wrapper to resume a prior paid root on a default-open gate.
         gate = self.world.state / storage.DB_NAME
@@ -361,7 +361,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         state['probe'] = None
         seed_quota(gate, state)
         self.expire_retries('alpha')
-        env = self.world.worker('alpha').env()
+        env = self.world.worker('alpha').state.env()
         rc = subprocess.run([sys.executable, str(ew.REAL_WRAPPER),
                              'run', '--auto', '--title', 'same', 'PROMPT'],
                             cwd=self.world.checkout('alpha'), env=env,
@@ -382,7 +382,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
                                       'title': 'started [guard:test]', 'started': 1}), encoding='utf-8')
         result = subprocess.run(
             [sys.executable, str(Path(__file__).parent / 'e2e_real_wrapper.py'),
-             '--observe-pending'], cwd=self.world.checkout('alpha'), env=self.world.worker('alpha').env(),
+             '--observe-pending'], cwd=self.world.checkout('alpha'), env=self.world.worker('alpha').state.env(),
             text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
         self.assertEqual(json.loads(result.stdout)['state'], 'active')
@@ -400,7 +400,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.world.seed_opencode_session(child, title='worker', directory=str(self.world.checkout('alpha')),
                                          parent=root, active_polls=-1)
         op._execution(self.world.e2e, child, 'started')
-        self.world.worker('alpha').quota.report_failures('project:beta', [{"model": ('fixture-provider', 'fixture-model', 'default'), "terminal_id": 'ses_beta/msg_idle'}])
+        self.world.worker('alpha').state.quota.report_failures('project:beta', [{"model": ('fixture-provider', 'fixture-model', 'default'), "terminal_id": 'ses_beta/msg_idle'}])
         self.drive('alpha', 1)
         self.assertTrue(self.pending_marker().exists(), 'active descendant prevents recovery admission')
         self.assertEqual(self.rows('resume'), [])
@@ -419,7 +419,7 @@ class RealWrapperNativeQuotaTests(RealWrapperBase):
         self.drive('alpha', 1)
         self.assertFalse(self.pending_marker().exists())
         self.assertEqual(self.rows('resume'), [], 'deterministic settlement never sends a recovery prompt')
-        self.assertTrue(self.world.worker('alpha').quota_blocked(), 'unrelated success cannot clear the gate')
+        self.assertTrue(self.world.worker('alpha').state.quota_blocked(), 'unrelated success cannot clear the gate')
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
 
@@ -440,16 +440,16 @@ class AiFailureCallerTests(RealWrapperBase):
         """The availability check: a submitted probe is verified successful, so the gate opens for this model."""
         worker = self.world.worker('alpha')
         probe = RealWrapperNativeQuotaTests.Probe(self.MODEL, 'turn-probe')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
         probe.terminal = True
-        self.assertEqual(worker.quota.tick(probe), 'cleared')
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertEqual(worker.state.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
 
     def _retry_entry(self, key='issue:1'):
-        return self.world.worker('alpha').retry_map().get(key)
+        return self.world.worker('alpha').state.retry_map().get(key)
 
     def _count(self):
-        return int((self.world.worker('alpha').recovery_record() or {}).get('count', 0))
+        return int((self.world.worker('alpha').budget.recovery_record() or {}).get('count', 0))
 
     def test_code_phase_first_failure_costs_nothing_then_repeat_after_probe_is_one_retry(self):
         self.world.add_project('alpha', R, 1)
@@ -461,7 +461,7 @@ class AiFailureCallerTests(RealWrapperBase):
         root = self.sessions('code')[0]['session_id']
 
         # First failure: the gate closes, but the failure costs nothing.
-        self.assertTrue(self.world.worker('alpha').quota_blocked())
+        self.assertTrue(self.world.worker('alpha').state.quota_blocked())
         self.assertIsNone(self._retry_entry(), 'the first failure records no retry')
         self.assertEqual(self._count(), 0, 'the first failure is not counted')
         self.assertTrue(self.pending_marker().exists(), 'the marker is kept')
@@ -482,7 +482,7 @@ class AiFailureCallerTests(RealWrapperBase):
         self.assertEqual(json.loads(self.pending_marker().read_text())['session_id'], root, 'same marker and root')
         self.assertEqual(len(self.sessions('code')), code_sessions_before, 'no handoff: no new session')
         self.assertEqual(self.checkpoint()['kind'], 'issue')
-        self.assertTrue(self.world.worker('alpha').quota_blocked(), 'the gate is closed again for the new failure')
+        self.assertTrue(self.world.worker('alpha').state.quota_blocked(), 'the gate is closed again for the new failure')
 
         # Before the retry's until, one_iteration admits nothing.
         resumes_before = len(self.rows('resume'))
@@ -524,7 +524,7 @@ class AiFailureCallerTests(RealWrapperBase):
         self.assertEqual(self._count(), 1, 'the repeat is one counted recovery attempt')
         self.assertEqual(json.loads(self.pending_marker().read_text())['session_id'], root, 'the marker is kept')
         self.assertEqual(self.checkpoint()['number'], issue)
-        self.assertTrue(self.world.worker('alpha').quota_blocked(), 'the new failure closes the gate again')
+        self.assertTrue(self.world.worker('alpha').state.quota_blocked(), 'the new failure closes the gate again')
 
     def test_selection_first_failure_costs_nothing_and_repeat_is_exactly_one_retry(self):
         self.world.add_project('alpha', R, 1)
@@ -570,13 +570,13 @@ class AiFailureRepairCallerTests(RealWrapperBase):
     def _probe_success(self):
         worker = self.world.worker('alpha')
         probe = RealWrapperNativeQuotaTests.Probe(self.MODEL, 'turn-probe')
-        self.assertEqual(worker.quota.tick(probe), 'submitted')
+        self.assertEqual(worker.state.quota.tick(probe), 'submitted')
         probe.terminal = True
-        self.assertEqual(worker.quota.tick(probe), 'cleared')
-        self.assertFalse(self.world.worker('alpha').quota_blocked())
+        self.assertEqual(worker.state.quota.tick(probe), 'cleared')
+        self.assertFalse(self.world.worker('alpha').state.quota_blocked())
 
     def _count(self):
-        return int((self.world.worker('alpha').recovery_record() or {}).get('count', 0))
+        return int((self.world.worker('alpha').budget.recovery_record() or {}).get('count', 0))
 
     def test_repair_first_failure_costs_nothing_and_repeat_is_exactly_one_retry(self):
         self.world.add_project('alpha', R, 1)
@@ -586,7 +586,7 @@ class AiFailureRepairCallerTests(RealWrapperBase):
         self.world.script('alpha', [{'output': 'repair failed', 'rc': 78,
                                      'native_terminal': self._fail_turn('msg_rep_first')}])
         self.drive('alpha', 1)  # the real _cycle repair branch: the repair run fails with provider.auth
-        self.assertIsNone(self.world.worker('alpha').retry_map().get('issue:5'),
+        self.assertIsNone(self.world.worker('alpha').state.retry_map().get('issue:5'),
                           'the first repair failure records no retry')
         self.assertEqual(self._count(), 0, 'the first repair failure is not counted')
         self.assertTrue(self.pending_marker().exists(), 'the repair marker is kept')
@@ -596,7 +596,7 @@ class AiFailureRepairCallerTests(RealWrapperBase):
         self.expire_retries('alpha')
         self.world.script_resume('alpha', 'repair', [{'native_terminal': self._fail_turn('msg_rep_second')}])
         self.drive('alpha', 1)
-        retry = self.world.worker('alpha').retry_map().get('issue:5')
+        retry = self.world.worker('alpha').state.retry_map().get('issue:5')
         self.assertIsNotNone(retry, 'the repeated repair failure records one retry')
         self.assertEqual(retry['failures'], 1)
         self.assertEqual(self._count(), 1, 'the repeat is one counted repair attempt')

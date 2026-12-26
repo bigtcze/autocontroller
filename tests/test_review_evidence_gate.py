@@ -6,6 +6,7 @@ unmodified. The gate reads only the session structure and the single final ORACL
 the review's depth and content are not inspected. The listing candidates below are native OpenCode
 metadata only.
 """
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -22,6 +23,8 @@ import project_board_lookup
 spec = importlib.util.spec_from_file_location('review_gate_controller', str(Path(__file__).resolve().parents[1] / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
+import controller_github  # noqa: E402
+import controller_worker  # noqa: E402
 
 SHA = 'a' * 40          # reviewed PR head
 NEW = 'b' * 40          # later head (fixer correction)
@@ -51,13 +54,13 @@ class ReviewGate(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.w = m.ProjectWorker({'name': 'demo', 'repo': 'org/demo', 'directory': str(root / 'repo'),
+        self.w = controller_worker.ProjectWorker({'name': 'demo', 'repo': 'org/demo', 'directory': str(root / 'repo'),
                                   'project_owner': 'org', 'project_number': 2},
                                  {'state_dir': str(root / 'state'), 'opencode': 'oc', 'wrapper': 'wrapper'},
                                  threading.Event(), threading.Lock())
         cdb.assign_roles(cdb.register_project(root / 'state', 'demo', 'org/demo', root / 'repo'))
-        self.addCleanup(lambda: self.w._db and self.w._db.close())
-        self.w.pdir.mkdir(parents=True)
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
+        self.w.state.pdir.mkdir(parents=True)
         # The merge path reads the operator's identity from this checkout (dco.operator_identity). A real repo with
         # an explicit local identity: the test environment has no global one.
         subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
@@ -73,25 +76,25 @@ class ReviewGate(unittest.TestCase):
         self.on_agent = lambda: None
         stack = ExitStack()
         self.addCleanup(stack.close)
-        self.related_pr_stub = patch.object(self.w, 'related_pr', side_effect=lambda *a: dict(self.pr))
+        self.related_pr_stub = patch.object(self.w.gates, 'related_pr', side_effect=lambda *a: dict(self.pr))
         self.related_pr_stub.start()
         self.related_pr_active = True
         self.addCleanup(self.stop_related_pr_stub)
-        stack.enter_context(patch.object(m, 'pr_data', side_effect=lambda *a: dict(self.pr)))
-        stack.enter_context(patch.object(self.w, 'checkout_state', return_value=('main', False)))
-        stack.enter_context(patch.object(self.w, 'checkout_problem', return_value=''))
-        stack.enter_context(patch.object(m, 'command', side_effect=self._command))
-        stack.enter_context(patch.object(m, 'pr_ci_state', return_value='passed'))
-        stack.enter_context(patch.object(m, 'issue_state', return_value='closed'))
-        stack.enter_context(patch.object(m, 'main_ci_state', return_value='passed'))
-        stack.enter_context(patch.object(self.w.project, 'active_items', return_value=[]))
+        stack.enter_context(patch.object(controller_github, 'pr_data', side_effect=lambda *a: dict(self.pr)))
+        stack.enter_context(patch.object(self.w.checkout, 'checkout_state', return_value=('main', False)))
+        stack.enter_context(patch.object(self.w.checkout, 'checkout_problem', return_value=''))
+        stack.enter_context(patch.object(controller_github, 'command', side_effect=self._command))
+        stack.enter_context(patch.object(controller_github, 'pr_ci_state', return_value='passed'))
+        stack.enter_context(patch.object(controller_github, 'issue_state', return_value='closed'))
+        stack.enter_context(patch.object(controller_github, 'main_ci_state', return_value='passed'))
+        stack.enter_context(patch.object(self.w.state.project, 'active_items', return_value=[]))
         stack.enter_context(patch.object(m.GitHubProject, 'item', new=project_board_lookup.item_from_active))
-        stack.enter_context(patch.object(m, 'gh_json', side_effect=self._gh_json))
+        stack.enter_context(patch.object(controller_github, 'gh_json', side_effect=self._gh_json))
         # The PR commit list ends at the current head, whichever PR (the original or the repair) the path names.
-        stack.enter_context(patch.object(m, 'gh_api_pages', side_effect=lambda path, **kw: [
+        stack.enter_context(patch.object(controller_github, 'gh_api_pages', side_effect=lambda path, **kw: [
             {'sha': self._head_of(path), 'commit': {'message': 'feat: change'}}]))
         stack.enter_context(patch.object(m.subprocess, 'run', side_effect=self._run))
-        stack.enter_context(patch.object(self.w, 'run_wrapper', side_effect=self._agent))
+        stack.enter_context(patch.object(self.w.execution, 'run_wrapper', side_effect=self._agent))
 
     # ----- seams ---------------------------------------------------------------
     def _command(self, argv, **kwargs):
@@ -133,7 +136,7 @@ class ReviewGate(unittest.TestCase):
     def checkpoint(self, phase, **extra):
         cp = {'kind': 'issue', 'number': 68, 'url': URL, 'phase': phase, 'pr_number': 94,
               'retry_same_task': True, **extra}
-        self.w.save_checkpoint(cp)
+        self.w.state.save_checkpoint(cp)
         return cp
 
     def cp(self):
@@ -164,7 +167,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(self.merges, [])
         self.assertIn('oracle', cp['review_feedback'])
         self.assertIn('evidence', cp['review_feedback'])
-        self.assertIn('issue:68', self.w.retry_map())
+        self.assertIn('issue:68', self.w.state.retry_map())
         self.assertEqual(len(self.lookups), 1)
 
     # ----- (b) stale evidence for an old head ------------------------------------
@@ -212,7 +215,7 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('review_evidence', cp, 'a mixed-tree continued session is never accepted')
         self.assertEqual(cp['phase'], 'code')
         self.assertEqual(self.merges, [])
-        reason = self.w.retry_map()['issue:68']['reason']
+        reason = self.w.state.retry_map()['issue:68']['reason']
         self.assertIn('ses_continued', reason)
         self.assertIn('continued across trees', reason)
         self.assertIn('start a new oracle session', reason)
@@ -309,27 +312,27 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('changes', session='ses_neg', idle=2)]
         self.checkpoint('ci')
         self.cycle()  # negative observed with body A
-        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest())
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'original').hexdigest())
         self.pr['body'] = 'corrected description B'
-        self.w.clear_retry('issue:68')
+        self.w.state.clear_retry('issue:68')
         # Back at ci with the negative bookkeeping intact (only the phase moves, as the real loop does).
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
+        self.w.state.save_checkpoint(cp)
         self.cycle()  # ses_neg is still the newest session on the same tree
         cp = self.cp()
-        self.assertEqual(cp['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+        self.assertEqual(cp['review_negative_body'], hashlib.sha256(b'original').hexdigest(),
                          'the binding stays at the first observed body, not the corrected one')
         self.assertEqual(cp['phase'], 'code')
         self.assertIn('NEW `oracle` review', cp['review_feedback'])
         self.assertIn('PR description changed', cp['review_feedback'])
         self.assertEqual(self.merges, [])
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertNotIn('review-negative:issue:68', notices, 'a changed description must not raise the BLOCKER')
-        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+        self.assertLess(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                         'a changed description uses the normal short retry, not the hourly one')
         # A new approve session on the same tree, same head SHA, must merge: the description did change.
-        self.w.clear_retry('issue:68')
+        self.w.state.clear_retry('issue:68')
         self.candidates = [cand('changes', session='ses_neg', idle=2),
                            cand('approve', session='ses_new_approve', idle=9)]
         self.finish()
@@ -346,23 +349,23 @@ class ReviewGate(unittest.TestCase):
         self.pr['body'] = 'corrected description B'
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()  # described_changed: body B seen, no BLOCKER
-        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name))
+        self.assertNotIn('review-negative:issue:68', self.w.state.db.load_notices(self.w.state.name))
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)  # the agent did nothing; the code→ci transition cleared the retry
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)  # the agent did nothing; the code→ci transition cleared the retry
+        self.w.state.clear_retry('issue:68')
         self.cycle()  # same negative, body still B: nothing changed since the last sighting
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
-        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+        self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                            'the repeat must wait an hour, not the flat 600 s')
-        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'original').hexdigest(),
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'original').hexdigest(),
                          'the binding stays at the first observed body A')
         # A new approve on the same tree now merges, because the description changed since the negative (A != B).
-        self.w.clear_retry('issue:68')
+        self.w.state.clear_retry('issue:68')
         self.candidates = [cand('changes', session='ses_neg', idle=2),
                            cand('approve', session='ses_new_approve', idle=9)]
         self.finish()
@@ -375,34 +378,34 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('changes', session='ses1', idle=2)]
         self.checkpoint('ci')
         self.cycle()  # ses1 negative on A, 600 s
-        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertLess(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.pr['body'] = 'corrected description B'
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()  # ses1 still newest, body B observed: described_changed, no BLOCKER
-        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name))
+        self.assertNotIn('review-negative:issue:68', self.w.state.db.load_notices(self.w.state.name))
         self.candidates = [cand('changes', session='ses2', idle=9)]  # a NEW oracle reviews (T, B) and says changes
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()
-        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name), 'a new session reviewing the correction is not a repeat')
-        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000, 'routes at the short retry')
+        self.assertNotIn('review-negative:issue:68', self.w.state.db.load_notices(self.w.state.name), 'a new session reviewing the correction is not a repeat')
+        self.assertLess(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000, 'routes at the short retry')
         self.assertEqual(self.cp()['review_negative_session'], 'ses2')
-        self.assertEqual(self.cp()['review_negative_body'], m.hashlib.sha256(b'corrected description B').hexdigest(),
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'corrected description B').hexdigest(),
                          'a new session binds the body it reviewed')
         self.candidates = [cand('changes', session='ses2', idle=9), cand('changes', session='ses3', idle=12)]
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()  # ses3 is a fresh session on the unchanged (T, B): the repeat over unchanged evidence
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
-        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.merges, [])
 
     def test_b6_fresh_changes_session_on_unchanged_tree_and_description_is_hourly_blocker(self):
@@ -414,14 +417,14 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(self.cp()['phase'], 'code')
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.candidates = [cand('changes', session='ses_first', idle=2),
                            cand('changes', session='ses_fresh', idle=9)]
         self.cycle()
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
-        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.cp()['review_negative_session'], 'ses_fresh')
         self.assertEqual(self.merges, [])
 
@@ -437,22 +440,22 @@ class ReviewGate(unittest.TestCase):
                            cand('changes', session='ses_after_edit', idle=9)]
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()
         cp = self.cp()
         self.assertEqual(cp['review_negative_session'], 'ses_after_edit')
         self.assertEqual(cp['phase'], 'code')
-        self.assertNotIn('review-negative:issue:68', self.w.db.load_notices(self.w.name), 'a new session after a change is not a BLOCKER')
-        self.assertLess(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000,
+        self.assertNotIn('review-negative:issue:68', self.w.state.db.load_notices(self.w.state.name), 'a new session after a change is not a BLOCKER')
+        self.assertLess(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000,
                         'a real change routes with the normal short retry')
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()  # the same new session again, nothing changed since: BLOCKER
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
-        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.merges, [])
 
     def test_n_reapproval_of_same_tree_with_unchanged_description_is_not_accepted(self):
@@ -471,7 +474,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(cp['phase'], 'code')
         self.assertNotIn('review_evidence', cp)
         self.assertIn('approve after a negative review of the same tree with no code or description change',
-                      self.w.retry_map()['issue:68']['reason'])
+                      self.w.state.retry_map()['issue:68']['reason'])
         feedback = ' '.join(cp['review_feedback'].split())
         self.assertIn('must be addressed by a code or PR description change before a new oracle review', feedback)
         self.assertIn('a re-approval of the unchanged tree and description is not accepted', feedback)
@@ -485,11 +488,11 @@ class ReviewGate(unittest.TestCase):
         # The agent pass made no change: the head tree is still TREE1 and the latest result is the same session.
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
+        self.w.state.save_checkpoint(cp)
         self.cycle()
-        retry = self.w.retry_map()['issue:68']
+        retry = self.w.state.retry_map()['issue:68']
         self.assertGreater(retry['until'] - m.time.time(), 3000, 'a repeat of the same negative session waits an hour')
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-negative:issue:68']['message'])
         self.assertEqual(self.merges, [])
 
@@ -535,12 +538,12 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('ONLY IF that session was briefed as the FINAL review of this exact tree and completed it', feedback)
         self.assertIn('If it was a consultation or did not complete a full final review of this tree', feedback)
         self.assertIn('a NEW `oracle` session is required', feedback)
-        self.assertEqual(self.w.db.load_notices(self.w.name).get('review-missing:issue:68'), None)
+        self.assertEqual(self.w.state.db.load_notices(self.w.state.name).get('review-missing:issue:68'), None)
         # The agent continues the same session: it restates its verdict as the contract line, on the same tree.
         self.candidates = [cand('approve', session='ses_format', trees=[TREE1])]
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.finish()
         self.assertEqual(len(self.merges), 1)
         self.assertEqual(self.merges[0][-1], SHA, 'the restated approve merges the exact head SHA, no new commit')
@@ -562,16 +565,16 @@ class ReviewGate(unittest.TestCase):
         self.cycle()  # first observation: the one clarification is offered
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()  # the same head, still format-defective: no second offer
         cp = self.cp()
         feedback = ' '.join(cp['review_feedback'].split())
         self.assertNotIn('Continue oracle session', feedback)
         self.assertIn('A format-only clarification is offered only on the first missing-evidence observation at a head', feedback)
         self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
-        self.assertIn('BLOCKER', self.w.db.load_notices(self.w.name)['review-missing:issue:68']['message'])
-        self.assertGreater(self.w.retry_map()['issue:68']['until'] - m.time.time(), 3000)
+        self.assertIn('BLOCKER', self.w.state.db.load_notices(self.w.state.name)['review-missing:issue:68']['message'])
+        self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.merges, [])
 
     def test_format_only_defect_after_a_missing_review_at_the_same_head_gets_no_offer(self):
@@ -584,8 +587,8 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand(None, session='ses_format', trees=[TREE1], outcome_lines=[], last_line='VERDICT: APPROVE')]
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()
         feedback = ' '.join(self.cp()['review_feedback'].split())
         self.assertNotIn('Continue oracle session', feedback)
@@ -604,8 +607,8 @@ class ReviewGate(unittest.TestCase):
         self.pr['head']['sha'] = NEW
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
-        self.w.clear_retry('issue:68')
+        self.w.state.save_checkpoint(cp)
+        self.w.state.clear_retry('issue:68')
         self.cycle()
         self.assertIn('Continue oracle session ses_format_b', ' '.join(self.cp()['review_feedback'].split()))
 
@@ -623,7 +626,7 @@ class ReviewGate(unittest.TestCase):
         for name, override in variants.items():
             with self.subTest(variant=name):
                 cdb.clear_checkpoint(self.w)
-                self.w.clear_retry('issue:68')
+                self.w.state.clear_retry('issue:68')
                 self.candidates = [cand(None, session='ses_x', **dict(dict(outcome_lines=[], last_line='VERDICT: APPROVE'),
                                                                        **override))]
                 self.checkpoint('ci')
@@ -640,7 +643,7 @@ class ReviewGate(unittest.TestCase):
         cp = self.cp()
         self.assertNotIn('review_evidence', cp)
         self.assertEqual(self.merges, [])
-        self.assertIn('not its last line', self.w.retry_map()['issue:68']['reason'])
+        self.assertIn('not its last line', self.w.state.retry_map()['issue:68']['reason'])
 
     def test_n_stored_approve_does_not_survive_an_agent_pass_that_adds_a_newer_changes_on_the_same_tree(self):
         # B1: stored approve (ses_ok) on TREE1; PR CI fails, so the task goes to code; the agent pass adds a newer
@@ -648,7 +651,7 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('approve', session='ses_ok', idle=2)]
         self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
         self.checkpoint_ci_state = 'failed'
-        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch = patch.object(controller_github, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
         ci_patch.start()
         self.addCleanup(ci_patch.stop)
 
@@ -674,7 +677,7 @@ class ReviewGate(unittest.TestCase):
         self.candidates = [cand('approve', session='ses_ok', idle=2)]
         self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1, 'approve'))
         self.checkpoint_ci_state = 'failed'
-        ci_patch = patch.object(m, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
+        ci_patch = patch.object(controller_github, 'pr_ci_state', side_effect=lambda *a, **k: self.checkpoint_ci_state)
         ci_patch.start()
         self.addCleanup(ci_patch.stop)
 
@@ -685,7 +688,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(self.cp()['phase'], 'code')
         self.assertIn('no new oracle review is needed', self.cp()['review_feedback'])
         self.assertEqual(self.lookups, [], 'routing to code does not look up a new review')
-        self.w.clear_retry('issue:68')
+        self.w.state.clear_retry('issue:68')
         self.finish()  # code: agent pass (no commit, no new session); ci passes; merge
         self.assertEqual(len(self.prompts), 1)
         self.assertEqual(len(self.merges), 1)
@@ -714,7 +717,7 @@ class ReviewGate(unittest.TestCase):
         cp = self.cp()
         self.assertNotIn('review_evidence', cp)
         self.assertEqual(cp['phase'], 'code')
-        reason = self.w.retry_map()['issue:68']['reason']
+        reason = self.w.state.retry_map()['issue:68']['reason']
         self.assertIn('ses_failed', reason)
         self.assertIn('outcome failed', reason)
 
@@ -737,14 +740,14 @@ class ReviewGate(unittest.TestCase):
         for name, override in variants.items():
             with self.subTest(variant=name):
                 cdb.clear_checkpoint(self.w)
-                self.w.clear_retry('issue:68')
+                self.w.state.clear_retry('issue:68')
                 self.candidates = [cand('approve', session='ses_fresh', idle=2),
                                    cand('approve', session='ses_running', **override)]
                 self.checkpoint('ci')
                 self.cycle()
                 self.assertEqual(self.merges, [])
                 self.assertNotIn('review_evidence', self.cp())
-                self.assertIn('ses_running', self.w.retry_map()['issue:68']['reason'])
+                self.assertIn('ses_running', self.w.state.retry_map()['issue:68']['reason'])
 
     # ----- (f) restart and legacy checkpoints -------------------------------------
     def test_f_restart_with_stored_evidence_for_current_head_skips_lookup(self):
@@ -771,15 +774,15 @@ class ReviewGate(unittest.TestCase):
         self.checkpoint('ci')
         self.cycle()
         self.assertEqual(self.cp().get('review_missing_head'), SHA)
-        first = self.w.retry_map()['issue:68']['until'] - m.time.time()
+        first = self.w.state.retry_map()['issue:68']['until'] - m.time.time()
         self.assertLess(first, 3000, 'first miss uses the short retry')
         cp = self.cp()
         cp['phase'] = 'ci'
-        self.w.save_checkpoint(cp)
+        self.w.state.save_checkpoint(cp)
         self.cycle()
-        retry = self.w.retry_map()['issue:68']
+        retry = self.w.state.retry_map()['issue:68']
         self.assertGreater(retry['until'] - m.time.time(), 3000, 'repeat at the same head waits an hour')
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-missing:issue:68']['message'])
         self.assertEqual(self.merges, [])
         self.assertEqual(len(self.lookups), 2)
@@ -803,13 +806,13 @@ class ReviewGate(unittest.TestCase):
         # setUp stubs related_pr with a fixed PR; this test needs the real rule (repair pin in ci).
         # patch.object on an instance sets an attribute; stopping it restores the class method.
         self.stop_related_pr_stub()
-        pr_stub = patch.object(m, 'pr_data', side_effect=lambda repo, n: dict(self.pr_store[int(n)]))
+        pr_stub = patch.object(controller_github, 'pr_data', side_effect=lambda repo, n: dict(self.pr_store[int(n)]))
         pr_stub.start()
         self.addCleanup(pr_stub.stop)
         cp = {'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
               'phase': 'ci', 'pr_number': 94, 'repairing': True, 'retry_same_task': True,
               'started': m.time.time()}
-        self.w.save_checkpoint(cp)
+        self.w.state.save_checkpoint(cp)
 
     def stop_related_pr_stub(self):
         if self.related_pr_active:
@@ -835,9 +838,9 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual((cp['phase'], cp['pr_number'], cp['repairing']), ('ci', 94, True))
         self.cycle_renovate()  # still no review of the same head: a repeat is a BLOCKER with the hourly retry
         self.assertEqual(self.cp()['phase'], 'code')
-        notices = self.w.db.load_notices(self.w.name)
+        notices = self.w.state.db.load_notices(self.w.state.name)
         self.assertIn('BLOCKER', notices['review-missing:renovate:68']['message'])
-        self.assertGreater(self.w.retry_map()['renovate:68']['until'] - m.time.time(), 3000,
+        self.assertGreater(self.w.state.retry_map()['renovate:68']['until'] - m.time.time(), 3000,
                            'the hourly retry applies to a repeated missing repair review')
         self.assertEqual(self.merges, [])
 
@@ -846,7 +849,7 @@ class ReviewGate(unittest.TestCase):
         # merge it, in ci or in merge. Only an untouched original candidate is exempt (issue #230, test_e2e_controller).
         self.candidates = []
         self.repair_setup()
-        self.w.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
+        self.w.state.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
                                 'phase': 'ci', 'pr_number': 68, 'retry_same_task': True, 'started': m.time.time()})
         self.pr_store[68] = dict(self.pr_store[68], state='open', merged_at=None, merge_commit_sha=None,
                                  head={'sha': SHA, 'repo': {'full_name': 'org/demo'}})
@@ -855,7 +858,7 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('ready_sha', self.cp())
         self.assertEqual(self.merges, [])
         self.assertEqual(self.prompts, [], 'the detecting cycle makes no agent call')
-        self.w.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
+        self.w.state.save_checkpoint({'kind': 'renovate', 'number': 68, 'url': 'https://github.com/org/demo/pull/68',
                                 'phase': 'merge', 'pr_number': 68, 'ready_sha': SHA, 'retry_same_task': True,
                                 'started': m.time.time()})
         self.cycle_renovate()
@@ -892,7 +895,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(self.cp()['phase'], 'ci')
         # A completed oracle review of the repair PR head now exists; the retry window is cleared.
         self.candidates = [cand('approve')]
-        self.w.clear_retry('renovate:68')
+        self.w.state.clear_retry('renovate:68')
         self.cycle_renovate()
         cp = self.cp()
         self.assertEqual(cp['review_evidence']['sha'], SHA, 'the next cycle stores evidence for the head')
@@ -988,7 +991,7 @@ class ReviewGate(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.merges, [])
         self.assertNotIn('review_evidence', self.cp())
-        self.assertIn('ses_unknown', self.w.retry_map()['issue:68']['reason'])
+        self.assertIn('ses_unknown', self.w.state.retry_map()['issue:68']['reason'])
 
     def test_continued_session_with_a_different_other_tree_cannot_approve(self):
         self.candidates = [cand('approve', session='ses_continued', idle=9, trees=[TREE1, TREE2],

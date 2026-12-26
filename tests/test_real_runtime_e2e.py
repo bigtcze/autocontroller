@@ -25,7 +25,7 @@ import real_runtime as rr
 from llm_fixture import QUOTA_BODY
 import ai_quota
 import controller_db as cdb
-import e2e_github
+import controller_worker  # noqa: E402
 import management as mgmt
 import memory
 import managed_runtime
@@ -772,15 +772,15 @@ class QuotaGateTests(_Base):
         self.assertEqual(evidence[0]['session_id'], root['id'])
 
         # The controller's production recording of that observation closes the shared gate.
-        worker = e2e_github.ctl.ProjectWorker(
+        worker = controller_worker.ProjectWorker(
             {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.rt.repo),
              'project_owner': 'example-owner', 'project_number': 1},
             {'state_dir': str(self.rt.base), 'wrapper': str(rr.WRAPPER), 'opencode': str(rr.LAUNCHER),
              'poll_seconds': 300}, threading.Event(), threading.Lock())
         self.addCleanup(worker.close)
         with mock.patch.dict(os.environ, self.rt.wrapper_env()):
-            worker.observe_pending()
-        self.assertTrue(worker.quota_blocked(), 'the recorded quota failure blocks paid work')
+            worker.execution.observe_pending()
+        self.assertTrue(worker.state.quota_blocked(), 'the recorded quota failure blocks paid work')
         self.assertIn('project:alpha', cdb.read_quota(self.rt.base / 'controller.db')['sources'])
 
         # The next paid turn is the same-root recovery: the gate refuses it before any model request is sent.

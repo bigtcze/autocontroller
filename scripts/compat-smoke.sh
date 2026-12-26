@@ -58,7 +58,13 @@ sys.path.insert(0, str(ROOT))  # onboarding.py imports its sibling modules by na
 for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle_base', 'lifecycle_liveness',
              'lifecycle_database', 'lifecycle_program', 'lifecycle_projects', 'lifecycle_release', 'lifecycle_service',
              'lifecycle_snapshot', 'lifecycle_legacy', 'lifecycle_project_recovery', 'lifecycle_engram', 'lifecycle_units',
-             'lifecycle_diagnostics', 'lifecycle_removal', 'lifecycle_transition', 'lifecycle', 'release_artifacts', 'memory'):
+             'lifecycle_diagnostics', 'lifecycle_removal', 'lifecycle_transition', 'lifecycle', 'release_artifacts', 'memory',
+             'controller_base', 'controller_github', 'controller_protocol', 'controller_config', 'controller_quota',
+             'controller_activation', 'controller_state', 'controller_checkout', 'controller_stall',
+             'controller_recovery', 'controller_recovery_request', 'controller_execution',
+             'controller_gates', 'controller_tasks', 'controller_selection',
+             'controller_release_decision', 'controller_release_facts', 'controller_release_workflow',
+             'controller_release_ticket', 'controller_release_publication', 'controller_release', 'controller_worker'):
     __import__(name)
     print('import ok:', name)
 for file, name in (('autonomy-controller.py', 'autonomy_controller_smoke'), ('onboarding.py', 'onboarding_smoke')):
