@@ -752,7 +752,8 @@ internal_error` with a fixed `detail`. The runtime's own 4xx `message` is still 
 
 A diagnostic line (one bounded line on the service's stderr, which the journal keeps, with the class names and the
 scrubbed text of the cause chain) is written only when the refusal's own message differs from its public `detail` (a wrapper), or for
-a 5xx whose cause carries text the `detail` does not already state, or for an unhandled failure. An ordinary refusal
+a 5xx with a cause, at any depth, whose text the `detail` does not already state, or for an unhandled failure. A session
+event stream that fails after it started has already sent its 200: it ends, and the same line is written. An ordinary refusal
 writes nothing: an unknown project, a memory validation message, a `X must be an integer` settings message, and a
 stopped runtime polled repeatedly.
 

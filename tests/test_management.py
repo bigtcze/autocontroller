@@ -866,6 +866,21 @@ class PublicErrorContractTests(unittest.TestCase):
             self.assertIsNone(exc.__cause__)
             self.assertTrue(exc.__suppress_context__)
 
+    def test_a_submitted_key_that_crosses_the_message_cut_leaves_no_fragment(self):
+        import io
+        import managed_runtime
+        import urllib.error
+        value = 'opaquekeyQ7z' * 10
+        answer = io.BytesIO(json.dumps({'message': 'p' * 470 + value}).encode('utf-8'))
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.HTTPError('http://127.0.0.1:9', 400, 'bad', {}, answer)
+        with mock.patch.object(managed_runtime, 'live_endpoint', return_value=('http://127.0.0.1:9', 'runtime-pw')), \
+                mock.patch('urllib.request.build_opener', return_value=opener), \
+                mock.patch.object(mgmt, '_refuse_transition_pending'), \
+                self.assertRaises(mgmt.ProviderError) as caught:
+            mgmt.provider_connect_key(Path('/nonexistent'), 'groq', value)
+        self.assertNotIn('opaquekey', caught.exception.detail)
+
     def test_a_stopped_runtime_is_refused_without_a_log_line_on_every_poll(self):
         # With no runtime record the probe is an ordinary 503 state, polled repeatedly. It must carry the
         # authored text and write no diagnostic line (log_worthy is False: the message equals the detail).
@@ -2420,7 +2435,7 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         }
         for text, label in cases.items():
             with self.subTest(label):
-                out = mgmt._scrub_secrets(text, ['RUNTIME-SECRET-VALUE'])
+                out = mgmt._redact_text(text, ['RUNTIME-SECRET-VALUE'])
                 for secret in ('abcdefghijklmnop', 'sk-proj-abcdefgh', 'AKIAABCDEFGHIJKLMNOP', 'MIIB', 'hunter2',
                                'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE',
                                'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value',
@@ -2428,11 +2443,11 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                                'leak-pwhint5', 'leak-credentials6', 'leak-awssession7', 'leak-nested8',
                                'LEAKLONG1', 'LEAKJ65'):
                     self.assertNotIn(secret, out, label)
-        self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
-        self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
+        self.assertEqual(len(mgmt._redact_text('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
+        self.assertEqual(len(mgmt._redact_text('a' * 900, limit=120)), 120)
         # Usage and count keys are not credentials: they stay visible (N2).
         for text in ('tokens: 1200 used', 'max_tokens: 4096', 'token_count=7', 'token_budget: 9', 'tokens=1200'):
-            self.assertEqual(mgmt._scrub_secrets(text), text, 'usage counts are not masked')
+            self.assertEqual(mgmt._redact_text(text), text, 'usage counts are not masked')
         self.assertEqual(mgmt._scrub_value({'tokens': 1200, 'max_tokens': 4096, 'access_token': 'hidden-val'}),
                          {'tokens': 1200, 'max_tokens': 4096, 'access_token': mgmt.REDACTED},
                          'tool-input keys: usage counts visible, credential-named keys masked')
@@ -2467,7 +2482,7 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'quotes run': '"' * 200000}
         for label, value in adversarial.items():
             started = time.monotonic()
-            mgmt._scrub_secrets(value)
+            mgmt._redact_text(value)
             self.assertLess(time.monotonic() - started, 1.0, f'{label}: the scan stays linear')
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):

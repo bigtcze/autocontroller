@@ -757,17 +757,7 @@ _DIAG_LIMIT = 600
 
 def _chain_text(exc: BaseException) -> str:
     """The class names and messages of the exception and its causes, joined in order (diagnostics only)."""
-    parts: list[str] = []
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen and len(parts) < 8:
-        seen.add(id(current))
-        parts.append(f'{current.__class__.__name__}: {current}')
-        following = current.__cause__
-        if following is None and not current.__suppress_context__:
-            following = current.__context__
-        current = following
-    return ' <- '.join(parts)
+    return ' <- '.join(f'{e.__class__.__name__}: {e}' for e in mgmt.error_chain(exc))
 
 
 def _log_diagnostic(code: str, exc: BaseException, root: Path | None = None, *, always: bool = False,
@@ -782,10 +772,12 @@ def _log_diagnostic(code: str, exc: BaseException, root: Path | None = None, *, 
         secrets = mgmt._runtime_secrets(root) if root is not None else ()
         text = _chain_text(exc)
         if always:
-            # Unhandled failures add the last frames as file:line function (no source lines, no locals).
+            # Unhandled failures name the last frames as file:line function (no source lines, no locals). They come
+            # first, so a long message cannot push them past the limit.
             frames = traceback.extract_tb(exc.__traceback__)[-4:]
-            text += ' @ ' + ' <- '.join(f'{f.filename}:{f.lineno} {f.name}' for f in reversed(frames))
-        text = mgmt._scrub_secrets(text, secrets, limit=_DIAG_LIMIT)
+            where = ' <- '.join(f'{Path(f.filename).name}:{f.lineno} {f.name}' for f in reversed(frames))
+            text = f'[{where}] {text}'
+        text = mgmt._redact_text(text, secrets, limit=_DIAG_LIMIT)
         text = re.sub(r'[\x00-\x1f\x7f]+', ' ', text).strip()  # control characters and newlines collapse to a space
         print(f'web error {code}: {text}', file=sys.stderr, flush=True)
     except Exception:
@@ -1405,6 +1397,9 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                     yield ': keepalive\n\n'
                     continue
                 yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
+        except Exception as exc:
+            # The 200 has been sent, so _edge cannot answer this one: log it scrubbed and end the stream.
+            _log_diagnostic('internal_error', exc, root, always=True)
         finally:
             stop.set()
             if worker is not None and not worker.done():

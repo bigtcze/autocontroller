@@ -460,10 +460,10 @@ def _write_tool_env(base: Path, originals: dict, unset_names: list) -> None:
 def _read_secret(base: Path) -> str:
     path = base / 'secret'
     if path.is_symlink() or not path.is_file():
-        _fail(f'runtime secret is missing or not a regular file: {path}')
+        _fail('runtime secret is missing or not a regular file (`secret` in the runtime state directory)')
     value = path.read_text(encoding='utf-8').strip()
     if not value:
-        _fail(f'runtime secret is empty: {path}')
+        _fail('runtime secret is empty (`secret` in the runtime state directory)')
     return value
 
 

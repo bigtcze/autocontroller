@@ -781,8 +781,7 @@ def _authored_classes() -> tuple:
     ValueError, a bare class from elsewhere) is never shown: GhCommandFailed carries gh's stderr with no cause."""
     import controller_base
     import managed_runtime
-    import lifecycle_base
-    return (lifecycle_base.LifecycleError, managed_runtime.ManagedRuntimeError, controller_base.ControllerError)
+    return (lifecycle.LifecycleError, managed_runtime.ManagedRuntimeError, controller_base.ControllerError)
 
 
 def public_text(exc: BaseException, fallback: str) -> str:
@@ -798,7 +797,7 @@ def public_text(exc: BaseException, fallback: str) -> str:
     if isinstance(exc, controller_base.GhCommandFailed) or not isinstance(exc, _authored_classes()):
         return fallback
     if exc.__cause__ is None and (exc.__context__ is None or exc.__suppress_context__):
-        text = _scrub_secrets(str(exc), (), limit=500)
+        text = _redact_text(str(exc), (), limit=500)
         if text:
             return text
     return fallback
@@ -1021,7 +1020,7 @@ def _redacted_tail(raw: bytes, cut: bool, secrets_list=(), lookback: bytes = b''
     Scrubbing runs before the final cut, so masking that lengthens text cannot push the newest lines out."""
     window = raw.decode('utf-8', errors='replace')
     if not cut:
-        return _bounded_tail(_scrub_secrets(window, secrets_list, limit=_NO_CUT))
+        return _bounded_tail(_redact_text(window, secrets_list, limit=_NO_CUT))
     newline = window.find('\n')
     if newline == -1:
         # No line boundary: the window is one fragment that may be a secret's middle. Return only the marker.
@@ -1030,7 +1029,7 @@ def _redacted_tail(raw: bytes, cut: bool, secrets_list=(), lookback: bytes = b''
     full = context + window
     kept = len(context) + newline + 1
     text = _mask_pem_window(full, kept)
-    return _bounded_tail(_scrub_secrets(text, secrets_list, limit=_NO_CUT))
+    return _bounded_tail(_redact_text(text, secrets_list, limit=_NO_CUT))
 
 
 def _mask_pem_window(full: str, kept: int) -> str:
@@ -2278,7 +2277,7 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
     except managed_runtime.ManagedRuntimeError as exc:
         # The message equals the detail: a stopped runtime is an ordinary state polled every few seconds, not a fault,
         # so it writes no journal line (log_worthy). An unreadable record keeps its cause in the chain for the operator.
-        detail = public_text(exc, 'the OpenCode runtime record could not be read; see the service log')
+        detail = public_text(exc, 'the OpenCode runtime record (server.json) could not be read')
         raise RuntimeUnavailable(detail, detail=detail) from exc
     except Exception as exc:
         raise RuntimeUnavailable(f'runtime record unreadable: {exc.__class__.__name__}') from exc
@@ -2295,7 +2294,9 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(RUNTIME_MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        raise _runtime_http_error(exc, (password,)) from None
+        # The submitted key or code is masked before the message is cut, so no part of it can survive at the cut.
+        sent = [body[k] for k in ('key', 'code') if isinstance(body, dict) and isinstance(body.get(k), str)]
+        raise _runtime_http_error(exc, (password, *sent, *(v for s in sent for v in _pasted_values(s)))) from None
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from None
     if len(raw) > RUNTIME_MAX_BYTES:
@@ -2318,7 +2319,7 @@ def _runtime_http_error(exc, secrets=()):
     try:
         doc = json.loads(exc.read(64 * 1024).decode('utf-8'))
         if isinstance(doc, dict) and isinstance(doc.get('message'), str):
-            message = _scrub_secrets(doc['message'], secrets, limit=500)
+            message = _redact_text(doc['message'], secrets, limit=500)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         pass
     text = message or f'runtime refused the request (HTTP {exc.code})'
@@ -2355,7 +2356,7 @@ def _cap(value, secrets=(), limit: int = SESSION_TEXT_BYTES):
     if not isinstance(value, str):
         return None, False
     # The whole value is scrubbed before the cut (every pattern is linear), so no secret prefix survives a window edge.
-    clean = _scrub_secrets(value, secrets, limit=_NO_CUT)
+    clean = _redact_text(value, secrets, limit=_NO_CUT)
     raw = clean.encode('utf-8')
     if len(raw) <= limit:
         return clean, False
@@ -2635,7 +2636,7 @@ def _scrub_value(value, secrets=()):
     """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed). Past 100
     entries the rest is dropped and a '(truncated)' marker says so."""
     if isinstance(value, str):
-        return _scrub_secrets(value, secrets, limit=SESSION_TEXT_BYTES)
+        return _redact_text(value, secrets, limit=SESSION_TEXT_BYTES)
     if isinstance(value, dict):
         out = {str(k)[:200]: (REDACTED if _is_credential_key(k) and v is not None else _scrub_value(v, secrets))
                for k, v in list(value.items())[:100]}
@@ -3129,7 +3130,7 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
         try:
             return {'state': 'live', **runtime_probe(install_root, timeout=_budget_left(deadline, clock))}
         except RuntimeUnavailable as exc:
-            return {'state': 'unavailable', 'reason': _scrub_secrets(exc.detail, _runtime_secrets(install_root), limit=200)}
+            return {'state': 'unavailable', 'reason': _redact_text(exc.detail, _runtime_secrets(install_root), limit=200)}
 
     section('runtime', runtime_section)
     section('controller', lambda: {'unit': _unit_summary(unit_state(UNIT_CONTROLLER))})
@@ -3144,7 +3145,7 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
                 row['recovery'] = {'pending': diag.get('recovery_request', {}).get('pending'),
                                    'latest_result': diag.get('recovery_request', {}).get('latest_result')}
             except ManagementError as exc:
-                row['recovery'] = {'state': 'unknown', 'reason': _scrub_secrets(exc.detail, _runtime_secrets(install_root), limit=200)}
+                row['recovery'] = {'state': 'unknown', 'reason': _redact_text(exc.detail, _runtime_secrets(install_root), limit=200)}
             rows.append(row)
         return rows
 
@@ -3687,7 +3688,7 @@ def _mcp_status_of(row, entry=None):
     if isinstance(status, dict):
         status = {k: status[k] for k in ('status', 'error') if k in status}
         if isinstance(status.get('error'), str):
-            status['error'] = _scrub_secrets(status['error'], _mcp_secret_values(entry))
+            status['error'] = _redact_text(status['error'], _mcp_secret_values(entry))
         return status
     return None
 
@@ -3772,7 +3773,7 @@ def _mask_assignments(text: str) -> str:
     return ''.join(out)
 
 
-def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
+def _redact_text(text: str, secrets_list=(), *, limit: int = 500) -> str:
     """Text with stored secret values, credential-shaped tokens, bearer/basic credentials and URL userinfo removed.
 
     One helper for every new surface (logs, session text, troubleshooting). The runtime-error caller keeps its 500-char
@@ -3795,8 +3796,8 @@ def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
 
 def _scrubbed_runtime_error(exc: ProviderError, entry) -> ProviderError:
     """A runtime refusal with the stored secret values removed: a failed connect can echo a header or URL in its text."""
-    return ProviderError(_scrub_secrets(str(exc), _mcp_secret_values(entry)),
-                         detail=_scrub_secrets(exc.detail, _mcp_secret_values(entry)))
+    return ProviderError(_redact_text(str(exc), _mcp_secret_values(entry)),
+                         detail=_redact_text(exc.detail, _mcp_secret_values(entry)))
 
 
 def mcp_list(install_root: Path) -> dict:
@@ -4113,7 +4114,13 @@ def _check_catalog_model(tx, model: str, variant) -> None:
     """A role may name only a model in the persisted catalog (refresh first), and a variant only one it lists. Runs in
     the role write's transaction, so the schema gate has already passed. Raises ProviderRefusal (409)."""
     provider, _, model_id = model.partition('/')
-    entry = tx.model_entry(provider, model_id)
+    unreadable = 'the model catalog entry is unreadable; refresh the model catalog'
+    try:
+        entry = tx.model_entry(provider, model_id)
+    except ValueError as exc:  # the stored row is not JSON: the parser's text is not for the browser
+        raise ProviderRefusal(f'model catalog entry {model}: {exc.__class__.__name__}', detail=unreadable) from exc
+    if entry is not None and not isinstance(entry, dict):
+        raise ProviderRefusal(f'model catalog entry {model} is not an object', detail=unreadable)
     if entry is None:
         raise ProviderRefusal(f'{model} is not in the model catalog: refresh the catalog or pick a known model')
     if variant is None:
@@ -4438,7 +4445,7 @@ def _redacted_record(install_root: Path, record: dict) -> dict:
     scrubbed here, at the read boundary, with the same secret list the other status surfaces use."""
     secrets = _runtime_secrets(install_root)
     clean = {key: record.get(key) for key in ('action', 'status', 'from', 'to', 'started', 'finished')}
-    clean['message'] = _scrub_secrets(_text(record.get('message')) or '', secrets, limit=2000)
+    clean['message'] = _redact_text(_text(record.get('message')) or '', secrets, limit=2000)
     return clean
 
 
@@ -4540,7 +4547,7 @@ def updates_available(install_root: Path) -> dict:
     newer = None
     if installed and releases.version(installed):
         newer = releases.version(tag) > releases.version(installed)
-    notes = _scrub_secrets(_text(data.get('body')) or '', _runtime_secrets(install_root), limit=_NOTES_LIMIT)
+    notes = _redact_text(_text(data.get('body')) or '', _runtime_secrets(install_root), limit=_NOTES_LIMIT)
     return {'installed': installed, 'available': {
         'tag': tag, 'published_at': _text(data.get('published_at')), 'url': _text(data.get('html_url')),
         'notes': notes, 'newer': newer}, 'reason': None}
@@ -5094,23 +5101,30 @@ def public_error(exc: ManagementError) -> tuple[int, str, str]:
     return 422, 'invalid_request', exc.detail
 
 
+def error_chain(exc: BaseException) -> list[BaseException]:
+    """The exception, then its causes in order (an unsuppressed context counts as a cause). Bounded, cycle-safe."""
+    chain: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and len(chain) < 8 and not any(current is seen for seen in chain):
+        chain.append(current)
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return chain
+
+
 def log_worthy(exc: BaseException, detail: str, status: int, always: bool = False) -> bool:
     """Whether a mapped refusal writes a diagnostic line to the service log. Ordinary authored refusals (an unknown
     project, a validation message, a stopped runtime polled every few seconds) write nothing. A line is written when:
     - `always` (an unhandled failure), or
     - the response text is not the exception's own message (the message carries more than is shown: a wrapper), or
-    - the status is 5xx and the cause carries text the public detail does not already contain."""
+    - the status is 5xx and any cause in the chain carries text the public detail does not already contain."""
     if always:
         return True
     if str(exc) != detail:
         return True
     if status < 500:
         return False
-    cause = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
-    if cause is None:
-        return False
-    # The cause's own text must be new to the reader (a cause with no message is named by its class instead).
-    return (str(cause) or cause.__class__.__name__) not in detail
+    # A cause's own text must be new to the reader (a cause with no message is named by its class instead).
+    return any((str(cause) or cause.__class__.__name__) not in detail for cause in error_chain(exc)[1:])
 
 
 # ---------------------------------------------------------------- CLI

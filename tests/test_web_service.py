@@ -4,11 +4,13 @@ Starts `python3 management.py serve --install-root <tmp>` on 127.0.0.1 with a fr
 venv in this checkout: `python3 management.py web-env install` (network, once). Without it the tests FAIL with that
 command; they never skip.
 """
+import contextlib
 import http.client
 import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -611,7 +613,7 @@ async def main():
                   if k == 'set-cookie' and v.startswith(mgmt.SESSION_COOKIE + '='))
 
     def boom(*_args, **_kwargs):
-        raise RuntimeError(f'{PATH_TEXT} api_key={SECRET}')
+        raise RuntimeError(f'{PATH_TEXT} api_key={SECRET} ' + 'x' * 900)  # longer than the diagnostic line
 
     captured = io.StringIO()
     real_stderr = sys.stderr
@@ -643,7 +645,7 @@ import lifecycle, managed_runtime  # noqa: F401  (the patch target's module is i
 INSTALL, PASSWORD, TARGET, ERROR_NAME = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 MESSAGE, PATH_VALUE, REQUEST_PATH = sys.argv[6], sys.argv[7], sys.argv[8]
 MODULE_NAME, FUNC_NAME = TARGET.split('.', 1)
-TARGET_MODULE = {'lifecycle': lifecycle}[MODULE_NAME]
+TARGET_MODULE = {'lifecycle': lifecycle, 'management': mgmt}[MODULE_NAME]
 
 
 async def call(app, method, path, headers=None, body=None):
@@ -658,7 +660,7 @@ async def call(app, method, path, headers=None, body=None):
     out = []
 
     async def receive():
-        return pending.pop(0) if pending else {'type': 'http.disconnect'}
+        return pending.pop(0) if pending else await asyncio.Event().wait()  # the client stays connected
 
     async def send(message):
         out.append(message)
@@ -688,6 +690,12 @@ async def main():
     def boom(*_args, **_kwargs):
         raise error
 
+    def boom_stream(*_args, **_kwargs):  # fails after the first event, when the 200 has been sent
+        yield {'type': 'first', 'sessionID': 'ses_first'}
+        raise error
+
+    if FUNC_NAME == 'session_events':
+        boom = boom_stream
     captured = io.StringIO()
     real_stderr = sys.stderr
     sys.stderr = captured
@@ -708,11 +716,11 @@ class PublicErrorBoundaryTests(WebTestBase):
     """Issue #278: no raw internal or foreign exception text reaches a response; the status and code are unchanged.
     The sentinel secret and path are planted in the internal text. Each failure logs one redacted line on stderr."""
 
-    SECRET = 'sentinel-SECRET-VALUE-278'
+    SENTINEL = 'sentinel-SECRET-VALUE-278'
     PATH = '/sentinel/private/path-278'
 
     def assert_no_sentinels(self, raw: bytes):
-        self.assertNotIn(self.SECRET.encode(), raw)
+        self.assertNotIn(self.SENTINEL.encode(), raw)
         self.assertNotIn(self.PATH.encode(), raw)
 
     def test_expected_refusals_keep_their_status_code_and_authored_text(self):
@@ -742,6 +750,7 @@ class PublicErrorBoundaryTests(WebTestBase):
         self.assertNotIn(str(auth).encode('utf-8'), raw)
         self.assertNotIn(b'Is a directory', raw)
         self.assertNotIn(b'Errno', raw)
+        self.assertIn('web error auth_unavailable', self.stop_and_read_stderr(server))
 
     def test_an_unhandled_exception_is_a_500_with_a_fixed_body_and_stderr_diagnostic(self):
         root = Path(tempfile.mkdtemp(prefix='ac-web-500-'))
@@ -749,7 +758,7 @@ class PublicErrorBoundaryTests(WebTestBase):
         (root / 'state').mkdir(mode=0o700)
         (root / 'config.json').write_text(json.dumps({'projects': []}), encoding='utf-8')
         proc = subprocess.run([str(mgmt.python_of(mgmt.web_venv_dir(ROOT))), '-I', '-c', _UNHANDLED_DRIVER,
-                               str(ROOT), str(root), PASSWORD, self.SECRET, self.PATH],
+                               str(ROOT), str(root), PASSWORD, self.SENTINEL, self.PATH],
                               capture_output=True, text=True, timeout=60, check=False,
                               env={'HOME': str(root), 'PATH': os.environ.get('PATH', '')})
         self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
@@ -761,7 +770,8 @@ class PublicErrorBoundaryTests(WebTestBase):
         # value is masked. The internal path is kept there on purpose (operators need it); it never reaches the body.
         self.assertIn('web error internal_error', result['stderr'])
         self.assertIn('RuntimeError', result['stderr'])
-        self.assertNotIn(self.SECRET, result['stderr'])
+        self.assertRegex(result['stderr'], r':\d+ boom\b', 'a long message never pushes the frames out')
+        self.assertNotIn(self.SENTINEL, result['stderr'])
 
     def test_api_key_and_bearer_shapes_in_a_log_tail_are_masked_over_http(self):
         root, server = self.fixture_install()
@@ -802,7 +812,7 @@ class PublicErrorBoundaryTests(WebTestBase):
         self.assertIn(b'start', raw)
         self.assertIn(b'end', raw)
 
-    def plant_runtime_record(self, root, password):
+    def plant_runtime_record(self, root, value):
         """A live runtime record for this test process: runtime_base(root)/server.json (url, pid, start ticks) and the
         runtime_base(root)/secret file. management._runtime_secrets reads both through managed_runtime.live_endpoint,
         so the planted password is the runtime secret the log tail must mask."""
@@ -812,7 +822,7 @@ class PublicErrorBoundaryTests(WebTestBase):
         (base / 'server.json').write_text(json.dumps({'url': 'http://127.0.0.1:9', 'pid': os.getpid(),
                                                       'started': managed_runtime._start_ticks(os.getpid())}),
                                           encoding='utf-8')
-        (base / 'secret').write_text(password, encoding='utf-8')
+        (base / 'secret').write_text(value, encoding='utf-8')
         (base / 'secret').chmod(0o600)
 
     def test_a_gh_backlog_failure_shows_a_fixed_503_and_logs_the_secret_scrubbed(self):
@@ -834,13 +844,13 @@ class PublicErrorBoundaryTests(WebTestBase):
         root, server = self.fixture_install()
         self.admin(root, server)
         auth = root / 'state' / 'web' / 'auth.json'
-        auth.write_text('{not json ' + self.SECRET, encoding='utf-8')
+        auth.write_text('{not json ' + self.SENTINEL, encoding='utf-8')
         status, _, raw = server.request('POST', '/api/v1/login', {'password': PASSWORD})
         self.assertEqual(status, 503, raw)
         self.assertEqual(json.loads(raw)['error'], 'auth_unavailable')
         self.assertNotIn(str(auth).encode('utf-8'), raw)
         self.assertIn(b'auth.json', raw)
-        self.assertNotIn(self.SECRET.encode(), raw)
+        self.assertNotIn(self.SENTINEL.encode(), raw)
 
     def test_an_oserror_on_the_engram_route_never_reaches_the_body(self):
         # An OSError from the Engram diagnostics read carries a path. The route maps it through the lifecycle
@@ -855,13 +865,13 @@ class PublicErrorBoundaryTests(WebTestBase):
 
     def test_a_lifecycle_refusal_that_wraps_a_foreign_error_shows_fixed_text_and_logs_it_scrubbed(self):
         result = self.run_asgi_probe(mock_target=('lifecycle', 'engram_diagnostics'), raise_as='LifecycleError',
-                                     error=OSError(13, f'denied api_key={self.SECRET}', self.PATH), path='/api/v1/engram')
+                                     error=OSError(13, f'denied api_key={self.SENTINEL}', self.PATH), path='/api/v1/engram')
         self.assertEqual(result['status'], 409, result['body'])
         self.assertEqual(json.loads(result['body'])['error'], 'refused', result['body'])
         self.assert_no_sentinels(result['body'].encode('utf-8'))
         self.assertIn('web error refused', result['stderr'])
         self.assertIn('PermissionError', result['stderr'])
-        self.assertNotIn(self.SECRET, result['stderr'])
+        self.assertNotIn(self.SENTINEL, result['stderr'])
 
     def test_a_settings_refusal_keeps_its_authored_integer_message(self):
         # "poll_seconds must be an integer" is authored text and must reach the browser unchanged, with the
@@ -890,6 +900,57 @@ class PublicErrorBoundaryTests(WebTestBase):
         doc = json.loads(raw)
         self.assertEqual(doc['error'], 'invalid_request')
         self.assertIn('search must be text of at most', doc['detail'], raw)
+
+    def test_a_corrupt_catalog_row_refuses_a_role_write_with_fixed_text_and_is_logged(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        import storage
+        path = root / 'state' / storage.DB_NAME
+        storage.create_database(path, origin='fresh', now=1.0)
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES ('groq', 'llama', '{bad', 1)")
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'groq/llama'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw), {'error': 'refused', 'detail':
+                                           'the model catalog entry is unreadable; refresh the model catalog'})
+        stderr = self.stop_and_read_stderr(server)
+        self.assertIn('web error refused', stderr)
+        self.assertIn('JSONDecodeError', stderr)
+
+    def test_a_missing_runtime_secret_never_shows_the_install_path(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.plant_runtime_record(root, 'unused-value')
+        (root / 'state' / 'runtime' / 'secret').unlink()
+        for path, expected in (('/api/v1/runtime', 503), ('/api/v1/providers', 503), ('/api/v1/mcp', 200)):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path, headers=headers)
+                self.assertEqual(status, expected, raw)
+                self.assertIn(b'runtime secret is missing', raw)
+                self.assertNotIn(str(root).encode(), raw)
+
+    def test_a_corrupt_runtime_record_is_logged_by_the_runtime_route(self):
+        # runtime_probe wraps the refusal of runtime_call: the real cause is two levels down and must still be logged.
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.plant_runtime_record(root, 'unused-value')
+        (root / 'state' / 'runtime' / 'server.json').write_text('{bad', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/runtime', headers=headers)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['detail'], 'the OpenCode runtime record (server.json) could not be read')
+        stderr = self.stop_and_read_stderr(server)
+        self.assertIn('web error runtime_unavailable', stderr)
+        self.assertIn('JSONDecodeError', stderr)
+
+    def test_a_stream_that_fails_after_it_started_ends_and_logs_one_scrubbed_line(self):
+        result = self.run_asgi_probe(mock_target=('management', 'session_events'), path='/api/v1/sessions/events',
+                                     error=OSError(13, f'denied api_key={self.SENTINEL}', self.PATH))
+        self.assertEqual(result['status'], 200, result['body'])
+        self.assertIn('ses_first', result['body'])
+        self.assert_no_sentinels(result['body'].encode('utf-8'))
+        self.assertIn('web error internal_error', result['stderr'])
+        self.assertNotIn(self.SENTINEL, result['stderr'])
 
     def stop_and_read_stderr(self, server) -> str:
         """Stops the server and returns its stderr (the journal stand-in), read before WebServer.close() closes it."""
