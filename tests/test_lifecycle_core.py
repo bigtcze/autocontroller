@@ -1,15 +1,19 @@
 """Offline regression tests for lifecycle.py primitives: agent guard, confirmation, locks, file install."""
 from __future__ import annotations
 
+import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import lifecycle as lc  # noqa: E402
+import lifecycle_base  # noqa: E402
 import lifecycle_program  # noqa: E402
 import release_artifacts as ra  # noqa: E402
 
@@ -156,6 +160,67 @@ class InstallProgramFilesTest(unittest.TestCase):
         lifecycle_program.install_program_files(self.source, self.target)
         self.assertFalse(leftover.exists())
         self.assertFalse((self.target / 'tests' / 'junk').exists())
+
+
+class PrivateJsonWriteTest(unittest.TestCase):
+    """_write_json (#280): the staged temp file is owner-only from creation and is never written through a link."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.dest = self.dir / 'history.json'
+        self.temp = self.dir / '.history.json.tmp'
+        self.value = [{'action': 'update', 'status': 'done'}]
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_temp_file_is_private_and_empty_when_created(self):
+        previous = os.umask(0)
+        self.addCleanup(os.umask, previous)
+        seen = {}
+        real_open = os.open
+
+        def spy(path, flags, mode=0o777, *args, **kwargs):
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            if Path(path) == self.temp:
+                st = os.fstat(fd)
+                seen.update(mode=stat.S_IMODE(st.st_mode), size=st.st_size)
+            return fd
+
+        with mock.patch.object(lifecycle_base.os, 'open', side_effect=spy):
+            lifecycle_base._write_json(self.dest, self.value)
+        self.assertEqual(seen, {'mode': 0o600, 'size': 0})
+
+    def test_replaces_existing_file_with_owner_only_content(self):
+        previous = os.umask(0)
+        self.addCleanup(os.umask, previous)
+        self.dest.write_text('[]\n')
+        os.chmod(self.dest, 0o644)
+        lifecycle_base._write_json(self.dest, self.value)
+        self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(self.dest.read_text()), self.value)
+        self.assertFalse(self.temp.exists())
+
+    def test_planted_link_at_temp_path_is_not_written_through(self):
+        victim = self.dir / 'victim.txt'
+        victim.write_text('keep\n')
+        self.temp.symlink_to(victim)
+        lifecycle_base._write_json(self.dest, self.value)
+        self.assertEqual(victim.read_text(), 'keep\n')
+        self.assertTrue(stat.S_ISREG(self.dest.lstat().st_mode))
+        self.assertEqual(json.loads(self.dest.read_text()), self.value)
+        self.assertFalse(self.temp.exists())
+
+    def test_failed_write_or_replace_keeps_destination_and_leaves_no_temp(self):
+        for attr in ('fsync', 'replace'):
+            with self.subTest(failing_call=attr):
+                self.dest.write_bytes(b'original\n')
+                with mock.patch.object(lifecycle_base.os, attr, side_effect=OSError(f'{attr} failed')), \
+                        self.assertRaises(OSError):
+                    lifecycle_base._write_json(self.dest, self.value)
+                self.assertEqual(self.dest.read_bytes(), b'original\n')
+                self.assertFalse(self.temp.exists())
 
 
 if __name__ == '__main__':
