@@ -21,6 +21,7 @@ result. Anything else exits 1.
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -114,9 +115,12 @@ def _security_severity(rule: dict) -> float | None:
     if raw is None:
         return None
     try:
-        return float(raw)
+        severity = float(raw)
     except (TypeError, ValueError) as exc:
         raise MalformedSarif(f"unreadable security-severity {raw!r}") from exc
+    if not math.isfinite(severity):  # NaN compares false with every threshold
+        raise MalformedSarif(f"unreadable security-severity {raw!r}")
+    return severity
 
 
 def _level(result: dict, rule: dict) -> str:

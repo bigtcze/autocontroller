@@ -8,14 +8,16 @@ Scanner failure is decided by the caller from osv-scanner's own exit status (1 m
 other non-zero status is an error); this script only reads the JSON it is given.
 
 A finding is new when BASE has none of its vulnerability ids for the same package, at any version: a
-version bump that does not yet fix an old advisory introduces nothing. It is serious when its max_severity score is at least 7.0 (high or critical). A finding
-without a readable score fails closed. A finding already in BASE never fails the pull request, so a
-newly published advisory for an unchanged dependency cannot break an unrelated change.
+version bump that does not yet fix an old advisory introduces nothing. It is serious when its
+max_severity score is at least 7.0 (high or critical). A finding without a readable score fails closed.
+A finding already in BASE never fails the pull request, so a newly published advisory for an unchanged
+dependency cannot break an unrelated change.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -58,9 +60,10 @@ def _score(group: dict) -> float | None:
     if raw is None:
         return None
     try:
-        return float(raw)
+        score = float(raw)
     except (TypeError, ValueError):
         return None
+    return score if math.isfinite(score) else None  # NaN compares false with every threshold
 
 
 def serious_new(base: object, head: object) -> list[str]:

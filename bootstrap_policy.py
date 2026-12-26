@@ -36,14 +36,16 @@ def marker_version(contents: Any) -> int | None:
         return None
 
 
-def accepts(marker: int | None, target: str) -> bool:
+def accepts(marker: int | None, target: str, *, upgrade: bool = False) -> bool:
     """Whether a candidate's marker satisfies a task that targets ``target``.
 
     The packaged version may have moved since the task was created: work finished for the task's own target stays
     valid, and work done from the packaged text is valid too. Outside that range a marker was never requested.
+    An upgrade never finishes below its target, even when a controller rollback lowered the packaged version: its
+    closed Issue would then read as a declined version.
     """
-    bounds = sorted((int(target), int(VERSION)))
-    return marker is not None and bounds[0] <= marker <= bounds[1]
+    low, high = sorted((int(target), int(VERSION)))
+    return marker is not None and (int(target) if upgrade else low) <= marker <= high
 
 
 def standard_text() -> str:
@@ -80,7 +82,7 @@ def missing(paths: set[str]) -> list[str]:
     return result
 
 
-def remote_errors(gh_json: Callable[..., Any], repo: str, sha: str, version: str) -> list[str]:
+def remote_errors(gh_json: Callable[..., Any], repo: str, sha: str, version: str, *, upgrade: bool = False) -> list[str]:
     # GitHub contents at the exact candidate commit; no mutable branch lookup.
     tree = gh_json('api', f'repos/{repo}/git/trees/{sha}?recursive=1')
     if tree.get('truncated') or not isinstance(tree.get('tree'), list):
@@ -88,6 +90,7 @@ def remote_errors(gh_json: Callable[..., Any], repo: str, sha: str, version: str
     paths = {x['path'] for x in tree['tree'] if x.get('type') == 'blob' and x.get('mode') in ('100644','100755') and x.get('size',0)>0}
     errors = missing(paths)
     if MARKER in paths:
-        if not accepts(marker_version(gh_json('api', f'repos/{repo}/contents/{MARKER}?ref={sha}')), version):
-            errors.append(f'Incorrect {MARKER} (expected {VERSION})')
+        if not accepts(marker_version(gh_json('api', f'repos/{repo}/contents/{MARKER}?ref={sha}')), version, upgrade=upgrade):
+            expected = max(int(version), int(VERSION)) if upgrade else VERSION
+            errors.append(f'Incorrect {MARKER} (expected {expected})')
     return errors

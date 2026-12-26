@@ -327,7 +327,7 @@ class ProjectWorker:
                 prompt+=self.tasks.standard_prompt(kind,number)
                 # #127 F/D2: a paused dispatch changes nothing. The roles check runs before the evidence is popped, so a
                 # refused run keeps the stored Oracle evidence; run_wrapper repeats the check as its backstop.
-                if self.state.roles_unassigned_reason():
+                if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind,number):
                     return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
                 if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
@@ -657,7 +657,7 @@ class ProjectWorker:
                 prompt+=self.tasks.standard_prompt(kind,number)
                 # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions. F/D2: a paused
                 # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
-                if self.state.roles_unassigned_reason():
+                if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind,number):
                     return
                 if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
                     self.state.save_checkpoint(checkpoint)

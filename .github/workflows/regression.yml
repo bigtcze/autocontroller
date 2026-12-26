@@ -147,6 +147,7 @@ jobs:
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
         with:
           install: true
+          version: v2026.12.17
       - name: Install and verify the hash-pinned web service venv
         run: |
           python3 management.py web-env install

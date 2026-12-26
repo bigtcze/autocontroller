@@ -194,7 +194,21 @@ class Tasks:
             return []
         if not re.fullmatch(r"[a-fA-F0-9]{40}",sha):
             raise controller_base.ControllerError("Golden Standard candidate has no valid SHA")
-        return bootstrap.remote_errors(controller_github.gh_json,self.state.repo,sha,target)
+        return bootstrap.remote_errors(controller_github.gh_json,self.state.repo,sha,target,
+                                       upgrade=not self.is_bootstrap(kind,number))
+
+    def standard_unavailable(self, kind, number) -> bool:
+        """An owned upgrade whose target is newer than the packaged standard (after a controller rollback).
+
+        No agent may work on it: this controller cannot supply the text its gate demands. Finished work still goes
+        through CI and merge. The task waits for a controller update.
+        """
+        target=self.standard_target(kind,number)
+        if target is None or self.is_bootstrap(kind,number) or int(target) <= int(bootstrap.VERSION):
+            return False
+        self.state.notice("standard-upgrade",f"Issue #{number} upgrades to Golden Standard v{target}, but this controller "
+                          f"ships v{bootstrap.VERSION}; the task waits for a controller update")
+        return True
 
     def complete_checkpoint(self, kind: str, number: int, item: dict | None):
         self.execution.memory_gate()

@@ -8,6 +8,7 @@ import bootstrap_policy
 import controller_db as cdb
 import controller_github
 import controller_standard
+import managed_runtime
 from controller_base import ControllerError, GitHubRateLimited
 from test_admission_and_authority import (
     BOOT,
@@ -170,6 +171,17 @@ class SchedulingTests(UpgradeCase):
         self.reconcile()
         self.assertEqual(self.writes, ["POST", "item-add"])
 
+    def test_reopened_issue_with_a_done_card_returns_to_the_backlog(self):
+        self.issues = [self.issue(40)]
+        for status, moved in (("Done", True), ("Backlog", False), ("In Progress", False)):
+            with (
+                self.subTest(status=status),
+                patch.object(self.w.state.project, "item", side_effect=lambda n, status=status: board_item(n, status)),
+            ):
+                self.set_status.reset_mock()
+                self.reconcile()
+                self.assertEqual([c.args[1] for c in self.set_status.call_args_list], ["Backlog"] if moved else [])
+
     def test_marker_text_of_another_account_or_inside_a_body_is_ignored(self):
         self.issues = [
             self.issue(40, user={"login": VIEWER["login"], "id": 666}),
@@ -213,6 +225,14 @@ class WorkerTests(UpgradeCase):
         self.assertEqual(cycle.call_args.args[:2], ("issue", OTHER))
         self.assertEqual(self.writes, [])
 
+    def test_resumed_selection_does_not_offer_an_upgrade_newer_than_the_packaged_standard(self):
+        self.items.return_value = [board_item(OTHER), board_item(40)]
+        cdb.seed_runtime(self.w, {"standard_issue": 40, "standard_target": PACKAGED + 1})
+        self.w.state.save_checkpoint(
+            {"kind": "selection", "number": 0, "url": "", "phase": "selection", "started": 1.0}
+        )
+        self.assertEqual(self.offered(), [OTHER])
+
     def test_upgrade_with_nothing_to_deliver_is_not_offered(self):
         self.items.return_value = [board_item(OTHER), board_item(40)]
         for marker, target in (("1", PACKAGED + 1), (str(PACKAGED), PACKAGED)):  # rollback; already applied
@@ -245,6 +265,45 @@ class VerificationTests(UpgradeCase):
         self.assertTrue(self.w.tasks.standard_errors("issue", OTHER, SHA), "the marker still names version 1")
         cdb.seed_runtime(self.w, {"bootstrap_commit": None})
         self.assertIn("BOOTSTRAP", self.w.tasks.standard_prompt("issue", BOOT))
+
+    def dispatch(self, phase):
+        """The prompts one cycle in this agent phase starts a paid run with."""
+        checkpoint = {"kind": "issue", "number": OTHER, "url": issue_url(OTHER), "phase": phase, "started": 1.0}
+        self.w.state.save_checkpoint({**checkpoint, **({"pr_number": 21} if phase == "repair" else {})})
+        self.agent.reset_mock()
+        self.agent.return_value = (managed_runtime.PAUSE_EXIT, "")  # ends the cycle right after the dispatch
+        pr = bootstrap_pr(merged=True) if phase == "repair" else None
+        with patch.object(self.w.gates, "related_pr", return_value=pr):
+            self.w._cycle("issue", OTHER, issue_url(OTHER), None)
+        return [call.args[0] for call in self.agent.call_args_list]
+
+    def test_code_and_repair_agents_receive_the_packaged_standard(self):
+        for phase in ("code", "repair"):
+            with self.subTest(phase=phase):
+                (prompt,) = self.dispatch(phase)
+                self.assertIn(bootstrap_policy.standard_text(), prompt)
+
+    def test_rollback_during_an_upgrade_waits_and_never_completes_below_the_target(self):
+        cdb.seed_runtime(self.w, {"standard_target": PACKAGED + 1})
+        for phase in ("code", "repair"):
+            with self.subTest(phase=phase):
+                self.assertEqual(self.dispatch(phase), [])
+                self.assertEqual(cdb.read_checkpoint(self.w)["phase"], phase)
+        for marker, complete in ((PACKAGED, False), (PACKAGED + 1, True), (PACKAGED + 2, False)):
+            with self.subTest(marker=marker):
+                self.marker = str(marker)
+                self.assertEqual(self.w.tasks.standard_errors("issue", OTHER, SHA) == [], complete)
+
+    def test_merge_checks_the_marker_again(self):
+        checkpoint = {"kind": "issue", "number": OTHER, "url": issue_url(OTHER), "phase": "merge", "started": 1.0}
+        evidence = {"sha": SHA, "outcome": "approve"}
+        self.w.state.save_checkpoint({**checkpoint, "pr_number": 21, "ready_sha": SHA, "review_evidence": evidence})
+        self.p(self.w.gates, "related_pr", return_value=bootstrap_pr(merged=False))
+        self.w._cycle("issue", OTHER, issue_url(OTHER), None)
+        checkpoint = cdb.read_checkpoint(self.w)
+        self.assertEqual(checkpoint["phase"], "code")
+        self.assertIn(bootstrap_policy.MARKER, checkpoint["review_feedback"])
+        self.assertEqual(self.merge_commands(), [])
 
     def test_candidate_without_the_target_marker_returns_to_code_before_ci(self):
         checkpoint = {"kind": "issue", "number": OTHER, "url": issue_url(OTHER), "phase": "ci", "started": 1.0}

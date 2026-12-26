@@ -65,11 +65,11 @@ Each release ships one cumulative [Golden Standard](../standards/GOLDEN_STANDARD
 Automatic upgrades are off by default. To authorize them for all enabled projects, set `standard_upgrades` to `true` in `config.json` or under **Settings** in the web GUI, then apply the change. Once per start, when a project owns no unfinished task, the controller compares the two versions. No AI is involved and nothing is audited periodically.
 
 - **Older version, or no marker file:** the controller creates one Issue, `Upgrade to Golden Standard v<N>`, and admits it to the Project. It covers every skipped version and is worked on, reviewed, merged and verified like any other Issue. The controller also requires the version marker and the contract files on the exact PR head and on the merged commit.
-- **Same or newer version:** nothing happens. A controller rollback never lowers a repository, and an upgrade Issue for a version newer than the installed standard is not worked on until the controller is updated again. While open it still holds releases like any other open item.
+- **Same or newer version:** nothing happens. A controller rollback never lowers a repository, and an upgrade Issue for a version newer than the installed standard is not worked on until the controller is updated again. While open it still holds releases like any other open item. If that upgrade was already in progress, the project waits on it: finished work is still checked and merged, but no agent runs until the controller is updated.
 - **Marker that is not a version number:** no Issue is created. The log names the file; correct it.
 - **Another upgrade Issue is still open:** it is retargeted to the installed version instead of adding a second one.
 
-To decline a version, close its Issue as not planned. The controller does not create it again for that version; reopen it to upgrade after all. Turning the setting off stops new Issues but does not withdraw an admitted one. If the repository reached the version some other way, close the leftover Issue yourself.
+To decline a version, close its Issue as not planned. The controller does not create it again for that version; to upgrade after all, reopen it and restart the controller, because versions are compared once per start. Turning the setting off stops new Issues but does not withdraw an admitted one. If the repository reached the version some other way, close the leftover Issue yourself.
 
 A completed bootstrap stays complete across standard versions. An upgrade never changes remote repository settings: the pull request lists what the owner has to enable.
 

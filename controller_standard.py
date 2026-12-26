@@ -104,7 +104,10 @@ class StandardUpgrades:
         # Recorded before admission, so the Issue can never be worked on without its target.
         with self.state.db.write() as tx:
             tx.set_runtime(self.state.name, {"standard_issue": number, "standard_target": self.packaged})
-        self.workflow.admit_repair_issue(number)
+        item = self.workflow.admit_repair_issue(number)
+        if item["status"].lower() in controller_github.TERMINAL_PROJECT_STATUSES:
+            # The Issue is open (reopened by the owner), but its card still says Done and would never be selected.
+            self.state.project.set_status(item, "Backlog")
         self.state.notice(
             "standard-upgrade",
             f"Golden Standard v{applied or 'none'} -> v{self.packaged}: upgrade Issue #{number} admitted",

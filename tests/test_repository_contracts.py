@@ -336,6 +336,17 @@ class RepositoryContractTests(unittest.TestCase):
                         continue
                     self.assertRegex(ref, SHA_PIN)
 
+    def test_mise_itself_is_pinned_to_one_exact_version(self):
+        # Without `version`, the action installs the newest release. Renovate's github-actions manager moves this pin.
+        versions = set()
+        for path in WORKFLOWS.glob('*.yml'):
+            text = path.read_text(encoding='utf-8')
+            pins = re.findall(r'jdx/mise-action@[^\n]*\n\s+with:\n(?:(?!\s+- )[^\n]*\n)*?\s+version: (v\d+\.\d+\.\d+)\n', text)
+            with self.subTest(workflow=path.name):
+                self.assertEqual(len(pins), text.count('uses: jdx/mise-action@'))
+            versions.update(pins)
+        self.assertEqual(len(versions), 1)
+
     def test_regression_covers_all_support_images(self):
         # Every image is digest-pinned in both the CI matrix and the release artifacts loop.
         for name in ('regression.yml', 'release.yml'):

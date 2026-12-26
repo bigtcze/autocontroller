@@ -88,6 +88,7 @@ jobs:
           # (mise.toml [tools]), which this job does not use. Node comes from mise.toml (pinned); the web build is
           # dev/CI tooling only, never a runtime dependency.
           install_args: node
+          version: v2026.12.17
       - name: Build the compiled GUI once (read-only input for every container)
         # The same mise-pinned Node and the committed lockfile as `mise run web`. The archive's web/dist is this
         # output; each container mounts it read-only. The publish job gets it as web-dist and checks its digest.

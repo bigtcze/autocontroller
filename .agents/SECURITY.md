@@ -71,7 +71,7 @@ repositories. Relevant threats:
 
 ## Supply chain and CI controls
 
-- Every third-party action is pinned to a full commit SHA with a version comment, and every downloaded tool is pinned exactly in `mise.toml`. Renovate maintains the pins (`helpers:pinGitHubActionDigests`, the mise manager, the npm and pip lockfile managers).
+- Every third-party action is pinned to a full commit SHA with a version comment, mise itself is pinned by `version` on every `jdx/mise-action` step, and the tools it installs are pinned exactly in `mise.toml`. Renovate maintains the pins (`helpers:pinGitHubActionDigests`, the github-actions and mise managers, the npm and pip lockfile managers).
 - No workflow uses `pull_request_target`, `secrets.` or `continue-on-error`. Workflows have read-only top-level permissions. Two jobs hold write scopes: `publish` in `release.yml` (contents, id-token, attestations) and `codeql` in `required.yml` (security-events, to upload results).
 - CodeQL (`python`, `javascript-typescript`, `actions`) gates pull requests on new serious findings only. See `docs/DEVELOPMENT.md` ("Security gates").
 - OSV-Scanner gates pull requests on new high or critical known vulnerabilities in `web/package-lock.json` (which also locks the `web/tools/openapi` workspace) and `web-requirements.txt`, and a weekly scan reports existing ones (not gating).

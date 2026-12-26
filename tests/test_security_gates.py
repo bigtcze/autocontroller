@@ -117,12 +117,13 @@ class CodeQLGateTests(unittest.TestCase):
             self.serious(doc)
 
     def test_unreadable_security_severity_fails_closed(self):
-        doc = sarif(
-            rules_in_driver=[{"id": "py/x", "properties": {"security-severity": "high"}}],
-            result={"ruleId": "py/x", "level": "warning"},
-        )
-        with self.assertRaises(gate.MalformedSarif):
-            self.serious(doc)
+        for severity in ("high", "nan"):
+            doc = sarif(
+                rules_in_driver=[{"id": "py/x", "properties": {"security-severity": severity}}],
+                result={"ruleId": "py/x", "level": "warning"},
+            )
+            with self.subTest(severity=severity), self.assertRaises(gate.MalformedSarif):
+                self.serious(doc)
 
     def test_unknown_level_fails_closed(self):
         doc = sarif(rules_in_driver=[SQL_RULE], result={"ruleId": "py/sql-injection", "level": "fatal"})
@@ -264,7 +265,10 @@ class OsvNewFindingsTests(unittest.TestCase):
         self.assertEqual(self.new(osv_document(), osv_document(LODASH_MED)), [])
 
     def test_new_finding_without_readable_severity_fails_closed(self):
-        self.assertEqual(len(self.new(osv_document(), osv_document(("npm", "x", "1.0.0", "GHSA-no-score", None)))), 1)
+        for severity in (None, "nan"):
+            with self.subTest(severity=severity):
+                finding = ("npm", "x", "1.0.0", "GHSA-no-score", severity)
+                self.assertEqual(len(self.new(osv_document(), osv_document(finding))), 1)
 
     def test_newly_added_second_finding_fails_even_when_first_pre_exists(self):
         self.assertEqual(len(self.new(osv_document(LODASH_HIGH), osv_document(LODASH_HIGH, LODASH_HIGH_2))), 1)

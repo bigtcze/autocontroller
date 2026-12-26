@@ -85,6 +85,7 @@ jobs:
           # Install only Node, as in release.yml: the default install would also install uv and mypy (mise.toml
           # [tools]), which this job does not use. Node comes from mise.toml (pinned); the web build is dev/CI tooling only.
           install_args: node
+          version: v2026.12.17
 
       - name: Build the compiled GUI (the candidate archives embed this exact web/dist)
         # The same mise-pinned Node, committed lockfile and commands as release.yml's artifacts job.
