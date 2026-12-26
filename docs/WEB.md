@@ -734,7 +734,7 @@ Environment connections are read-only here. While a version transition is pendin
   the editor is for the signed-in administrator only. A `PUT` needs the running runtime, because only it can
   check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
 - **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
-  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
+  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through scrubbed. A runtime that is still loading its catalog answers 503 for a moment.
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held or a version transition is pending), `conflict` (409,
 revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
@@ -747,7 +747,7 @@ class first: `auth_unavailable` 503, `invalid_setup_token` 403, `already_configu
 `not_found` 404, `memory_unavailable` 503, `conflict` 409 (memory or settings), `busy` 409, `runtime_unavailable` 503,
 `provider_error` 422, `credentials_would_move` 409, `refused` 409, `invalid_settings` 422, `github_unavailable` 503,
 `invalid_request` 422 for any other refusal. The `detail` is always authored, actionable text, never the raw text of an
-internal exception (no OS, sqlite, JSON, gh or Engram output, no paths). A failure with no mapping answers `500
+internal exception (no OS, sqlite, JSON, gh or Engram output, no absolute install paths). A failure with no mapping answers `500
 internal_error` with a fixed `detail`. The runtime's own 4xx `message` is still passed through, scrubbed.
 
 A diagnostic line (one bounded line on the service's stderr, which the journal keeps, with the class names and the

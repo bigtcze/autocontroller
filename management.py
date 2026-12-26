@@ -693,7 +693,8 @@ def status(install_root: Path, now: float | None = None) -> dict:
         'web': {'unit': _unit_summary(unit_state(UNIT_WEB))},
         'drain': {'requested': (install_root / 'state' / 'drain.request').exists()},
         'pending': pending,
-        'apply': {'record': _json_file(install_root / 'state' / 'apply.json'),
+        # A failed apply records its raw failure text, so the record is redacted at this read boundary.
+        'apply': {'record': _scrub_value(_json_file(install_root / 'state' / 'apply.json'), _runtime_secrets(install_root)),
                   'unit': _unit_summary(units['apply'])},
         'projects': summary,
     }
@@ -720,6 +721,7 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
     if not isinstance(entries, list):
         return []
     store, _problem = lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
+    scrub = _failure_scrub(install_root)
     out = []
     try:
         for entry in entries:
@@ -732,7 +734,7 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
             elif store is None:
                 state = 'unknown'
             else:
-                state = lifecycle.project_state(lifecycle._project_views(store, name), now=now)
+                state = lifecycle.project_state(lifecycle._project_views(store, name), now=now, scrub=scrub)
             task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
             release = _store_read(store, 'load_release', name) if store is not None else None
             out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,
@@ -758,7 +760,7 @@ def project_diagnostics(install_root: Path, name: str, now: float | None = None)
     import lifecycle
     _resolved_name(install_root, name)
     try:
-        return lifecycle.project_diagnostics(install_root, name, now)
+        return lifecycle.project_diagnostics(install_root, name, now, scrub=_failure_scrub(install_root))
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
 
@@ -2373,6 +2375,12 @@ def _runtime_secrets(install_root: Path) -> tuple:
         return (managed_runtime.live_endpoint(install_root)[1],)
     except Exception:
         return ()
+
+
+def _failure_scrub(install_root: Path):
+    """The redaction for recorded failure text (gh, git and OS errors) that lifecycle's project views show."""
+    secrets = _runtime_secrets(install_root)
+    return lambda text: _redact_text(text, secrets)
 
 
 def _project_entries(install_root: Path) -> list:
@@ -5068,7 +5076,7 @@ def recovery_status(install_root: Path, name: str) -> dict:
         summary = {'nonce': request.get('nonce'), 'requested_at': request.get('requested_at'),
                    'task': request.get('task'), 'execution': request.get('execution')}
     return {'project': canonical, 'pending': summary, 'pending_problem': problem,
-            'result': lifecycle.read_recovery_result(state, canonical)}
+            'result': _scrub_value(lifecycle.read_recovery_result(state, canonical), _runtime_secrets(install_root))}
 
 
 # ---------------------------------------------------------------- web error contract

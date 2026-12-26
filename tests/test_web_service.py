@@ -2414,6 +2414,44 @@ class GitHubRouteTests(WebTestBase):
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['record']['status'], 'completed')
 
+    def test_recorded_failure_text_is_redacted_on_every_status_route(self):
+        import lifecycle
+        import storage
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        name = 'example-project'
+        # The credential crosses the 120-character cut of the views: masked after the cut, `sentin` would survive.
+        crossing = 'p' * 99 + ' https://user:sentinel-CUT-278@example.invalid/x'
+        storage.create_database(root / 'state' / storage.DB_NAME, origin='fresh', now=1.0)
+        store = storage.Store(root / 'state' / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                storage.sync_projects(tx, json.loads((root / 'config.json').read_text(encoding='utf-8')))
+                tx.set_retry(name, 'selection', 0, failures=1, until=time.time() + 3600, reason=crossing)
+                tx.set_backoff(name, failures=1, until=time.time() + 3600, reason=crossing)
+                tx.set_notice(name, 'worker-error', 'gh failed: api_key=sentinel-NOTICE-278', at=time.time())
+        finally:
+            store.close()
+        lifecycle.write_recovery_result(root / 'state', name, None, 'failed', 'failed: api_key=sentinel-RECOVERY-278')
+        (root / 'state' / 'apply.json').write_text(json.dumps(
+            {'schema': 1, 'status': 'failed', 'message': 'failed: api_key=sentinel-APPLY-278', 'at': 5}), encoding='utf-8')
+        docs = {}
+        for path in ('status', 'projects', f'projects/{name}/diagnostics', f'projects/{name}/recovery'):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', f'/api/v1/{path}', headers=headers)
+                self.assertEqual(status, 200, raw)
+                self.assertNotIn(b'sentin', raw)
+                self.assertIn(b'********', raw)
+                docs[path] = json.loads(raw)
+        self.assertEqual(docs['status']['apply']['record'],
+                         {'schema': 1, 'status': 'failed', 'message': 'failed: api_key=********', 'at': 5})
+        diag = docs[f'projects/{name}/diagnostics']
+        self.assertEqual(diag['waiting']['task_retry']['key'], 'selection:0', 'only the failure text is redacted')
+        self.assertIn('https://********', diag['waiting']['worker_backoff']['reason'])
+        self.assertEqual(diag['progress']['newest_notice']['message'], 'gh failed: api_key=********')
+        self.assertEqual(diag['recovery_request']['latest_result']['message'], 'failed: api_key=********')
+        self.assertEqual(docs[f'projects/{name}/recovery']['result']['message'], 'failed: api_key=********')
+
     def test_onboarding_get_redacts_a_recorded_failure_that_carries_a_credential(self):
         root, server = self.fixture_install()
         headers, _ = self.admin(root, server)

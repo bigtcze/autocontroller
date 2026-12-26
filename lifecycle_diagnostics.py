@@ -251,12 +251,13 @@ def _unavailable(base: dict, problem: str) -> dict:
     return base
 
 
-def project_diagnostics(target: Path, project: str, now: float | None = None) -> dict:
+def project_diagnostics(target: Path, project: str, now: float | None = None, *, scrub=str) -> dict:
     """Read-only structured diagnostics for one configured project. Raises LifecycleError for an unknown project.
 
     Sources: config.json (enabled flag), controller.db through one read-only Store (task, execution, retries,
     backoff, recovery, notices, runtime, quota). OpenCode sessions are never queried; a guard process is only
-    checked through /proc. Unreadable evidence is reported as None or 'unknown', never inferred.
+    checked through /proc. Unreadable evidence is reported as None or 'unknown', never inferred. Recorded failure text
+    (retry and backoff reasons, the newest notice, the recovery result) goes through `scrub` before it is cut.
     """
     now = time.time() if now is None else now
     entry = lifecycle_projects.resolve_project(target, project)
@@ -286,9 +287,9 @@ def project_diagnostics(target: Path, project: str, now: float | None = None) ->
     retry = views['retries'].get(key)
     retry_wait = None if retry is None else _pending_wait(retry.get('until'), now, key=key,
                                                           failures=retry.get('failures'),
-                                                          reason=str(retry.get('reason') or '')[:lifecycle_projects.STATUS_REASON_LIMIT])
+                                                          reason=scrub(str(retry.get('reason') or ''))[:lifecycle_projects.STATUS_REASON_LIMIT])
     backoff_wait = _pending_wait(backoff.get('until'), now, failures=backoff.get('failures'),
-                                 reason=str(backoff.get('reason') or '')[:lifecycle_projects.STATUS_REASON_LIMIT])
+                                 reason=scrub(str(backoff.get('reason') or ''))[:lifecycle_projects.STATUS_REASON_LIMIT])
     marker = views['marker']
     execution = {'pending': False}
     if marker is not None:
@@ -305,7 +306,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None) ->
                 'newest_notice': None}
     if notices:
         newest = max(notices.values(), key=lambda n: float(n.get('at') or 0))
-        progress['newest_notice'] = {'message': str(newest.get('message', ''))[:lifecycle_projects.STATUS_REASON_LIMIT],
+        progress['newest_notice'] = {'message': scrub(str(newest.get('message', '')))[:lifecycle_projects.STATUS_REASON_LIMIT],
                                      **lifecycle_projects._age(newest.get('at'), now)}
     problems = []
     if disabled and (task is not None or marker is not None):
@@ -326,13 +327,17 @@ def project_diagnostics(target: Path, project: str, now: float | None = None) ->
     pending_request = None  # None: no pending request file
     if lifecycle_base._no_symlink_file(request_path) and request_path.exists():
         pending_request = {'pending': True, 'requested': lifecycle_project_recovery._recovery_request_summary(state_dir, name, now)}
+    latest_result = lifecycle_project_recovery.read_recovery_result(state_dir, name)
+    if latest_result is not None:
+        latest_result = {**latest_result, 'message': scrub(str(latest_result.get('message') or ''))}
     recovery_request = {'pending': pending_request is not None,
                         'request': pending_request['requested'] if pending_request else None,
-                        'latest_result': lifecycle_project_recovery.read_recovery_result(state_dir, name)}
+                        'latest_result': latest_result}
     if pending_request is not None and not pending_request['requested']['valid']:
         problems.append('malformed recovery request')
     base.update({
-        'state': lifecycle_projects.project_state(views, disabled=disabled, quota_blocked=quota_blocked, now=now),
+        'state': lifecycle_projects.project_state(views, disabled=disabled, quota_blocked=quota_blocked, now=now,
+                                                  scrub=scrub),
         'recovery_request': recovery_request,
         'controller_db': 'readable', 'task': task,
         'execution': execution,
