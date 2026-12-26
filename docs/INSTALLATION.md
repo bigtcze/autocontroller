@@ -21,7 +21,7 @@ The controller does not modify or upgrade any OpenCode installation of your own.
 
 ## Install from a published release (recommended)
 
-Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode, Engram and ast-grep runtime archives named in `runtime.lock.json`. The archive is the complete native bundle: the program files, the compiled web GUI (`web/dist/`), `BUNDLE.json` (the bundled runtime versions, the web requirement pins and a digest of `web/dist`) and `THIRD_PARTY_LICENSES.md` inside `web/dist/`. `SHA256SUMS` lists only the source archive. These commands always fetch the latest stable release and need `curl` beforehand:
+Stable releases are published on the [Releases page](https://github.com/bigtcze/autocontroller/releases/latest). Each one has `autocontroller-<tag>.tar.gz`, `SHA256SUMS`, and the pinned OpenCode, Engram and ast-grep runtime archives named in `runtime.lock.json`. The archive is the complete native bundle: the program files, the compiled web GUI (`web/dist/`), `BUNDLE.json` (the bundled runtime versions, the web requirement pins and a digest of `web/dist`) and `THIRD_PARTY_LICENSES.md` inside `web/dist/`. `SHA256SUMS` lists only the source archive. Releases built since Golden Standard v2 also carry a build-provenance attestation for it; see [Verifying a release](DEVELOPMENT.md#verifying-a-release). These commands always fetch the latest stable release and need `curl` beforehand:
 
 ```sh
 base=https://github.com/bigtcze/autocontroller/releases/latest/download
@@ -105,7 +105,7 @@ bash install.sh --install-only
 autocontroller start
 ```
 
-Release archives are updated with `autocontroller update`, not with `--install-only`. Existing in-flight projects are not automatically re-bootstrapped. See [OPERATIONS.md](OPERATIONS.md).
+Release archives are updated with `autocontroller update`, not with `--install-only`. Existing projects are not re-bootstrapped; a newer Golden Standard reaches them only through [authorized upgrades](USAGE.md#golden-standard-upgrades). See [OPERATIONS.md](OPERATIONS.md).
 
 `update`, `rollback`, `recover` and `uninstall` refuse a target that is a git checkout (its root holds `.git`), because they replace or remove the program dirs, including `web/`. Keep the install root separate from any checkout: run `install.sh` from the checkout, which copies into `~/scripts/autocontroller`, and manage that install root with those commands.
 

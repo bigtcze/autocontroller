@@ -1,12 +1,20 @@
-# Ruff lint configuration (version pinned in mise.toml; run via `mise run lint`).
+# Ruff configuration (version pinned in mise.toml; run via `mise run lint` and `mise run format`).
 #
-# Correctness-focused: pyflakes (F), bugbear (B), pycodestyle errors and
+# Lint: correctness-focused: pyflakes (F), bugbear (B), pycodestyle errors and
 # correctness subset (E4, E7, E9, PLE). The compact one-line style (E701/E702/E703:
 # `if x: y` and `a; b`) and the established lambda and short-name style (E731/E741)
 # are excluded on purpose: the codebase uses them intentionally, and enforcing them
 # would be repo-wide churn with no correctness gain.
+#
+# Format: incremental. Only the files listed in the `format` and `format-check` tasks in mise.toml are
+# formatted (see docs/DEVELOPMENT.md, "Formatting"). The rest of the repository keeps its hand-written style;
+# a repository-wide reformat would bury real changes. `line-length` is 120 so that no existing lint result changes.
 target-version = "py311"
+line-length = 120
 
 [lint]
 select = ["E4", "E7", "E9", "F", "B", "PLE"]
 ignore = ["E701", "E702", "E703", "E731", "E741"]
+
+[format]
+quote-style = "double"

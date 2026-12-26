@@ -34,6 +34,7 @@ export const GLOBAL_FIELDS: FieldSpec[] = [
   { id: 'retry_max_seconds', path: ['retry_max_seconds'], kind: 'number', fallback: 14400, min: 1 },
   { id: 'release_decision_model', path: ['release_decision_model'], kind: 'text' },
   { id: 'release_decision_timeout_seconds', path: ['release_decision_timeout_seconds'], kind: 'number', fallback: 300, min: 30, max: 3600 },
+  { id: 'standard_upgrades', path: ['standard_upgrades'], kind: 'bool', fallback: false },
   { id: 'update_repository', path: ['update_repository'], kind: 'text', fallback: 'bigtcze/autocontroller' },
 ];
 

@@ -153,6 +153,8 @@ jobs:
           python3 management.py web-env verify
       - name: Lint (Ruff, ShellCheck, actionlint)
         run: mise run lint
+      - name: Format check (non-mutating, adopted files only)
+        run: mise run format-check
       - name: "Type checks (mypy, incremental: core modules and web_app.py)"
         run: mise run typecheck
       - name: Web GUI checks

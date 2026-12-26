@@ -38,7 +38,9 @@ These messages come from onboarding. Each one fails closed, so fix the cause and
 | `Ambiguous or closed onboarding Project; resolve in GitHub` | More than one matching Project exists, or the matching one is closed. Resolve it in GitHub. |
 | `Project is already assigned to another repository` | The Project belongs to a different repository. Use another Project. |
 | `Existing Project contains issues from another repository` | The Project is contaminated. Use a dedicated Project. |
-| `Multiple or closed bootstrap issues found` | More than one bootstrap Issue, or a closed one. Resolve them in GitHub before rerunning. |
+| `Multiple or closed bootstrap issues found` | More than one bootstrap Issue, or a closed one for the current standard. Resolve them in GitHub before rerunning. |
+| `… is not a Golden Standard version` | `.agents/STANDARD_VERSION` on the default branch is not a whole number. Correct it, then rerun. |
+| `The repository follows Golden Standard v…, newer than the installed …` | Update AutoController first, so the bootstrap does not lower the repository's standard. |
 | `Repository already configured but disabled` | Onboarding will not change a disabled repository's state. Enable it or remove it deliberately. |
 | `Default branch '…' does not enforce status check …` | The default branch does not require the `required` check. A repository admin must add the protection, or consent to the ruleset path. See [INSTALLATION.md](INSTALLATION.md). |
 | `Ruleset 'AutoController required check' exists but does not enforce …` | Onboarding will not modify an existing ruleset. Re-enable it with the required check and no bypass for this account. |

@@ -227,8 +227,12 @@ class OnboardingTests(unittest.TestCase):
         with patch.object(o.c,'gh_api_pages',return_value=[issue]),patch.object(o,'gh') as gh:
             self.assertEqual(o.find_or_create_bootstrap('org/demo',1,VIEWER),7);gh.assert_not_called()
     def test_closed_bootstrap_refuses(self):
-        issue={'number':7,'body':'<!-- autocontroller-bootstrap:v1 -->','state':'closed','author_association':'MEMBER'}
+        issue={'number':7,'body':f'<!-- autocontroller-bootstrap:v{b.VERSION} -->','state':'closed','author_association':'MEMBER'}
         with patch.object(o.c,'gh_api_pages',return_value=[issue]),self.assertRaises(ValueError):o.find_or_create_bootstrap('org/demo',1,VIEWER)
+    def test_closed_bootstrap_of_an_earlier_standard_is_history(self):
+        issue={'number':7,'body':'<!-- autocontroller-bootstrap:v1 -->','state':'closed','author_association':'OWNER'}
+        with patch.object(o.c,'gh_api_pages',return_value=[issue]),patch.object(o,'gh',return_value={'number':8}):
+            self.assertEqual(o.find_or_create_bootstrap('org/demo',1,VIEWER),8)
     def test_outsider_marker_issue_is_not_adopted_as_bootstrap(self):
         # B1 regression: an outsider's copy of the marker must not be adopted (it
         # would then never be imported and onboarding would fail forever).
@@ -313,8 +317,12 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(b.missing(paths),[])
         self.assertIn('AGENTS.md',b.missing(paths-{'AGENTS.md'}))
         tree={'tree':[{'path':p,'type':'blob','mode':'100644','size':1} for p in paths]}
-        gh=Mock(side_effect=[tree,{'encoding':'base64','content':base64.b64encode(b'1\n').decode()}])
-        self.assertEqual(b.remote_errors(gh,'org/demo','a'*40,'1'),[])
+        def errors(marker,target,packaged='3'):
+            gh=Mock(side_effect=[tree,{'encoding':'base64','content':base64.b64encode(marker).decode()}])
+            with patch.object(b,'VERSION',packaged): return b.remote_errors(gh,'org/demo','a'*40,target)
+        # The task's own target and anything up to the packaged version pass (the package moved while work was open).
+        for marker in (b'2\n',b'3'): self.assertEqual(errors(marker,'2'),[],marker)
+        for marker in (b'1',b'4',b'v2',b'0',b''): self.assertTrue(errors(marker,'2'),marker)
     def test_remote_truncated_tree_never_passes(self):
         with self.assertRaises(ValueError):b.remote_errors(Mock(return_value={'truncated':True,'tree':[]}), 'org/demo','a'*40,'1')
     def test_bootstrap_gates_before_renovate_and_selector(self):

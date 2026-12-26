@@ -16,6 +16,7 @@ Contract (assumptions to confirm against live gh; see docs/ONBOARDING_TESTING.md
 """
 from __future__ import annotations
 
+import base64
 import fcntl
 import json
 import os
@@ -266,6 +267,13 @@ def api(args: list[str], state: dict, body: str | None = None) -> str:
         if base in state.get('raw_responses', {}):
             return state['raw_responses'][base]
         return governance_api(parts, method, flags, body, state)
+    if parts[:1] == ['repos'] and len(parts) > 4 and parts[3] == 'contents' and method == 'GET':
+        # `contents` maps a repository to {path: text} on its default branch.
+        repo = find_repo(state, parts[1], parts[2])
+        text = state.get('contents', {}).get(repo['full_name'].lower(), {}).get('/'.join(parts[4:]))
+        if text is None:
+            raise Fail(1, 'HTTP 404: Not Found (https://api.github.com/repos/contents)')
+        return json.dumps({'encoding': 'base64', 'content': base64.b64encode(text.encode()).decode()}) + '\n'
     if parts[:1] == ['repos'] and len(parts) in (3, 4):
         repo = find_repo(state, parts[1], parts[2])
         key = repo['full_name'].lower()

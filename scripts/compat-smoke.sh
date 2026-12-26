@@ -62,7 +62,7 @@ for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle_base
              'controller_base', 'controller_github', 'controller_protocol', 'controller_config', 'controller_quota',
              'controller_activation', 'controller_state', 'controller_checkout', 'controller_stall',
              'controller_recovery', 'controller_recovery_request', 'controller_execution',
-             'controller_gates', 'controller_tasks', 'controller_selection',
+             'controller_gates', 'controller_tasks', 'controller_standard', 'controller_selection',
              'controller_release_decision', 'controller_release_facts', 'controller_release_workflow',
              'controller_release_ticket', 'controller_release_publication', 'controller_release', 'controller_worker'):
     __import__(name)

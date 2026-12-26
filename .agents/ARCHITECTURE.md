@@ -14,7 +14,7 @@
 | `lifecycle.py`, `lifecycle_*.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers. `lifecycle.py` is the only module callers import; the parts hold one concern each (see docs/ARCHITECTURE.md "Lifecycle modules") |
 | `storage.py`, `storage_*.py` | SQLite controller state. `storage.py` is the only module callers import; the parts hold schema and migrations, one domain each, and the legacy import (see docs/ARCHITECTURE.md "Storage modules") |
 | `state_copy.py` | Update-safety copy of controller state (plan, space check, SQLite backup, restore of exactly the copied files; refuses links and special files); called only by the lifecycle parts (`lifecycle_*.py`) |
-| `bootstrap_policy.py` | Golden Standard prompt and exact-commit contract verification |
+| `bootstrap_policy.py` | Golden Standard version, bootstrap and upgrade prompts, and exact-commit contract verification |
 | `dco.py` | DCO 1.1 sign-off: operator identity from the checkout's Git config, merge-message sign-offs, and the managed `prepare-commit-msg` hook |
 | `management.py` | Web service management (stdlib only): `web-env install|verify` for the private hash-pinned venv, `serve` (replaces the process with the venv's `web_app.py`); config validation for `web`; the stdlib services (status, projects, logs, settings, roles, apply launch) and auth/session/CSRF logic |
 | `web_app.py` | FastAPI/uvicorn adapter (venv only, `web-requirements.txt`): routes, sessions, security headers and SSE. Holds no business logic; errors map to HTTP in one place |
@@ -33,7 +33,8 @@
 1. systemd starts `autonomy-controller.py --config <install>/config.json`.
 2. The controller validates config, takes a global lock, starts Engram via
    `memory.Runtime` and one thread per enabled project.
-3. Each worker: reconcile checkpoint → bootstrap gate → verified Renovate PRs →
+3. Each worker: reconcile checkpoint → bootstrap gate → Golden Standard version check (once per process, when
+   authorized) → verified Renovate PRs →
    maintenance release check → orchestrator selection among Project Issues → task cycle.
 4. A task cycle invokes the safe wrapper (`opencode run` as `orchestrator`),
    (an untouched green Renovate PR skips this step, issue #230)
@@ -91,7 +92,8 @@ instance.
   and dropped on web restart. Writes go through the same lifecycle gates as the CLI (`lifecycle.lock`,
   `onboarding.lock`). `apply` runs as the transient unit `autocontroller-apply` via `systemd-run`, using `/usr/bin/python3`. See `docs/WEB.md`.
 - **CI**: `required.yml` runs untrusted PR code only under `pull_request` with
-  read-only `contents` permission and no secrets.
+  read-only `contents` permission and no secrets. Its CodeQL job can also write code-scanning results
+  (`security-events`); GitHub withholds that from fork pull requests.
 
 ## Constraints
 

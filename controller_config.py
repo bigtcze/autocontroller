@@ -58,6 +58,9 @@ def validate_config(config:dict, require_projects:bool=True):
     model=config.get("release_decision_model")
     if model is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:-]+",str(model)):
         raise controller_base.ControllerError("release_decision_model must be provider/model without a variant")
+    # An authorization: only a real boolean grants it.
+    if not isinstance(config.get("standard_upgrades",False),bool):
+        raise controller_base.ControllerError("standard_upgrades must be true or false")
     checked_int(config.get("release_decision_timeout_seconds",300),"release_decision_timeout_seconds",30,3600)
     names=set(); repos=set(); dirs=set(); projects=set()
     for p in config["projects"]:
@@ -100,8 +103,8 @@ def validate_config(config:dict, require_projects:bool=True):
             # AutoController's own release workflow and release_artifacts.py always check the canonical label.
             if p["repo"].lower()==update_repo.lower() and str(rc.get("blocker_label",releases.RELEASE_BLOCKER_LABEL))!=releases.RELEASE_BLOCKER_LABEL:
                 raise controller_base.ControllerError(f"Release of {update_repo} must use release.blocker_label {releases.RELEASE_BLOCKER_LABEL!r}")
-        if p.get("bootstrap_issue") and (int(p["bootstrap_issue"])<1 or str(p.get("standard_version"))!=bootstrap.VERSION):
-            raise controller_base.ControllerError("Invalid bootstrap issue or unsupported standard version")
+        if p.get("bootstrap_issue") and (int(p["bootstrap_issue"])<1 or bootstrap.parse_version(str(p.get("standard_version"))) is None):
+            raise controller_base.ControllerError("Invalid bootstrap issue or standard version")
         project_id=(str(p["project_owner"]).lower(),int(p["project_number"]))
         if p["name"] in names or p["repo"].lower() in repos or p["directory"] in dirs or project_id in projects:
             raise controller_base.ControllerError("Each enabled project must have its OWN GitHub Project, name, repo and checkout")

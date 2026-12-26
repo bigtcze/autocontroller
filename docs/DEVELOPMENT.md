@@ -19,7 +19,10 @@ Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts 
 ## Local checks
 
 ```sh
-mise run ci                   # syntax checks + lint + typecheck + full offline regression suite + web GUI checks
+mise run check                # fast offline local check: syntax + lint + format-check (no full suite, no network)
+mise run ci                   # syntax checks + lint + format-check + typecheck + full offline regression suite + web GUI checks
+mise run format               # format the adopted files in place (see "Formatting" below; never repo-wide)
+mise run format-check         # non-mutating format check of the adopted files (also run by ci and the required checks job)
 mise run lint                 # Ruff, ShellCheck and actionlint (versions pinned in mise.toml; Ruff config in ruff.toml, actionlint config in .github/actionlint.yaml)
 mise run typecheck            # incremental mypy: core typed modules and web_app.py; needs the web venv (see "Type checking" below)
 mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
@@ -37,6 +40,34 @@ Without `mise`, you can run the syntax checks and the test suite, but not Ruff, 
 - blocking shims for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram`.
 
 The tests use a simulated GitHub and Engram backend, and mostly a simulated OpenCode. `tests/test_real_runtime_e2e.py` runs the real pinned OpenCode against a local model fixture. It needs the pinned packages installed (`python3 managed_runtime.py runtime fetch --out DIR` then `runtime install --archives DIR`; see [RUNTIME.md](RUNTIME.md)) and fails without them. The tests spend no AI tokens, need no network beyond that one-time fetch, and never write to GitHub.
+
+## Formatting
+
+Formatting is incremental, never repository-wide. The adopted files are listed explicitly in the `format` and `format-check` tasks in `mise.toml`, the same way `mypy.ini` lists the typed modules:
+
+- Python (Ruff, `line-length = 120`, double quotes, in `ruff.toml`): `controller_standard.py`, `scripts/codeql_gate.py`, `scripts/osv_new_findings.py`, `tests/test_security_gates.py`, `tests/test_standard_upgrades.py`, `tests/project_board_lookup.py`, `vmtest/__init__.py`.
+- Shell (shfmt `-i 2 -ci`): `scripts/osv-pr-check.sh`.
+
+A new Python file joins the list when it is added. The rest of the repository keeps its hand-written style. A repository-wide reformat would bury real changes: `ruff format` passes 2 of 217 Python files as they stand, and Prettier passes 21 of 91 files under `web/src` at the best matching config, and would change about 20,000 lines. The web sources are therefore not formatted. The existing shell scripts are not adopted for the same reason (`shfmt` would change 261 lines). `mise run format-check` is the non-mutating check; `mise run format` rewrites the listed files.
+
+## Security gates
+
+- **CodeQL** (`required.yml`, job `codeql`): `python`, `javascript-typescript` and `actions`, `build-mode: none`. On pull requests the gate reads the post-processed SARIF, which the action filters to the changed lines, and fails on a new `error` result or a rule with security-severity 7.0 or more (`scripts/codeql_gate.py`). Pushes to `main` upload the full analysis to the Security tab and do not gate. Fork pull requests get a read-only token, so the upload is skipped there; the gate still runs on the local output.
+- **OSV** (`required.yml`, job `osv`, pull requests only): `osv-scanner` scans `web/package-lock.json` and `web-requirements.txt` in the merge commit and in the base it merges into. Only a high or critical vulnerability that the change introduces fails the check (`scripts/osv-pr-check.sh`, `scripts/osv_new_findings.py`). A pre-existing advisory never fails an unrelated change. A scanner error, a missing lockfile or an unreadable severity fails closed.
+- **Existing dependencies** (`vulnerability-scan.yml`): a weekly and on-demand full scan of the same lockfiles. It reports and does not gate pull requests.
+- The scanner is pinned exactly in `mise.toml` and installed through mise's aqua backend, which verifies the release checksum.
+
+## Verifying a release
+
+Each release publishes a keyless build-provenance attestation for `autocontroller-<tag>.tar.gz`, created before the release is public. Check the archive against its provenance and the checksum list:
+
+```sh
+gh attestation verify autocontroller-v1.2.3.tar.gz --repo bigtcze/autocontroller \
+  --signer-workflow bigtcze/autocontroller/.github/workflows/release.yml
+sha256sum -c SHA256SUMS
+```
+
+`gh attestation verify` checks that the archive was built by `release.yml` in this repository. `sha256sum -c` checks the archive against the published `SHA256SUMS`.
 
 ## Type checking
 
@@ -78,7 +109,7 @@ Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`
 
 The VM lifecycle suite is not a required PR check. Repository contract tests in `tests/test_repository_contracts.py` check workflow safety, digest-pinned images, the example config against controller defaults, and the absence of personal paths and tokens.
 
-The `required` GitHub check is the aggregate of the regression jobs. See `.github/workflows/required.yml` and `regression.yml`.
+The `required` GitHub check is the aggregate of the regression jobs, CodeQL and, on pull requests, OSV. See `.github/workflows/required.yml` and `regression.yml`.
 
 ## Where each subject is documented
 

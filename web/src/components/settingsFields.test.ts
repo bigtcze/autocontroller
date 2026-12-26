@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { changedFields, emptyRequired, PROJECT_FIELDS, RELEASE_FIELDS, WEB_FIELDS, type FieldSpec, type FormValues } from './settingsFields';
+import { changedFields, emptyRequired, GLOBAL_FIELDS, initialValues, PROJECT_FIELDS, RELEASE_FIELDS, WEB_FIELDS, type FieldSpec, type FormValues } from './settingsFields';
 
 describe('changedFields clearing semantics', () => {
   const fields: FieldSpec[] = [...PROJECT_FIELDS, ...RELEASE_FIELDS];
@@ -33,5 +33,11 @@ describe('changedFields clearing semantics', () => {
     const start: FormValues = { web_trusted_proxies: '10.0.0.1' };
     const values: FormValues = { web_trusted_proxies: '' };
     expect(changedFields([listField], values, start)).toEqual({ web: { trusted_proxies: [] } });
+  });
+
+  it('shows standard_upgrades as off when the key is absent and sends a real boolean', () => {
+    const initial = initialValues(GLOBAL_FIELDS, {});
+    expect(initial.standard_upgrades).toBe(false);
+    expect(changedFields(GLOBAL_FIELDS, { ...initial, standard_upgrades: true }, initial)).toEqual({ standard_upgrades: true });
   });
 });

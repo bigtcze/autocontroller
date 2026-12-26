@@ -170,12 +170,28 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(scripts.index('fetch-runtime'), scripts.index('release_artifacts.py publish'))
         self.assertNotIn('continue-on-error', job_block(self.text, 'publish'))
 
-    def test_publish_job_scopes_are_exactly_contents_write(self):
-        # Publish reads no Issues: the Kanban checks happen before the tag, so the job needs contents: write only.
+    def test_publish_job_scopes_are_contents_write_plus_attestation_only(self):
+        # Publish reads no Issues. Its three scopes are contents (create and publish the release) and the two that
+        # keyless build provenance needs (id-token to sign, attestations to store). No other job holds either.
         block = job_block(self.text, 'publish')
         scopes = re.search(r'(?m)^    permissions:\n((?:      \S.*\n)+)', block)
         self.assertIsNotNone(scopes, 'publish job has no permissions block')
-        self.assertEqual(sorted(l.strip() for l in scopes.group(1).splitlines()), ['contents: write'])
+        self.assertEqual(sorted(l.strip() for l in scopes.group(1).splitlines()),
+                         ['attestations: write', 'contents: write', 'id-token: write'])
+        for job in self.jobs:
+            if job == 'publish':
+                continue
+            with self.subTest(job=job):
+                self.assertNotIn('id-token', job_block(self.text, job))
+                self.assertNotIn('attestations:', job_block(self.text, job))
+
+    def test_attestation_step_precedes_the_publish_step(self):
+        # The attestation is created before the release becomes public, so a public release always has provenance.
+        block = job_block(self.text, 'publish')
+        attest = block.index('uses: actions/attest-build-provenance@')
+        publish = block.index('release_artifacts.py publish')
+        self.assertLess(attest, publish)
+        self.assertIn('subject-path: ${{ runner.temp }}/publish/autocontroller-${{ github.ref_name }}.tar.gz', block)
 
     def test_no_job_requests_issues_scope_or_reads_issues(self):
         # The tag workflow never reads Issues: the blocker gate is gone and Project membership is enforced before the tag.

@@ -12,12 +12,13 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap_policy  # noqa: E402
 from onboarding_harness import World, OWNER, ORG, USER_ID, classic_protection  # noqa: E402
 from onboarded_fixture import onboarded_project_entry  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_TOKEN = 'fake-oauth-token-not-real'
-BOOTSTRAP_MARKER = '<!-- autocontroller-bootstrap:v1 -->'
+BOOTSTRAP_MARKER = f'<!-- autocontroller-bootstrap:v{bootstrap_policy.VERSION} -->'
 TRUSTED = ('OWNER', 'MEMBER', 'COLLABORATOR')
 
 
@@ -435,6 +436,25 @@ class DuplicateAndLockTests(OnboardingCase):
         self.assertEqual(len(self.w.bootstrap_issues(repo)), 1)
         self.assertEqual(len(self.entries_for(repo)), 1)
         self.assertEqual(self.entries_for(repo)[0]['bootstrap_issue'], self.w.bootstrap_issues(repo)[0]['number'])
+
+    def test_open_bootstrap_of_an_earlier_standard_is_adopted_and_targets_the_installed_version(self):
+        old = self.w.add_issue(self.repo, 'Repository bootstrap: Golden Standard v1', association='OWNER',
+                               body='<!-- autocontroller-bootstrap:v1 -->')
+        self.assertEqual(self.onboard(self.repo).rc, 0)
+        self.assertEqual([i['number'] for i in self.w.bootstrap_issues(self.repo)], [old])
+        entry = self.entries_for(self.repo)[0]
+        self.assertEqual((entry['bootstrap_issue'], entry['standard_version']), (old, bootstrap_policy.VERSION))
+
+    def test_repository_on_a_newer_or_unreadable_standard_is_refused_without_mutation(self):
+        newer = str(int(bootstrap_policy.VERSION) + 1)
+        for text, message in ((newer, 'newer than the installed'), ('latest', 'not a Golden Standard version')):
+            with self.subTest(marker=text):
+                self.w.mutate_gh(lambda s, text=text: s.setdefault('contents', {}).__setitem__(
+                    self.repo.lower(), {bootstrap_policy.MARKER: text}))
+                result = self.onboard(self.repo)
+                self.assertNotEqual(result.rc, 0)
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertEqual((self.w.projects(), self.w.bootstrap_issues(self.repo)), ([], []))
 
     def test_checkout_with_two_origin_urls_refused_without_mutation(self):
         # Item 5: an ambiguous origin (two values) must fail closed, not be read as the first value.

@@ -28,6 +28,7 @@ These apply to the whole installation. A key that is absent uses the default sho
 | `update_repository` | `bigtcze/autocontroller` | Release source for `autocontroller update`. Use `OWNER/REPOSITORY` only, never a URL. |
 | `release_decision_model` | unset | Optional `provider/model`, passed as `--model` to the controller-owned tool-less agent `autocontroller-decision` for release decision, version and release-notes calls. When unset, the controller passes the orchestrator role's model (`roles set orchestrator`), otherwise the managed config's default model, so OpenCode's own default is never used. With no usable model, release AI calls pause: no call, no retry or failure, and a notice at most once per hour. Deterministic release work (verify) continues. |
 | `release_decision_timeout_seconds` | `300` | Time limit for one release decision, version or release-notes call (30–3600). |
+| `standard_upgrades` | `false` | Authorizes automatic Golden Standard upgrades for all enabled projects. When `true`, the controller compares the installed standard with `.agents/STANDARD_VERSION` on each project's base branch once per start, and creates one upgrade Issue in each outdated project. Must be a JSON boolean. See [USAGE.md](USAGE.md#golden-standard-upgrades). |
 | `projects` | `[]` | List of per-repository objects (below). At least one enabled project is needed to run. |
 | `web` | `{"bind": "0.0.0.0", "port": 8790, "trusted_proxies": []}` | Optional web service (see the `web` keys below and [WEB.md](WEB.md)). Read by the web service only, not by the controller. |
 
@@ -77,7 +78,7 @@ Each entry in `projects[]` describes one repository. Onboarding writes every key
 | `required_workflow` | `required.yml` | Workflow whose run on the merged `main` commit must pass before a task completes (and before a release). |
 | `merge_method` | `squash` | `squash`, `merge` or `rebase`. Any other value stops the merge. `squash` and `merge` add the operator's `Signed-off-by` to the message; `rebase` cannot, because GitHub replays the commits as they are. See [DCO sign-off](ARCHITECTURE.md#dco-sign-off). |
 | `bootstrap_issue` | `0` | Issue that establishes the repository contract. The controller runs it first until its completion is verified. Absent or `0` means no bootstrap gate. Onboarding always writes it. |
-| `standard_version` | written by onboarding | Golden Standard version the bootstrap targets. |
+| `standard_version` | written by onboarding | Golden Standard version the bootstrap targeted. Any earlier version stays valid after a controller update; upgrades do not change it. |
 | `conflicting_services` | `[]` (optional) | systemd user units that must not be active while this project runs. |
 | `legacy_pending_markers` | `[]` (optional) | Paths of legacy checkpoints. Work is deferred while any exists. |
 | `release` | enabled if absent | Release settings, below. Onboarding writes `enabled: true`. |

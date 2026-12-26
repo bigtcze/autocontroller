@@ -10,7 +10,7 @@ import sqlite3
 
 from storage_connection import StorageError
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
 PHASES_RELEASE = ("create", "prepare", "qualify", "approval", "publish", "verify")
@@ -447,8 +447,16 @@ CREATE TABLE issue_blockers (
 );
 """
 
+# Schema 7 (issue #129): the Golden Standard upgrade Issue of a project and the version it targets. Separate from the
+# ``bootstrap_*`` proof, which stays valid across standard versions.
+_SCHEMA_V7 = """
+ALTER TABLE project_runtime ADD COLUMN standard_issue INTEGER;
+ALTER TABLE project_runtime ADD COLUMN standard_target INTEGER;
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
-MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6)]
+MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6),
+              (7, _SCHEMA_V7)]
 
 
 def _statements(sql: str) -> list[str]:

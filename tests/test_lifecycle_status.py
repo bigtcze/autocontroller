@@ -459,6 +459,8 @@ class StatusTest(unittest.TestCase):
         conn.execute('ALTER TABLE quota_probe DROP COLUMN failures')
         conn.execute('ALTER TABLE tasks DROP COLUMN selection_snapshot')  # a database created before schema 6
         conn.execute('DROP TABLE issue_blockers')
+        conn.execute('ALTER TABLE project_runtime DROP COLUMN standard_issue')  # a database created before schema 7
+        conn.execute('ALTER TABLE project_runtime DROP COLUMN standard_target')
         conn.execute('PRAGMA user_version = 4')
         conn.commit()
         conn.close()
