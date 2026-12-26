@@ -1702,5 +1702,38 @@ class WorkerRunLoopOutageTests(E2EBase):
         self.assertEqual(self.gh.mutations(), [], 'an outage produces no GitHub mutation')
 
 
+class LearningGrantInstructionTests(unittest.TestCase):
+    """The scripted agent reads the grant from the learning instruction text; no E2E world is needed."""
+
+    def test_instruction_with_quoted_paths_and_double_quoted_form_parse(self):
+        import e2e_agent as agent
+        import memory
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "it's root"  # a space and an apostrophe: shlex.quote emits composite quoting
+            pdir = Path(tmp) / 'my projects' / "o'brien"
+            with unittest.mock.patch.object(memory, 'ROOT', root):
+                text = memory.instruction(pdir, 'tok123')
+            self.assertEqual(agent.learning_grant_from_instructions(text),
+                             (root / 'memory.py', str(pdir / 'memory-grant.json'), 'tok123'))
+        self.assertEqual(agent.learning_grant_from_instructions(
+            'python3 "/x y/memory.py" --grant "/p q/memory-grant.json" --token T search "k"'),
+            (Path('/x y/memory.py'), '/p q/memory-grant.json', 'T'))
+
+    def test_malformed_instruction_text_returns_none(self):
+        import e2e_agent as agent
+        malformed = {
+            'no command': 'memory.py --grant g --token t',
+            'no arguments': 'python3',
+            'missing token': 'python3 /m/memory.py --grant g --token',
+            'wrong flag': 'python3 /m/memory.py --grant g --tok t',
+            'unclosed quote': "python3 '/m/memory.py --grant g --token t",
+            # A long run of "" that cannot match: the old regex backtracked exponentially on this shape.
+            'quote run': 'python3 ' + '""' * 40 + ' --grant g',
+        }
+        for name, text in malformed.items():
+            with self.subTest(name):
+                self.assertIsNone(agent.learning_grant_from_instructions(text))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -769,13 +769,15 @@ def notes_content(text: Any) -> list[str]:
     """Meaningful lines of release notes text: stripped, non-empty lines that are not Markdown headings,
     not a bare version title (`Release v1.2.3`, `v1.2.3`) and not a changelog/compare link line.
 
+    HTML comments are removed first, across lines; an unclosed comment runs to the end of the text.
     Empty means the notes are missing or placeholder text and must not be published (fail closed).
     Generic on purpose: no bullet or heading format is required.
     """
+    body = re.sub(r'<!--(?:-?>|.*?(?:--!?>|\Z))', '', str(text or '').replace('\r\n', '\n'), flags=re.DOTALL)
     content = []
-    for raw in str(text or '').replace('\r\n', '\n').split('\n'):
+    for raw in body.split('\n'):
         line = raw.strip()
-        if not line or re.match(r'#{1,6}(?:\s|$)', line) or re.fullmatch(r'<!--.*-->', line):
+        if not line or re.match(r'#{1,6}(?:\s|$)', line):
             continue
         if re.fullmatch(r'(?:release\s+)?v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.+-]*)?', line, re.IGNORECASE):
             continue

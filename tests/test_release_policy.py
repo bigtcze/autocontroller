@@ -826,7 +826,9 @@ class ReleasePolicyTests(unittest.TestCase):
     def test_placeholder_or_empty_notes_have_no_meaningful_content(self):
         for text in ['', '  \n', '# v1.2.3', 'Release v1.2.3', 'v1.2.3', 'Release v1.2.3\n\nFull changelog: https://github.com/org/repo/compare/v1.2.2...v1.2.3',
                      '# Release v1.2.3\nhttps://github.com/org/repo/compare/v1.2.2...v1.2.3',
-                     '<!-- release-notes-config: exclude Renovate -->\n# v1.2.3']:
+                     '<!-- release-notes-config: exclude Renovate -->\n# v1.2.3',
+                     '<!--\nmultiline\ncomment\n-->', '<!-- a -->\n<!-- b -->\n\n# Release v1.2.3',
+                     '<!-- unclosed\n\nstill a comment', '<!--><!--!> hidden -->']:
             with self.subTest(text=text):
                 self.assertEqual(rp.notes_content(text),[])
 
@@ -845,6 +847,15 @@ class ReleasePolicyTests(unittest.TestCase):
         self.assertEqual(rp.notes_content('Release v1.2.3\n\n- Add the thing (#1)\n'),['- Add the thing (#1)'])
         self.assertEqual(rp.notes_content('Shipped the fix\r\n'),['Shipped the fix'])
         self.assertTrue(rp.notes_content(rp.compose_notes('v2.0.0','v1.2.4',REPO,'## Fixes\n- x (#1)')))
+
+    def test_text_around_html_comments_is_kept_and_comments_end_at_their_own_close(self):
+        self.assertEqual(rp.notes_content('<!--\nnote\n-->\nFixed the crash'),['Fixed the crash'])
+        self.assertEqual(rp.notes_content('<!-->\nFixed the crash'),['Fixed the crash'])
+        self.assertEqual(rp.notes_content('<!--->Fixed the crash'),['Fixed the crash'])
+        self.assertEqual(rp.notes_content('Fixed <!-- internal --> the crash'),['Fixed  the crash'])
+        self.assertEqual(rp.notes_content('Before <!-- one\nmultiline --> after'),['Before  after'])
+        self.assertEqual(rp.notes_content('Start <!-- a --> middle <!-- b --> end'),['Start  middle  end'])
+        self.assertEqual(rp.notes_content('Kept\n<!-- a -->\nAlso kept\n<!-- b --!>\nEnd'),['Kept','Also kept','End'])
 
 
 if __name__=='__main__':unittest.main()
