@@ -3,7 +3,9 @@
 ## Commands
 
 ```sh
-mise run ci                       # = syntax + lint (pinned) + typecheck + test + web
+mise run check                    # fast offline: syntax + lint (pinned) + format-check; no full suite
+mise run format-check             # non-mutating format check of the adopted files (Ruff, shfmt)
+mise run ci                       # = syntax + lint (pinned) + format-check + typecheck + test + web
 mise run lint                     # ruff check, shellcheck (shell files), actionlint (workflows)
 mise run typecheck                # incremental mypy: core typed modules (mypy.ini) and web_app.py (web venv); dev/CI only
 bash scripts/check-syntax.sh      # py_compile all Python, bash -n, JSON validation
@@ -49,6 +51,8 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   (`web/src/pages/MemoryPage.test.tsx`). The web tests need the private venv
   (`python3 management.py web-env install`) and fail with that command when it
   is missing.
+- **Golden Standard**: `tests/test_standard_upgrades.py` (upgrade scheduling and exact-commit verification) and
+  `tests/test_security_gates.py` (the CodeQL and OSV pass/fail decisions, with a fake scanner).
 - **Repository contracts**: `tests/test_repository_contracts.py` checks this
   repository's own bootstrap contract files, workflow safety properties
   (no `pull_request_target`, no secrets, pinned actions, aggregate `required`),

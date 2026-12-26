@@ -243,6 +243,40 @@ class RepositoryContractTests(unittest.TestCase):
         scripts = '\n'.join(run_bodies(block))
         self.assertRegex(scripts, r'= success', 'the aggregate must require success, not merely completion')
 
+    def test_required_gates_codeql_and_osv_and_requires_success(self):
+        text = workflow_text('required.yml')
+        block = job_block(text, 'required')
+        self.assertEqual(needs_of(block), {'regression', 'codeql', 'osv'})
+        scripts = '\n'.join(run_bodies(block))
+        self.assertRegex(scripts, r'test "\$REGRESSION" = success')
+        self.assertRegex(scripts, r'test "\$CODEQL" = success')
+        # osv runs on pull requests only: it must succeed there and be skipped only for pushes to main.
+        self.assertRegex(scripts, r'test "\$OSV" = success')
+        self.assertRegex(scripts, r'test "\$OSV" = skipped')
+
+    def test_codeql_covers_the_three_languages_and_gates_only_pull_requests(self):
+        text = workflow_text('required.yml')
+        codeql = job_block(text, 'codeql')
+        self.assertIsNotNone(codeql, 'codeql job missing')
+        self.assertRegex(codeql, r'language: \[python, javascript-typescript, actions\]')
+        self.assertIn('build-mode: none', codeql)
+        self.assertIn('post-processed-sarif-path:', codeql)
+        # Gate reads the post-processed output (diff-filtered), never the raw `output:` directory.
+        gate = '\n'.join(run_bodies(codeql))
+        self.assertIn('scripts/codeql_gate.py', gate)
+        self.assertIn("if: github.event_name == 'pull_request'", codeql)
+        self.assertIn("'never' || 'always'", codeql)
+
+    def test_osv_job_is_pull_request_only_and_compares_the_merge_with_its_base(self):
+        text = workflow_text('required.yml')
+        osv = job_block(text, 'osv')
+        self.assertIsNotNone(osv, 'osv job missing')
+        self.assertIn("if: github.event_name == 'pull_request'", osv)
+        self.assertIn('scripts/osv-pr-check.sh', '\n'.join(run_bodies(osv)))
+        self.assertNotIn('ref:', osv)
+        self.assertIn('fetch-depth: 2', osv)
+        self.assertIn('HEAD^1', osv)
+
     def test_regression_full_input_defaults_false_and_gates_each_distro_step(self):
         text = workflow_text('regression.yml')
         full = re.search(r'(?m)^      full:\n(?:        .*\n)+', text)
@@ -301,6 +335,17 @@ class RepositoryContractTests(unittest.TestCase):
                     if ref.startswith('./'):
                         continue
                     self.assertRegex(ref, SHA_PIN)
+
+    def test_mise_itself_is_pinned_to_one_exact_version(self):
+        # Without `version`, the action installs the newest release. Renovate's github-actions manager moves this pin.
+        versions = set()
+        for path in WORKFLOWS.glob('*.yml'):
+            text = path.read_text(encoding='utf-8')
+            pins = re.findall(r'jdx/mise-action@[^\n]*\n\s+with:\n(?:(?!\s+- )[^\n]*\n)*?\s+version: (v\d+\.\d+\.\d+)\n', text)
+            with self.subTest(workflow=path.name):
+                self.assertEqual(len(pins), text.count('uses: jdx/mise-action@'))
+            versions.update(pins)
+        self.assertEqual(len(versions), 1)
 
     def test_regression_covers_all_support_images(self):
         # Every image is digest-pinned in both the CI matrix and the release artifacts loop.

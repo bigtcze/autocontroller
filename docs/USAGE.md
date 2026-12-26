@@ -53,10 +53,25 @@ autocontroller logs
 ## Work flow and the Project
 
 - Work is selected from the repository's dedicated GitHub Project. Add real repository Issues to that Project. Draft Project cards are not work.
-- The controller never adds Issues to the Project after onboarding. Membership in the Project, with a nonterminal status, is what authorizes an Issue.
+- After onboarding the controller adds only Issues it created itself: release repair Issues and, when authorized, [Golden Standard upgrades](#golden-standard-upgrades). Membership in the Project, with a nonterminal status, is what authorizes an Issue.
 - Scheduling asks GitHub to exclude Done-like items with a server-side `-status:` filter. That filter was checked against github.com for Done exclusion. Its retention of items with no Status follows GitHub's filter documentation and the offline fake; it is not verified live. If the host rejects the `query` argument, the controller falls back to reading every item with complete pagination and filters locally.
 - Each repository has its own Project, checkout, checkpoint, retry state and local memory.
 - **Human-input blocker comments (issue #150).** When the orchestrator finds an Issue it cannot resolve autonomously, the controller posts one comment on it that names the blocker and the input needed, and the other backlog work continues. To continue, either reply with a new comment as a user with write access, or edit the Issue to resolve the blocker. A reply from a user with `admin` or `write` permission, or a relevant Issue change, makes the Issue eligible again on the next poll. Replies from anyone else, and the controller's own comments, do not. Editing an earlier comment is not a reply.
+
+## Golden Standard upgrades
+
+Each release ships one cumulative [Golden Standard](../standards/GOLDEN_STANDARD.md) with its own version number, independent of the AutoController version. A repository records the version it follows in `.agents/STANDARD_VERSION`.
+
+Automatic upgrades are off by default. To authorize them for all enabled projects, set `standard_upgrades` to `true` in `config.json` or under **Settings** in the web GUI, then apply the change. Once per start, when a project owns no unfinished task, the controller compares the two versions. No AI is involved and nothing is audited periodically.
+
+- **Older version, or no marker file:** the controller creates one Issue, `Upgrade to Golden Standard v<N>`, and admits it to the Project. It covers every skipped version and is worked on, reviewed, merged and verified like any other Issue. The controller also requires the version marker and the contract files on the exact PR head and on the merged commit.
+- **Same or newer version:** nothing happens. A controller rollback never lowers a repository, and an upgrade Issue for a version newer than the installed standard is not worked on until the controller is updated again. While open it still holds releases like any other open item. If that upgrade was already in progress, the project waits on it: finished work is still checked and merged, but no agent runs until the controller is updated.
+- **Marker that is not a version number:** no Issue is created. The log names the file; correct it.
+- **Another upgrade Issue is still open:** it is retargeted to the installed version instead of adding a second one.
+
+To decline a version, close its Issue as not planned. The controller does not create it again for that version; to upgrade after all, reopen it and restart the controller, because versions are compared once per start. Turning the setting off stops new Issues but does not withdraw an admitted one. If the repository reached the version some other way, close the leftover Issue yourself.
+
+A completed bootstrap stays complete across standard versions. An upgrade never changes remote repository settings: the pull request lists what the owner has to enable.
 
 ## Releases
 

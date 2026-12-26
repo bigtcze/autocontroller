@@ -296,7 +296,7 @@ class World:
 
     def bootstrap_issues(self, repo: str) -> list[dict]:
         return [i for i in self.gh()['issues'].get(repo.lower(), [])
-                if '<!-- autocontroller-bootstrap:v1 -->' in (i.get('body') or '')]
+                if '<!-- autocontroller-bootstrap:v' in (i.get('body') or '')]
 
     # ----- config, systemctl, opencode --------------------------------------
     def config_path(self) -> Path:

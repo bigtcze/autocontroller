@@ -1,0 +1,21 @@
+# Editor defaults that match the existing files. Formatting is enforced only for the files listed in
+# mise.toml (`mise run format-check`); this file keeps everything else consistent when edited.
+root = true
+
+[*]
+end_of_line = lf
+charset = utf-8
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.py]
+indent_style = space
+indent_size = 4
+
+[*.sh]
+indent_style = space
+indent_size = 2
+
+[*.{yml,yaml,json,ts,tsx,js,css}]
+indent_style = space
+indent_size = 2

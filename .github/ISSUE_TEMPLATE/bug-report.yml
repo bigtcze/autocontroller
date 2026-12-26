@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a defect in the controller, the web GUI or the release
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest sequence that shows the problem.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Controller version
+      description: The release tag or commit, for example v1.2.3.
+    validations:
+      required: false
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and version, Python version. Do not paste tokens, personal paths or config contents.
+    validations:
+      required: false

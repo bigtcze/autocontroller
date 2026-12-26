@@ -167,22 +167,57 @@ class Tasks:
     def bootstrap_is_complete(self):
         if not self.state.bootstrap_issue: return True
         runtime=self.state.db.load_runtime(self.state.name)
-        proof={"issue":runtime.get("bootstrap_issue"),"version":runtime.get("bootstrap_version"),
-               "commit":runtime.get("bootstrap_commit")}
-        return (proof["issue"] == self.state.bootstrap_issue and
-                proof["version"] == self.state.standard_version and
-                bool(re.fullmatch(r"[a-fA-F0-9]{40}",str(proof["commit"] or ""))))
+        # A completed bootstrap stays complete whatever standard version applies now (issue #129): the recorded version
+        # is history, and later versions arrive as upgrade Issues.
+        return (runtime.get("bootstrap_issue") == self.state.bootstrap_issue and
+                bool(re.fullmatch(r"[a-fA-F0-9]{40}",str(runtime.get("bootstrap_commit") or ""))))
+
+    def standard_target(self, kind, number) -> str | None:
+        """The standard version this task must deliver: the bootstrap, or the recorded upgrade Issue. Otherwise None."""
+        if self.is_bootstrap(kind,number):
+            return self.state.standard_version
+        if kind != "issue":
+            return None
+        runtime=self.state.db.load_runtime(self.state.name)
+        return str(runtime["standard_target"]) if runtime.get("standard_issue") == number else None
+
+    def standard_prompt(self, kind, number) -> str:
+        """The trusted packaged standard for a bootstrap or upgrade task; empty for any other task."""
+        if self.is_bootstrap(kind,number):
+            return bootstrap.prompt(self.state.base_branch)
+        return bootstrap.upgrade_prompt(self.state.base_branch) if self.standard_target(kind,number) else ""
+
+    def standard_errors(self, kind, number, sha: str) -> list[str]:
+        """What the exact commit lacks of the standard this task must deliver; empty for any other task."""
+        target=self.standard_target(kind,number)
+        if target is None:
+            return []
+        if not re.fullmatch(r"[a-fA-F0-9]{40}",sha):
+            raise controller_base.ControllerError("Golden Standard candidate has no valid SHA")
+        return bootstrap.remote_errors(controller_github.gh_json,self.state.repo,sha,target,
+                                       upgrade=not self.is_bootstrap(kind,number))
+
+    def standard_unavailable(self, kind, number) -> bool:
+        """An owned upgrade whose target is newer than the packaged standard (after a controller rollback).
+
+        No agent may work on it: this controller cannot supply the text its gate demands. Finished work still goes
+        through CI and merge. The task waits for a controller update.
+        """
+        target=self.standard_target(kind,number)
+        if target is None or self.is_bootstrap(kind,number) or int(target) <= int(bootstrap.VERSION):
+            return False
+        self.state.notice("standard-upgrade",f"Issue #{number} upgrades to Golden Standard v{target}, but this controller "
+                          f"ships v{bootstrap.VERSION}; the task waits for a controller update")
+        return True
 
     def complete_checkpoint(self, kind: str, number: int, item: dict | None):
         self.execution.memory_gate()
-        if self.is_bootstrap(kind,number):
+        if self.standard_target(kind,number) is not None:
             # This function is called only after green merged-base CI and checkout cleanup.
-            checkpoint=self.state.load_checkpoint()
-            sha=checkpoint.get("merge_commit")
-            if not re.fullmatch(r"[a-fA-F0-9]{40}",str(sha or "")):
-                raise controller_base.ControllerError("Bootstrap missing exact merged commit proof")
-            errors=bootstrap.remote_errors(controller_github.gh_json,self.state.repo,sha,self.state.standard_version)
-            if errors: raise controller_base.ControllerError("Merged bootstrap missing standards: "+", ".join(errors))
+            sha=str(self.state.load_checkpoint().get("merge_commit") or "")
+            errors=self.standard_errors(kind,number,sha)
+            if errors: raise controller_base.ControllerError("Merged commit misses the Golden Standard: "+", ".join(errors))
+        if self.is_bootstrap(kind,number):
             with self.state.db.write() as tx:
                 tx.set_runtime(self.state.name,{"bootstrap_issue":number,"bootstrap_version":self.state.standard_version,
                                           "bootstrap_commit":sha})

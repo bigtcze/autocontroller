@@ -1,5 +1,8 @@
 # Code quality
 
+- Formatting is incremental. The adopted files are listed in the `format` and `format-check` tasks in `mise.toml`, and
+  **new Python files join the adopted list** when they are added (the same as `mypy.ini`). Repository-wide reformatting
+  is not allowed. See `docs/DEVELOPMENT.md` ("Formatting").
 - Python ≥ 3.11, standard library only. The one exception, authorized by owner
   Issue #119, is the web service's FastAPI/uvicorn: they are hash-pinned in
   `web-requirements.txt` and installed only into the private venv

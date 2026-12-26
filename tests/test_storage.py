@@ -725,6 +725,12 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(rows, [(8, 1)])
 
 
+def drop_schema_seven(conn):
+    """The project_runtime shape of a database created before schema 7."""
+    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_issue")
+    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
+
+
 class RoleModelTests(unittest.TestCase):
     def _schema_one_db(self) -> Path:
         path = new_db(self)
@@ -736,6 +742,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
         conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        drop_schema_seven(conn)
         conn.execute("PRAGMA user_version = 1")
         conn.commit()
         conn.close()
@@ -815,6 +822,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
         conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        drop_schema_seven(conn)
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
         conn.close()
@@ -838,6 +846,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
         conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        drop_schema_seven(conn)
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
         conn.close()
@@ -865,6 +874,7 @@ class RoleModelTests(unittest.TestCase):
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # the schema 4 shape
         conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
         conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        drop_schema_seven(conn)
         conn.execute("PRAGMA user_version = 4")
         conn.commit()
         conn.close()
@@ -891,6 +901,7 @@ class RoleModelTests(unittest.TestCase):
                 conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # the schema 4 shape
                 conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
                 conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+                drop_schema_seven(conn)
                 conn.execute("INSERT INTO quota_probe VALUES (1, 'p', 'm', 'v', 1, 's-old', 't-old', 9.0, ?, ?)",
                              (phase, intent))
                 conn.execute("PRAGMA user_version = 4")
@@ -998,6 +1009,7 @@ class BlockerTableTests(unittest.TestCase):
         conn = sqlite3.connect(path)
         conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
         conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        drop_schema_seven(conn)
         conn.execute("PRAGMA user_version = 5")
         conn.commit()
         conn.close()
@@ -1008,6 +1020,27 @@ class BlockerTableTests(unittest.TestCase):
         self.addCleanup(store.close)
         self.assertEqual(store.load_blockers("demo"), {})
         self.assertEqual(storage.user_version(sqlite3.connect(path)), storage.SCHEMA_VERSION)
+
+    def test_schema_six_database_upgrades_and_keeps_the_bootstrap_proof(self):
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        proof = {"bootstrap_issue": 5, "bootstrap_version": "1", "bootstrap_commit": "b" * 40}
+        with store.write() as tx:
+            tx.upsert_project({"name": "demo", "repo": REPO, "checkout": CHECKOUT})
+            tx.set_runtime("demo", proof)
+        store.close()
+        conn = sqlite3.connect(path)
+        drop_schema_seven(conn)
+        conn.execute("PRAGMA user_version = 6")
+        conn.commit()
+        conn.close()
+        self.assertEqual(storage.migrate_existing(path), 6)
+        store = storage.Store(path, readonly=True)
+        self.addCleanup(store.close)
+        runtime = store.load_runtime("demo")
+        self.assertEqual({key: runtime[key] for key in proof}, proof)
+        self.assertEqual((runtime.get("standard_issue"), runtime.get("standard_target")), (None, None))
 
 
 if __name__ == "__main__":

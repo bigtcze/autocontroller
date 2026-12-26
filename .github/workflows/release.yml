@@ -88,6 +88,7 @@ jobs:
           # (mise.toml [tools]), which this job does not use. Node comes from mise.toml (pinned); the web build is
           # dev/CI tooling only, never a runtime dependency.
           install_args: node
+          version: v2026.12.17
       - name: Build the compiled GUI once (read-only input for every container)
         # The same mise-pinned Node and the committed lockfile as `mise run web`. The archive's web/dist is this
         # output; each container mounts it read-only. The publish job gets it as web-dist and checks its digest.
@@ -183,6 +184,8 @@ jobs:
     needs: [qualify, artifacts]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -248,6 +251,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 release_artifacts.py fetch-runtime --dist "$RUNNER_TEMP/publish" --tag "$TAG"
+      # Keyless build provenance for the exact source archive the draft uploads (the file users download; SHA256SUMS
+      # lists only this archive). Created before the release is made public, so a public release always has it.
+      # Verify with `gh attestation verify` as documented in docs/DEVELOPMENT.md.
+      - name: Attest build provenance for the source archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/publish/autocontroller-${{ github.ref_name }}.tar.gz
       - name: Create verified draft, then publish by release ID
         env:
           GH_TOKEN: ${{ github.token }}

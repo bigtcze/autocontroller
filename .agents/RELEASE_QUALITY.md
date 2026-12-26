@@ -96,6 +96,9 @@ This file is the release contract. The implemented flow is described in
     refuses to replace an existing published release. Once the tag is pushed the
     workflow enforces technical checks only: an Issue opened or admitted after
     the tag does not abort it.
+    Before it creates the draft, the job attests the build provenance of the source archive
+    (`actions/attest-build-provenance`; only this job has `id-token: write` and `attestations: write`). Users verify
+    it as described in `docs/DEVELOPMENT.md` ("Verifying a release"). Immutable releases are an owner setting.
   - The publish logic lives in `release_artifacts.py publish`. The workflow calls
     it with `--notes-file` (from the tag message). A lightweight tag, or a message
     with no meaningful content, fails the publish job before any GitHub call:

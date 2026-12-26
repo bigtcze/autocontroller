@@ -69,6 +69,21 @@ repositories. Relevant threats:
   renders GitHub links from controller or GitHub data only after an `https://github.com/` check, and never posts
   release approvals.
 
+## Supply chain and CI controls
+
+- Every third-party action is pinned to a full commit SHA with a version comment, mise itself is pinned by `version` on every `jdx/mise-action` step, and the tools it installs are pinned exactly in `mise.toml`. Renovate maintains the pins (`helpers:pinGitHubActionDigests`, the github-actions and mise managers, the npm and pip lockfile managers).
+- No workflow uses `pull_request_target`, `secrets.` or `continue-on-error`. Workflows have read-only top-level permissions. Two jobs hold write scopes: `publish` in `release.yml` (contents, id-token, attestations) and `codeql` in `required.yml` (security-events, to upload results).
+- CodeQL (`python`, `javascript-typescript`, `actions`) gates pull requests on new serious findings only. See `docs/DEVELOPMENT.md` ("Security gates").
+- OSV-Scanner gates pull requests on new high or critical known vulnerabilities in `web/package-lock.json` (which also locks the `web/tools/openapi` workspace) and `web-requirements.txt`, and a weekly scan reports existing ones (not gating).
+- Release provenance: `publish` creates a keyless build-provenance attestation for the release archive before the release is public. Verification is in `docs/DEVELOPMENT.md` ("Verifying a release").
+
+Known gaps and their reasons:
+
+- `runtime.lock.json` is not scanned. OSV-Scanner has no extractor for it (exit 127); it names three components by version and source URL, with no package-ecosystem metadata. Scanning it needs a generated SBOM or a mapping, which this change does not build.
+- Dependency review is not used. The repository's dependency-graph API is disabled (403 on compare, 404 on SBOM), so a dependency-review job would fail every pull request. Enabling the dependency graph is an owner decision.
+- Immutable releases are an owner setting. The draft-then-publish flow in `release_artifacts.py publish` is compatible in principle, but it is not verified against the live API.
+- CodeQL on fork pull requests: the token is read-only, so the upload is skipped and the gate runs on the local output only.
+
 ## Known limitations
 
 Agents are not sandboxed and run with the controller user's privileges; the

@@ -182,7 +182,7 @@ class ControllerCase(unittest.TestCase):
         renovate = {'path': 'renovate.json', 'type': 'blob', 'mode': '100644', 'size': 10}
         tree['tree'] += [mise, renovate]
 
-        version = {'encoding': 'base64', 'content': bootstrap_policy_b64('1')}
+        version = {'encoding': 'base64', 'content': bootstrap_policy_b64(bootstrap_policy.VERSION)}
 
         def fake(*args, **kwargs):
             path = args[1] if len(args) > 1 else ''

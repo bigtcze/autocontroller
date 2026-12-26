@@ -115,9 +115,10 @@ class ProjectWrites(Writes):
                           "backoff_reason = excluded.backoff_reason", (pid, failures, until, reason[:400]))
 
     def set_runtime(self, project: str, fields: dict) -> None:
-        """Set project_runtime columns (unsafe group, bootstrap, selector idle, legacy workflow flag, memory)."""
+        """Set project_runtime columns (unsafe group, bootstrap, standard upgrade, selector idle, legacy workflow flag, memory)."""
         allowed = {"unsafe_pgid", "unsafe_boot_id", "memory_interrupt_pending", "bootstrap_issue",
-                   "bootstrap_version", "bootstrap_commit", "legacy_workflow_reconciled",
+                   "bootstrap_version", "bootstrap_commit", "standard_issue", "standard_target",
+                   "legacy_workflow_reconciled",
                    "selector_signature", "selector_review_after"}
         unknown = set(fields) - allowed
         if unknown:

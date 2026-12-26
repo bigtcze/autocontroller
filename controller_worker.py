@@ -11,7 +11,6 @@ import time
 import ai_quota
 import managed_runtime
 import release_policy as releases
-import bootstrap_policy as bootstrap
 import github_api
 import controller_base
 import controller_github
@@ -30,6 +29,7 @@ import controller_release_decision
 import controller_release_facts
 import controller_release_workflow
 import controller_release_ticket
+import controller_standard
 import controller_release_publication
 import controller_release
 
@@ -63,6 +63,7 @@ class ProjectWorker:
         self.decision=controller_release_decision.ReleaseDecision(self.state)
         self.facts=controller_release_facts.ReleaseFacts(self.state)
         self.workflow=controller_release_workflow.ReleaseWorkflow(self.state)
+        self.standard=controller_standard.StandardUpgrades(self.state,self.workflow)
         self.ticket=controller_release_ticket.ReleaseTicket(self.state)
         self.publication=controller_release_publication.ReleasePublication(self.state,self.facts,self.decision,self.workflow,self.ticket)
         self.release=controller_release.ReleaseCoordinator(self.state,self.facts,self.decision,self.workflow,self.ticket,self.publication)
@@ -323,11 +324,10 @@ class ProjectWorker:
                                    project_owner=self.state.project.owner,project_number=self.state.project.number,
                                    blocker_label=str(self.state.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)),
                                    resume_repair=checkpoint.get("pr_number") if checkpoint.get("repairing") else None)
-                if self.tasks.is_bootstrap(kind,number):
-                    prompt+=bootstrap.prompt(self.state.base_branch,self.state.standard_version)
+                prompt+=self.tasks.standard_prompt(kind,number)
                 # #127 F/D2: a paused dispatch changes nothing. The roles check runs before the evidence is popped, so a
                 # refused run keeps the stored Oracle evidence; run_wrapper repeats the check as its backstop.
-                if self.state.roles_unassigned_reason():
+                if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind,number):
                     return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
                 if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
@@ -450,17 +450,13 @@ class ProjectWorker:
                 return
             if self.gates.review_gate(kind,number,checkpoint,key,pr):
                 return
-            if self.tasks.is_bootstrap(kind,number):
-                candidate_sha=str((pr.get("head") or {}).get("sha") or "")
-                if not re.fullmatch(r"[a-fA-F0-9]{40}",candidate_sha):
-                    raise controller_base.ControllerError("Bootstrap candidate has no valid SHA")
-                errors=bootstrap.remote_errors(controller_github.gh_json,self.state.repo,candidate_sha,self.state.standard_version)
-                if errors:
-                    checkpoint.update(phase="code",review_feedback="Bootstrap standard incomplete: "+", ".join(errors))
-                    checkpoint.pop("ready_sha",None)
-                    self.state.save_checkpoint(checkpoint)
-                    self.state.retry(key,"Bootstrap standard incomplete",min_seconds=600)
-                    return
+            errors=self.tasks.standard_errors(kind,number,str((pr.get("head") or {}).get("sha") or ""))
+            if errors:
+                checkpoint.update(phase="code",review_feedback="Golden Standard incomplete: "+", ".join(errors))
+                checkpoint.pop("ready_sha",None)
+                self.state.save_checkpoint(checkpoint)
+                self.state.retry(key,"Golden Standard incomplete",min_seconds=600)
+                return
             if self.tasks.is_bootstrap(kind,number):
                 sha_wait=str((pr.get("head") or {}).get("sha") or "")
                 if checkpoint.get("bootstrap_ci_sha")!=sha_wait:
@@ -517,17 +513,13 @@ class ProjectWorker:
                 if stored_review.get("sha") != ready or stored_review.get("outcome") != "approve":
                     self.gates.route_missing_review(checkpoint,key,ready,"no stored approve review evidence for the ready SHA")
                     return
-                if self.tasks.is_bootstrap(kind,number):
-                    candidate_sha=str((pr.get("head") or {}).get("sha") or "")
-                    if not re.fullmatch(r"[a-fA-F0-9]{40}",candidate_sha):
-                        raise controller_base.ControllerError("Bootstrap candidate has no valid SHA")
-                    errors=bootstrap.remote_errors(controller_github.gh_json,self.state.repo,candidate_sha,self.state.standard_version)
-                    if errors:
-                        checkpoint.update(phase="code",review_feedback="Bootstrap standard incomplete: "+", ".join(errors))
-                        checkpoint.pop("ready_sha",None)
-                        self.state.save_checkpoint(checkpoint)
-                        self.state.retry(key,"Bootstrap standard incomplete",min_seconds=600)
-                        return
+                errors=self.tasks.standard_errors(kind,number,str((pr.get("head") or {}).get("sha") or ""))
+                if errors:
+                    checkpoint.update(phase="code",review_feedback="Golden Standard incomplete: "+", ".join(errors))
+                    checkpoint.pop("ready_sha",None)
+                    self.state.save_checkpoint(checkpoint)
+                    self.state.retry(key,"Golden Standard incomplete",min_seconds=600)
+                    return
                 if self.gates.route_divergence(checkpoint,pr,key):
                     return
                 if self.tasks.is_bootstrap(kind,number):
@@ -662,10 +654,10 @@ class ProjectWorker:
                 prompt=controller_protocol.work_prompt(self.state.repo,kind,number,url,checkpoint.get("review_feedback",""),repair_for=checkpoint.get("pr_number"),
                                    project_owner=self.state.project.owner,project_number=self.state.project.number,
                                    blocker_label=str(self.state.release_cfg.get("blocker_label",releases.RELEASE_BLOCKER_LABEL)))
-                if self.tasks.is_bootstrap(kind,number): prompt+=bootstrap.prompt(self.state.base_branch,self.state.standard_version)
+                prompt+=self.tasks.standard_prompt(kind,number)
                 # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions. F/D2: a paused
                 # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
-                if self.state.roles_unassigned_reason():
+                if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind,number):
                     return
                 if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
@@ -720,6 +712,8 @@ class ProjectWorker:
         cp=self.state.load_checkpoint()
         if cp.get("phase") in ("ci","merge","postmerge"):
             return max(30,int(self.state.global_cfg.get("ci_poll_seconds",90)))
+        if cp and self.tasks.standard_unavailable(cp["kind"],cp["number"]):
+            return self.interval  # only a controller update ends this wait
         # Release coordination polls GitHub; publish/verify advance quickly, approval waits at the normal interval.
         state=self.ticket.load_release_state()
         coord=state.get("coordinator") if isinstance(state.get("coordinator"),dict) else {}
@@ -796,7 +790,7 @@ class ProjectWorker:
             until=float(self.state.retry_map().get(key,{}).get("until",0))
             if until>time.time() and not (observed and observed["state"]=="settled"):
                 return max(5,min(self.interval,until-time.time()))
-            parked=self.state.parked_keys()
+            parked=self.state.parked_keys()|self.standard.held_keys()
             items=self.state.project.active_items()
             eligible=[i for i in items if i["status"].lower() not in controller_github.TERMINAL_PROJECT_STATUSES
                       and i["number"]!=self.ticket.coordinator_number()
@@ -836,9 +830,11 @@ class ProjectWorker:
             return self.next_cycle_delay()
         # Bootstrap is mandatory for newly onboarded repositories, including before Renovate.
         if self.bootstrap_gate(): return self.next_cycle_delay() if self.state.load_checkpoint() else self.interval
+        # No task is owned here, so an upgrade never disturbs in-flight work.
+        self.standard.reconcile()
         # The Git checkout is neutral. Existing PRs have priority over new backlog Issues.
         retries=self.state.retry_map()
-        parked=self.state.parked_keys()
+        parked=self.state.parked_keys()|self.standard.held_keys()
         prs=controller_github.renovate_prs(self.state.repo)
         if self.run_renovate(prs):
             return self.next_cycle_delay()

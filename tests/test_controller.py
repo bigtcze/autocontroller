@@ -135,6 +135,17 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(key=key,value=value), self.assertRaises(m.ControllerError):
                 m.validate_config({**base,key:value})
         m.validate_config({**base,"poll_seconds":300,"post_cycle_seconds":0,"log_max_bytes":2*1024**3})
+    def test_standard_upgrades_is_authorized_only_by_a_real_boolean(self):
+        base={"projects":[{"name":"demo","repo":"example-owner/demo","directory":"/home/example/repositories/demo",
+                           "project_owner":"example-owner","project_number":1,"bootstrap_issue":5,"standard_version":"1"}]}
+        m.validate_config(base)  # a project bootstrapped on an earlier standard keeps loading
+        for value in (True,False): m.validate_config({**base,"standard_upgrades":value})
+        for value in ("true",1,None):
+            with self.subTest(value=value), self.assertRaises(m.ControllerError):
+                m.validate_config({**base,"standard_upgrades":value})
+        for version in ("v1","0","",None):
+            with self.subTest(version=version), self.assertRaises(m.ControllerError):
+                m.validate_config({"projects":[{**base["projects"][0],"standard_version":version}]})
     def test_legacy_release_decision_agent_key_is_ignored_and_the_config_still_loads(self):
         # A config from before the controller-owned decision agent still names release_decision_agent.
         # The key has no effect, so the config must load, and a bad value must not fail either.

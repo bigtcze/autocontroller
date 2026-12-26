@@ -5,10 +5,11 @@ tests/test_onboarding_integration.py (which asserts that the entry onboarding
 really writes equals this shape, so drift between the two is caught).
 Stdlib-only and side-effect free.
 """
+import bootstrap_policy
 
 
 def onboarded_project_entry(*, name, repo, directory, base_branch, project_owner, project_number,
-                            bootstrap_issue, merge_method, standard_version='1'):
+                            bootstrap_issue, merge_method, standard_version=bootstrap_policy.VERSION):
     return {
         'name': name, 'enabled': True, 'repo': repo, 'directory': str(directory),
         'base_branch': base_branch, 'project_owner': project_owner, 'project_number': project_number,

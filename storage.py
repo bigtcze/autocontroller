@@ -90,7 +90,7 @@ __all__ = [
 ]
 
 # Read by lifecycle with ``ast`` from a target tree (never imported): keep a plain literal tuple in this file.
-SCHEMA_READ_WRITE = (1, 2, 3, 4, 5, 6)
+SCHEMA_READ_WRITE = (1, 2, 3, 4, 5, 6, 7)
 
 
 def connect(path: str | os.PathLike[str], *, readonly: bool = False) -> sqlite3.Connection:

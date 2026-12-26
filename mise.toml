@@ -14,6 +14,11 @@ shellcheck = "0.12.0"
 actionlint = "1.7.12"
 uv = "0.14.0"
 "pipx:mypy" = "2.5.0"
+# Dev/CI only: shell formatting of the adopted script list (`mise run format-check`).
+shfmt = "3.15.0"
+# Dev/CI only: known-vulnerability scanner for the lockfiles (scripts/osv-pr-check.sh, vulnerability-scan.yml).
+# Installed through mise's aqua backend, which verifies the release checksum before use.
+"aqua:google/osv-scanner" = "2.8.1"
 # Node is dev/CI/build-only tooling for the web GUI (web/). It is never a runtime dependency of the controller or
 # the web service; the release output is static files in web/dist.
 node = "26.15.1"
@@ -31,6 +36,27 @@ run = [
   "shellcheck install.sh managed-runtime-shell scripts/*.sh vmtest/guest/gh vmtest/guest/opencode",
   "actionlint",
 ]
+
+# Incremental formatting (docs/DEVELOPMENT.md, "Formatting"). Only the files listed here are formatted; the rest of the
+# repository keeps its hand-written style. A new Python file joins this list when it is added.
+[tasks.format]
+description = "Format the adopted Python and shell files in place (incremental; never a repo-wide reformat)"
+run = [
+  "ruff format scripts/codeql_gate.py scripts/osv_new_findings.py controller_standard.py tests/test_security_gates.py tests/test_standard_upgrades.py tests/project_board_lookup.py vmtest/__init__.py",
+  "shfmt -w -i 2 -ci scripts/osv-pr-check.sh",
+]
+
+[tasks.format-check]
+description = "Non-mutating format check of the adopted files (fails on any difference; run by `ci` and the required checks job)"
+run = [
+  "ruff format --check scripts/codeql_gate.py scripts/osv_new_findings.py controller_standard.py tests/test_security_gates.py tests/test_standard_upgrades.py tests/project_board_lookup.py vmtest/__init__.py",
+  "shfmt -d -i 2 -ci scripts/osv-pr-check.sh",
+]
+
+# Fast, deterministic and offline: no full suite, no network, no web build. Use it before pushing.
+[tasks.check]
+description = "Fast offline local check: syntax, lint and the format check (not the full suite; see `ci`)"
+depends = ["syntax", "lint", "format-check"]
 
 [tasks.test]
 description = "Full offline regression suite in an isolated HOME with blocking shims"
@@ -55,4 +81,4 @@ run = [
 
 [tasks.ci]
 description = "Everything the required PR check runs"
-depends = ["syntax", "lint", "typecheck", "test", "web"]
+depends = ["syntax", "lint", "format-check", "typecheck", "test", "web"]

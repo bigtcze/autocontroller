@@ -14,17 +14,94 @@ jobs:
   regression:
     name: regression
     uses: ./.github/workflows/regression.yml
-  # Aggregate gate: a failed, cancelled or skipped regression job fails this check.
+  # CodeQL lives here, not in regression.yml: release.yml reuses regression.yml and must not re-run SAST.
+  # Pull requests gate on NEW serious findings only: the gate reads the post-processed SARIF, which the
+  # action filters to the pull request's changed lines (scripts/codeql_gate.py). Pushes to main upload the
+  # full analysis to the Security tab and do not gate.
+  codeql:
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      # Fork pull requests get a read-only token, so the upload is skipped there; the post-processed file is still
+      # written to post-processed-sarif-path with upload: never, and the gate below reads it.
+      - name: Analyze
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+          output: ${{ runner.temp }}/codeql-raw
+          post-processed-sarif-path: ${{ runner.temp }}/codeql-processed
+          upload: ${{ github.event.pull_request.head.repo.fork && 'never' || 'always' }}
+      - name: Fail on new serious findings (pull requests)
+        if: github.event_name == 'pull_request'
+        env:
+          RESULTS: ${{ runner.temp }}/codeql-processed
+        run: python3 scripts/codeql_gate.py "$RESULTS"
+  # Known-vulnerable dependencies. Pull requests compare the lockfiles at base and head, so only a vulnerability
+  # the change introduces fails the check (scripts/osv_new_findings.py). Fork pull requests read the same
+  # public lockfiles; no token or remote setting is needed.
+  osv:
+    name: osv
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # The default checkout is the merge commit; its first parent is the exact base it was merged into. Comparing the
+      # branch head instead would blame a stale branch for vulnerabilities that the base fixed in the meantime.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5
+        with:
+          install: true
+          version: v2026.12.17
+      - name: Scan base and head lockfiles, fail on new serious findings
+        env:
+          OUT: ${{ runner.temp }}/osv
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          bash scripts/osv-pr-check.sh . "$RUNNER_TEMP/base" "$OUT"
+  # Aggregate gate: a failed, cancelled or skipped job fails this check. osv runs on pull
+  # requests only, so it must be skipped on pushes to main and must succeed on a pull request.
   required:
     name: required
     runs-on: ubuntu-26.04
     timeout-minutes: 5
-    needs: [regression]
+    needs: [regression, codeql, osv]
     if: always()
     steps:
-      - name: Require every regression job to succeed
+      - name: Require every gating job to succeed
         env:
-          RESULT: ${{ needs.regression.result }}
+          EVENT: ${{ github.event_name }}
+          REGRESSION: ${{ needs.regression.result }}
+          CODEQL: ${{ needs.codeql.result }}
+          OSV: ${{ needs.osv.result }}
         run: |
-          echo "regression result: $RESULT"
-          test "$RESULT" = success
+          echo "event=$EVENT regression=$REGRESSION codeql=$CODEQL osv=$OSV"
+          test "$REGRESSION" = success
+          test "$CODEQL" = success
+          if [ "$EVENT" = pull_request ]; then
+            test "$OSV" = success
+          else
+            test "$OSV" = skipped
+          fi

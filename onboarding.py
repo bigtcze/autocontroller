@@ -14,6 +14,8 @@ import time
 import fcntl
 from urllib.parse import quote
 
+import bootstrap_policy
+import controller_standard
 from bootstrap_policy import VERSION
 import release_policy as releases
 import lifecycle
@@ -467,9 +469,14 @@ def find_or_create_bootstrap(repo, number, user):
         # matched by numeric account id, which an outsider cannot reproduce.
         author=issue.get('user') or {}
         return viewer_id is not None and author.get('id') is not None and str(author['id'])==str(viewer_id)
+    def bootstraps(issue):
+        # An open bootstrap for another standard version is still this repository's bootstrap: adopt it, never add a
+        # second. A closed one for another version is history: the new bootstrap covers the whole current standard.
+        body=issue.get('body') or ''
+        return marker in body or (issue.get('state')=='open' and re.search(r'<!-- autocontroller-bootstrap:v[0-9]+ -->',body) is not None)
     # Marker text is attacker-controlled on a public repository. Only issues written
     # by trusted members, or by this exact authenticated account, may be adopted.
-    matches=[i for i in issues if not i.get('pull_request') and marker in (i.get('body') or '')
+    matches=[i for i in issues if not i.get('pull_request') and bootstraps(i)
              and (str(i.get('author_association') or '').upper() in TRUSTED_ASSOCIATIONS or own(i))]
     if len(matches)>1 or (matches and matches[0].get('state')!='open'):
         raise ValueError('Multiple or closed bootstrap issues found; refusing to assume a previous bootstrap was verified')
@@ -519,6 +526,10 @@ def onboard(url=None, *, yes=False, add_ruleset=False, project_number=None):
     runtime_preflight(binary,info=info)
     info,repo,branch,method=repo_details(requested)
     if any(x['repo'].lower()==repo.lower() for x in config['projects']): raise ValueError('Repository already configured under canonical identity')
+    # Bootstrap targets the packaged standard, so a repository that already follows a newer one must not be lowered.
+    applied=controller_standard.repository_version(repo,branch)
+    if applied is None: raise ValueError(f'{bootstrap_policy.MARKER} on {branch} is not a Golden Standard version; correct it before onboarding.')
+    if applied>int(VERSION): raise ValueError(f'The repository follows Golden Standard v{applied}, newer than the installed v{VERSION}. Update AutoController first.')
     name=repo_key(repo); directory=Path.home()/'repositories'/name
     create_checkout(repo,branch,directory,user)
     # The five native roles must match at this checkout's location before anything is enabled.

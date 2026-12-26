@@ -65,6 +65,9 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   backlog or state machine.
 - **Bootstrap policy** (`bootstrap_policy.py`, `standards/GOLDEN_STANDARD.md`):
   versioned repository contract verified at the exact merged commit.
+- **Golden Standard upgrades** (issue #129, `controller_standard.py`): with the global `standard_upgrades`
+  setting on, one controller-created upgrade Issue per outdated project, worked on as normal backlog. No
+  periodic audit, no downgrade and no remote settings change.
 - **Release artifacts** (`release_artifacts.py`, `.github/workflows/release.yml`;
   published on GitHub since v1.0.0): reproducible `autocontroller-<tag>.tar.gz`
   and `SHA256SUMS` built from a git commit; the tag commit is qualified (green push

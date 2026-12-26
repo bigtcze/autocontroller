@@ -33,6 +33,8 @@ def schema_one_database(path: Path) -> None:
     conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
     conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
     conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_issue")  # a database created before schema 7
+    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
     conn.close()
@@ -117,6 +119,8 @@ class OmoImportTests(unittest.TestCase):
         conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
         conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
         conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+        conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_issue")  # a database created before schema 7
+        conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
         conn.close()
