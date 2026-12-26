@@ -696,6 +696,271 @@ class ProjectLogTests(unittest.TestCase):
                 mgmt.project_log_tail(self.root, 'example-project', 'cycle-1.log')
 
 
+class PublicErrorContractTests(unittest.TestCase):
+    """Issue #278: the web layer shows only each refusal's authored `detail`, through one status/code table."""
+
+    def test_every_refusal_class_maps_to_its_status_and_code(self):
+        rows = [
+            (mgmt.AuthError, 503, 'auth_unavailable'),
+            (mgmt.SetupTokenError, 403, 'invalid_setup_token'),
+            (mgmt.SetupError, 409, 'already_configured'),
+            (mgmt.ProxyHeaderError, 400, 'bad_forwarded_headers'),
+            (mgmt.NotFound, 404, 'not_found'),
+            (mgmt.MemoryUnavailable, 503, 'memory_unavailable'),
+            (mgmt.MemoryConflict, 409, 'conflict'),
+            (mgmt.SettingsConflict, 409, 'conflict'),
+            (mgmt.SettingsBusy, 409, 'busy'),
+            (mgmt.ApplyBusy, 409, 'busy'),
+            (mgmt.RuntimeUnavailable, 503, 'runtime_unavailable'),
+            (mgmt.ProviderError, 422, 'provider_error'),
+            (mgmt.CredentialsWouldMove, 409, 'credentials_would_move'),
+            (mgmt.ProviderRefusal, 409, 'refused'),
+            (mgmt.SettingsError, 422, 'invalid_settings'),
+            (mgmt.McpError, 422, 'invalid_settings'),
+            (mgmt.GitHubRefusal, 409, 'refused'),
+            (mgmt.GitHubError, 503, 'github_unavailable'),
+            (mgmt.LifecycleRefusal, 409, 'refused'),
+            (mgmt.ManagementError, 422, 'invalid_request'),
+        ]
+        for cls, status, code in rows:
+            with self.subTest(cls=cls.__name__):
+                exc = cls('internal text sentinel-SECRET-TEXT', detail='authored public text')
+                self.assertEqual(mgmt.public_error(exc), (status, code, 'authored public text'))
+
+    def test_detail_defaults_to_the_message_for_an_authored_refusal(self):
+        self.assertEqual(mgmt.public_error(mgmt.ManagementError('bad input')), (422, 'invalid_request', 'bad input'))
+        self.assertEqual(mgmt.NotFound('no such learning in this scope').detail, 'no such learning in this scope')
+
+    def test_a_wrapped_refusal_never_shows_its_cause_text(self):
+        try:
+            try:
+                raise OSError('/secret/path sentinel-SECRET-TEXT')
+            except OSError as exc:
+                raise mgmt.SettingsError(f'config failed: {exc}', detail='settings are invalid') from exc
+        except mgmt.SettingsError as exc:
+            status, code, detail = mgmt.public_error(exc)
+        self.assertEqual((status, code, detail), (422, 'invalid_settings', 'settings are invalid'))
+
+    def test_memory_validation_shows_authored_text_and_hides_other_value_errors(self):
+        import memory
+        shown = mgmt._memory_validation(memory.InvalidRequest('Unknown learning field'))
+        self.assertEqual(mgmt.public_error(shown), (422, 'invalid_request', 'Unknown learning field'))
+        hidden = mgmt._memory_validation(ValueError('Expecting value: line 1 column 1 sentinel-SECRET-TEXT'))
+        self.assertEqual(mgmt.public_error(hidden), (422, 'invalid_request', 'the request could not be processed'))
+
+    def test_public_text_is_the_authored_message_only_without_a_cause(self):
+        import lifecycle_base
+        self.assertEqual(mgmt.public_text(lifecycle_base.LifecycleError('authored line'), 'fallback'),
+                         'authored line')
+        explicit = lifecycle_base.LifecycleError('raw /secret/path', public='explicit text')
+        self.assertEqual(mgmt.public_text(explicit, 'fallback'), 'explicit text')
+        try:
+            try:
+                raise OSError('/secret/path sentinel-SECRET-TEXT')
+            except OSError as cause:
+                raise lifecycle_base.LifecycleError(f'{cause}') from cause
+        except lifecycle_base.LifecycleError as exc:
+            self.assertEqual(mgmt.public_text(exc, 'fallback'), 'fallback')
+
+    def test_log_tail_masks_key_blocks_and_runtime_secrets_and_keeps_ordinary_lines(self):
+        pem = b'-----BEGIN PRIVATE KEY-----\nMIIKEYBODY-SENTINEL\n-----END PRIVATE KEY-----\n'
+        raw = b'ordinary line one\n' + pem + b'token runtime-SECRET-VALUE here\nlast line\n'
+        out = mgmt._redacted_tail(raw, False, ('runtime-SECRET-VALUE',)).decode('utf-8')
+        self.assertIn('ordinary line one', out)
+        self.assertIn('last line', out)
+        self.assertNotIn('MIIKEYBODY-SENTINEL', out)
+        self.assertNotIn('runtime-SECRET-VALUE', out)
+
+    def test_a_cut_window_drops_its_partial_first_line(self):
+        out = mgmt._redacted_tail(b'partial-fragment-without-start\nkept line\n', True, ()).decode('utf-8')
+        self.assertEqual(out, 'kept line\n')
+
+    def test_a_cut_window_with_no_newline_is_only_a_marker(self):
+        out = mgmt._redacted_tail(b'sk-fragment-of-a-secret', True, ()).decode('utf-8')
+        self.assertTrue(out.startswith('[... log window truncated'), out)
+        self.assertNotIn('sk-fragment', out)
+
+    def test_a_pem_body_before_an_unmatched_end_is_masked_in_a_cut_window(self):
+        raw = b'x\nKEYBODY-SENTINEL\n-----END PRIVATE KEY-----\nafter line\n'
+        out = mgmt._redacted_tail(raw, True, ()).decode('utf-8')
+        self.assertNotIn('KEYBODY-SENTINEL', out)
+        self.assertIn('after line', out)
+
+    def test_log_tail_output_stays_within_the_bound(self):
+        raw = (b'x' * 99 + b'\n') * (mgmt.LOG_TAIL_BYTES // 100)
+        self.assertLessEqual(len(mgmt._redacted_tail(raw, False, ())), mgmt.LOG_TAIL_BYTES)
+
+    def test_public_text_never_shows_a_causeless_foreign_error(self):
+        # An OSError with no cause still carries its path. Only an authored class may show its own text.
+        import controller_base
+        import lifecycle_base
+        bare = OSError(2, 'No such file or directory', '/sentinel/private/path-278')
+        self.assertEqual(mgmt.public_text(bare, 'fixed fallback'), 'fixed fallback')
+        gh = controller_base.GhCommandFailed('gh stderr sentinel-GH-STDERR', stdout='')
+        self.assertEqual(mgmt.public_text(gh, 'fixed fallback'), 'fixed fallback')
+        self.assertEqual(mgmt.public_text(lifecycle_base.LifecycleError('authored refusal'), 'fixed fallback'),
+                         'authored refusal')
+
+    def test_engram_route_oserror_never_reaches_the_body(self):
+        # The management seam: management.engram() maps (LifecycleError, OSError) through _refusal.
+        import lifecycle
+        raised = OSError(13, 'Permission denied', '/sentinel/private/path-278')
+        with tempfile.TemporaryDirectory(prefix='ac-engram-') as tmp, \
+                mock.patch.object(lifecycle, 'engram_diagnostics', side_effect=raised), \
+                mock.patch.object(mgmt, 'unit_state', return_value=None):
+            with self.assertRaises(mgmt.ManagementError) as caught:
+                mgmt.engram(Path(tmp))
+        status, code, detail = mgmt.public_error(caught.exception)
+        self.assertNotIn('/sentinel/private/path-278', detail)
+        self.assertNotIn('Permission denied', detail)
+
+    def test_log_worthy_writes_nothing_for_ordinary_refusals(self):
+        # An unknown project, a memory validation error and a settings integer message log nothing.
+        import memory
+        not_found = mgmt.NotFound('no-such-project is not a configured project')
+        self.assertFalse(mgmt.log_worthy(not_found, not_found.detail, 404))
+        validation = mgmt._memory_validation(memory.InvalidRequest('page must be a whole number'))
+        self.assertFalse(mgmt.log_worthy(validation, validation.detail, 422))
+        try:
+            try:
+                raise ValueError('bad')
+            except ValueError as cause:
+                raise mgmt.SettingsError('poll_seconds must be an integer', detail='poll_seconds must be an integer') \
+                    from cause
+        except mgmt.SettingsError as exc:
+            status, _, detail = mgmt.public_error(exc)
+            self.assertFalse(mgmt.log_worthy(exc, detail, status), 'a 422 whose detail is the message logs nothing')
+
+    def test_log_worthy_writes_for_a_wrapper_and_for_a_server_error_with_a_new_cause(self):
+        try:
+            try:
+                raise OSError(13, 'Permission denied', '/sentinel/private/path-278')
+            except OSError as cause:
+                raise mgmt.ManagementError('wrapper', detail='fixed public text') from cause
+        except mgmt.ManagementError as exc:
+            status, _, detail = mgmt.public_error(exc)
+            self.assertTrue(mgmt.log_worthy(exc, detail, status), 'a wrapper whose message differs logs')
+        try:
+            try:
+                raise OSError(13, 'Permission denied', '/sentinel/private/path-278')
+            except OSError as cause:
+                raise mgmt.RuntimeUnavailable('runtime down', detail='the runtime is down') from cause
+        except mgmt.RuntimeUnavailable as exc:
+            self.assertTrue(mgmt.log_worthy(exc, exc.detail, 503), 'a 5xx with a new cause logs')
+
+    def test_a_submitted_credential_the_runtime_repeats_reaches_neither_the_response_nor_the_diagnostic(self):
+        # The diagnostic line follows __cause__ and an unsuppressed __context__ (web_app._chain_text), so the scrubbed
+        # refusal must cut both: the original message still holds the credential.
+        value = 'gskSENTINELKEY278'
+        calls = (lambda: mgmt.provider_connect_key(Path('/nonexistent'), 'groq', value),
+                 lambda: mgmt.provider_oauth_complete(Path('/nonexistent'), 'groq', 'attempt_1', value))
+        for call in calls:
+            refused = mgmt.ProviderError(f'credential {value} was rejected')
+            with mock.patch.object(mgmt, '_refuse_transition_pending'), \
+                    mock.patch.object(mgmt, 'runtime_call', side_effect=refused), \
+                    self.assertRaises(mgmt.ProviderError) as caught:
+                call()
+            exc = caught.exception
+            self.assertNotIn(value, str(exc))
+            self.assertEqual(mgmt.public_error(exc), (422, 'provider_error', 'credential ******** was rejected'))
+            self.assertIsNone(exc.__cause__)
+            self.assertTrue(exc.__suppress_context__)
+
+    def test_a_failed_authorization_message_is_redacted(self):
+        doc = {'data': {'status': 'failed', 'message': 'exchange failed: api_key=sentinel-OAUTH-278'}}
+        with tempfile.TemporaryDirectory(prefix='ac-oauth-') as tmp, \
+                mock.patch.object(mgmt, 'runtime_call', return_value=doc):
+            out = mgmt.provider_oauth_status(Path(tmp), 'groq', 'att-1')
+        self.assertEqual(out, {'status': 'failed', 'message': 'exchange failed: api_key=********'})
+
+    def test_a_very_short_value_of_a_pasted_url_does_not_garble_the_message(self):
+        self.assertEqual(mgmt._pasted_values('https://example.invalid/cb?code=abcdefgh&state=a#x'), ['abcdefgh'])
+        self.assertEqual(mgmt._pasted_values('https://example.invalid/cb?code=abc&state=long-state#frag-token'),
+                         ['abc', 'long-state', 'frag-token'])
+
+    def test_a_submitted_key_that_crosses_the_message_cut_leaves_no_fragment(self):
+        import io
+        import managed_runtime
+        import urllib.error
+        value = 'opaquekeyQ7z' * 10
+        answer = io.BytesIO(json.dumps({'message': 'p' * 470 + value}).encode('utf-8'))
+        opener = mock.Mock()
+        opener.open.side_effect = urllib.error.HTTPError('http://127.0.0.1:9', 400, 'bad', {}, answer)
+        with mock.patch.object(managed_runtime, 'live_endpoint', return_value=('http://127.0.0.1:9', 'runtime-pw')), \
+                mock.patch('urllib.request.build_opener', return_value=opener), \
+                mock.patch.object(mgmt, '_refuse_transition_pending'), \
+                self.assertRaises(mgmt.ProviderError) as caught:
+            mgmt.provider_connect_key(Path('/nonexistent'), 'groq', value)
+        self.assertNotIn('opaquekey', caught.exception.detail)
+
+    def test_a_stopped_runtime_is_refused_without_a_log_line_on_every_poll(self):
+        # With no runtime record the probe is an ordinary 503 state, polled repeatedly. It must carry the
+        # authored text and write no diagnostic line (log_worthy is False: the message equals the detail).
+        with tempfile.TemporaryDirectory(prefix='ac-stopped-') as tmp:
+            with self.assertRaises(mgmt.RuntimeUnavailable) as caught:
+                mgmt.runtime_call(Path(tmp), 'GET', '/api/info')
+        status, code, detail = mgmt.public_error(caught.exception)
+        self.assertEqual((status, code), (503, 'runtime_unavailable'))
+        self.assertIn('no managed server is running', detail)
+        self.assertFalse(mgmt.log_worthy(caught.exception, detail, status))
+
+    def test_masking_that_lengthens_the_text_never_pushes_the_newest_line_out(self):
+        # `token=abcd` becomes `token=********`: the scrubbed text is longer, and the newest line must still survive.
+        raw = b'token=abcd\n' * (mgmt.LOG_TAIL_BYTES // 11) + b'NEWEST\n'
+        out = mgmt._redacted_tail(raw, False, ()).decode('utf-8')
+        self.assertIn('NEWEST', out)
+        self.assertLessEqual(len(out.encode('utf-8')), mgmt.LOG_TAIL_BYTES)
+
+    def test_an_unmatched_end_in_an_uncut_file_keeps_the_ordinary_lines_before_it(self):
+        # A complete small file is not a window: an END with no BEGIN is just a line, and the lines before it stay.
+        raw = b'first ordinary line\nsecond ordinary line\n-----END PRIVATE KEY-----\nlast line\n'
+        out = mgmt._redacted_tail(raw, False, ()).decode('utf-8')
+        self.assertIn('first ordinary line', out)
+        self.assertIn('second ordinary line', out)
+
+    def test_a_window_wholly_inside_a_pem_block_is_masked_through_its_end(self):
+        # The block began before the cut, so the look-back holds its BEGIN; the window has body lines and the END.
+        look = b'-----BEGIN PRIVATE KEY-----\n'
+        window = b'partial line\nBODY-SENTINEL-ONE\nBODY-SENTINEL-TWO\n-----END PRIVATE KEY-----\nafter line\n'
+        out = mgmt._redacted_tail(window, True, (), lookback=look).decode('utf-8')
+        self.assertNotIn('BODY-SENTINEL', out)
+        self.assertIn('after line', out)
+
+    def test_a_begin_line_split_by_the_cut_still_masks_its_body(self):
+        # The cut falls inside the BEGIN line: the window keeps only `PRIVATE KEY-----`, so the look-back is what shows
+        # the block is open. The BEGIN text itself is never returned.
+        look = b'-----BEGIN RSA PRIVATE KEY-----\n'
+        window = b'RSA PRIVATE KEY-----\nBODY-SENTINEL\n-----END RSA PRIVATE KEY-----\nafter line\n'
+        out = mgmt._redacted_tail(window, True, (), lookback=look).decode('utf-8')
+        self.assertNotIn('BODY-SENTINEL', out)
+        self.assertIn('after line', out)
+
+    def test_a_pem_block_open_at_the_cut_with_no_end_masks_the_rest_of_the_window(self):
+        look = b'-----BEGIN PRIVATE KEY-----\n'
+        window = b'partial line\nBODY-SENTINEL-ONE\nBODY-SENTINEL-TWO\n'
+        out = mgmt._redacted_tail(window, True, (), lookback=look).decode('utf-8')
+        self.assertNotIn('BODY-SENTINEL', out)
+
+    def test_a_log_window_keeps_its_newest_line_and_masks_the_runtime_secret(self):
+        # Through project_log_tail: a real file larger than the window, the runtime secret inside it, the newest line last.
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='ac-tail-') as tmp:
+            root = Path(tmp)
+            (root / 'state').mkdir()
+            # The log folder is resolved through config.json: the configured project must exist.
+            (root / 'config.json').write_text(json.dumps({'projects': [
+                {'name': 'example-project', 'repo': 'example-owner/example-project', 'enabled': True}]}), encoding='utf-8')
+            logs = root / 'state' / 'projects' / 'example-project' / 'logs'
+            logs.mkdir(parents=True)
+            body = b'line with runtime-SECRET-VALUE\n' * (mgmt.LOG_TAIL_BYTES // 30 + 10)
+            (logs / 'cycle.log').write_bytes(body + b'NEWEST\n')
+            with mock.patch.object(mgmt, '_runtime_secrets', lambda _root: ('runtime-SECRET-VALUE',)):
+                out = mgmt.project_log_tail(root, 'example-project', 'cycle.log')
+            self.assertIn(b'NEWEST', out)
+            self.assertNotIn(b'runtime-SECRET-VALUE', out)
+            self.assertLessEqual(len(out), mgmt.LOG_TAIL_BYTES)
+
+
 class PendingChangesTests(unittest.TestCase):
     """pending.config, pending.roles and pending.providers: true, false or 'unknown'; never guessed from missing evidence."""
 
@@ -2182,7 +2447,7 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         }
         for text, label in cases.items():
             with self.subTest(label):
-                out = mgmt._scrub_secrets(text, ['RUNTIME-SECRET-VALUE'])
+                out = mgmt._redact_text(text, ['RUNTIME-SECRET-VALUE'])
                 for secret in ('abcdefghijklmnop', 'sk-proj-abcdefgh', 'AKIAABCDEFGHIJKLMNOP', 'MIIB', 'hunter2',
                                'zzz', 'pw@', 'abc.def', 'dXNlcjpwYXNz', 'RUNTIME-SECRET-VALUE',
                                'json-pw-value', 'json-key-value', 'envtok-value', 'envsec-value',
@@ -2190,11 +2455,11 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                                'leak-pwhint5', 'leak-credentials6', 'leak-awssession7', 'leak-nested8',
                                'LEAKLONG1', 'LEAKJ65'):
                     self.assertNotIn(secret, out, label)
-        self.assertEqual(len(mgmt._scrub_secrets('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
-        self.assertEqual(len(mgmt._scrub_secrets('a' * 900, limit=120)), 120)
+        self.assertEqual(len(mgmt._redact_text('a' * 900)), 500, 'the runtime-error cut stays at 500 characters')
+        self.assertEqual(len(mgmt._redact_text('a' * 900, limit=120)), 120)
         # Usage and count keys are not credentials: they stay visible (N2).
         for text in ('tokens: 1200 used', 'max_tokens: 4096', 'token_count=7', 'token_budget: 9', 'tokens=1200'):
-            self.assertEqual(mgmt._scrub_secrets(text), text, 'usage counts are not masked')
+            self.assertEqual(mgmt._redact_text(text), text, 'usage counts are not masked')
         self.assertEqual(mgmt._scrub_value({'tokens': 1200, 'max_tokens': 4096, 'access_token': 'hidden-val'}),
                          {'tokens': 1200, 'max_tokens': 4096, 'access_token': mgmt.REDACTED},
                          'tool-input keys: usage counts visible, credential-named keys masked')
@@ -2229,7 +2494,7 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'quotes run': '"' * 200000}
         for label, value in adversarial.items():
             started = time.monotonic()
-            mgmt._scrub_secrets(value)
+            mgmt._redact_text(value)
             self.assertLess(time.monotonic() - started, 1.0, f'{label}: the scan stays linear')
 
     def test_a_runtime_message_that_repeats_the_submitted_key_is_scrubbed(self):

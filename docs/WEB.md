@@ -316,7 +316,7 @@ observation list and search have no offset or cursor, so the page cannot page th
 active generation's database with a read-only connection, and never creates, migrates or repairs it. Writes go through
 Engram's own `PATCH` and `DELETE` with an `expected_project` check, so a record of another project is refused. Each
 write holds the adapter lock (`state/memory/adapter.lock`) and is refused while the memory failure marker
-(`state/memory/failure`) exists: recover Engram from the Engram section of the Troubleshooting page first. The web service never starts Engram.
+(`state/memory/failure`) exists. The controller clears that marker when its Engram recovery check succeeds; otherwise fix the named cause and run `autocontroller start`. The web service never starts Engram.
 When the store is missing, unreadable, being migrated, or Engram is down, the page shows the unavailable state. Before
 each write the adapter reads the record back from Engram and refuses it unless it belongs to the requested project,
 scope and type, so a record outside the scope is never edited or deleted. The real-Engram tests
@@ -734,13 +734,28 @@ Environment connections are read-only here. While a version transition is pendin
   the editor is for the signed-in administrator only. A `PUT` needs the running runtime, because only it can
   check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
 - **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
-  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through as is. A runtime that is still loading its catalog answers 503 for a moment.
+  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through scrubbed. A runtime that is still loading its catalog answers 503 for a moment.
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held or a version transition is pending), `conflict` (409,
 revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
 a stored credential would be sent elsewhere; confirm with `keep_credentials`), `json_required` (415), `bad_origin` (403),
 `runtime_unavailable` (503). The full list per route is
 in `web/openapi.json` (the `responses` of each operation); see "API contract and generated types" above.
+
+**Error contract (issue #278).** Every refusal maps to one status and code (`management.public_error`), most specific
+class first: `auth_unavailable` 503, `invalid_setup_token` 403, `already_configured` 409, `bad_forwarded_headers` 400,
+`not_found` 404, `memory_unavailable` 503, `conflict` 409 (memory or settings), `busy` 409, `runtime_unavailable` 503,
+`provider_error` 422, `credentials_would_move` 409, `refused` 409, `invalid_settings` 422, `github_unavailable` 503,
+`invalid_request` 422 for any other refusal. The `detail` is always authored, actionable text, never the raw text of an
+internal exception (no OS, sqlite, JSON, gh or Engram output, no absolute install paths). A failure with no mapping answers `500
+internal_error` with a fixed `detail`. The runtime's own 4xx `message` is still passed through, scrubbed.
+
+A diagnostic line (one bounded line on the service's stderr, which the journal keeps, with the class names and the
+scrubbed text of the cause chain) is written only when the refusal's own message differs from its public `detail` (a wrapper), or for
+a 5xx with a cause, at any depth, whose text the `detail` does not already state, or for an unhandled failure. A session
+event stream that fails after it started has already sent its 200: it ends, and the same line is written. An ordinary refusal
+writes nothing: an unknown project, a memory validation message, a `X must be an integer` settings message, and a
+stopped runtime polled repeatedly.
 
 ## Recovery
 

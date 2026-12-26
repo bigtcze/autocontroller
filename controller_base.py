@@ -21,7 +21,12 @@ class StallBusy(Exception):
 
 
 class ControllerError(Exception):
-    pass
+    """A controller refusal. `public`, when given, is the authored text the web layer may show for a message that
+    wraps a foreign or internal error (see management.public_text); without it the message is not shown."""
+
+    def __init__(self, *args, public=None):
+        super().__init__(*args)
+        self.public = public
 
 
 class GhCommandFailed(ControllerError):

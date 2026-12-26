@@ -178,14 +178,16 @@ def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
         store.close()
 
 
-def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None) -> str:
+def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None,
+                  scrub=str) -> str:
     """One derived execution state per project, computed from existing files only (no persisted state machine).
 
     Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
     has not yet reconciled; the marker is not proof that OpenCode is live), then WAITING (a retry in the future), then
     VERIFYING (ci/merge/postmerge), then WAITING for the shared AI availability check (code/repair only), then RECOVERING
     (code/repair with recovery evidence), then DUE (code/repair with no retry, block or marker: the next pass
-    reconciles it), else IDLE. The retry reason is bounded and secret-free; the quota reason is a fixed string.
+    reconciles it), else IDLE. The retry reason is recorded failure text: `scrub` (the web's redaction) runs on it before
+    it is cut, so no part of a credential survives at the cut. The quota reason is a fixed string.
     """
     if disabled:
         return 'DISABLED'
@@ -204,7 +206,7 @@ def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = 
         except (TypeError, ValueError):
             until = 0.0
         if until > now:
-            reason = str(entry.get('reason') or 'retry scheduled')[:STATUS_REASON_LIMIT]
+            reason = scrub(str(entry.get('reason') or 'retry scheduled'))[:STATUS_REASON_LIMIT]
             when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))
             return f'WAITING until {when} ({reason})'
     if phase in VERIFY_PHASES:
@@ -236,7 +238,9 @@ def resolve_project(target: Path, value) -> dict:
     found = [p for p in doc['projects'] if isinstance(p, dict) and (
         p.get('name') == text or (repo is not None and str(p.get('repo', '')).lower() == repo))]
     if len(found) != 1:
-        raise lifecycle_base.LifecycleError(f'{text} is not a configured project; use its name or OWNER/REPO')
+        # `text` is the caller's own input, echoed back (the same as the authored message); shown as written.
+        message = f'{text} is not a configured project; use its name or OWNER/REPO'
+        raise lifecycle_base.LifecycleError(message, public=message)
     if not isinstance(found[0].get('name'), str) or not PROJECT_NAME.fullmatch(found[0]['name']):
         raise lifecycle_base.LifecycleError('configured project name is unsafe')
     return found[0]

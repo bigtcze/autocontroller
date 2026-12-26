@@ -130,6 +130,7 @@ def read_recovery_request(state_dir: Path, name: str) -> tuple[dict | None, str 
     try:
         return validate_recovery_request(raw), None
     except lifecycle_base.LifecycleError as exc:
+        # The validator's messages are authored and name the rejected field; they stay as written.
         return None, str(exc)
 
 
@@ -201,7 +202,9 @@ def submit_project_recovery(target: Path, project: str, *, now: float | None = N
         checkpoint = store.load_checkpoint(name)
         marker = store.load_marker(name)
     except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
-        raise lifecycle_base.LifecycleError('controller.db is unreadable; no recovery can be bound to a task') from exc
+        raise lifecycle_base.LifecycleError('controller.db is unreadable; no recovery can be bound to a task',
+                                            public='controller.db is unreadable; no recovery can be bound to a task') \
+            from exc
     finally:
         store.close()
     if not checkpoint:
@@ -219,7 +222,8 @@ def submit_project_recovery(target: Path, project: str, *, now: float | None = N
     try:
         validate_recovery_request((json.dumps(request, sort_keys=True) + '\n').encode('utf-8'))
     except lifecycle_base.LifecycleError as exc:
-        raise lifecycle_base.LifecycleError(f'{name} task binding cannot be submitted: {exc}') from exc
+        raise lifecycle_base.LifecycleError(f'{name} task binding cannot be submitted: {exc}',
+                                            public=f'{name} task binding cannot be submitted; retry later') from exc
     state_dir = target / 'state'
     request_path, _ = recovery_paths(state_dir, name)
     folder = request_path.parent
@@ -233,7 +237,9 @@ def submit_project_recovery(target: Path, project: str, *, now: float | None = N
     try:
         os.link(tmp, request_path)
     except FileExistsError as exc:
-        raise lifecycle_base.LifecycleError(f'{name} already has a pending recovery request; wait for its outcome') from exc
+        raise lifecycle_base.LifecycleError(f'{name} already has a pending recovery request; wait for its outcome',
+                                            public=f'{name} already has a pending recovery request; wait for its outcome') \
+            from exc
     finally:
         tmp.unlink(missing_ok=True)
     return {'project': name, 'nonce': request['nonce'], 'requested_at': request['requested_at'],

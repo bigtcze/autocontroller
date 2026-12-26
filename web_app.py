@@ -12,8 +12,10 @@ import threading
 import hmac
 import ipaddress
 import json
+import re
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -79,7 +81,6 @@ class _SessionStreamResponse(StreamingResponse):
 SESSION_STREAMS_MAX = 4  # concurrent session streams; each holds one executor thread (the status SSE shares it)
 # One cap for every request body (the largest legitimate body is a settings document).
 BODY_MAX_BYTES = 1024 * 1024
-LifecycleRefusal = mgmt.LifecycleRefusal
 
 
 class _HttpError(Exception):
@@ -751,6 +752,38 @@ def _error(status: int, code: str, detail: str = '', headers: dict | None = None
     return JSONResponse({'error': code, 'detail': detail}, status_code=status, headers=headers)
 
 
+_DIAG_LIMIT = 600
+
+
+def _chain_text(exc: BaseException) -> str:
+    """The class names and messages of the exception and its causes, joined in order (diagnostics only)."""
+    return ' <- '.join(f'{e.__class__.__name__}: {e}' for e in mgmt.error_chain(exc))
+
+
+def _log_diagnostic(code: str, exc: BaseException, root: Path | None = None, *, always: bool = False,
+                    detail: str = '', status: int = 500):
+    """One bounded line on stderr (the service journal) for a refusal or an internal failure, when
+    management.log_worthy says so. The text is the class names and messages of the cause chain, scrubbed with the
+    runtime secrets and collapsed to one line. Never raises, never changes the response: a logging failure is
+    swallowed."""
+    try:
+        if not mgmt.log_worthy(exc, detail, status, always):
+            return
+        secrets = mgmt._runtime_secrets(root) if root is not None else ()
+        text = _chain_text(exc)
+        if always:
+            # Unhandled failures name the last frames as file:line function (no source lines, no locals). They come
+            # first, so a long message cannot push them past the limit.
+            frames = traceback.extract_tb(exc.__traceback__)[-4:]
+            where = ' <- '.join(f'{Path(f.filename).name}:{f.lineno} {f.name}' for f in reversed(frames))
+            text = f'[{where}] {text}'
+        text = mgmt._redact_text(text, secrets, limit=_DIAG_LIMIT)
+        text = re.sub(r'[\x00-\x1f\x7f]+', ' ', text).strip()  # control characters and newlines collapse to a space
+        print(f'web error {code}: {text}', file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def _secure(request: Request) -> bool:
     return request.state.scheme == 'https'
 
@@ -812,6 +845,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     app.state.session_executor = concurrent.futures.ThreadPoolExecutor(max_workers=SESSION_STREAMS_MAX,
                                                                        thread_name_prefix='session-stream')
     app.state.setup_token_path = setup_path
+    root = install_root
 
     @app.exception_handler(_Unauthorized)
     async def _unauthorized(request: Request, exc: _Unauthorized):
@@ -821,13 +855,11 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     async def _csrf(request: Request, exc: _CsrfFailed):
         return _error(403, 'csrf_failed', 'missing or invalid X-CSRF-Token')
 
-    @app.exception_handler(mgmt.AuthError)
-    async def _auth_error(request: Request, exc: mgmt.AuthError):
-        return _error(503, 'auth_unavailable', str(exc))
-
     @app.exception_handler(mgmt.ManagementError)
     async def _management_error(request: Request, exc: mgmt.ManagementError):
-        return _error(422, 'invalid_request', str(exc))
+        status, code, detail = mgmt.public_error(exc)
+        _log_diagnostic(code, exc, root, detail=detail, status=status)
+        return _error(status, code, detail)
 
     @app.exception_handler(_HttpError)
     async def _http_error(request: Request, exc: _HttpError):
@@ -848,7 +880,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                 request.client.host if request.client else '', {k.lower(): v for k, v in request.headers.items()},
                 trusted)
         except mgmt.ProxyHeaderError as exc:
-            return _error(400, 'bad_forwarded_headers', str(exc))
+            return _error(400, 'bad_forwarded_headers', exc.detail)
         request.state.client = client
         request.state.scheme = scheme
         request.state.host = host
@@ -860,7 +892,13 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
             origin = request.headers.get('origin')
             if origin is not None and origin.lower() != f'{scheme}://{host}'.lower():
                 return _error(403, 'bad_origin', 'Origin does not match the external origin')
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # An unhandled failure: a fixed 500 with the security headers. Framework HTTP exceptions are handled by
+            # FastAPI before they reach here; cancellation and disconnects are BaseException and are not caught.
+            _log_diagnostic('internal_error', exc, root, always=True)
+            response = _error(500, 'internal_error', 'internal error; see the service log')
         for name, value in mgmt.SECURITY_HEADERS.items():
             response.headers[name] = value
         if is_api and 'Cache-Control' not in response.headers:
@@ -896,9 +934,11 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         except mgmt.SetupTokenError as exc:
             throttle.failure(request.state.client)
             throttle.failure(mgmt.GLOBAL_THROTTLE_KEY)
-            return _error(403, 'invalid_setup_token', str(exc))
+            status, code, detail = mgmt.public_error(exc)
+            return _error(status, code, detail)
         except mgmt.SetupError as exc:
-            return _error(409, 'already_configured', str(exc))
+            status, code, detail = mgmt.public_error(exc)
+            return _error(status, code, detail)
         request.app.state.setup_token_path = None
         token, csrf = request.app.state.sessions.create()
         return _session_response(token, csrf, request, {'csrf_token': csrf})
@@ -958,32 +998,11 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
         """Run one management call; map its refusals to HTTP. Used by every slice-B route."""
         try:
             return fn(*args, **kwargs)
-        except mgmt.NotFound as exc:
-            raise _HttpError(404, 'not_found', str(exc)) from exc
-        except mgmt.MemoryUnavailable as exc:
-            raise _HttpError(503, 'memory_unavailable', str(exc)) from exc
-        except mgmt.MemoryConflict as exc:
-            raise _HttpError(409, 'conflict', str(exc)) from exc
-        except mgmt.SettingsConflict as exc:
-            raise _HttpError(409, 'conflict', str(exc)) from exc
-        except mgmt.SettingsBusy as exc:
-            raise _HttpError(409, 'busy', str(exc)) from exc
-        except mgmt.RuntimeUnavailable as exc:
-            raise _HttpError(503, 'runtime_unavailable', str(exc)) from exc
-        except mgmt.ProviderError as exc:
-            raise _HttpError(422, 'provider_error', str(exc)) from exc
-        except mgmt.CredentialsWouldMove as exc:
-            raise _HttpError(409, 'credentials_would_move', str(exc)) from exc
-        except mgmt.ProviderRefusal as exc:
-            raise _HttpError(409, 'refused', str(exc)) from exc
-        except mgmt.SettingsError as exc:
-            raise _HttpError(422, 'invalid_settings', str(exc)) from exc
-        except mgmt.GitHubRefusal as exc:
-            raise _HttpError(409, 'refused', str(exc)) from exc
-        except mgmt.GitHubError as exc:
-            raise _HttpError(503, 'github_unavailable', str(exc)) from exc
-        except LifecycleRefusal as exc:
-            raise _HttpError(409, 'refused', str(exc)) from exc
+        except mgmt.ManagementError as exc:
+            # One mapping for every route (management.public_error); the detail is the authored text, never str(exc).
+            status, code, detail = mgmt.public_error(exc)
+            _log_diagnostic(code, exc, root, detail=detail, status=status)
+            raise _HttpError(status, code, detail) from exc
 
     @app.get(f'{API_PREFIX}/status', dependencies=[Depends(_require_session)], response_model=StatusOut,
              responses={**ERR_UNAUTH, **ERR_RUNTIME})
@@ -1378,6 +1397,9 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                     yield ': keepalive\n\n'
                     continue
                 yield f'event: session\ndata: {json.dumps(item, sort_keys=True)}\n\n'
+        except Exception as exc:
+            # The 200 has been sent, so _edge cannot answer this one: log it scrubbed and end the stream.
+            _log_diagnostic('internal_error', exc, root, always=True)
         finally:
             stop.set()
             if worker is not None and not worker.done():

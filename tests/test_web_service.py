@@ -4,11 +4,13 @@ Starts `python3 management.py serve --install-root <tmp>` on 127.0.0.1 with a fr
 venv in this checkout: `python3 management.py web-env install` (network, once). Without it the tests FAIL with that
 command; they never skip.
 """
+import contextlib
 import http.client
 import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -209,6 +211,10 @@ if args[-1:] == ['repos/bigtcze/autocontroller/releases/latest']:
                       'prerelease': False, 'html_url': 'https://example.invalid/r/v1.2.0',
                       'body': 'Fixes.\n\nSee the changelog.'}))
     sys.exit(0)
+# #278: the backlog reads GraphQL. FAKE_GH_BACKLOG=fail is a GitHub failure whose stderr carries a secret and a path.
+if args[:2] == ['api', 'graphql'] and os.environ.get('FAKE_GH_BACKLOG') == 'fail':
+    sys.stderr.write('fake gh (web tests): Authorization: Bearer sentinel-GH-BEARER-278 at /sentinel/private/path-278\n')
+    sys.exit(1)
 sys.stderr.write('fake gh (web tests): unsupported ' + ' '.join(args) + '\n')
 sys.exit(4)
 '''
@@ -559,6 +565,418 @@ class MemoryRouteTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/memory', headers=headers)
         self.assertEqual(status, 503, raw)
         self.assertEqual(json.loads(raw)['error'], 'memory_unavailable')
+
+
+# Drives the real app through its ASGI interface inside the web venv (FastAPI lives there; httpx, which TestClient needs,
+# is not in the pinned venv). The route's handler is replaced by one that raises, so the 500 path runs for real.
+_UNHANDLED_DRIVER = r'''
+import asyncio, io, json, sys
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import management as mgmt
+import web_app
+
+INSTALL, PASSWORD, SECRET, PATH_TEXT = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+
+
+async def call(app, method, path, headers=None, body=None):
+    data = json.dumps(body).encode('utf-8') if body is not None else b''
+    head = [(k.lower().encode('latin-1'), v.encode('latin-1')) for k, v in (headers or {}).items()]
+    if body is not None:
+        head.append((b'content-type', b'application/json'))
+    scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': method, 'scheme': 'http',
+             'path': path, 'raw_path': path.encode('ascii'), 'query_string': b'', 'root_path': '', 'headers': head,
+             'client': ('127.0.0.1', 40000), 'server': ('127.0.0.1', 8790)}
+    pending = [{'type': 'http.request', 'body': data, 'more_body': False}]
+    out = []
+
+    async def receive():
+        return pending.pop(0) if pending else {'type': 'http.disconnect'}
+
+    async def send(message):
+        out.append(message)
+
+    await app(scope, receive, send)
+    start = next(m for m in out if m['type'] == 'http.response.start')
+    resp_headers = [(k.decode('latin-1').lower(), v.decode('latin-1')) for k, v in start['headers']]
+    payload = b''.join(m.get('body', b'') for m in out if m['type'] == 'http.response.body')
+    return start['status'], resp_headers, payload
+
+
+async def main():
+    app = web_app.create_app(INSTALL, mgmt.web_defaults())
+    token = (INSTALL / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+    status, headers, _ = await call(app, 'POST', '/api/v1/setup', body={'token': token, 'password': PASSWORD})
+    assert status == 200, status
+    cookie = next(v.split(';', 1)[0] for k, v in headers
+                  if k == 'set-cookie' and v.startswith(mgmt.SESSION_COOKIE + '='))
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError(f'{PATH_TEXT} api_key={SECRET} ' + 'x' * 900)  # longer than the diagnostic line
+
+    captured = io.StringIO()
+    real_stderr = sys.stderr
+    sys.stderr = captured
+    try:
+        with mock.patch.object(mgmt, 'status', boom):
+            status, _, body = await call(app, 'GET', '/api/v1/status', {'cookie': cookie})
+    finally:
+        sys.stderr = real_stderr
+    print(json.dumps({'status': status, 'body': body.decode('utf-8', 'replace'), 'stderr': captured.getvalue()}))
+
+
+asyncio.run(main())
+'''
+
+# #278: one request through the real ASGI app with one internal call replaced by a raising stub. argv: repo root,
+# install root, password, `module.attr` target (or `module` and `attr` as "a.b"), exception class name, exception args.
+_PROBE_DRIVER = r'''
+import asyncio, io, json, sys
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import management as mgmt
+import web_app
+import lifecycle, managed_runtime  # noqa: F401  (the patch target's module is imported before the stub)
+
+# argv: [1] repo root, [2] install root, [3] password, [4] "module.attr", [5] exception class, [6] message, [7] path value,
+# [8] request path. The message and path are the sentinel text the stub carries.
+INSTALL, PASSWORD, TARGET, ERROR_NAME = Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+MESSAGE, PATH_VALUE, REQUEST_PATH = sys.argv[6], sys.argv[7], sys.argv[8]
+MODULE_NAME, FUNC_NAME = TARGET.split('.', 1)
+TARGET_MODULE = {'lifecycle': lifecycle, 'management': mgmt}[MODULE_NAME]
+
+
+async def call(app, method, path, headers=None, body=None):
+    data = json.dumps(body).encode('utf-8') if body is not None else b''
+    head = [(k.lower().encode('latin-1'), v.encode('latin-1')) for k, v in (headers or {}).items()]
+    if body is not None:
+        head.append((b'content-type', b'application/json'))
+    scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': method, 'scheme': 'http',
+             'path': path, 'raw_path': path.encode('ascii'), 'query_string': b'', 'root_path': '', 'headers': head,
+             'client': ('127.0.0.1', 40000), 'server': ('127.0.0.1', 8790)}
+    pending = [{'type': 'http.request', 'body': data, 'more_body': False}]
+    out = []
+
+    async def receive():
+        return pending.pop(0) if pending else await asyncio.Event().wait()  # the client stays connected
+
+    async def send(message):
+        out.append(message)
+
+    await app(scope, receive, send)
+    start = next(m for m in out if m['type'] == 'http.response.start')
+    resp_headers = [(k.decode('latin-1').lower(), v.decode('latin-1')) for k, v in start['headers']]
+    payload = b''.join(m.get('body', b'') for m in out if m['type'] == 'http.response.body')
+    return start['status'], resp_headers, payload
+
+
+async def main():
+    app = web_app.create_app(INSTALL, mgmt.web_defaults())
+    token = (INSTALL / 'state' / 'web' / 'setup-token').read_text(encoding='utf-8').strip()
+    status, headers, _ = await call(app, 'POST', '/api/v1/setup', body={'token': token, 'password': PASSWORD})
+    assert status == 200, status
+    cookie = next(v.split(';', 1)[0] for k, v in headers
+                  if k == 'set-cookie' and v.startswith(mgmt.SESSION_COOKIE + '='))
+    import builtins
+    if ERROR_NAME == 'LifecycleError':  # a lifecycle refusal that wraps a foreign error and repeats its text
+        cause = OSError(13, MESSAGE, PATH_VALUE)
+        error = lifecycle.LifecycleError(f'cannot read the record: {cause}')
+        error.__cause__ = cause
+    else:
+        error = getattr(builtins, ERROR_NAME)(13, MESSAGE, PATH_VALUE)
+
+    def boom(*_args, **_kwargs):
+        raise error
+
+    def boom_stream(*_args, **_kwargs):  # fails after the first event, when the 200 has been sent
+        yield {'type': 'first', 'sessionID': 'ses_first'}
+        raise error
+
+    if FUNC_NAME == 'session_events':
+        boom = boom_stream
+    captured = io.StringIO()
+    real_stderr = sys.stderr
+    sys.stderr = captured
+    try:
+        # The engram route reads the controller unit first: stub it so the probe never reaches the real systemctl.
+        with mock.patch.object(TARGET_MODULE, FUNC_NAME, boom), mock.patch.object(mgmt, 'unit_state', return_value=None):
+            status, _, body = await call(app, 'GET', REQUEST_PATH, {'cookie': cookie})
+    finally:
+        sys.stderr = real_stderr
+    print(json.dumps({'status': status, 'body': body.decode('utf-8', 'replace'), 'stderr': captured.getvalue()}))
+
+
+asyncio.run(main())
+'''
+
+
+class PublicErrorBoundaryTests(WebTestBase):
+    """Issue #278: no raw internal or foreign exception text reaches a response; the status and code are unchanged.
+    The sentinel secret and path are planted in the internal text. Each failure logs one redacted line on stderr."""
+
+    SENTINEL = 'sentinel-SECRET-VALUE-278'
+    PATH = '/sentinel/private/path-278'
+
+    def assert_no_sentinels(self, raw: bytes):
+        self.assertNotIn(self.SENTINEL.encode(), raw)
+        self.assertNotIn(self.PATH.encode(), raw)
+
+    def test_expected_refusals_keep_their_status_code_and_authored_text(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/projects/no-such-project/backlog', headers=headers)
+        self.assertEqual(status, 404, raw)
+        body = json.loads(raw)
+        self.assertEqual(body['error'], 'not_found')
+        self.assertEqual(body['detail'], 'no-such-project is not a configured project; use its name or OWNER/REPO')
+        self.assertNotIn('Traceback', raw.decode('utf-8'))
+        status, _, raw = server.request('GET', '/api/v1/memory?page=1000001', headers=headers)
+        self.assertEqual((status, json.loads(raw)['error']), (422, 'invalid_request'), raw)
+
+    def test_an_unreadable_auth_store_is_a_503_with_fixed_text_and_a_redacted_log_line(self):
+        root, server = self.fixture_install()
+        self.admin(root, server)
+        # Unreadable store: a directory where auth.json should be. The read fails with an OSError whose text names the
+        # path; the service must refuse login with its auth_unavailable boundary and never show that text.
+        auth = root / 'state' / 'web' / 'auth.json'
+        auth.unlink()
+        auth.mkdir()
+        status, _, raw = server.request('POST', '/api/v1/login', {'password': PASSWORD})
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'auth_unavailable')
+        # The leaking text on base was the store's path and the OS error; neither may reach the body.
+        self.assertNotIn(str(auth).encode('utf-8'), raw)
+        self.assertNotIn(b'Is a directory', raw)
+        self.assertNotIn(b'Errno', raw)
+        self.assertIn('web error auth_unavailable', self.stop_and_read_stderr(server))
+
+    def test_an_unhandled_exception_is_a_500_with_a_fixed_body_and_stderr_diagnostic(self):
+        root = Path(tempfile.mkdtemp(prefix='ac-web-500-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'state').mkdir(mode=0o700)
+        (root / 'config.json').write_text(json.dumps({'projects': []}), encoding='utf-8')
+        proc = subprocess.run([str(mgmt.python_of(mgmt.web_venv_dir(ROOT))), '-I', '-c', _UNHANDLED_DRIVER,
+                               str(ROOT), str(root), PASSWORD, self.SENTINEL, self.PATH],
+                              capture_output=True, text=True, timeout=60, check=False,
+                              env={'HOME': str(root), 'PATH': os.environ.get('PATH', '')})
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        result = json.loads(proc.stdout)
+        self.assertEqual(result['status'], 500, result['body'])
+        self.assertEqual(json.loads(result['body'])['error'], 'internal_error')
+        self.assert_no_sentinels(result['body'].encode('utf-8'))
+        # The operator's journal gets one line with the class names and the scrubbed text: the credential-shaped
+        # value is masked. The internal path is kept there on purpose (operators need it); it never reaches the body.
+        self.assertIn('web error internal_error', result['stderr'])
+        self.assertIn('RuntimeError', result['stderr'])
+        self.assertRegex(result['stderr'], r':\d+ boom\b', 'a long message never pushes the frames out')
+        self.assertNotIn(self.SENTINEL, result['stderr'])
+
+    def test_api_key_and_bearer_shapes_in_a_log_tail_are_masked_over_http(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        logs = root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(parents=True)
+        (logs / 'cycle.log').write_text('start\napi_key=sentinel-KEYVAL-278\nAuthorization: Bearer sentinel-BEARER-278\n'
+                                        'end\n', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs/cycle.log', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(b'sentinel-KEYVAL-278', raw)
+        self.assertNotIn(b'sentinel-BEARER-278', raw)
+        self.assertIn(b'start', raw)
+        self.assertIn(b'end', raw)
+
+    def test_a_log_tail_without_a_session_is_refused_and_leaks_nothing(self):
+        root, server = self.fixture_install()
+        self.admin(root, server)
+        logs = root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(parents=True)
+        (logs / 'cycle.log').write_text('fixture-secret\n', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs/cycle.log')
+        self.assertEqual(status, 401, raw)
+        self.assertNotIn(b'fixture-secret', raw)
+
+    def test_a_runtime_secret_in_a_log_tail_is_masked_over_http_with_a_planted_runtime_record(self):
+        # The runtime secret is the live runtime's password from its record. Plant that record in the fixture
+        # install, then read the log over HTTP: the password must not show, the surrounding lines must.
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        logs = root / 'state' / 'projects' / 'example-project' / 'logs'
+        logs.mkdir(parents=True)
+        (logs / 'cycle.log').write_text('start\nthe runtime password is sentinel-RUNTIME-PW-278\nend\n', encoding='utf-8')
+        self.plant_runtime_record(root, 'sentinel-RUNTIME-PW-278')
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/logs/cycle.log', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(b'sentinel-RUNTIME-PW-278', raw)
+        self.assertIn(b'start', raw)
+        self.assertIn(b'end', raw)
+
+    def plant_runtime_record(self, root, value):
+        """A live runtime record for this test process: runtime_base(root)/server.json (url, pid, start ticks) and the
+        runtime_base(root)/secret file. management._runtime_secrets reads both through managed_runtime.live_endpoint,
+        so the planted password is the runtime secret the log tail must mask."""
+        import managed_runtime
+        base = managed_runtime.runtime_base(root)
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        (base / 'server.json').write_text(json.dumps({'url': 'http://127.0.0.1:9', 'pid': os.getpid(),
+                                                      'started': managed_runtime._start_ticks(os.getpid())}),
+                                          encoding='utf-8')
+        (base / 'secret').write_text(value, encoding='utf-8')
+        (base / 'secret').chmod(0o600)
+
+    def test_a_gh_backlog_failure_shows_a_fixed_503_and_logs_the_secret_scrubbed(self):
+        # gh stderr carries a bearer credential and a path. The body is the fixed text; the journal line keeps
+        # the class names and has the credential masked.
+        root, server = self.fixture_install(env_extra={'FAKE_GH_BACKLOG': 'fail'})
+        headers, _ = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/projects/example-project/backlog', headers=headers)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'github_unavailable')
+        self.assert_no_sentinels(raw)
+        self.assertNotIn(b'sentinel-GH-BEARER-278', raw)
+        stderr = self.stop_and_read_stderr(server)
+        self.assertIn('web error github_unavailable', stderr)
+        self.assertNotIn('sentinel-GH-BEARER-278', stderr)
+
+    def test_a_corrupt_auth_json_is_a_503_that_names_only_auth_json(self):
+        # The corrupt store's detail names auth.json and no path.
+        root, server = self.fixture_install()
+        self.admin(root, server)
+        auth = root / 'state' / 'web' / 'auth.json'
+        auth.write_text('{not json ' + self.SENTINEL, encoding='utf-8')
+        status, _, raw = server.request('POST', '/api/v1/login', {'password': PASSWORD})
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['error'], 'auth_unavailable')
+        self.assertNotIn(str(auth).encode('utf-8'), raw)
+        self.assertIn(b'auth.json', raw)
+        self.assertNotIn(self.SENTINEL.encode(), raw)
+
+    def test_an_oserror_on_the_engram_route_never_reaches_the_body(self):
+        # An OSError from the Engram diagnostics read carries a path. The route maps it through the lifecycle
+        # refusal, so the body must carry neither the path nor the OS text. Driven in the web venv (see run_asgi_probe).
+        result = self.run_asgi_probe(mock_target=('lifecycle', 'engram_diagnostics'),
+                                     error=OSError(13, 'Permission denied', self.PATH), path='/api/v1/engram')
+        # The lifecycle refusal maps to 409 refused (management.engram -> _refusal); the body is its public text.
+        self.assertEqual(result['status'], 409, result['body'])
+        self.assertEqual(json.loads(result['body'])['error'], 'refused', result['body'])
+        self.assert_no_sentinels(result['body'].encode('utf-8'))
+        self.assertNotIn('Permission denied', result['body'])
+
+    def test_a_lifecycle_refusal_that_wraps_a_foreign_error_shows_fixed_text_and_logs_it_scrubbed(self):
+        result = self.run_asgi_probe(mock_target=('lifecycle', 'engram_diagnostics'), raise_as='LifecycleError',
+                                     error=OSError(13, f'denied api_key={self.SENTINEL}', self.PATH), path='/api/v1/engram')
+        self.assertEqual(result['status'], 409, result['body'])
+        self.assertEqual(json.loads(result['body'])['error'], 'refused', result['body'])
+        self.assert_no_sentinels(result['body'].encode('utf-8'))
+        self.assertIn('web error refused', result['stderr'])
+        self.assertIn('PermissionError', result['stderr'])
+        self.assertNotIn(self.SENTINEL, result['stderr'])
+
+    def test_a_settings_refusal_keeps_its_authored_integer_message(self):
+        # "poll_seconds must be an integer" is authored text and must reach the browser unchanged, with the
+        # 422 invalid_settings code. The request is a real PATCH of one field with a non-integer value.
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/settings', headers=headers)
+        self.assertEqual(status, 200, raw)
+        revision = json.loads(raw)['revision']
+        status, _, raw = server.request('PATCH', '/api/v1/settings',
+                                        {'revision': revision, 'changes': {'poll_seconds': 'not-a-number'}},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 422, raw)
+        doc = json.loads(raw)
+        self.assertEqual(doc['error'], 'invalid_settings', raw)
+        self.assertIn('poll_seconds must be an integer', doc['detail'], raw)
+
+    def test_memory_validation_text_is_shown_not_only_the_code(self):
+        # The authored memory validation text reaches the browser (not only the 422 code).
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        # `q` has no FastAPI bound, so a control character reaches memory.browse, which refuses it with its authored
+        # InvalidRequest text. (page and page_size are bounded by FastAPI first, so they would not show the memory text.)
+        status, _, raw = server.request('GET', '/api/v1/memory?q=bad%01text', headers=headers)
+        self.assertEqual(status, 422, raw)
+        doc = json.loads(raw)
+        self.assertEqual(doc['error'], 'invalid_request')
+        self.assertIn('search must be text of at most', doc['detail'], raw)
+
+    def test_a_corrupt_catalog_row_refuses_a_role_write_with_fixed_text_and_is_logged(self):
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        import storage
+        path = root / 'state' / storage.DB_NAME
+        storage.create_database(path, origin='fresh', now=1.0)
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.execute("INSERT INTO model_catalog(provider, model, data, refreshed_at) VALUES ('groq', 'llama', '{bad', 1)")
+        status, _, raw = server.request('PUT', '/api/v1/roles/oracle', {'model': 'groq/llama'},
+                                        headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw), {'error': 'refused', 'detail':
+                                           'the model catalog entry is unreadable; refresh the model catalog'})
+        stderr = self.stop_and_read_stderr(server)
+        self.assertIn('web error refused', stderr)
+        self.assertIn('JSONDecodeError', stderr)
+
+    def test_a_missing_runtime_secret_never_shows_the_install_path(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.plant_runtime_record(root, 'unused-value')
+        (root / 'state' / 'runtime' / 'secret').unlink()
+        for path, expected in (('/api/v1/runtime', 503), ('/api/v1/providers', 503), ('/api/v1/mcp', 200)):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', path, headers=headers)
+                self.assertEqual(status, expected, raw)
+                self.assertIn(b'runtime secret is missing', raw)
+                self.assertNotIn(str(root).encode(), raw)
+
+    def test_a_corrupt_runtime_record_is_logged_by_the_runtime_route(self):
+        # runtime_probe wraps the refusal of runtime_call: the real cause is two levels down and must still be logged.
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        self.plant_runtime_record(root, 'unused-value')
+        (root / 'state' / 'runtime' / 'server.json').write_text('{bad', encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/runtime', headers=headers)
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(json.loads(raw)['detail'], 'the OpenCode runtime record (server.json) could not be read')
+        stderr = self.stop_and_read_stderr(server)
+        self.assertIn('web error runtime_unavailable', stderr)
+        self.assertIn('JSONDecodeError', stderr)
+
+    def test_a_stream_that_fails_after_it_started_ends_and_logs_one_scrubbed_line(self):
+        result = self.run_asgi_probe(mock_target=('management', 'session_events'), path='/api/v1/sessions/events',
+                                     error=OSError(13, f'denied api_key={self.SENTINEL}', self.PATH))
+        self.assertEqual(result['status'], 200, result['body'])
+        self.assertIn('ses_first', result['body'])
+        self.assert_no_sentinels(result['body'].encode('utf-8'))
+        self.assertIn('web error internal_error', result['stderr'])
+        self.assertNotIn(self.SENTINEL, result['stderr'])
+
+    def stop_and_read_stderr(self, server) -> str:
+        """Stops the server and returns its stderr (the journal stand-in), read before WebServer.close() closes it."""
+        proc = server.process
+        proc.terminate()
+        proc.wait(timeout=10)
+        stderr = proc.stderr.read()
+        server.close()
+        return stderr
+
+    def run_asgi_probe(self, *, mock_target, error, path, raise_as=None):
+        """One ASGI request in the web venv, with `mock_target` (module, attr) raising `error`. Returns status, body,
+        stderr. `raise_as='LifecycleError'` wraps `error` in a lifecycle refusal that repeats its text. The driver's argv is: repo, install root, password, "module.attr", exception class, message, path
+        text, path value, request path."""
+        root = Path(tempfile.mkdtemp(prefix='ac-web-probe-'))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / 'state').mkdir(mode=0o700)
+        (root / 'config.json').write_text(json.dumps({'projects': []}), encoding='utf-8')
+        module, attr = mock_target
+        proc = subprocess.run([str(mgmt.python_of(mgmt.web_venv_dir(ROOT))), '-I', '-c', _PROBE_DRIVER,
+                               str(ROOT), str(root), PASSWORD, f'{module}.{attr}', raise_as or type(error).__name__,
+                               str(error.strerror), str(error.filename), path],
+                              capture_output=True, text=True, timeout=60, check=False,
+                              env={'HOME': str(root), 'PATH': os.environ.get('PATH', '')})
+        self.assertEqual(proc.returncode, 0, proc.stderr[-600:])
+        return json.loads(proc.stdout)
 
 
 def _concrete(path: str) -> str:
@@ -1995,6 +2413,55 @@ class GitHubRouteTests(WebTestBase):
         status, _, raw = server.request('GET', '/api/v1/onboarding', headers=headers)
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['record']['status'], 'completed')
+
+    def test_recorded_failure_text_is_redacted_on_every_status_route(self):
+        import lifecycle
+        import storage
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        name = 'example-project'
+        # The credential crosses the 120-character cut of the views: masked after the cut, `sentin` would survive.
+        crossing = 'p' * 99 + ' https://user:sentinel-CUT-278@example.invalid/x'
+        storage.create_database(root / 'state' / storage.DB_NAME, origin='fresh', now=1.0)
+        store = storage.Store(root / 'state' / storage.DB_NAME)
+        try:
+            with store.write() as tx:
+                storage.sync_projects(tx, json.loads((root / 'config.json').read_text(encoding='utf-8')))
+                tx.set_retry(name, 'selection', 0, failures=1, until=time.time() + 3600, reason=crossing)
+                tx.set_backoff(name, failures=1, until=time.time() + 3600, reason=crossing)
+                tx.set_notice(name, 'worker-error', 'gh failed: api_key=sentinel-NOTICE-278', at=time.time())
+        finally:
+            store.close()
+        lifecycle.write_recovery_result(root / 'state', name, None, 'failed', 'failed: api_key=sentinel-RECOVERY-278')
+        (root / 'state' / 'apply.json').write_text(json.dumps(
+            {'schema': 1, 'status': 'failed', 'message': 'failed: api_key=sentinel-APPLY-278', 'at': 5}), encoding='utf-8')
+        docs = {}
+        for path in ('status', 'projects', f'projects/{name}/diagnostics', f'projects/{name}/recovery'):
+            with self.subTest(path=path):
+                status, _, raw = server.request('GET', f'/api/v1/{path}', headers=headers)
+                self.assertEqual(status, 200, raw)
+                self.assertNotIn(b'sentin', raw)
+                self.assertIn(b'********', raw)
+                docs[path] = json.loads(raw)
+        self.assertEqual(docs['status']['apply']['record'],
+                         {'schema': 1, 'status': 'failed', 'message': 'failed: api_key=********', 'at': 5})
+        diag = docs[f'projects/{name}/diagnostics']
+        self.assertEqual(diag['waiting']['task_retry']['key'], 'selection:0', 'only the failure text is redacted')
+        self.assertIn('https://********', diag['waiting']['worker_backoff']['reason'])
+        self.assertEqual(diag['progress']['newest_notice']['message'], 'gh failed: api_key=********')
+        self.assertEqual(diag['recovery_request']['latest_result']['message'], 'failed: api_key=********')
+        self.assertEqual(docs[f'projects/{name}/recovery']['result']['message'], 'failed: api_key=********')
+
+    def test_onboarding_get_redacts_a_recorded_failure_that_carries_a_credential(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        (root / 'state' / 'onboarding.json').write_text(json.dumps(
+            {'schema': 1, 'status': 'failed', 'url': 'https://github.com/x/y', 'repo': None, 'at': 1.5,
+             'message': 'gh failed: api_key=sentinel-ONBOARD-278'}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/onboarding', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['record'], {'schema': 1, 'status': 'failed', 'url': 'https://github.com/x/y',
+                                                     'repo': None, 'at': 1.5, 'message': 'gh failed: api_key=********'})
 
     def test_github_status_and_repository_and_project_reads_use_the_fake_gh(self):
         root, server = self.fixture_install()
