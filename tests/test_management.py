@@ -866,6 +866,18 @@ class PublicErrorContractTests(unittest.TestCase):
             self.assertIsNone(exc.__cause__)
             self.assertTrue(exc.__suppress_context__)
 
+    def test_a_failed_authorization_message_is_redacted(self):
+        doc = {'data': {'status': 'failed', 'message': 'exchange failed: api_key=sentinel-OAUTH-278'}}
+        with tempfile.TemporaryDirectory(prefix='ac-oauth-') as tmp, \
+                mock.patch.object(mgmt, 'runtime_call', return_value=doc):
+            out = mgmt.provider_oauth_status(Path(tmp), 'groq', 'att-1')
+        self.assertEqual(out, {'status': 'failed', 'message': 'exchange failed: api_key=********'})
+
+    def test_a_very_short_value_of_a_pasted_url_does_not_garble_the_message(self):
+        self.assertEqual(mgmt._pasted_values('https://example.invalid/cb?code=abcdefgh&state=a#x'), ['abcdefgh'])
+        self.assertEqual(mgmt._pasted_values('https://example.invalid/cb?code=abc&state=long-state#frag-token'),
+                         ['abc', 'long-state', 'frag-token'])
+
     def test_a_submitted_key_that_crosses_the_message_cut_leaves_no_fragment(self):
         import io
         import managed_runtime

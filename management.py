@@ -1269,7 +1269,8 @@ def provider_oauth_status(install_root: Path, provider_id: str, attempt: str) ->
     if not isinstance(data, dict):
         raise RuntimeUnavailable('runtime authorization status is malformed')
     failure = data.get('message') if data.get('status') == 'failed' else None
-    return {'status': data.get('status'), 'message': failure if isinstance(failure, str) else None}
+    message = _redact_text(failure, _runtime_secrets(install_root)) if isinstance(failure, str) else None
+    return {'status': data.get('status'), 'message': message}
 
 
 def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, code: str) -> dict:
@@ -1292,14 +1293,16 @@ def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, 
 
 def _pasted_values(pasted: str) -> list[str]:
     """Each non-empty query value and the fragment of a pasted redirect URL: the parts a runtime message may echo.
-    A fragment is often a bare token (no `key=value`), so it is returned whole, not split."""
+    A fragment is often a bare token (no `key=value`), so it is returned whole, not split. A value under 4 characters
+    other than the code itself is skipped: it is no secret, and masking it would garble the message."""
     import urllib.parse
     try:
         parts = urllib.parse.urlsplit(pasted.strip())
-        values = [value for _, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)]
+        values = [value for key, value in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)
+                  if key == 'code' or len(value) >= 4]
     except ValueError:
         return []
-    return [value for value in [*values, parts.fragment] if value]
+    return [*values, parts.fragment] if len(parts.fragment) >= 4 else values
 
 
 def provider_oauth_cancel(install_root: Path, provider_id: str, attempt: str) -> dict:
@@ -5037,8 +5040,9 @@ def project_github_releases(install_root: Path, name: str) -> dict:
 
 
 def onboarding_status(install_root: Path) -> dict:
-    """GET onboarding: the last add record (state/onboarding.json) and the transient unit's state. Read-only."""
-    record = _json_file(install_root / 'state' / ONBOARDING_RECORD)
+    """GET onboarding: the last add record (state/onboarding.json) and the transient unit's state. Read-only.
+    A failed add records its raw failure text (gh stderr, OS errors), so the record is redacted at this read boundary."""
+    record = _scrub_value(_json_file(install_root / 'state' / ONBOARDING_RECORD), _runtime_secrets(install_root))
     unit = unit_state(f'{ONBOARDING_UNIT}.service')
     return {'record': record, 'unit': _unit_summary(unit)}
 

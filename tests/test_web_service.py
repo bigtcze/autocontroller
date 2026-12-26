@@ -2414,6 +2414,17 @@ class GitHubRouteTests(WebTestBase):
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['record']['status'], 'completed')
 
+    def test_onboarding_get_redacts_a_recorded_failure_that_carries_a_credential(self):
+        root, server = self.fixture_install()
+        headers, _ = self.admin(root, server)
+        (root / 'state' / 'onboarding.json').write_text(json.dumps(
+            {'schema': 1, 'status': 'failed', 'url': 'https://github.com/x/y', 'repo': None, 'at': 1.5,
+             'message': 'gh failed: api_key=sentinel-ONBOARD-278'}), encoding='utf-8')
+        status, _, raw = server.request('GET', '/api/v1/onboarding', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['record'], {'schema': 1, 'status': 'failed', 'url': 'https://github.com/x/y',
+                                                     'repo': None, 'at': 1.5, 'message': 'gh failed: api_key=********'})
+
     def test_github_status_and_repository_and_project_reads_use_the_fake_gh(self):
         root, server = self.fixture_install()
         headers, _ = self.admin(root, server)
