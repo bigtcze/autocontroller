@@ -828,7 +828,7 @@ class ReleasePolicyTests(unittest.TestCase):
                      '# Release v1.2.3\nhttps://github.com/org/repo/compare/v1.2.2...v1.2.3',
                      '<!-- release-notes-config: exclude Renovate -->\n# v1.2.3',
                      '<!--\nmultiline\ncomment\n-->', '<!-- a -->\n<!-- b -->\n\n# Release v1.2.3',
-                     '<!-- unclosed\n\nstill a comment']:
+                     '<!-- unclosed\n\nstill a comment', '<!--><!--!> hidden -->']:
             with self.subTest(text=text):
                 self.assertEqual(rp.notes_content(text),[])
 
@@ -850,6 +850,8 @@ class ReleasePolicyTests(unittest.TestCase):
 
     def test_text_around_html_comments_is_kept_and_comments_end_at_their_own_close(self):
         self.assertEqual(rp.notes_content('<!--\nnote\n-->\nFixed the crash'),['Fixed the crash'])
+        self.assertEqual(rp.notes_content('<!-->\nFixed the crash'),['Fixed the crash'])
+        self.assertEqual(rp.notes_content('<!--->Fixed the crash'),['Fixed the crash'])
         self.assertEqual(rp.notes_content('Fixed <!-- internal --> the crash'),['Fixed  the crash'])
         self.assertEqual(rp.notes_content('Before <!-- one\nmultiline --> after'),['Before  after'])
         self.assertEqual(rp.notes_content('Start <!-- a --> middle <!-- b --> end'),['Start  middle  end'])

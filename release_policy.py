@@ -773,7 +773,7 @@ def notes_content(text: Any) -> list[str]:
     Empty means the notes are missing or placeholder text and must not be published (fail closed).
     Generic on purpose: no bullet or heading format is required.
     """
-    body = re.sub(r'<!--.*?(?:--!?>|\Z)', '', str(text or '').replace('\r\n', '\n'), flags=re.DOTALL)
+    body = re.sub(r'<!--(?:-?>|.*?(?:--!?>|\Z))', '', str(text or '').replace('\r\n', '\n'), flags=re.DOTALL)
     content = []
     for raw in body.split('\n'):
         line = raw.strip()
