@@ -134,10 +134,17 @@ def refuse_checkout(target: Path, action: str):
 
 
 def _write_json(path: Path, value):
+    """Replace path with value as owner-only JSON. The temp file is created 0600 and empty (see _write_exclusive), so
+    its data is never readable under the umask. A leftover or planted link at the temp name is removed, not written
+    through, and a failed write or replace leaves no temp file behind."""
     tmp = path.with_name(f'.{path.name}.tmp')
-    tmp.write_text(json.dumps(value, sort_keys=True) + '\n', encoding='utf-8')
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    tmp.unlink(missing_ok=True)
+    _write_exclusive(tmp, value)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _read_json(path: Path):
@@ -187,7 +194,8 @@ def _present(path: Path) -> bool:
 
 
 # ---- file reads and exclusive writes ------------------------------------------------
-# _write_exclusive creates with O_EXCL and O_NOFOLLOW. _copy and _write_json stage a temp file and replace it.
+# _write_exclusive creates with O_EXCL and O_NOFOLLOW. _write_json stages its temp file with it, and _copy stages one
+# with shutil.copyfile; both then replace the destination.
 # The readers do not write.
 
 
@@ -208,7 +216,7 @@ def _no_symlink_file(path: Path) -> bool:
     return stat.S_ISREG(mode)
 
 
-def _write_exclusive(path: Path, value: dict):
+def _write_exclusive(path: Path, value: dict | list):
     """Create path atomically-exclusively with mode 0600; refuses an existing file or a symlink (O_NOFOLLOW)."""
     data = (json.dumps(value, sort_keys=True) + '\n').encode('utf-8')
     # FileExistsError propagates untouched: the file belongs to someone else and must not be removed here.
