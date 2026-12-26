@@ -199,6 +199,7 @@ class Selection:
         if (selected is None or selected["status"].lower() in controller_github.TERMINAL_PROJECT_STATUSES or
             controller_github.issue_state(self.state.repo,chosen)!="open" or
             f"issue:{chosen}" in self.state.parked_keys() or
+            self.tasks.standard_unavailable("issue",chosen) or  # chosen before a controller rollback (issue #129)
             self.state.db.load_blockers(self.state.name).get(chosen,{}).get("awaiting") or
             float(self.state.retry_map().get(f"issue:{chosen}",{}).get("until",0))>time.time()):
             checkpoint.pop("chosen_issue",None)

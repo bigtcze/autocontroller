@@ -233,6 +233,24 @@ class WorkerTests(UpgradeCase):
         )
         self.assertEqual(self.offered(), [OTHER])
 
+    def test_choice_saved_before_a_rollback_does_not_take_ownership(self):
+        self.board = {40}
+        choice = {
+            "kind": "selection",
+            "number": 0,
+            "url": "",
+            "phase": "selection",
+            "started": 1.0,
+            "decision": "issue",
+        }
+        for target, kind in ((PACKAGED + 1, "selection"), (PACKAGED, "issue")):
+            with self.subTest(target=target):
+                cdb.seed_runtime(self.w, {"standard_issue": 40, "standard_target": target})
+                self.w.state.clear_retry("selection:0")
+                self.w.state.save_checkpoint({**choice, "chosen_issue": 40})
+                self.w.selection.select_next_issue([board_item(OTHER)], checkpoint=self.w.state.load_checkpoint())
+                self.assertEqual(cdb.read_checkpoint(self.w)["kind"], kind)
+
     def test_upgrade_with_nothing_to_deliver_is_not_offered(self):
         self.items.return_value = [board_item(OTHER), board_item(40)]
         for marker, target in (("1", PACKAGED + 1), (str(PACKAGED), PACKAGED)):  # rollback; already applied
@@ -289,6 +307,7 @@ class VerificationTests(UpgradeCase):
             with self.subTest(phase=phase):
                 self.assertEqual(self.dispatch(phase), [])
                 self.assertEqual(cdb.read_checkpoint(self.w)["phase"], phase)
+                self.assertEqual(self.w.next_cycle_delay(), self.w.interval)
         for marker, complete in ((PACKAGED, False), (PACKAGED + 1, True), (PACKAGED + 2, False)):
             with self.subTest(marker=marker):
                 self.marker = str(marker)

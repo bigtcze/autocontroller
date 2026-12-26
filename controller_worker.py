@@ -712,6 +712,8 @@ class ProjectWorker:
         cp=self.state.load_checkpoint()
         if cp.get("phase") in ("ci","merge","postmerge"):
             return max(30,int(self.state.global_cfg.get("ci_poll_seconds",90)))
+        if cp and self.tasks.standard_unavailable(cp["kind"],cp["number"]):
+            return self.interval  # only a controller update ends this wait
         # Release coordination polls GitHub; publish/verify advance quickly, approval waits at the normal interval.
         state=self.ticket.load_release_state()
         coord=state.get("coordinator") if isinstance(state.get("coordinator"),dict) else {}
