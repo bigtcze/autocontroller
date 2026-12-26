@@ -162,18 +162,25 @@ describe('app-wide Apply bar', () => {
     expect(await screen.findByText(/^Applied\. Applied 1 change\.$/)).toBeTruthy();
   });
 
-  it('adopts an apply already running when the page loads, then shows its outcome and refetches the data', async () => {
+  it.each([
+    // The apply unit runs (a web or controller-started apply).
+    { label: 'unit running', unit: 'activating', shown: /Applying all pending changes/, applyHidden: true },
+    // The record says applying but the unit is inactive (the CLI ran it): the bar reads it as interrupted until it ends.
+    { label: 'CLI run, unit inactive', unit: 'inactive', shown: /outcome is not recorded/, applyHidden: false },
+  ])('adopts an apply already running when the page loads ($label), then shows its outcome and refetches the data', async ({ unit, shown, applyHidden }) => {
     // A reload (or the CLI, or another tab) started the apply: this session launched nothing, so it has no baseline.
     let finished = false;
     const { calls } = mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(finished
         ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } })
-        : status({ apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' } } })),
+        : status({ apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: unit } } })),
     });
     renderApp(<App />, '/projects');
-    expect(await screen.findByText(/Applying all pending changes/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: APPLY })).toBeNull();
+    expect(await screen.findByText(shown)).toBeTruthy();
+    if (applyHidden) {
+      expect(screen.queryByRole('button', { name: APPLY })).toBeNull();
+    }
 
     // The running apply finishes. The bar polls faster while it runs, so the outcome arrives without a reload.
     finished = true;

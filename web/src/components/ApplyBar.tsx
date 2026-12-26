@@ -60,9 +60,11 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   const view = applyView(snapshot, intent);
   const doneMessage = view.kind === 'done' ? view.message : null;
 
-  // An apply this session did not launch (a reload, the CLI, or another tab) is running: adopt it, so its outcome is
-  // shown and its data refreshed when it finishes.
-  const adoptable = view.kind === 'running' && !intent.launched && snapshot !== undefined;
+  // An apply this session did not launch (a reload, the CLI, or another tab) is in progress: adopt it, so its outcome
+  // is shown and its data refreshed when it finishes. It reads as running while the unit runs, or as interrupted when
+  // the record says applying and the unit is inactive (a CLI run). Only the `applying` record is adopted (see
+  // adoptRunningApply).
+  const adoptable = (view.kind === 'running' || view.kind === 'interrupted') && !intent.launched && snapshot !== undefined;
   useEffect(() => {
     if (adoptable && snapshot !== undefined) {
       adoptRunningApply(queryClient, snapshot);

@@ -24,7 +24,9 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
   const theme = useMantineTheme();
   const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.sm})`);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  useApplyCover(narrow === true && drawerOpen);
+  // The drawer is rendered only when the list loaded (see the branches below). Covering the layout bar while the page
+  // shows an error would leave no Apply bar at all.
+  useApplyCover(narrow === true && drawerOpen && providers.isSuccess);
 
   if (providers.isPending) {
     return <LoadingState />;
