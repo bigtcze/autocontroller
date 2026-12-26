@@ -1,4 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { markIfPending } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -130,11 +131,15 @@ export function usePasswordChange(csrfToken: string | null) {
 export const POLL_MS = 15_000;
 
 /** Overview data: the real management API. Refetch interval is the fallback when the live event stream is off. */
-export function useStatus(options: { refetchInterval?: number | false } = {}) {
+export function useStatus(options: {
+  refetchInterval?: number | false | ((status: StatusResponse | undefined) => number | false);
+} = {}) {
   return useQuery({
     queryKey: queryKeys.status,
     queryFn: ({ signal }) => unwrap<StatusResponse>(api.GET('/api/v1/status', { signal })),
-    refetchInterval: options.refetchInterval ?? false,
+    refetchInterval: (query) => (typeof options.refetchInterval === 'function'
+      ? options.refetchInterval(query.state.data)
+      : options.refetchInterval ?? false),
     retry: 1,
   });
 }
@@ -214,6 +219,8 @@ const SECRET_MUTATION = { gcTime: 0 } as const;
 export function invalidateProviders(queryClient: QueryClient) {
   void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
   void queryClient.invalidateQueries({ queryKey: queryKeys.providerConfig });
+  // A provider change can set pending.providers, so the status (and the Apply bar that reads it) refreshes too.
+  void queryClient.invalidateQueries({ queryKey: queryKeys.status });
 }
 
 export function useConnectKey(providerId: string, csrfToken: string | null) {
@@ -401,7 +408,8 @@ export function useSaveProviderModel(providerId: string, csrfToken: string | nul
         body,
         headers: csrfHeaders('PUT', csrfToken),
       })),
-    onSuccess: () => {
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
       void queryClient.invalidateQueries({ queryKey: queryKeys.models });
       invalidateProviders(queryClient);
     },
@@ -416,7 +424,8 @@ export function useDeleteProviderModel(providerId: string, csrfToken: string | n
       params: { path: { provider_id: providerId, model_id: modelId } },
       headers: csrfHeaders('DELETE', csrfToken),
     })),
-    onSuccess: () => {
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
       void queryClient.invalidateQueries({ queryKey: queryKeys.models });
       invalidateProviders(queryClient);
     },
@@ -770,6 +779,8 @@ export function useReplaceSettings(csrfToken: string | null) {
 export function useApply(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
+    // The key lets every surface see an apply in flight (useMutationState), so no second Apply can launch.
+    mutationKey: ['apply'],
     mutationFn: () => unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.status }),
   });

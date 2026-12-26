@@ -1,0 +1,114 @@
+import { describe, expect, it } from 'vitest';
+import { screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { App } from '../App';
+import { apiError, json, mockApi, renderApp } from '../test/render';
+
+const SIGNED_IN = {
+  'GET /api/v1/setup': () => json({ required: false }),
+  'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
+  'GET /api/v1/projects': () => json({ projects: [] }),
+  'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
+  'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+  'GET /api/v1/providers': () => json({ providers: [] }),
+  'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+  'GET /api/v1/roles': () => json({ roles: {} }),
+};
+
+function status(overrides: Record<string, unknown> = {}) {
+  return {
+    version: '1.2.3',
+    controller: { running: true, unit: { state: 'active' } },
+    runtime: { live: true, unit: { state: 'active' } },
+    web: { unit: { state: 'active' } },
+    drain: { requested: false },
+    pending: { config: false, roles: false, providers: false },
+    apply: { record: null, unit: { state: 'inactive' } },
+    projects: {},
+    ...overrides,
+  };
+}
+
+const APPLY = 'Apply all pending changes';
+
+describe('app-wide Apply bar', () => {
+  it('shows nothing when no change is pending', async () => {
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status()) });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: APPLY })).toBeNull();
+  });
+
+  it('asks for Apply when a status flag is pending, on any page', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({ pending: { config: true, roles: false, providers: false } })),
+    });
+    renderApp(<App />, '/settings');
+    expect(await screen.findByText(/Saved changes take effect after Apply/)).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: APPLY })).toHaveLength(1);
+  });
+
+  it('keeps the prompt after navigating to another page while a change is pending', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({ pending: { config: true, roles: false, providers: false } })),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+    await userEvent.click(screen.getByRole('link', { name: 'Settings' }));
+    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+  });
+
+  it('never reads a failed status read as success, and offers a re-read', async () => {
+    let healthy = false;
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => (healthy ? json(status()) : apiError(500, 'internal')),
+    });
+    renderApp(<App />, '/projects');
+    // The status query retries once before it reports an error, so allow for that delay.
+    expect(await screen.findByText(/cannot be confirmed/, {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/^Applied/)).toBeNull();
+    expect(screen.queryByRole('button', { name: APPLY })).toBeNull();
+    healthy = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Read status again' }));
+    await waitFor(() => expect(screen.queryByText(/cannot be confirmed/)).toBeNull());
+    expect(calls.some((c) => c.key === 'POST /api/v1/apply')).toBe(false);
+  });
+
+  it('shows the recorded failure with a retry, and does not report success', async () => {
+    let applied = false;
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        pending: { config: true, roles: false, providers: false },
+        apply: applied
+          ? { record: { status: 'failed', message: 'The runtime health check failed.', at: '2026-12-26T10:00:00Z' }, unit: { state: 'inactive' } }
+          : { record: null, unit: { state: 'inactive' } },
+      })),
+      'POST /api/v1/apply': () => {
+        applied = true;
+        return json({ started: true, unit: 'autocontroller-apply' });
+      },
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: APPLY }));
+    expect(await screen.findByText(/The last apply failed: The runtime health check failed\./)).toBeTruthy();
+    expect(screen.queryByText(/^Applied\./)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
+    expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(1);
+  });
+
+  it('shows a refused launch as an error and re-reads status, with no success', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({ pending: { config: true, roles: false, providers: false } })),
+      'POST /api/v1/apply': () => apiError(409, 'busy'),
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: APPLY }));
+    expect(await screen.findByText('Another change is in progress. Wait a moment and retry.')).toBeTruthy();
+    expect(screen.queryByText(/^Applied\./)).toBeNull();
+  });
+});

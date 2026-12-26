@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router';
+import { App } from '../App';
 import { ProjectDetailPage } from './ProjectDetailPage';
 import { ProjectsPage } from './ProjectsPage';
 import { ReleasesPage } from './ReleasesPage';
@@ -173,14 +174,17 @@ describe('projects: row detail', () => {
 describe('projects: pause', () => {
   it('pauses a project with a PATCH that carries the settings revision', async () => {
     const { calls } = mockApi({
+      'GET /api/v1/setup': () => json({ required: false }),
       'GET /api/v1/session': () => json(SESSION),
       'GET /api/v1/status': () => json(status()),
       'GET /api/v1/projects': () => json({ projects: [PROJECT] }),
       'GET /api/v1/github': () => json(GITHUB_NOT_CONNECTED),
+      'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
       'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
       'PATCH /api/v1/settings': () => json({ revision: 'rev-2', config: { projects: [] } }),
     });
-    renderApp(<ProjectsPage />, '/projects');
+    renderApp(<App />, '/projects');
 
     await userEvent.click(await screen.findByRole('button', { name: 'Pause' }));
 
@@ -191,7 +195,9 @@ describe('projects: pause', () => {
       changes: { projects: { 'example-project': { enabled: false } } },
     });
     expect(patch?.headers.get('X-CSRF-Token')).toBe('csrf-1');
-    expect(await screen.findByText('Some changes take effect after Apply.')).toBeTruthy();
+    // The Apply prompt lives in the app layout, so the check goes through the real layout.
+    expect(await screen.findByText(/Saved changes take effect after Apply\./)).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Apply all pending changes' })).toHaveLength(1);
   });
 });
 

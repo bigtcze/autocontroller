@@ -8,6 +8,7 @@ import { ProviderList } from '../components/ProviderList';
 import { ProviderConnectionPanel } from '../components/ProviderConnectionPanel';
 import { CustomProviderForm } from '../components/ProviderConfigForm';
 import { AdvancedProviderJson } from '../components/AdvancedProviderJson';
+import { ApplyBar, useApplyCover } from '../components/ApplyBar';
 
 /**
  * AI Providers: the runtime's provider catalog with connection state, connect actions and the custom provider form.
@@ -23,6 +24,7 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
   const theme = useMantineTheme();
   const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.sm})`);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  useApplyCover(narrow === true && drawerOpen);
 
   if (providers.isPending) {
     return <LoadingState />;
@@ -71,7 +73,11 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
       <Stack gap="md">
         {listPane}
         <Drawer opened={drawerOpen} onClose={() => setDrawerOpen(false)} position="right" size="100%">
-          {detail}
+          {/* The full-screen drawer covers the layout bar, so its own Apply bar is the one Apply control on screen. */}
+          <Stack gap="md">
+            <ApplyBar sticky={false} />
+            {detail}
+          </Stack>
         </Drawer>
         <Divider />
         {selected || adding ? <Button onClick={() => setDrawerOpen(true)}>{t('providers.connections')}</Button> : null}

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Accordion, Button, Group, NumberInput, Select, Stack, Switch, Text, TextInput, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { useQueryClient } from '@tanstack/react-query';
 import { failureNotice } from '../api/failureNotice';
+import { markApplyNeeded } from '../api/applyState';
 import { useReplaceSettings, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
-import { ApplyBar } from '../components/ApplyBar';
 import { JsonEditor } from '../components/JsonEditor';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import type { JsonSchema } from '../components/jsonSchema';
@@ -27,7 +27,8 @@ export function SettingsPage() {
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
   const settings = useSettings();
-  const [changed, setChanged] = useState(false);
+  const queryClient = useQueryClient();
+  const markChanged = () => markApplyNeeded(queryClient);
 
   if (settings.isPending) {
     return <LoadingState />;
@@ -43,7 +44,6 @@ export function SettingsPage() {
     <Stack gap="lg">
       <Title order={2}>{t('settings.title')}</Title>
       <Text size="sm" c="dimmed">{t('settings.intro')}</Text>
-      <ApplyBar csrfToken={csrfToken} changed={changed} onApplied={() => setChanged(false)} />
       <Accordion variant="contained" defaultValue="general">
         <Accordion.Item value="github">
           <Accordion.Control>{t('github.title')}</Accordion.Control>
@@ -54,7 +54,7 @@ export function SettingsPage() {
         <Accordion.Item value="general">
           <Accordion.Control>{t('settings.general')}</Accordion.Control>
           <Accordion.Panel>
-            <SettingsForm fields={GLOBAL_FIELDS} source={config} csrfToken={csrfToken} onSaved={() => setChanged(true)} />
+            <SettingsForm fields={GLOBAL_FIELDS} source={config} csrfToken={csrfToken} onSaved={markChanged} />
           </Accordion.Panel>
         </Accordion.Item>
         <Accordion.Item value="web">
@@ -62,7 +62,7 @@ export function SettingsPage() {
           <Accordion.Panel>
             <Stack gap="sm">
               <Text size="sm" c="dimmed">{t('settings.webNote')}</Text>
-              <SettingsForm fields={WEB_FIELDS} source={config} csrfToken={csrfToken} onSaved={() => setChanged(true)} />
+              <SettingsForm fields={WEB_FIELDS} source={config} csrfToken={csrfToken} onSaved={markChanged} />
             </Stack>
           </Accordion.Panel>
         </Accordion.Item>
@@ -74,9 +74,9 @@ export function SettingsPage() {
               <Accordion.Panel>
                 <Stack gap="md">
                   <SettingsForm fields={PROJECT_FIELDS} source={project} csrfToken={csrfToken}
-                    onSaved={() => setChanged(true)} projectName={name} />
+                    onSaved={markChanged} projectName={name} />
                   <SettingsForm fields={RELEASE_FIELDS} source={project} csrfToken={csrfToken}
-                    onSaved={() => setChanged(true)} projectName={name} />
+                    onSaved={markChanged} projectName={name} />
                   <Text size="sm" fw={600}>{t('settings.identity')}</Text>
                   <SettingsForm fields={IDENTITY_FIELDS} source={project} csrfToken={csrfToken} readOnly />
                 </Stack>
@@ -88,7 +88,7 @@ export function SettingsPage() {
           <Accordion.Control>{t('settings.advanced')}</Accordion.Control>
           <Accordion.Panel>
             <AdvancedSettings revision={settings.data.revision} config={config} csrfToken={csrfToken}
-              onSaved={() => setChanged(true)} />
+              onSaved={markChanged} />
           </Accordion.Panel>
         </Accordion.Item>
       </Accordion>

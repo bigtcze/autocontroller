@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
 import { errorText } from '../api/errors';
 import { useLogout, useSession } from '../api/queries';
+import { ApplyBarHost } from './ApplyBar';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.setup' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
   'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.memory' | 'nav.troubleshooting' |
@@ -78,7 +79,9 @@ export function AppLayout() {
         {logout.isError ? (
           <Alert color="red" variant="light" role="alert" mb="md">{errorText(logout.error, t)}</Alert>
         ) : null}
-        <Outlet />
+        <ApplyBarHost>
+          <Outlet />
+        </ApplyBarHost>
       </AppShell.Main>
     </AppShell>
   );

@@ -6,6 +6,7 @@ import { ApiError } from '../api/client';
 import { errorText } from '../api/errors';
 import { Notice } from './Notice';
 import { queryKeys, useProviderConfig, useSaveProviderConfig } from '../api/queries';
+import { markIfPending } from '../api/applyState';
 import { JsonEditor } from './JsonEditor';
 import type { JsonSchema } from './jsonSchema';
 
@@ -40,6 +41,7 @@ export function AdvancedProviderJson({ csrfToken }: { csrfToken: string | null }
     setConflict(false);
     save.mutate({ revision: loaded.revision, providers: draft as Record<string, unknown> }, {
       onSuccess: (write) => {
+        markIfPending(queryClient, write);
         setSaved(write.pending_apply === true ? 'pending' : true);
         setDraft(undefined);
       },

@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import type { CatalogModel, RolesResponse } from '../api/client';
 import { errorText } from '../api/errors';
 import { useClearRole, useSaveRole } from '../api/queries';
+import { markApplyNeeded } from '../api/applyState';
+import { useQueryClient } from '@tanstack/react-query';
 import { catalogRef, modelOptions } from './modelUtils';
 import { Notice } from './Notice';
 
@@ -27,6 +29,7 @@ export function RoleSelector({ role, label, description, stored, catalog, csrfTo
   csrfToken: string | null;
 }) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const save = useSaveRole(csrfToken);
   const clear = useClearRole(csrfToken);
   const [model, setModel] = useState<string | null>(stored?.model ?? null);
@@ -39,6 +42,8 @@ export function RoleSelector({ role, label, description, stored, catalog, csrfTo
   const dirty = (model ?? null) !== (stored?.model ?? null) || (variant ?? null) !== (stored?.variant ?? null);
 
   const applyResult = (data: RolesResponse, text: string) => {
+    // A role write always changes what the runtime serves after Apply, so the Apply bar is needed.
+    markApplyNeeded(queryClient);
     const next = data.roles[role] ?? null;
     setModel(next?.model ?? null);
     setVariant(next?.variant ?? null);
