@@ -94,7 +94,6 @@ export function OverviewPage() {
               <Text size="sm" ff="monospace">{status.data.version}</Text>
             </StatCard>
           </SimpleGrid>
-
         </>
       ) : null}
 

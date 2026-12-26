@@ -129,7 +129,7 @@ export function applyView(status: StatusResponse | undefined, intent: ApplyInten
     return { kind: 'unknown' };
   }
   const fresh = recordKey(status) !== intent.baseline;
-  if (fresh && record?.status === 'applied' && unit !== 'unknown') {
+  if (fresh && record?.status === 'applied') {
     return { kind: 'done', message: record.message };
   }
   if (fresh && record?.status === 'failed') {

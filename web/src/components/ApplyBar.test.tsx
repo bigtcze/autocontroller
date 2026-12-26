@@ -49,6 +49,33 @@ describe('app-wide Apply bar', () => {
     expect(screen.getAllByRole('button', { name: APPLY })).toHaveLength(1);
   });
 
+  it('still asks for Apply when the save answers after the operator has left the page', async () => {
+    // The intent is set by the hook, so the save's response is recorded even when its page has unmounted.
+    let release: (() => void) | null = null;
+    const answered = new Promise<void>((resolve) => { release = resolve; });
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/settings': () => json({ revision: 'rev-9', config: { projects: [], poll_seconds: 300 } }),
+      'PATCH /api/v1/settings': async () => {
+        await answered;
+        return json({ revision: 'rev-10', config: { projects: [], poll_seconds: 600 } });
+      },
+    });
+    renderApp(<App />, '/settings');
+    const poll = await screen.findByLabelText(/Idle check interval/);
+    await userEvent.clear(poll);
+    await userEvent.type(poll, '600');
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
+    await waitFor(() => expect(calls.some((c) => c.key === 'PATCH /api/v1/settings')).toBe(true));
+
+    // Leave before the save answers: the page unmounts, the layout bar does not.
+    await userEvent.click(screen.getByRole('link', { name: 'Projects' }));
+    expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy();
+    (release as (() => void) | null)?.();
+    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+  });
+
   it('keeps the prompt after navigating to another page while a change is pending', async () => {
     mockApi({
       ...SIGNED_IN,
@@ -98,6 +125,41 @@ describe('app-wide Apply bar', () => {
     expect(screen.queryByText(/^Applied\./)).toBeNull();
     expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
     expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(1);
+  });
+
+  it('stays running after the launch until a fresh status is read, never showing no-outcome from the stale snapshot', async () => {
+    // The pre-launch snapshot is still cached (unit inactive, same record). The refetch after the POST is held, so the
+    // bar must not read the cached snapshot as "the apply recorded nothing". The Apply control must not come back either.
+    let launched = false;
+    let releaseStatus: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => { releaseStatus = resolve; });
+    const pendingStatus = () => status({ pending: { config: true, roles: false, providers: false } });
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': async () => {
+        if (!launched) {
+          return json(pendingStatus());
+        }
+        await held;
+        return json(status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } }));
+      },
+      'POST /api/v1/apply': () => {
+        launched = true;
+        return json({ started: true, unit: 'autocontroller-apply' });
+      },
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: APPLY }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'POST /api/v1/apply')).toBe(true));
+
+    // The refetch is in flight: the bar shows progress, and no no-outcome line, retry, or Apply control.
+    expect(await screen.findByText(/Applying all pending changes/)).toBeTruthy();
+    expect(screen.queryByText(/did not record an outcome/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry Apply' })).toBeNull();
+    expect(screen.queryByRole('button', { name: APPLY })).toBeNull();
+
+    (releaseStatus as (() => void) | null)?.();
+    expect(await screen.findByText(/^Applied\. Applied 1 change\.$/)).toBeTruthy();
   });
 
   it('shows a refused launch as an error and re-reads status, with no success', async () => {

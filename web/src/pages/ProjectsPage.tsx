@@ -6,7 +6,6 @@ import { useQueryClient } from '@tanstack/react-query';
 import type { ProjectSummary } from '../api/client';
 import { failureNotice } from '../api/failureNotice';
 import { githubUrl } from '../api/githubUrl';
-import { markApplyNeeded } from '../api/applyState';
 import { useGithub, useProjects, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
@@ -48,7 +47,6 @@ export function ProjectsPage() {
       changes: { projects: { [project.name]: { enabled: !project.enabled } } },
     }, {
       onSuccess: () => {
-        markApplyNeeded(queryClient);
         setNotice({ tone: 'ok', text: t('projects.saved') });
       },
       onError: (failure) => setNotice(failureNotice(failure, queryClient, t('projects.conflict'), t)),

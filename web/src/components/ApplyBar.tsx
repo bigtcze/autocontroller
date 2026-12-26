@@ -3,7 +3,7 @@ import { Box, Button, Group, Stack } from '@mantine/core';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { acceptApply, applyActive, applyView, recordKey, settleApply, useApplyIntent } from '../api/applyState';
+import { applyActive, applyView, recordKey, settleApply, useApplyIntent } from '../api/applyState';
 import { LIVE_POLL_MS, POLL_MS, useApply, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
 
@@ -40,8 +40,9 @@ type Shown = { tone: NoticeTone; text: string; action: Action; label?: string };
  * boundary, and shows progress and the actual outcome from the status snapshot. Nothing about success is latched from
  * an earlier read: a missing or failed status read is never success.
  */
-export function ApplyBar({ sticky = true }: { sticky?: boolean }) {
-  // `sticky` is false inside a full-screen surface, where the bar scrolls with the surface.
+export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
+  // The layout bar sticks under the 52 px app header. A surface with its own scrolling body (the narrow drawer) passes
+  // 0, so the bar sticks at the top of its body, directly under the drawer's header.
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const csrfToken = useSession().data?.csrf_token ?? null;
@@ -68,6 +69,14 @@ export function ApplyBar({ sticky = true }: { sticky?: boolean }) {
     }
   }, [doneMessage, queryClient, t]);
 
+  // A "done" line is for the apply just finished. Once another prompt or problem is shown it is cleared, so it cannot
+  // come back later. `idle` keeps it: the settled view after a success is idle by design.
+  useEffect(() => {
+    if (outcome !== null && view.kind !== 'done' && view.kind !== 'idle') {
+      setOutcome(null);
+    }
+  }, [view.kind, outcome]);
+
   if (status.isPending) {
     return null;
   }
@@ -79,11 +88,8 @@ export function ApplyBar({ sticky = true }: { sticky?: boolean }) {
       return;
     }
     setOutcome(null);
-    apply.mutate(undefined, {
-      onSuccess: () => acceptApply(queryClient, recordKey(snapshot)),
-      // A refused launch (409 loaded unit, 503 no systemd-run) is answered with the error; re-read what the controller is doing.
-      onError: () => void status.refetch(),
-    });
+    // The hook records the baseline and keeps the mutation pending until a fresh status snapshot is in.
+    apply.mutate(recordKey(snapshot));
   };
 
   const shown: Shown | null = status.isError ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }
@@ -100,8 +106,7 @@ export function ApplyBar({ sticky = true }: { sticky?: boolean }) {
   }
 
   return (
-    <Box pos={sticky ? 'sticky' : 'static'} top={sticky ? 52 : undefined} bg="var(--mantine-color-body)"
-      style={sticky ? { zIndex: 20 } : undefined}>
+    <Box pos="sticky" top={stickyTop} bg="var(--mantine-color-body)" style={{ zIndex: 20 }}>
       <Stack gap="xs" pb="sm">
         {outcome !== null && shown === null ? <Notice tone={outcome.tone}>{outcome.text}</Notice> : null}
         {shown !== null ? <Notice tone={shown.tone}>{shown.text}</Notice> : null}

@@ -7,8 +7,6 @@ import { Notice } from './Notice';
 import { useDeleteProvider, useSaveProvider, useConnectKey } from '../api/queries';
 import { ConfirmButton } from './ConfirmButton';
 import { ModelIdsEditor } from './ModelIdsEditor';
-import { markIfPending } from '../api/applyState';
-import { useQueryClient } from '@tanstack/react-query';
 
 /** Slug rule for a custom provider id (the same rule the server enforces). */
 export const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -77,7 +75,6 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
   // stays on it, and submit is disabled so a second create cannot silently change an entry the user cannot see.
   const [deferredCreate, setDeferredCreate] = useState(false);
 
-  const queryClient = useQueryClient();
   const save = useSaveProvider(id, csrfToken);
   const storeKey = useConnectKey(id, csrfToken);
   const remove = useDeleteProvider(id, csrfToken);
@@ -103,7 +100,6 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
     }
     save.mutate(body, {
       onSuccess: (write) => {
-        markIfPending(queryClient, write);
         // A save that waits for apply is not live yet, so a key for a new provider cannot be bound now: the runtime
         // does not know the provider. The key is dropped (never stored) and the user enters it after apply.
         setReloadNote(write.pending_apply === true ? 'pending' : write.reloaded ? null : 'not-reloaded');
@@ -226,7 +222,6 @@ export function CustomProviderForm({ providerId, existing, csrfToken, onCreated 
               loading={remove.isPending}
               onConfirm={() => remove.mutate(undefined, {
                 onSuccess: (removed) => {
-                  markIfPending(queryClient, removed);
                   setMessage(removed.pending_apply === true ? t('providers.deletedPendingApply') : t('providers.deleted'));
                 },
                 onError: (failure) => setError(errorText(failure, t)),

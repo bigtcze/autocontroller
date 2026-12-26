@@ -73,9 +73,10 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
       <Stack gap="md">
         {listPane}
         <Drawer opened={drawerOpen} onClose={() => setDrawerOpen(false)} position="right" size="100%">
-          {/* The full-screen drawer covers the layout bar, so its own Apply bar is the one Apply control on screen. */}
+          {/* The full-screen drawer covers the layout bar, so its own Apply bar is the one Apply control on screen.
+              It sticks at the top of the drawer body, so a save from the bottom of a long form stays in view. */}
           <Stack gap="md">
-            <ApplyBar sticky={false} />
+            <ApplyBar stickyTop={0} />
             {detail}
           </Stack>
         </Drawer>

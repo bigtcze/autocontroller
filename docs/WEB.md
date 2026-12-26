@@ -816,7 +816,7 @@ process runs, including while it starts or stops, is pending until apply; a save
 at once, and a successful reload clears `pending.providers`.
 
 The flags can read false while a save still needs Apply (the controller is stopped, or the runtime is not live). So the
-web UI also remembers, in memory for the signed-in session, that a settings, role or provider save said it takes effect
+web UI also remembers, in memory for the signed-in session, that a settings, role or provider write said it takes effect
 after Apply. That memory is cleared when an apply is accepted, and is lost on reload; after a reload only the status
 flags are used.
 

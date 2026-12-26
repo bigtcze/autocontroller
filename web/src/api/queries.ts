@@ -1,5 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { markIfPending } from './applyState';
+import { acceptApply, markApplyNeeded, markIfPending } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -353,7 +353,10 @@ export function useSaveProvider(providerId: string, csrfToken: string | null) {
         body,
         headers: csrfHeaders('PUT', csrfToken),
       })),
-    onSuccess: () => invalidateProviders(queryClient),
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
+      invalidateProviders(queryClient);
+    },
   });
 }
 
@@ -364,7 +367,10 @@ export function useDeleteProvider(providerId: string, csrfToken: string | null) 
       params: { path: { provider_id: providerId } },
       headers: csrfHeaders('DELETE', csrfToken),
     })),
-    onSuccess: () => invalidateProviders(queryClient),
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
+      invalidateProviders(queryClient);
+    },
   });
 }
 
@@ -451,6 +457,7 @@ export function useSaveRole(csrfToken: string | null) {
         headers: csrfHeaders('PUT', csrfToken),
       })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
@@ -466,6 +473,7 @@ export function useClearRole(csrfToken: string | null) {
       headers: csrfHeaders('DELETE', csrfToken),
     })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
@@ -477,7 +485,10 @@ export function useSaveProviderConfig(csrfToken: string | null) {
   return useMutation({
     mutationFn: (body: Schemas['ProviderConfigIn']) =>
       unwrap<ProviderConfigResponse>(api.PUT('/api/v1/provider-config', { body, headers: csrfHeaders('PUT', csrfToken) })),
-    onSuccess: () => invalidateProviders(queryClient),
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
+      invalidateProviders(queryClient);
+    },
   });
 }
 
@@ -754,6 +765,7 @@ export function usePatchSettings(csrfToken: string | null) {
     mutationFn: (body: Schemas['SettingsPatchIn']) =>
       unwrap<SettingsResponse>(api.PATCH('/api/v1/settings', { body, headers: csrfHeaders('PATCH', csrfToken) })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<SettingsResponse>(queryKeys.settings, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
@@ -768,6 +780,7 @@ export function useReplaceSettings(csrfToken: string | null) {
     mutationFn: (body: Schemas['SettingsPutIn']) =>
       unwrap<SettingsResponse>(api.PUT('/api/v1/settings', { body, headers: csrfHeaders('PUT', csrfToken) })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<SettingsResponse>(queryKeys.settings, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
@@ -775,14 +788,27 @@ export function useReplaceSettings(csrfToken: string | null) {
   });
 }
 
-/** Starts an apply of pending changes (POST). Progress comes from the status snapshot. */
+/**
+ * Starts an apply of pending changes (POST). The variable is the apply record key the operator saw before launching
+ * (the baseline). The hook owns all side effects, so they run even if the bar unmounts while the request is in flight.
+ * The mutation stays pending until a fresh status snapshot is in: the cached pre-launch status must not be read as
+ * "no outcome". Progress comes from the status snapshot.
+ */
 export function useApply(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    // The key lets every surface see an apply in flight (useMutationState), so no second Apply can launch.
+    // The key lets every surface see an apply in flight (useIsMutating), so no second Apply can launch.
     mutationKey: ['apply'],
-    mutationFn: () => unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.status }),
+    mutationFn: (_baseline: string | null) =>
+      unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
+    onSuccess: (_launch, baseline) => {
+      acceptApply(queryClient, baseline);
+      return queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+    onError: () => {
+      // A refused launch (409 loaded unit, 503 no systemd-run): re-read what the controller is doing.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
   });
 }
 
