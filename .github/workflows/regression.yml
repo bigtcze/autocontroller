@@ -21,6 +21,8 @@
 # fixture: only the model is simulated. It fails when the packages are missing.
 # Live GitHub behaviour, live provider traffic and real OpenCode/OMO sessions are not verified and are not
 # a release gate (see docs/VALIDATION.md).
+# The `checks` job also compares the built Overview with the README screenshots in docs/images (Playwright, pixel
+# exact, no regeneration in CI; docs/DEVELOPMENT.md, "README screenshots"). It is part of the required result.
 name: regression
 on:
   workflow_call:
@@ -160,3 +162,20 @@ jobs:
         run: mise run typecheck
       - name: Web GUI checks
         run: mise run web
+      # The README screenshot check reuses the web/dist built above (no second npm ci or build). Chromium and its
+      # system libraries are installed here with a step timeout; the check runs through npm, not mise, so it does not
+      # rerun `web`. Update mode is refused by the spec under CI.
+      - name: Install Chromium for the README screenshot check
+        timeout-minutes: 10
+        working-directory: web
+        run: mise exec -- npx playwright install --only-shell --with-deps chromium
+      - name: README screenshot check (docs/images against the built Overview)
+        working-directory: web
+        run: mise exec -- npx playwright test
+      - name: Upload README screenshot artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: readme-images-test-results
+          path: web/test-results
+          if-no-files-found: ignore

@@ -58,6 +58,8 @@ mise run ci                  # syntax + lint + format-check + typecheck + full o
 mise run lint                # Ruff, ShellCheck and actionlint (pinned in mise.toml; dev/CI only, not runtime dependencies)
 mise run typecheck           # incremental mypy over the core typed modules and web_app.py (needs the web venv; pinned; dev/CI only; docs/DEVELOPMENT.md)
 mise run web                 # web GUI in web/: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, build (Node pinned in mise.toml; dev/CI only)
+mise run readme-images       # README screenshot check: docs/images vs the built Overview, pixel-exact (docs/DEVELOPMENT.md, "README screenshots")
+mise run readme-images-update # local only: regenerate docs/images for an intentional Overview change; review the PNGs before committing
 # without mise: syntax and tests only; Ruff, ShellCheck and actionlint need `mise run lint`, and mypy needs `mise run typecheck`, or pinned tools.
 # The first mise tool install needs network; the offline guarantee applies to the test suite.
 bash scripts/check-syntax.sh
@@ -74,7 +76,7 @@ for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and
 in the same environment (for example `bash scripts/offline-tests.sh settled`).
 CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks,
 one `tests` job per group (together the full hermetic suite on every PR and
-`main` push), `mise run lint`, `mise run format-check`, `mise run typecheck` and `mise run web`, and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
+`main` push), `mise run lint`, `mise run format-check`, `mise run typecheck`, `mise run web` and the README screenshot check (`checks` job, after `web`; it fails on a pixel difference and never regenerates images), and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
 clean Debian 12/13 and Ubuntu 24.04/26.04 containers. The containers are pinned
 to image digests that Renovate maintains. `required.yml` also runs CodeQL and, on pull requests, OSV-Scanner
 (`docs/DEVELOPMENT.md`, "Security gates"). The aggregate check `required` must be

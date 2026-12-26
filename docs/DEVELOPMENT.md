@@ -20,12 +20,14 @@ Contributors and agents also follow [AGENTS.md](../AGENTS.md) and the contracts 
 
 ```sh
 mise run check                # fast offline local check: syntax + lint + format-check (no full suite, no network)
-mise run ci                   # syntax checks + lint + format-check + typecheck + full offline regression suite + web GUI checks
+mise run ci                   # syntax checks + lint + format-check + typecheck + full offline regression suite + web GUI checks + README screenshot check
 mise run format               # format the adopted files in place (see "Formatting" below; never repo-wide)
 mise run format-check         # non-mutating format check of the adopted files (also run by ci and the required checks job)
 mise run lint                 # Ruff, ShellCheck and actionlint (versions pinned in mise.toml; Ruff config in ruff.toml, actionlint config in .github/actionlint.yaml)
 mise run typecheck            # incremental mypy: core typed modules and web_app.py; needs the web venv (see "Type checking" below)
 mise run web                  # web GUI: npm ci, npm ls (tree matches manifests), TypeScript check, Vitest, production build (Node pinned in mise.toml; dev/CI only)
+mise run readme-images        # README screenshot check against docs/images (Playwright, pixel-exact; see "README screenshots")
+mise run readme-images-update # local only: regenerate docs/images for an intentional UI change, then review the PNGs
 bash scripts/check-syntax.sh  # syntax checks without mise (no Ruff, ShellCheck or actionlint)
 bash scripts/offline-tests.sh # offline test suite without mise (needs python3 >= 3.11, bash, git)
 bash scripts/offline-tests.sh settled  # one static test group, same environment (names in scripts/test-groups.txt)
@@ -40,6 +42,15 @@ Without `mise`, you can run the syntax checks and the test suite, but not Ruff, 
 - blocking shims for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram`.
 
 The tests use a simulated GitHub and Engram backend, and mostly a simulated OpenCode. `tests/test_real_runtime_e2e.py` runs the real pinned OpenCode against a local model fixture. It needs the pinned packages installed (`python3 managed_runtime.py runtime fetch --out DIR` then `runtime install --archives DIR`; see [RUNTIME.md](RUNTIME.md)) and fails without them. The tests spend no AI tokens, need no network beyond that one-time fetch, and never write to GitHub.
+
+## README screenshots
+
+The two Overview images at the top of [README.md](../README.md) (`docs/images/autocontroller-overview.png` and `autocontroller-overview-phone.png`) are captured from the production build in `web/dist` by `web/e2e/readme-images.spec.ts`, configured by `web/playwright.config.ts`. The data is synthetic (`example-owner/...`), the clock, locale, timezone, theme and motion are fixed, and the fonts must be loaded before capture.
+
+- **Check (local and CI):** `mise run readme-images`. It builds (through `web`), installs the pinned headless Chromium if needed and compares both captures with the committed PNGs, pixel for pixel. It also checks that the README still embeds both images before its first section heading. Both mismatches are reported in one run. On a failure, actual and diff images go to `web/test-results` (git-ignored; in CI they are uploaded as the `readme-images-test-results` artifact).
+- **Regenerate (local only):** `mise run readme-images-update`. Use it only for an intentional UI change, then review both PNGs at full size before committing them with the change. CI never regenerates or commits images, and the spec fails in CI when update mode is requested, including through the CLI flag.
+- **CI:** the `checks` job of `regression.yml` runs the same check after `mise run web` has built `web/dist`. It is part of the `required` result. First use needs the Chromium download and, on Linux, its system libraries (`npx playwright install --only-shell --with-deps chromium` installs both; the first local run downloads Chromium once).
+- **Playwright bumps can change pixels.** `@playwright/test` is pinned exactly in `web/package.json`. A new version can render differently, so regenerate, review the diff and commit the images with the bump.
 
 ## Formatting
 
@@ -104,6 +115,7 @@ Order: small modules with few errors first (`task_tools.py`, `ast_grep_tools.py`
 | End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
 | Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, the stand-in managed launcher and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
 | Compatibility smoke (`scripts/compat-smoke.sh`) | Clean Debian 12/13 and Ubuntu 24.04/26.04 containers, on every PR | Python version, module imports, `--help` entry points and the example config. It is not a systemd test |
+| README screenshots (`web/e2e/readme-images.spec.ts`) | `checks` job on every PR and `main` push (`required`); `mise run readme-images` locally | The built Overview at 1280x800 and 390x844 compared pixel for pixel with `docs/images`. See [README screenshots](#readme-screenshots) |
 | Full suite in containers | Release qualification only (`release.yml` with `full: true`) | The full offline suite in all four containers |
 | VM lifecycle (`vmtest/`) | Push to main, scheduled and manual, disposable VMs only | Install, systemd, lingering, Engram failure and recovery, reboot and Engram rollback. See [VM_TESTING.md](VM_TESTING.md) |
 

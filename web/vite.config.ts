@@ -19,6 +19,12 @@ export default defineConfig({
       '/api': 'http://127.0.0.1:8790',
     },
   },
+  // `vite preview` inherits server.proxy, which forwards /api to the local controller service. The README screenshot
+  // check serves web/dist with preview, so it must never reach that service: an empty proxy stops the inheritance,
+  // and web/e2e/readme-images.spec.ts routes every /api request itself.
+  preview: {
+    proxy: {},
+  },
   test: {
     environment: 'jsdom',
     include: ['src/**/*.test.{ts,tsx}'],

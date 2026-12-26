@@ -5,7 +5,7 @@
 ```sh
 mise run check                    # fast offline: syntax + lint (pinned) + format-check; no full suite
 mise run format-check             # non-mutating format check of the adopted files (Ruff, shfmt)
-mise run ci                       # = syntax + lint (pinned) + format-check + typecheck + test + web
+mise run ci                       # = syntax + lint (pinned) + format-check + typecheck + test + web + readme-images
 mise run lint                     # ruff check, shellcheck (shell files), actionlint (workflows)
 mise run typecheck                # incremental mypy: core typed modules (mypy.ini) and web_app.py (web venv); dev/CI only
 bash scripts/check-syntax.sh      # py_compile all Python, bash -n, JSON validation
@@ -33,7 +33,7 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
   SQLite stores and a private temporary socket.
 - **Web GUI** (#120): `web/` Vitest + Testing Library suites (`src/**/*.test.tsx`) with `fetch` mocked at the network
   boundary (auth, 401 redirect, overview errors, navigation, theme, JSON editor), run by `mise run web` and therefore
-  `mise run ci`. Browser checks against the built app are manual (not in CI). `mise run web` also fails when the installed tree does not satisfy the workspace manifests (`npm ls --all` after `npm ci`, Issue #190) or when the generated API types drift from the committed schema (`npm run api:check`). `tests/test_repository_contracts.py` checks that the `web` task keeps the `npm ls --all` step and that `ci` depends on `web`.
+  `mise run ci`. The one browser check in CI is the README screenshot check (`web/e2e/readme-images.spec.ts`, `mise run readme-images`, part of `mise run ci` and the `checks` job): the built Overview compared pixel for pixel with `docs/images`, which CI never regenerates (see `docs/DEVELOPMENT.md`, "README screenshots"). Other browser checks against the built app stay manual. `mise run web` also fails when the installed tree does not satisfy the workspace manifests (`npm ls --all` after `npm ci`, Issue #190) or when the generated API types drift from the committed schema (`npm run api:check`). `tests/test_repository_contracts.py` checks that the `web` task keeps the `npm ls --all` step and that `ci` depends on `web`.
 - **API contract** (#154): `tests/test_web_service.py` (`OpenApiContractTests`) runs the venv export twice and checks it
   is byte-identical, equals the committed `web/openapi.json` (drift), and contains no temporary path or secret. It fails,
   not skips, when the web venv is missing.

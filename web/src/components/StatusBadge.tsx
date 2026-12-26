@@ -53,6 +53,11 @@ const TABLES = { unit: UNIT, project: PROJECT, engram: ENGRAM, mcp: MCP } as con
 
 export type StatusKind = keyof typeof TABLES;
 
+/** True when StatusBadge shows a translated label for `value` (not the raw backend text). */
+export function isKnownStatus(kind: StatusKind, value: string): boolean {
+  return Object.hasOwn(TABLES[kind], value);
+}
+
 /** A translated status label with a restrained colour. Unknown codes show the backend value verbatim. */
 export function StatusBadge({ kind, value }: { kind: StatusKind; value: string }) {
   const { t } = useTranslation();

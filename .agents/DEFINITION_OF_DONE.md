@@ -18,7 +18,9 @@ An Issue is the unit of work. It is done only when all hold:
    head SHA; the PR is ready (not draft) only after review.
 6. After merge, the `required.yml` push run on the exact merge commit is green.
 7. README/docs/contracts are updated for user-visible or contract changes;
-   compatibility obligations are preserved or migrated.
+   compatibility obligations are preserved or migrated. An intentional change to
+   the Overview includes its reviewed, refreshed README screenshots
+   (`docs/images`) in the same PR; see `docs/DEVELOPMENT.md`, "README screenshots".
 8. An engineering Issue authorizes its engineering work only, not a release,
    release scheduling or version selection. Releases, tags and deployments are
    made only by the controller's release coordination or by the owner, never by
