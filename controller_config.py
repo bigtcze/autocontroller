@@ -31,10 +31,12 @@ def checked_int(value, key: str, minimum: int, maximum: int | None = None) -> in
             raise ValueError("bool")
         number = int(value)
     except (TypeError, ValueError, OverflowError) as exc:  # OverflowError: int(float("inf"))
-        raise controller_base.ControllerError(f"{key} must be an integer") from exc
+        # The key name is the operator's own config key, authored here: it is the public text as well.
+        raise controller_base.ControllerError(f"{key} must be an integer",
+                                              public=f"{key} must be an integer") from exc
     if number < minimum or (maximum is not None and number > maximum):
         bound = f"{minimum}-{maximum}" if maximum is not None else f"at least {minimum}"
-        raise controller_base.ControllerError(f"{key} must be {bound}")
+        raise controller_base.ControllerError(f"{key} must be {bound}", public=f"{key} must be {bound}")
     return number
 
 
@@ -48,7 +50,8 @@ def validate_config(config:dict, require_projects:bool=True):
         try:
             management.validate_web_config(config["web"])
         except management.ManagementError as exc:
-            raise controller_base.ControllerError(str(exc)) from exc
+            # The web section's own rule is authored (management.validate_web_config): its detail is the public text.
+            raise controller_base.ControllerError(str(exc), public=exc.detail) from exc
     # Release source for `autocontroller update`; owner/repo only, never a URL or a flag.
     update_repo=config.get("update_repository","bigtcze/autocontroller")
     if not isinstance(update_repo,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*",update_repo):

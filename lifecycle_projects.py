@@ -236,7 +236,9 @@ def resolve_project(target: Path, value) -> dict:
     found = [p for p in doc['projects'] if isinstance(p, dict) and (
         p.get('name') == text or (repo is not None and str(p.get('repo', '')).lower() == repo))]
     if len(found) != 1:
-        raise lifecycle_base.LifecycleError(f'{text} is not a configured project; use its name or OWNER/REPO')
+        # `text` is the caller's own input, echoed back (the same as the authored message); shown as written.
+        message = f'{text} is not a configured project; use its name or OWNER/REPO'
+        raise lifecycle_base.LifecycleError(message, public=message)
     if not isinstance(found[0].get('name'), str) or not PROJECT_NAME.fullmatch(found[0]['name']):
         raise lifecycle_base.LifecycleError('configured project name is unsafe')
     return found[0]

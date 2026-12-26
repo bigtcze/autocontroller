@@ -142,7 +142,8 @@ def systemctl(*verb: str, timeout: int = 120, unit: str = UNIT) -> int:
         return subprocess.run(['systemctl', '--user', *verb, unit], capture_output=True,
                               timeout=timeout, check=False).returncode
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise lifecycle_base.LifecycleError(f'systemctl {" ".join(verb)} failed: {exc}') from exc
+        raise lifecycle_base.LifecycleError(f'systemctl {" ".join(verb)} failed: {exc}',
+                                            public=f'systemctl {" ".join(verb)} failed; see the service log') from exc
 
 
 # N1: the unit is read with `show`, not `is-active`. `activating` is also systemd's auto-restart wait
@@ -163,7 +164,8 @@ def unit_state(unit: str = UNIT, timeout: float = 120) -> dict:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise lifecycle_base.LifecycleError(f'systemctl show failed: {exc}') from exc
+        raise lifecycle_base.LifecycleError(f'systemctl show failed: {exc}',
+                                            public='systemctl show failed; see the service log') from exc
     if proc.returncode != 0:
         raise lifecycle_base.LifecycleError(f'systemctl show exited {proc.returncode}; the unit state is unknown')
     values: dict[str, str] = {}

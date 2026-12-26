@@ -68,7 +68,15 @@ _PIN_RE = re.compile(r'([A-Za-z0-9_.-]+)==([^\s\\]+)')
 
 
 class ManagementError(Exception):
-    """One clear refusal: the CLI prints it on stderr and exits nonzero."""
+    """One clear refusal: the CLI prints it on stderr and exits nonzero.
+
+    `detail` is the authored text the web layer may show. It defaults to the message; a raise site whose message
+    embeds foreign text (OSError, sqlite3, JSON, subprocess, gh output) passes a clean `detail` and chains the original
+    with `from exc`, so the web layer never reads str(exc)."""
+
+    def __init__(self, message='', *, detail=None):
+        super().__init__(message)
+        self.detail = str(message) if detail is None else detail
 
 
 class AuthError(ManagementError):
@@ -111,7 +119,8 @@ def _run(argv: list, timeout: int, hint: str = ''):
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ManagementError(f'{argv[0]} failed: {exc}{hint}') from exc
+        raise ManagementError(f'{argv[0]} failed: {exc}{hint}',
+                              detail=f'{argv[0]} failed ({exc.__class__.__name__}){hint}') from exc
     if done.returncode != 0:
         tail = (done.stderr or done.stdout).strip()[-600:]
         raise ManagementError(f'{" ".join(argv[1:4])} exited {done.returncode}: {tail}{hint}')
@@ -138,7 +147,9 @@ def verify_web_venv(venv: Path, install_root: Path):
         done = subprocess.run([str(python), '-I', '-c', _VERIFY_CODE, json.dumps(pins)],
                               capture_output=True, text=True, timeout=VERIFY_TIMEOUT, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ManagementError(f'web venv check failed: {exc}; fix: {fix_command(install_root)}') from exc
+        raise ManagementError(f'web venv check failed: {exc}; fix: {fix_command(install_root)}',
+                              detail=f'web venv check failed ({exc.__class__.__name__}); fix: '
+                                     f'{fix_command(install_root)}') from exc
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()[-300:] or 'no output'
         raise ManagementError(f'web venv {venv} does not match web-requirements.txt ({detail}); '
@@ -205,7 +216,8 @@ def validate_web_config(web) -> dict:
         for item in proxies:
             ipaddress.ip_network(item, strict=False)
     except ValueError as exc:
-        raise ManagementError(f'web.trusted_proxies has an invalid entry: {exc}') from exc
+        raise ManagementError(f'web.trusted_proxies has an invalid entry: {exc}',
+                              detail='web.trusted_proxies has an invalid entry; use IP or CIDR strings') from exc
     return out
 
 
@@ -217,13 +229,16 @@ def load_web_config(install_root: Path) -> dict:
     except FileNotFoundError:
         return validate_web_config(None)
     except OSError as exc:
-        raise ManagementError(f'cannot read {path}: {exc}') from exc
+        raise ManagementError(f'cannot read {path}: {exc}',
+                              detail=f'{path.name} cannot be read; fix the file by hand, then restart the web service') from exc
     try:
         config = json.loads(raw)
     except ValueError as exc:
-        raise ManagementError(f'{path} is not valid JSON: {exc}') from exc
+        raise ManagementError(f'{path} is not valid JSON: {exc}',
+                              detail=f'{path.name} is not valid JSON; fix the file by hand, then restart the web service') from exc
     if not isinstance(config, dict):
-        raise ManagementError(f'{path} must contain a JSON object')
+        raise ManagementError(f'{path} must contain a JSON object',
+                              detail=f'{path.name} must contain a JSON object; fix the file by hand, then restart the web service')
     return validate_web_config(config.get('web'))
 
 
@@ -315,7 +330,7 @@ def check_password(password: str, record: dict) -> bool:
         want = bytes.fromhex(record['hash'])
         got = _scrypt(password, salt, int(record['n']), int(record['r']), int(record['p']), len(want))
     except (KeyError, TypeError, ValueError) as exc:
-        raise AuthError('auth.json password record is corrupt') from exc
+        raise AuthError('auth.json password record is corrupt', detail='auth.json password record is corrupt') from exc
     if not isinstance(password, str) or len(password) > PASSWORD_MAX:
         return False
     return hmac.compare_digest(got, want)
@@ -353,9 +368,13 @@ def read_auth(state: Path):
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError) as exc:
-        raise AuthError(f'{path} is unreadable: {exc}') from exc
+        raise AuthError(f'{path} is unreadable: {exc}',
+                        detail=f'auth.json is unreadable ({exc.__class__.__name__}); restore it, or to reset the '
+                               'password, delete it and restart the web service') from exc
     corrupt = AuthError(f'{path} is corrupt: login and setup are refused; restore it, or to reset the password '
-                        'delete it and restart the web service')
+                        'delete it and restart the web service',
+                        detail='auth.json is corrupt: login and setup are refused; restore it, or to reset the '
+                               'password, delete it and restart the web service')
     try:
         doc = json.loads(raw)
     except ValueError as exc:
@@ -540,6 +559,9 @@ UNIT_WEB = 'autocontroller-web.service'
 UNIT_TIMEOUT = 10
 RUNTIME_TIMEOUT = 5
 LOG_TAIL_BYTES = 256 * 1024
+# Bytes read before a cut window, only to learn whether a PEM block is open at its start (never returned).
+LOG_LOOKBACK_BYTES = 64 * 1024
+_LOG_TRUNCATED = b'[... log window truncated; no complete line available ...]\n'
 LOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 
 
@@ -728,7 +750,7 @@ def _resolved_name(install_root: Path, name: str) -> str:
     try:
         return lifecycle.resolve_project(install_root, name)['name']
     except lifecycle.LifecycleError as exc:
-        raise NotFound(str(exc)) from exc
+        raise NotFound(str(exc), detail=public_text(exc, 'no such project')) from exc
 
 
 def project_diagnostics(install_root: Path, name: str, now: float | None = None) -> dict:
@@ -750,7 +772,36 @@ class LifecycleRefusal(ManagementError):
 
 
 def _refusal(exc):
-    return LifecycleRefusal(str(exc))
+    """A lifecycle refusal for the web: its public text (see public_text), never its raw cause chain."""
+    return LifecycleRefusal(str(exc), detail=public_text(exc, 'the operation was refused; see the service log'))
+
+
+def _authored_classes() -> tuple:
+    """The lower-layer classes whose own message is authored text. Anything else (OSError, sqlite3, gh output, a
+    ValueError, a bare class from elsewhere) is never shown: GhCommandFailed carries gh's stderr with no cause."""
+    import controller_base
+    import managed_runtime
+    import lifecycle_base
+    return (lifecycle_base.LifecycleError, managed_runtime.ManagedRuntimeError, controller_base.ControllerError)
+
+
+def public_text(exc: BaseException, fallback: str) -> str:
+    """Public text for a lower-layer refusal. Fails closed, in this order:
+    1. an explicit `public` attribute wins (any class that sets one);
+    2. the exception's own message, scrubbed, only for an authored class (_authored_classes), only when it has no
+       cause and no unsuppressed context, and only when it is not GhCommandFailed (gh stderr, no cause);
+    3. the caller's fixed fallback."""
+    import controller_base
+    explicit = getattr(exc, 'public', None)
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    if isinstance(exc, controller_base.GhCommandFailed) or not isinstance(exc, _authored_classes()):
+        return fallback
+    if exc.__cause__ is None and (exc.__context__ is None or exc.__suppress_context__):
+        text = _scrub_secrets(str(exc), (), limit=500)
+        if text:
+            return text
+    return fallback
 
 
 def engram(install_root: Path) -> dict:
@@ -796,11 +847,28 @@ def _memory_call(fn, *args, **kwargs):
             raise NotFound('no such learning in this scope') from exc
         if exc.status == 409:
             raise MemoryConflict('learning changed since it was loaded; reload and retry') from exc
-        raise ManagementError(str(exc)) from exc
+        # Engram's 4xx text is not shown: the status and a fixed, actionable message are.
+        raise ManagementError(f'Engram refused the memory request (HTTP {exc.status})',
+                              detail=f'Engram refused the memory request (HTTP {exc.status}); check the request and retry') \
+            from exc
     except memory.StoreUnavailable as exc:
-        raise MemoryUnavailable(str(exc)) from exc
+        # Every StoreUnavailable message in memory.py is authored and actionable (it names the file or the command), so
+        # it is public as written; the cause chain is not.
+        raise MemoryUnavailable(str(exc), detail=str(exc)) from exc
     except memory.MemoryError as exc:
-        raise MemoryUnavailable('Engram is unavailable or refused the memory request; retry later or check the Engram section on the Troubleshooting page') from exc
+        raise MemoryUnavailable('Engram is unavailable or refused the memory request',
+                                detail='Engram is unavailable or refused the memory request; retry later') from exc
+
+
+def _memory_validation(exc: ValueError) -> ManagementError:
+    """A 422 for a memory call's ValueError. Only memory.InvalidRequest (authored validation text) is shown; any other
+    ValueError (for example a JSON or Unicode decoding error) keeps its 422 with a fixed message."""
+    import memory
+    if isinstance(exc, memory.InvalidRequest):
+        return ManagementError(str(exc), detail=str(exc))
+    # The message names the class so it differs from the public detail: the service log keeps the cause, the body does not.
+    return ManagementError(f'memory request rejected ({exc.__class__.__name__})',
+                           detail='the request could not be processed')
 
 
 def _scope_labels(install_root: Path) -> dict:
@@ -849,7 +917,7 @@ def memory_browse(install_root: Path, *, scope=None, status=None, q=None, page=1
         result = _memory_call(memory.browse, install_root / 'state', scope=scope, status=status, query=q,
                               page=page, page_size=page_size)
     except ValueError as exc:
-        raise ManagementError(str(exc)) from exc
+        raise _memory_validation(exc) from exc
     labels = _scope_labels(install_root)
     by_scope = {view['id']: view['label'] for view in _scope_views(labels, result['scopes'])}
     for item in result['items']:
@@ -864,7 +932,7 @@ def memory_detail(install_root: Path, scope: str, ident: int) -> dict:
     try:
         found = _memory_call(memory.detail, install_root / 'state', scope, ident)
     except ValueError as exc:
-        raise ManagementError(str(exc)) from exc
+        raise _memory_validation(exc) from exc
     if found is None:
         raise NotFound('no such learning in this scope')
     return found
@@ -876,7 +944,7 @@ def memory_update(install_root: Path, scope: str, ident: int, body: dict) -> dic
     try:
         return _memory_call(memory.update, install_root / 'state', scope, ident, body)
     except ValueError as exc:
-        raise ManagementError(str(exc)) from exc
+        raise _memory_validation(exc) from exc
 
 
 def memory_delete(install_root: Path, scope: str, ident: int, revision: int) -> dict:
@@ -885,7 +953,7 @@ def memory_delete(install_root: Path, scope: str, ident: int, revision: int) -> 
     try:
         return _memory_call(memory.delete, install_root / 'state', scope, ident, revision)
     except ValueError as exc:
-        raise ManagementError(str(exc)) from exc
+        raise _memory_validation(exc) from exc
 
 
 def _log_folder(install_root: Path, name: str) -> Path | None:
@@ -933,9 +1001,74 @@ def project_log_tail(install_root: Path, name: str, file_name: str) -> bytes:
         info = os.fstat(handle.fileno())
         if not stat_module.S_ISREG(info.st_mode):
             raise NotFound('no such log')
-        if info.st_size > LOG_TAIL_BYTES:
-            handle.seek(info.st_size - LOG_TAIL_BYTES)
-        return handle.read(LOG_TAIL_BYTES)
+        cut = info.st_size > LOG_TAIL_BYTES
+        start = info.st_size - LOG_TAIL_BYTES if cut else 0
+        # The look-back is read through the same descriptor, only to learn whether a PEM block is open at the window's
+        # start. Its text is never returned.
+        look = min(LOG_LOOKBACK_BYTES, start)
+        handle.seek(start - look)
+        data = handle.read(look + LOG_TAIL_BYTES)
+    return _redacted_tail(data[look:], cut, _runtime_secrets(install_root), lookback=data[:look])
+
+
+def _redacted_tail(raw: bytes, cut: bool, secrets_list=(), lookback: bytes = b'') -> bytes:
+    """The log window as redacted text, bounded by LOG_TAIL_BYTES. docs/SECURITY.md: log responses are redacted.
+
+    A window that starts inside the file (`cut`) may begin inside a secret or a PEM body, so its first partial line is
+    dropped (a window with no newline is only a marker). PEM state at the window's start is read from `lookback` (the
+    bytes just before the window, never returned), so a body that began before the cut is masked up to its END. A
+    file that is not cut is scrubbed whole and keeps its ordinary lines (no look-back PEM handling).
+    Scrubbing runs before the final cut, so masking that lengthens text cannot push the newest lines out."""
+    window = raw.decode('utf-8', errors='replace')
+    if not cut:
+        return _bounded_tail(_scrub_secrets(window, secrets_list, limit=_NO_CUT))
+    newline = window.find('\n')
+    if newline == -1:
+        # No line boundary: the window is one fragment that may be a secret's middle. Return only the marker.
+        return _LOG_TRUNCATED
+    context = lookback.decode('utf-8', errors='replace')
+    full = context + window
+    kept = len(context) + newline + 1
+    text = _mask_pem_window(full, kept)
+    return _bounded_tail(_scrub_secrets(text, secrets_list, limit=_NO_CUT))
+
+
+def _mask_pem_window(full: str, kept: int) -> str:
+    """full[kept:], with PEM bodies masked so none of their text is shown.
+
+    A BEGIN that starts before `kept` (including one split by the cut) leaves the block open at `kept`: everything up to
+    its END is masked, or the rest of the text when no END follows. An END in the kept text that comes before any BEGIN
+    there means the body began before the window: everything up to that END is masked. A BEGIN further back than the
+    look-back, with no END in the window, is a known limit (the body cannot be recognised as PEM)."""
+    events = sorted([(m.start(), 'b', m.end()) for m in _PEM_BEGIN.finditer(full)]
+                    + [(m.start(), 'e', m.end()) for m in _PEM_END.finditer(full)])
+    open_at_kept = False
+    after = []
+    for pos, kind, end in events:
+        if pos < kept:
+            open_at_kept = kind == 'b'
+        else:
+            after.append((kind, end))
+    if open_at_kept:
+        ends = [end for kind, end in after if kind == 'e']
+        if not ends:
+            return REDACTED
+        return REDACTED + '\n' + full[ends[0]:]
+    if after and after[0][0] == 'e':
+        return REDACTED + '\n' + full[after[0][1]:]
+    return full[kept:]
+
+
+def _bounded_tail(text: str) -> bytes:
+    """The newest LOG_TAIL_BYTES of `text`, cut on a line boundary (the partial first line is dropped)."""
+    data = text.encode('utf-8')
+    if len(data) <= LOG_TAIL_BYTES:
+        return data
+    tail = data[-LOG_TAIL_BYTES:].decode('utf-8', errors='ignore')
+    newline = tail.find('\n')
+    if newline == -1:
+        return _LOG_TRUNCATED
+    return tail[newline + 1:].encode('utf-8')
 
 
 def _budget_left(deadline: float, clock) -> float:
@@ -949,7 +1082,7 @@ def runtime_probe(install_root: Path, *, timeout: float = RUNTIME_TIMEOUT) -> di
         doc = runtime_call(install_root, 'GET', '/api/info', timeout=min(timeout, RUNTIME_TIMEOUT))
     except ManagementError as exc:
         # The status route's contract: any failure of the live server, including a runtime 4xx or 404, is 503.
-        raise RuntimeUnavailable(str(exc)) from exc
+        raise RuntimeUnavailable(str(exc), detail=exc.detail) from exc
     version = doc.get('version') if isinstance(doc, dict) else None
     if not isinstance(version, str) or not version:
         raise RuntimeUnavailable('runtime answered without a version')
@@ -1110,7 +1243,7 @@ def provider_connect_key(install_root: Path, provider_id: str, key: str, label=N
                      {k: v for k, v in body.items() if v is not None})
     except ManagementError as exc:
         message = str(exc).replace(key, REDACTED)
-        raise exc.__class__(message) from None
+        raise exc.__class__(message, detail=exc.detail.replace(key, REDACTED)) from None
     return {'status': 'connected'}
 
 
@@ -1150,9 +1283,11 @@ def provider_oauth_complete(install_root: Path, provider_id: str, attempt: str, 
     except ManagementError as exc:
         # A runtime message that repeats the pasted code, or a value parsed from a pasted redirect URL, is scrubbed.
         message = str(exc).replace(code, REDACTED)
+        detail = exc.detail.replace(code, REDACTED)
         for secret in _pasted_values(code):
             message = message.replace(secret, REDACTED)
-        raise exc.__class__(message) from None
+            detail = detail.replace(secret, REDACTED)
+        raise exc.__class__(message, detail=detail) from None
     return {'status': 'completed'}
 
 
@@ -1213,7 +1348,8 @@ def _read_managed(install_root: Path):
     try:
         raw, doc = managed_runtime.read_managed_config(Path(install_root))
     except managed_runtime.ManagedRuntimeError as exc:
-        raise ProviderError(str(exc)) from exc
+        raise ProviderError(str(exc), detail=public_text(
+            exc, 'the managed OpenCode config cannot be read; check opencode.json by hand')) from exc
     providers = doc.get('providers', {})
     if not isinstance(providers, dict):
         raise ProviderError('managed config providers must be a JSON object')
@@ -1228,7 +1364,9 @@ def _refuse_transition_pending(install_root: Path) -> None:
     try:
         lifecycle.refuse_while_transition_pending(install_root, 'settings')
     except lifecycle.LifecycleError as exc:
-        raise SettingsBusy(str(exc)) from exc
+        # The transition reason is authored (it names the pending step and the recover command): public as written.
+        raise SettingsBusy(str(exc), detail=public_text(exc, 'a version transition is pending; run recover first')) \
+            from exc
 
 
 def _check_writable(install_root: Path, expected_raw, document=None) -> None:
@@ -1247,7 +1385,8 @@ def _check_writable(install_root: Path, expected_raw, document=None) -> None:
         try:
             managed_runtime.check_config_doc(document, path.name)
         except managed_runtime.ManagedRuntimeError as exc:
-            raise ProviderError(str(exc)) from exc
+            raise ProviderError(str(exc), detail=public_text(
+                exc, 'the managed OpenCode config would not pass the runtime check; fix opencode.json by hand')) from exc
 
 
 def _write_managed(install_root: Path, document: dict, *, expected_raw) -> None:
@@ -1944,7 +2083,9 @@ def provider_models_discover(install_root: Path, provider_id: str) -> dict:
     try:
         base = _base_url(settings.get('baseURL'))
     except ManagementError as exc:
-        raise ProviderError(f'the stored base URL cannot be used for model discovery: {exc}') from None
+        # The base URL rule's messages are authored (they name the rule): the inner reason is the public detail.
+        raise ProviderError(f'the stored base URL cannot be used for model discovery: {exc}',
+                            detail=f'the stored base URL cannot be used for model discovery: {exc.detail}') from None
     key = (_active_key(install_root, provider_id) or settings.get('apiKey') or '')
     key = key.strip() if isinstance(key, str) else ''
     headers = {'Accept': 'application/json'}
@@ -2008,6 +2149,7 @@ def _check_base_urls(pid: str, entry, error) -> None:
         try:
             _base_url(settings['baseURL'])
         except ManagementError as exc:
+            # The base URL rule's own messages are authored (they name the rule), so their text is public as written.
             raise error(f'{pid} baseURL is invalid: {exc}') from None
 
 
@@ -2029,7 +2171,7 @@ def _validate_entry(install_root: Path, pid: str, entry, stored) -> None:
             try:
                 _claim_new_id(install_root, pid)
             except ProviderRefusal as exc:
-                raise SettingsError(str(exc)) from None
+                raise SettingsError(str(exc), detail=exc.detail) from None
             except RuntimeUnavailable:
                 raise SettingsError(f'{pid}: cannot verify the catalog while the runtime is down') from None
 
@@ -2134,7 +2276,10 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
     try:
         url, password = managed_runtime.live_endpoint(install_root)
     except managed_runtime.ManagedRuntimeError as exc:
-        raise RuntimeUnavailable(str(exc)) from exc
+        # The message equals the detail: a stopped runtime is an ordinary state polled every few seconds, not a fault,
+        # so it writes no journal line (log_worthy). An unreadable record keeps its cause in the chain for the operator.
+        detail = public_text(exc, 'the OpenCode runtime record could not be read; see the service log')
+        raise RuntimeUnavailable(detail, detail=detail) from exc
     except Exception as exc:
         raise RuntimeUnavailable(f'runtime record unreadable: {exc.__class__.__name__}') from exc
     headers = {'Authorization': 'Basic ' + base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')}
@@ -2176,7 +2321,8 @@ def _runtime_http_error(exc, secrets=()):
             message = _scrub_secrets(doc['message'], secrets, limit=500)
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         pass
-    return ProviderError(message or f'runtime refused the request (HTTP {exc.code})')
+    text = message or f'runtime refused the request (HTTP {exc.code})'
+    return ProviderError(text, detail=text)
 
 
 # ---------------------------------------------------------------- sessions (issue #125, slice A)
@@ -2983,7 +3129,7 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
         try:
             return {'state': 'live', **runtime_probe(install_root, timeout=_budget_left(deadline, clock))}
         except RuntimeUnavailable as exc:
-            return {'state': 'unavailable', 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
+            return {'state': 'unavailable', 'reason': _scrub_secrets(exc.detail, _runtime_secrets(install_root), limit=200)}
 
     section('runtime', runtime_section)
     section('controller', lambda: {'unit': _unit_summary(unit_state(UNIT_CONTROLLER))})
@@ -2998,7 +3144,7 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
                 row['recovery'] = {'pending': diag.get('recovery_request', {}).get('pending'),
                                    'latest_result': diag.get('recovery_request', {}).get('latest_result')}
             except ManagementError as exc:
-                row['recovery'] = {'state': 'unknown', 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
+                row['recovery'] = {'state': 'unknown', 'reason': _scrub_secrets(exc.detail, _runtime_secrets(install_root), limit=200)}
             rows.append(row)
         return rows
 
@@ -3176,7 +3322,9 @@ def _validated(install_root: Path, config) -> None:
     try:
         controller.validate_config(config, require_projects=False)
     except controller.ControllerError as exc:
-        raise SettingsError(str(exc)) from exc
+        # validate_config's messages are authored (they name the rejected field); public as written. A message that
+        # wraps a web-section error keeps that error's authored detail (controller_config passes it as `public`).
+        raise SettingsError(str(exc), detail=public_text(exc, 'settings are invalid')) from exc
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
         # A value the controller's validation does not type-check must still be a refusal (422), never a 500.
         raise SettingsError(f'settings are invalid: {exc.__class__.__name__}') from exc
@@ -3647,7 +3795,8 @@ def _scrub_secrets(text: str, secrets_list=(), *, limit: int = 500) -> str:
 
 def _scrubbed_runtime_error(exc: ProviderError, entry) -> ProviderError:
     """A runtime refusal with the stored secret values removed: a failed connect can echo a header or URL in its text."""
-    return ProviderError(_scrub_secrets(str(exc), _mcp_secret_values(entry)))
+    return ProviderError(_scrub_secrets(str(exc), _mcp_secret_values(entry)),
+                         detail=_scrub_secrets(exc.detail, _mcp_secret_values(entry)))
 
 
 def mcp_list(install_root: Path) -> dict:
@@ -3662,7 +3811,7 @@ def mcp_list(install_root: Path) -> dict:
     try:
         rows = _mcp_runtime_rows(install_root, time.monotonic() + MCP_STATUS_DEADLINE_SECONDS)
     except RuntimeUnavailable as exc:
-        rows, runtime_error = {}, str(exc)
+        rows, runtime_error = {}, exc.detail
     servers = []
     for name in sorted(native):
         if name in _mcp_reserved():
@@ -4383,7 +4532,7 @@ def updates_available(install_root: Path) -> dict:
     try:
         data = _gh_json(['api', '--method', 'GET', f'repos/{repo}/releases/latest'])
     except GitHubError as exc:
-        return {'installed': installed, 'available': None, 'reason': _scrub_secrets(str(exc), _runtime_secrets(install_root), limit=200)}
+        return {'installed': installed, 'available': None, 'reason': exc.detail}
     if (not isinstance(data, dict) or data.get('draft') or data.get('prerelease') or not data.get('published_at')
             or not isinstance(data.get('tag_name'), str) or not releases.version(data['tag_name'])):
         return {'installed': installed, 'available': None, 'reason': 'the latest GitHub release is not a published stable vX.Y.Z release'}
@@ -4744,7 +4893,10 @@ def project_backlog(install_root: Path, name: str) -> dict:
         project = controller.GitHubProject(entry['repo'], str(entry['project_owner']), int(entry['project_number']))
         active = project.active_items()
     except controller.ControllerError as exc:
-        raise GitHubError(f'the project backlog could not be read: {exc}') from exc
+        # The controller's text can carry gh's stderr; the web shows a fixed, actionable line and the cause stays here.
+        raise GitHubError(f'the project backlog could not be read: {exc}',
+                          detail='the project backlog could not be read from GitHub; check gh sign-in and the '
+                                 'project on the GitHub page, then retry') from exc
     task = _current_task(install_root, entry['name'])  # one store read for every item
     items = [{'number': i.get('number'), 'title': _text(i.get('title')), 'url': _text(i.get('url')),
               'status': _text(i.get('status')),
@@ -4906,6 +5058,59 @@ def recovery_status(install_root: Path, name: str) -> dict:
                    'task': request.get('task'), 'execution': request.get('execution')}
     return {'project': canonical, 'pending': summary, 'pending_problem': problem,
             'result': lifecycle.read_recovery_result(state, canonical)}
+
+
+# ---------------------------------------------------------------- web error contract
+
+# One mapping from management refusal to (HTTP status, stable code). Most specific class first: the first isinstance
+# match wins, so each subclass that must not fall into its base's row is listed above it. Any other ManagementError is
+# a 422 invalid_request. docs/WEB.md ("Error contract") documents the same table.
+_PUBLIC_ERRORS = (
+    (AuthError, 503, 'auth_unavailable'),
+    (SetupTokenError, 403, 'invalid_setup_token'),
+    (SetupError, 409, 'already_configured'),
+    (ProxyHeaderError, 400, 'bad_forwarded_headers'),
+    (NotFound, 404, 'not_found'),
+    (MemoryUnavailable, 503, 'memory_unavailable'),
+    (MemoryConflict, 409, 'conflict'),
+    (SettingsConflict, 409, 'conflict'),
+    (SettingsBusy, 409, 'busy'),
+    (RuntimeUnavailable, 503, 'runtime_unavailable'),
+    (ProviderError, 422, 'provider_error'),
+    (CredentialsWouldMove, 409, 'credentials_would_move'),
+    (ProviderRefusal, 409, 'refused'),
+    (SettingsError, 422, 'invalid_settings'),
+    (GitHubRefusal, 409, 'refused'),
+    (GitHubError, 503, 'github_unavailable'),
+    (LifecycleRefusal, 409, 'refused'),
+)
+
+
+def public_error(exc: ManagementError) -> tuple[int, str, str]:
+    """(status, code, public detail) for one refusal. The detail is the exception's authored `detail`, never str(exc)."""
+    for cls, status, code in _PUBLIC_ERRORS:
+        if isinstance(exc, cls):
+            return status, code, exc.detail
+    return 422, 'invalid_request', exc.detail
+
+
+def log_worthy(exc: BaseException, detail: str, status: int, always: bool = False) -> bool:
+    """Whether a mapped refusal writes a diagnostic line to the service log. Ordinary authored refusals (an unknown
+    project, a validation message, a stopped runtime polled every few seconds) write nothing. A line is written when:
+    - `always` (an unhandled failure), or
+    - the response text is not the exception's own message (the message carries more than is shown: a wrapper), or
+    - the status is 5xx and the cause carries text the public detail does not already contain."""
+    if always:
+        return True
+    if str(exc) != detail:
+        return True
+    if status < 500:
+        return False
+    cause = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    if cause is None:
+        return False
+    # The cause's own text must be new to the reader (a cause with no message is named by its class instead).
+    return (str(cause) or cause.__class__.__name__) not in detail
 
 
 # ---------------------------------------------------------------- CLI

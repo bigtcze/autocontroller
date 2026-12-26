@@ -38,7 +38,14 @@ ONBOARDING_LOCK = 'onboarding.lock'
 
 
 class LifecycleError(Exception):
-    """One clear refusal line; the CLI exits nonzero."""
+    """One clear refusal line; the CLI exits nonzero.
+
+    `public`, when given, is the authored text the web layer may show. A raise site whose message interpolates a foreign
+    error (`{exc}`) sets it, so the foreign text stays in the message for the CLI and the chained cause only."""
+
+    def __init__(self, message='', *, public=None):
+        super().__init__(message)
+        self.public = public
 
 
 # OPENCODE_SESSION_ID is set in every OpenCode session, including ones an agent runs in, so its
@@ -94,7 +101,8 @@ def locked(path: Path, *, blocking: bool):
         try:
             fcntl.flock(handle, flags)
         except BlockingIOError as exc:
-            raise LifecycleError(f'{path.name} is held by another operation; retry later') from exc
+            raise LifecycleError(f'{path.name} is held by another operation; retry later',
+                                 public=f'{path.name} is held by another operation; retry later') from exc
         yield
 
 

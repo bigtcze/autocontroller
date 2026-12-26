@@ -42,6 +42,10 @@ RECOVERY_DELAY_SECONDS = 5
 
 class MemoryError(RuntimeError): pass
 
+class InvalidRequest(ValueError):
+    """An authored request-validation refusal (the caller's input is wrong). Its text is authored and actionable, so the
+    web layer may show it; any other ValueError (a JSON or Unicode decoding error, for one) is not."""
+
 class Unavailable(MemoryError):
     """A transient communication failure: no answer, a reset or timeout, or a 5xx HTTP status.
 
@@ -190,7 +194,7 @@ class Backend:
         return result
     def get(self, project, ident):
         r=self.request('GET',f'/observations/{int(ident)}')
-        if r.get('project')!=project or r.get('scope')!='project' or r.get('type')!=TYPE: raise ValueError('Observation outside permitted scope')
+        if r.get('project')!=project or r.get('scope')!='project' or r.get('type')!=TYPE: raise InvalidRequest('Observation outside permitted scope')
         return r,json.loads(r['content'])
     def probe(self, initialize=False):
         h=self.health()
@@ -551,12 +555,12 @@ def instruction(pdir,token):
 - No additional AI sessions; no direct Engram access; no other project grants.''' 
 
 def clean(value, maximum):
-    if not isinstance(value,str) or not value.strip() or len(value.encode())>maximum or any(ord(c)<32 for c in value): raise ValueError('Invalid or oversized learning field')
-    if re.search(r'(?i)(password\s*[:=]|api[_ -]?key\s*[:=]|bearer\s+[a-z0-9._-]+|-----BEGIN|gh[pousr]_[A-Za-z0-9]+|https?://|/home/|/mnt/)',value): raise ValueError('Potentially sensitive or project-specific field')
+    if not isinstance(value,str) or not value.strip() or len(value.encode())>maximum or any(ord(c)<32 for c in value): raise InvalidRequest('Invalid or oversized learning field')
+    if re.search(r'(?i)(password\s*[:=]|api[_ -]?key\s*[:=]|bearer\s+[a-z0-9._-]+|-----BEGIN|gh[pousr]_[A-Za-z0-9]+|https?://|/home/|/mnt/)',value): raise InvalidRequest('Potentially sensitive or project-specific field')
     return value.strip()
 
 def evidence(value,repo):
-    if not isinstance(value,str) or not re.fullmatch(r'https://github\.com/'+re.escape(repo)+r'/(?:pull|issues)/[1-9]\d*(?:#(?:issuecomment|discussion_r|pullrequestreview)-?\d+)?',value,re.I): raise ValueError('Evidence must refer to an Issue or PR in this repository')
+    if not isinstance(value,str) or not re.fullmatch(r'https://github\.com/'+re.escape(repo)+r'/(?:pull|issues)/[1-9]\d*(?:#(?:issuecomment|discussion_r|pullrequestreview)-?\d+)?',value,re.I): raise InvalidRequest('Evidence must refer to an Issue or PR in this repository')
     return value
 
 def visible(entry,ident,which):
@@ -582,12 +586,12 @@ def operation(backend,g,action,arg):
                 out=proposed; seen.add(e['key']); returned.append([which,r['id']])
         g['used']+=len(json.dumps(out,ensure_ascii=False).encode())+1; return out
     if action=='record':
-        if g['records']>=3: raise ValueError('Session record limit reached')
-        if set(arg)-{'title','trigger','lesson','proof','evidence','transferable'}: raise ValueError('Unknown learning field')
+        if g['records']>=3: raise InvalidRequest('Session record limit reached')
+        if set(arg)-{'title','trigger','lesson','proof','evidence','transferable'}: raise InvalidRequest('Unknown learning field')
         title=clean(arg['title'],120); trigger=clean(arg['trigger'],150); lesson=clean(arg['lesson'],300); ref=evidence(arg['evidence'],g['repo']); proof=clean(arg['proof'],250)
         if arg.get('transferable') is True:
             repo_name=g['repo'].split('/')[-1]
-            if re.search(r'(?i)(?<![\w-])'+re.escape(repo_name)+r'(?![\w-])',title+' '+trigger+' '+lesson): raise ValueError('Shared learning must not name its source repository')
+            if re.search(r'(?i)(?<![\w-])'+re.escape(repo_name)+r'(?![\w-])',title+' '+trigger+' '+lesson): raise InvalidRequest('Shared learning must not name its source repository')
         key=hashlib.sha256(re.sub(r'\W+',' ',(trigger+' '+lesson).casefold()).strip().encode()).hexdigest()
         entry={'key':key,'title':title,'trigger':trigger,'lesson':lesson,'status':'candidate','origins':[task],'evidence':[ref],'proof':proof,'confirmations':[]}
         def insert(project):
@@ -604,49 +608,49 @@ def operation(backend,g,action,arg):
             insert(SHARED)
         g['records']+=1; return {'id':ident,'status':'candidate'}
     if action=='feedback':
-        if g['feedback']>=5: raise ValueError('Session feedback limit reached')
-        if set(arg)!={'id','scope','result','evidence','reason'} or arg['scope'] not in ('local','shared') or arg['result'] not in ('confirmed','contradicted'): raise ValueError('Invalid feedback')
+        if g['feedback']>=5: raise InvalidRequest('Session feedback limit reached')
+        if set(arg)!={'id','scope','result','evidence','reason'} or arg['scope'] not in ('local','shared') or arg['result'] not in ('confirmed','contradicted'): raise InvalidRequest('Invalid feedback')
         ref=evidence(arg['evidence'],g['repo']); reason=clean(arg['reason'],250)
-        if type(arg['id']) is not int or [arg['scope'],arg['id']] not in g.get('returned',[]): raise ValueError('Feedback requires a result returned in this session')
+        if type(arg['id']) is not int or [arg['scope'],arg['id']] not in g.get('returned',[]): raise InvalidRequest('Feedback requires a result returned in this session')
         project=local if arg['scope']=='local' else SHARED
         try: r,e=backend.get(project,arg['id'])
         except Refused as exc:
             # A learning deleted since it was returned is a refusal of this feedback, not a failing Engram: it must not
             # reach cli, which would write the failure marker for any MemoryError.
-            if exc.status==404: raise ValueError('learning no longer available') from exc
+            if exc.status==404: raise InvalidRequest('learning no longer available') from exc
             raise
-        if e['status']=='retired': raise ValueError('Retired learning cannot be revived by feedback')
-        if task in e['origins'] or any(x['task']==task for x in e['confirmations']): raise ValueError('Independent task evidence required')
+        if e['status']=='retired': raise InvalidRequest('Retired learning cannot be revived by feedback')
+        if task in e['origins'] or any(x['task']==task for x in e['confirmations']): raise InvalidRequest('Independent task evidence required')
         e['confirmations'].append({'task':task,'result':arg['result'],'evidence':ref,'reason':reason if project==local else 'Evidence reported by independent task'})
         if arg['result']=='contradicted': e['status']='retired'
         elif project==local: e['status']='confirmed'
         elif any(x.split(':',1)[0]!=g['repo'].lower() for x in e['origins']): e['status']='shared'
         backend.save(project,e['key'],r['title'],e); g['feedback']+=1; return {'id':r['id'],'status':e['status']}
-    raise ValueError('Unknown memory action')
+    raise InvalidRequest('Unknown memory action')
 
 def cli():
     p=argparse.ArgumentParser(); p.add_argument('--grant',required=True); p.add_argument('--token',required=True); p.add_argument('action',choices=['search','record','feedback']); p.add_argument('query',nargs='?'); a=p.parse_args()
     path=Path(a.grant).resolve(); state=path.parent.parent.parent; root=state/'memory'
-    if path.name!='memory-grant.json' or path.parent.parent.name!='projects' or state!=ROOT/'state': raise ValueError('Invalid controller grant path')
+    if path.name!='memory-grant.json' or path.parent.parent.name!='projects' or state!=ROOT/'state': raise InvalidRequest('Invalid controller grant path')
     name=path.parent.name
     # Before activation the grant row and counters do not exist yet: refuse as a non-MemoryError, never touch `failure`.
-    if migration_pending(state): raise ValueError(MIGRATION_PENDING)
+    if migration_pending(state): raise InvalidRequest(MIGRATION_PENDING)
     # Lock order: adapter.lock flock first, then each short DB transaction. No transaction is held across Engram I/O.
     with (root/'adapter.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         store=storage.Store(state/storage.DB_NAME)
         try:
             g=store.load_memory_grant(name)
-            if g is None or not secrets.compare_digest(g['token'],a.token): raise ValueError('Invalid session grant')
-            if g['kind']=='selection': raise ValueError('No learning during selection')
+            if g is None or not secrets.compare_digest(g['token'],a.token): raise InvalidRequest('Invalid session grant')
+            if g['kind']=='selection': raise InvalidRequest('No learning during selection')
             if root.joinpath('failure').exists(): raise MemoryError('Memory blocked')
             b=Backend(socket_path())
             if a.action=='search': arg=a.query
             else:
                 raw=sys.stdin.read(4097)
-                if len(raw)>4096: raise ValueError('Input too large')
+                if len(raw)>4096: raise InvalidRequest('Input too large')
                 arg=json.loads(raw)
-                if not isinstance(arg,dict): raise ValueError('JSON object required')
+                if not isinstance(arg,dict): raise InvalidRequest('JSON object required')
             try: result=operation(b,g,a.action,arg)
             except MemoryError as exc:
                 record_failure(root/'failure',transient=isinstance(exc,Unavailable)); raise
@@ -715,8 +719,8 @@ SUMMARY_SQL = ', '.join(SUMMARY_COLUMNS)
 DETAIL_SQL = ', '.join(DETAIL_COLUMNS)
 MIGRATING = ('memory store unavailable: the controller database is missing or a state migration is in progress; '
              'start the controller once or retry after the update finishes')
-FAILED = ('memory writes are refused while state/memory/failure exists; recover Engram from the Engram section of '
-          'the Troubleshooting page before editing or deleting learning')
+FAILED = ('memory writes are refused while state/memory/failure exists; the controller clears it when its Engram '
+          'recovery check succeeds, otherwise fix the named cause, then run autocontroller start')
 
 class StoreUnavailable(MemoryError):
     """The memory store cannot be read or written from the web path: missing, unreadable, migrating or failure-marked."""
@@ -725,17 +729,17 @@ def valid_scope(value):
     return isinstance(value,str) and (value==SHARED or bool(REPO_SCOPE.fullmatch(value)))
 
 def _check_scope(scope):
-    if not valid_scope(scope): raise ValueError('invalid memory scope')
+    if not valid_scope(scope): raise InvalidRequest('invalid memory scope')
 
 MAX_PAGE=10**6 # offset (page-1)*page_size stays far inside int64
 MAX_IDENT=2**63-1 # SQLite integer bound; larger ids would overflow when bound
 
 def _ident(value):
-    if type(value) is not int or not 1<=value<=MAX_IDENT: raise ValueError('observation id must be a positive whole number')
+    if type(value) is not int or not 1<=value<=MAX_IDENT: raise InvalidRequest('observation id must be a positive whole number')
     return value
 
 def _revision(value):
-    if type(value) is not int or value<0: raise ValueError('revision must be a whole number of 0 or more')
+    if type(value) is not int or value<0: raise InvalidRequest('revision must be a whole number of 0 or more')
     return value
 
 def _casefold(value):
@@ -810,7 +814,7 @@ def _detail(row):
 
 def _query(value):
     if not isinstance(value,str) or len(value.encode())>BROWSE_QUERY_MAX or any(ord(c)<32 or ord(c)==127 for c in value):
-        raise ValueError(f'search must be text of at most {BROWSE_QUERY_MAX} bytes without control characters')
+        raise InvalidRequest(f'search must be text of at most {BROWSE_QUERY_MAX} bytes without control characters')
     return value.strip() or None
 
 def _like(text):
@@ -844,10 +848,10 @@ def browse(state,*,scope=None,status=None,query=None,page=1,page_size=BROWSE_PAG
     Server-side pagination: COUNT and LIMIT/OFFSET run in one read snapshot, so the total matches the page.
     """
     if scope is not None: _check_scope(scope)
-    if status is not None and status not in STATUSES: raise ValueError('status must be candidate, confirmed, shared or retired')
+    if status is not None and status not in STATUSES: raise InvalidRequest('status must be candidate, confirmed, shared or retired')
     if query is not None: query=_query(query)
-    if type(page) is not int or not 1<=page<=MAX_PAGE: raise ValueError(f'page must be a whole number from 1 to {MAX_PAGE}')
-    if type(page_size) is not int or not 1<=page_size<=BROWSE_PAGE_MAX: raise ValueError(f'page_size must be 1..{BROWSE_PAGE_MAX}')
+    if type(page) is not int or not 1<=page<=MAX_PAGE: raise InvalidRequest(f'page must be a whole number from 1 to {MAX_PAGE}')
+    if type(page_size) is not int or not 1<=page_size<=BROWSE_PAGE_MAX: raise InvalidRequest(f'page_size must be 1..{BROWSE_PAGE_MAX}')
     conn=_store_connection(state)
     try:
         conn.execute('BEGIN')
@@ -904,15 +908,15 @@ def _observation(backend,scope,ident,revision=None):
 def _editable(doc):
     entry=_entry(doc.get('content'))
     if entry is None or _status(entry)=='unknown' or not isinstance(entry.get('key'),str):
-        raise ValueError('this learning cannot be edited: its stored content is unreadable')
+        raise InvalidRequest('this learning cannot be edited: its stored content is unreadable')
     return entry
 
 def _edit_fields(scope,body):
-    if not isinstance(body,dict): raise ValueError('edit body must be a JSON object')
+    if not isinstance(body,dict): raise InvalidRequest('edit body must be a JSON object')
     if set(body)-{'revision','title','trigger','lesson','proof'} or not {'revision','title','trigger','lesson'}<=set(body):
-        raise ValueError('edit needs revision, title, trigger and lesson; proof is optional and only for local learning')
+        raise InvalidRequest('edit needs revision, title, trigger and lesson; proof is optional and only for local learning')
     _revision(body['revision'])
-    if scope==SHARED and 'proof' in body: raise ValueError('shared learning has no proof to edit')
+    if scope==SHARED and 'proof' in body: raise InvalidRequest('shared learning has no proof to edit')
     fields={name:clean(body[name],EDIT_LIMITS[name]) for name in ('title','trigger','lesson')}
     if 'proof' in body: fields['proof']=clean(body['proof'],EDIT_LIMITS['proof'])
     return fields
