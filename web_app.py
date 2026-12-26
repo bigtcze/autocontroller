@@ -12,6 +12,7 @@ import threading
 import hmac
 import ipaddress
 import json
+import os
 import re
 import sys
 import time
@@ -825,6 +826,18 @@ class _CsrfFailed(Exception):
     pass
 
 
+def _static_file(root: str, path: str) -> str | None:
+    """The real file for a request path under the resolved root, or None. Containment is checked on the resolved
+    path before any file access, so '..', absolute paths and symlinks cannot reach a file outside root."""
+    try:
+        target = os.path.realpath(os.path.join(root, path))
+    except (ValueError, OSError):  # for example a NUL byte: not a file
+        return None
+    if target.startswith(root + os.sep) and os.path.isfile(target):
+        return target
+    return None
+
+
 def create_app(install_root: Path, web: dict) -> FastAPI:
     state = mgmt.web_state_dir(install_root)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1493,17 +1506,11 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     async def gui(path: str):
         if path == 'api' or path.startswith('api/'):
             return _error(404, 'not_found', 'no such API route')
-        index = dist / 'index.html'
-        if not index.is_file():
+        root = os.path.realpath(dist)
+        index = _static_file(root, 'index.html')
+        if index is None:
             return HTMLResponse(GUI_NOT_INSTALLED)
-        root = dist.resolve()
-        try:
-            target = (dist / path).resolve() if path else index
-            if target.is_file() and target.is_relative_to(root):
-                return FileResponse(target)
-        except (ValueError, OSError):  # for example a NUL byte or an over-long name: not a file, so index.html
-            pass
-        return FileResponse(index)
+        return FileResponse(_static_file(root, path) or index)
 
     return app
 
