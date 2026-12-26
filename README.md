@@ -12,6 +12,7 @@ Unlike coding assistants that require continuous interaction, AutoController run
 
 ![AutoController Overview on a 1280 by 800 desktop browser: full sidebar navigation, four status cards for controller, runtime, web service and version, five synthetic example projects in Running, Verifying, Recovering, Due and Disabled states, and the Engram memory and runtime cards](docs/images/autocontroller-overview.png)
 
+<img src="docs/images/autocontroller-overview-phone.png" alt="AutoController Overview on a 390 by 844 phone: the four status cards, then the synthetic example projects in a single column with their Running, Verifying and Recovering labels visible, navigation collapsed behind the menu button" width="260">
 
 ## Features
 

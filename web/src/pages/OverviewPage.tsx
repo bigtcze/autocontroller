@@ -63,7 +63,7 @@ export function OverviewPage() {
   };
 
   return (
-    <Stack gap="xl">
+    <Stack gap="lg">
       <Group justify="space-between" align="center">
         <Title order={2}>{t('overview.title')}</Title>
         <Group gap="xs">
