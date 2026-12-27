@@ -268,7 +268,7 @@ describe('app-wide Apply bar', () => {
     expect(screen.queryByText(REFUSED)).toBeNull();
   });
 
-  it('a save made right after an Apply is accepted keeps the launch pending while the re-read is in flight (defect 4)', async () => {
+  it('a save made right after an Apply is accepted keeps the launch pending while the re-read is in flight', async () => {
     // The post-accept status re-read is held. A save lands meanwhile: its status refresh must not cancel that read, or the
     // bar would show "did not record an outcome" for a launch that is still being confirmed.
     let slow = false;
@@ -301,7 +301,7 @@ describe('app-wide Apply bar', () => {
     expect(screen.queryByText(/Applying all pending changes/)).not.toBeNull();
   });
 
-  it('a read that started before a save and answers after it does not establish the cover (defect 1)', async () => {
+  it('a read that started before a save and answers after it does not establish the cover', async () => {
     // The first status read is in flight when the save is made, and answers after it with the state from before an apply
     // that finished ahead of the save. Taken as the cover, that apply would look newer and clear the prompt.
     let releaseFirst!: () => void;
@@ -333,7 +333,7 @@ describe('app-wide Apply bar', () => {
     expect(lastQueryClient()?.getQueryData<ApplyIntent>(APPLY_INTENT_KEY)?.awaiting).toBe(true);
   });
 
-  it('an identical body answered after a save still lets the cover be established (defect 1, the stamp changes the data)', async () => {
+  it('an identical body answered after a save still lets the cover be established (the stamp changes the data)', async () => {
     // The save sequence is stamped on each read. A read started after the save returns the same body as before, and it
     // still counts: a later record different from the cover clears the prompt.
     const body = status({ pending: { config: false, roles: false, providers: false }, apply: { record: APPLIED_OLD, unit: { state: 'inactive' } } });
@@ -369,7 +369,7 @@ describe('app-wide Apply bar', () => {
     { label: 'failed launch, then a save, then a CLI success', launchFirst: true },
     // An outside apply seen running after the save (adopted here), then applied with every flag false.
     { label: 'adopted CLI apply after the save', launchFirst: false },
-  ])('a finished apply that began after a save clears the prompt, whether this tab launched it or not: $label (defect 2)', async ({ launchFirst }) => {
+  ])('a finished apply that began after a save clears the prompt, whether this tab launched it or not: $label', async ({ launchFirst }) => {
     let now = status({ apply: { record: APPLIED_OLD, unit: { state: 'inactive' } } });
     mockApi({
       ...SIGNED_IN,
@@ -398,6 +398,12 @@ describe('app-wide Apply bar', () => {
     await userEvent.type(poll, '600');
     await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
     await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
+    if (!launchFirst) {
+      // The CLI apply that began after the save is seen running, so this tab adopts it.
+      now = status({ apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'active' } } });
+      await act(async () => { await lastQueryClient()?.invalidateQueries({ queryKey: ['status'] }); });
+      await waitFor(() => expect(lastQueryClient()?.getQueryData<ApplyIntent>(APPLY_INTENT_KEY)?.launched).toBe(true));
+    }
     // The CLI apply that began after the save finishes: applied, with every flag false.
     now = status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } });
     await act(async () => { await lastQueryClient()?.invalidateQueries({ queryKey: ['status'] }); });
@@ -408,7 +414,7 @@ describe('app-wide Apply bar', () => {
   it.each([
     { code: 503, error: 'runtime_unavailable', text: /The AI runtime is not reachable/ },
     { code: 409, error: 'busy', text: new RegExp(REFUSED.replace(/\./g, '\\.')) },
-  ])('an Apply refused on an adopted interrupted view shows its refusal ($code), and it stays visible (defect 3)', async ({ code, error, text }) => {
+  ])('an Apply refused on an adopted interrupted view shows its refusal ($code), and it stays visible', async ({ code, error, text }) => {
     // A CLI run is interrupted (record applying, unit inactive): adopted here, the view stays interrupted. This tab's own
     // Apply is then refused. The refusal must show, not be cleared because the view is interrupted.
     const { calls } = mockApi({
@@ -427,7 +433,7 @@ describe('app-wide Apply bar', () => {
   });
 
   it('a refused launch is cleared once a status read shows the apply is no longer pending', async () => {
-    // Verifier case: 409, then the status jumps straight to applied (no running state seen). The refusal is shown while
+    // 409, then the status jumps straight to applied (no running state seen). The refusal is shown while
     // the status still reads pending, then the read that shows the apply finished clears it: no refusal survives beside
     // a view that no longer offers a launch.
     let applied = false;

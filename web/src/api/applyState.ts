@@ -6,7 +6,8 @@ import type { StatusResponse } from './client';
  * kept apart:
  * - The launch: `launched` and `baseline` only compare an Apply's outcome. `baseline` is the record identity seen just
  *   before the Apply (`null` = no record). Only a record that changed from it is that Apply's outcome.
- * - The save: `awaiting` says a save needs Apply, even when the pending flags read false (controller stopped, or runtime
+ * - The save: `awaiting` says a save needs Apply, even when the pending flags read false (controller stopped, or
+ * runtime
  *   not live). `seq` counts saves. `cover` is the record identity seen after the latest save (`undefined` = not
  *   established yet, `null` = no record). Only a finished apply that differs from `cover` can clear `awaiting`.
  */
@@ -79,8 +80,10 @@ export function markIfPending(queryClient: QueryClient, write: unknown) {
 }
 
 /**
- * Clears `awaiting` when the snapshot was read after the latest save, `cover` is established, the record is `applied` with an identity different from `cover`, the
- * unit is readable and not running, and every pending flag is exactly false. It is independent of the launch: a finished
+ * Clears `awaiting` when the snapshot was read after the latest save, `cover` is established, the record is `applied`
+ * with an identity different from `cover`, the
+ * unit is readable and not running, and every pending flag is exactly false. It is independent of the launch: a
+ * finished
  * apply that began after the save is proof whether this tab launched it or not. An unknown flag, an unknown unit, or an
  * unestablished `cover` keeps the prompt.
  */
@@ -116,7 +119,8 @@ export function acceptApply(queryClient: QueryClient, baseline: string | null, s
 }
 
 /**
- * An apply this session did not launch is running (a reload, the CLI, or another tab). Adopt it, so its outcome is shown
+ * An apply this session did not launch is running (a reload, the CLI, or another tab). Adopt it, so its outcome is
+ * shown
  * and its data refreshed. Only an `applying` record is adopted: an `applied` or `failed` record that is already written
  * stays a past outcome, so it cannot turn into a false "no outcome".
  */
@@ -236,7 +240,8 @@ export function applyView(status: StatusResponse | undefined, intent: ApplyInten
   if (fresh && record?.status === 'applied') {
     return { kind: 'done', message: record.message };
   }
-  // A failure of an apply launched or adopted here stays visible until a new Apply or a reload. The settled rule applies
+  // A failure of an apply launched or adopted here stays visible until a new Apply or a reload. The settled rule
+  // applies
   // only after a reload (the unlaunched branch above).
   if (fresh && record?.status === 'failed') {
     return { kind: 'failed', message: record.message };

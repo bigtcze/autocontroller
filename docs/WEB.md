@@ -789,10 +789,10 @@ snapshot, not from the click alone:
   offers **Read status again**. It never reports success, and it does not launch without a status snapshot.
 
 A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
-apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is
-returned while the apply unit is loaded, or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an
-uninstall), so a second apply is never queued behind a running one. The lock is probed without waiting. An interrupted apply leaves the lock free, so Apply can be
-retried.
+apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is returned
+while the apply unit is loaded, or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an uninstall),
+so a second apply is never queued behind a running one. The lock is probed without waiting. An interrupted apply leaves
+the lock free, so Apply can be retried.
 
 - **Via CLI:** `autocontroller apply` (confirmation, or `--yes`). It refuses inside an agent session and runs under the
   lifecycle lock.
@@ -822,10 +822,10 @@ at once, and a successful reload clears `pending.providers`.
 
 The flags can read false while a save still needs Apply (the controller is stopped, or the runtime is not live). So the
 web UI also remembers, in memory for the signed-in session, that a settings, role or provider write said it takes effect
-after Apply. A save that needs Apply is cleared only by an apply that is proven to cover it: a finished apply whose record
-is newer than the one seen after the save, on a readable and inactive unit, with every pending flag exactly false. An
-apply this tab launched clears its own save when no save came after its click. An `unknown` flag or unit never clears
-it. When in doubt the prompt stays. After a reload only the status flags are used.
+after Apply. A save that needs Apply is cleared only by an apply that is proven to cover it: a finished apply whose
+record is newer than the one seen after the save, on a readable and inactive unit, with every pending flag exactly
+false. An apply this tab launched clears its own save when no save came after its click. An `unknown` flag or unit never
+clears it. When in doubt the prompt stays. After a reload only the status flags are used.
 
 ## Limitations
 

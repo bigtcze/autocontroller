@@ -38,7 +38,7 @@ function intentOf(client: QueryClient): ApplyIntent {
 
 describe('apply intent: save cover and launch baseline', () => {
   it('a save resets only the cover: an Apply in progress keeps the record it compares against', () => {
-    // Defect 2 (the separation): a save made during this tab's launch must not discard that launch's baseline.
+    // A save made during this tab's launch must not discard that launch's baseline.
     const client = new QueryClient();
     markApplyNeeded(client);
     acceptApply(client, 'old', intentOf(client).seq);
@@ -50,7 +50,7 @@ describe('apply intent: save cover and launch baseline', () => {
   // finished apply. Its stamp is the older sequence. A snapshot with no stamp (never read through useStatus) is not
   // eligible either.
   it.each([
-    // Defect 1 and the verifier's case: a read started before the save, answering after it with a finished apply.
+    // A read started before the save, answering after it with a finished apply.
     { label: 'pre-save stamp', snapshot: stamped(0, { apply: { record: APPLIED, unit: { state: 'inactive' } } }) },
     // The same read with no stamp at all.
     { label: 'no stamp', snapshot: status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }) },
@@ -75,7 +75,7 @@ describe('apply intent: save cover and launch baseline', () => {
     expect(intentOf(client).awaiting).toBe(false);
   });
 
-  it('a finished apply that began after the save clears it, after a failed launch here and a saved fix (defect 2)', () => {
+  it('a finished apply that began after the save clears it, after a failed launch here and a saved fix', () => {
     // The failed launch (accepted, then a failed record), the operator saves a fix, then a CLI apply that started after
     // the save succeeds. The prompt must clear although this tab launched an earlier apply.
     const client = new QueryClient();
@@ -88,7 +88,7 @@ describe('apply intent: save cover and launch baseline', () => {
     expect(intentOf(client).awaiting).toBe(false);
   });
 
-  it('a save with an adopted apply in progress clears when that apply then succeeds (defect 2)', () => {
+  it('a save with an adopted apply in progress clears when that apply then succeeds', () => {
     // Cover t0, a CLI apply seen running at t1 (adopted: launched, baseline t1), then applied at t2 with every flag false.
     const client = new QueryClient();
     markApplyNeeded(client);
