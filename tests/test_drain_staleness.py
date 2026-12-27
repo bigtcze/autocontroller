@@ -13,12 +13,13 @@ import time
 import unittest
 from pathlib import Path
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303; must precede the controller load below)
+
 DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DIR))
 spec = importlib.util.spec_from_file_location('controller_stale', DIR / 'autonomy-controller.py')
 ctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ctl)
-import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import lifecycle as lc  # noqa: E402
 import lifecycle_service  # noqa: E402
 import controller_activation  # noqa: E402

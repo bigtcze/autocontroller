@@ -12,6 +12,7 @@ Script mode also has no repository root on sys.path (modules such as dco.py sit 
 That is the only sys.path rule: every test module already relied on the repository root, and it now gets it in
 every invocation form.
 """
+
 import os
 import sys
 
@@ -19,8 +20,8 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-AMBIENT_PREFIXES = ('AUTOCONTROLLER_', 'AUTONOMY_', 'OPENCODE_', 'ENGRAM_')
-AMBIENT_NAMES = frozenset({'OPENCODE'})
+AMBIENT_PREFIXES = ("AUTOCONTROLLER_", "AUTONOMY_", "OPENCODE_", "ENGRAM_")
+AMBIENT_NAMES = frozenset({"OPENCODE"})
 
 
 def is_ambient(name: str) -> bool:
