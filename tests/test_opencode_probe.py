@@ -33,6 +33,8 @@ class ProbeAdapterTests(unittest.TestCase):
         self.messages = []
         self.inbox = []
         self.events = []
+        # The durable replay is synchronized (ends with log.synced) unless a test models a partial replay.
+        self.synced = True
         self.prompts = []
         self.config_overlays = []
         self.plugin_override = None
@@ -133,7 +135,8 @@ class ProbeAdapterTests(unittest.TestCase):
             marker = {'type': 'log.synced', 'aggregateID': SESSION_ID}
             if self.events:
                 marker['seq'] = self.events[-1]['durable']['seq']
-            sse = ''.join(f'data: {json.dumps(row)}\n\n' for row in [*self.events, marker])
+            rows = [*self.events, marker] if self.synced else list(self.events)
+            sse = ''.join(f'data: {json.dumps(row)}\n\n' for row in rows)
             return subprocess.CompletedProcess(argv, 0, sse, '')
         elif path == f'/api/session/{SESSION_ID}/model' and method == 'POST':
             self.session['model'] = payload['model']
@@ -402,6 +405,106 @@ class ProbeAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.adapter.submit(MODEL, SESSION_ID, TURN_ID)
         self.assertEqual(self.prompts, [])
+
+    def finish_empty(self, outcome='succeeded', error=None, busy=1, idle=2):
+        """A completed probe whose synchronized replay is empty (issue #305); only the session and rows remain."""
+        self.ensure()
+        self.session.update(outcome=outcome, time={'busy': busy, 'idle': idle})
+        idle_row = {'id': 'msg_idle', 'type': 'idle', 'outcome': outcome}
+        if error:
+            idle_row['error'] = error
+        self.messages = [idle_row,
+                         {'id': 'msg_answer', 'type': 'assistant', 'model': self.model, 'finish': 'stop',
+                          'time': {'completed': 2}, 'content': [{'type': 'text', 'text': 'OK'}]},
+                         {'id': TURN_ID, 'type': 'user', 'text': PROBE_TEXT}]
+
+    def test_empty_replay_completed_probe_is_terminal_succeeded(self):
+        # Regression (issue #305): an empty synchronized replay used to stay uncertain forever.
+        self.finish_empty()
+        self.assertEqual(self.reconcile(), {'state': 'terminal', 'outcome': 'succeeded', 'response_model': MODEL[1],
+                                            'response_provider': MODEL[0], 'response_variant': MODEL[2],
+                                            'response_turn_id': TURN_ID})
+
+    def test_empty_replay_failed_probe_uses_the_idle_row_error_type(self):
+        self.finish_empty('failed', {'type': 'provider.rate-limit', 'status': 429})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'quota'))
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: provider.rate-limit')
+
+    def test_empty_replay_failed_probe_without_typed_error_is_other(self):
+        self.finish_empty('failed', {'message': 'no type'})
+        got = self.reconcile()
+        self.assertEqual((got['state'], got['outcome']), ('terminal', 'other'))
+        self.assertEqual(self.adapter.diagnostic, 'probe failed: unrecognized error')
+
+    def test_empty_replay_interrupted_probe_is_terminal_interrupted(self):
+        self.finish_empty('interrupted')
+        self.assertEqual(self.reconcile()['outcome'], 'interrupted')
+
+    def test_empty_replay_shutdown_claim_stays_active(self):
+        # A shutdown interrupt writes no idle row and keeps the claim: busy is set, idle and outcome are not.
+        self.ensure()
+        self.session.update(time={'busy': 1})
+        self.messages = [{'id': TURN_ID, 'type': 'user', 'text': PROBE_TEXT}]
+        self.assertEqual(self.reconcile()['state'], 'active')
+
+    def test_empty_replay_without_any_execution_is_absent_only_when_untouched(self):
+        self.ensure()
+        self.messages = []
+        self.assertEqual(self.reconcile()['state'], 'absent')
+        self.messages = [{'id': 'msg_model', 'type': 'model.selected'}]
+        self.assertEqual(self.reconcile()['state'], 'absent')
+
+    def test_empty_replay_ambiguous_evidence_is_uncertain(self):
+        cases = {
+            'turn row without execution': lambda: (
+                self.ensure(), self.messages.__setitem__(slice(None), [{'id': TURN_ID, 'type': 'user',
+                                                                        'text': PROBE_TEXT}])),
+            'idle row without execution': lambda: (
+                self.ensure(), self.messages.__setitem__(slice(None), [{'id': 'msg_idle', 'type': 'idle',
+                                                                        'outcome': 'succeeded'}])),
+            'busy after idle': lambda: self.finish_empty(busy=5, idle=2),
+            'idle without busy': lambda: (self.finish_empty(), self.session['time'].pop('busy')),
+            'non-positive timestamp': lambda: self.finish_empty(busy=0),
+            'unknown outcome': lambda: self.finish_empty('exploded'),
+            'other model': lambda: (self.finish_empty(), self.session.update(model={'providerID': 'other',
+                                                                                  'id': MODEL[1]})),
+            'duplicate idle rows': lambda: (self.finish_empty(),
+                                            self.messages.insert(1, {'id': 'msg_old', 'type': 'idle',
+                                                                     'outcome': 'succeeded'})),
+            'newest idle disagrees with session': lambda: (self.finish_empty(),
+                                                           self.messages[0].update(outcome='failed')),
+            'wrong probe text': lambda: (self.finish_empty(), self.messages[2].update(text='Something else')),
+            'wrong turn id': lambda: (self.finish_empty(), self.messages[2].update(id='msg_other')),
+            'no completed assistant answer': lambda: (self.finish_empty(), self.messages[1].pop('time')),
+            'empty assistant text': lambda: (self.finish_empty(), self.messages[1].update(content=[])),
+            # An interrupted terminal is still a turn claim: identity is checked before the outcome is trusted.
+            'interrupted with wrong turn id': lambda: (self.finish_empty('interrupted'),
+                                                       self.messages[2].update(id='msg_other')),
+            'interrupted with wrong probe text': lambda: (self.finish_empty('interrupted'),
+                                                          self.messages[2].update(text='Something else')),
+            'interrupted without the user row': lambda: (self.finish_empty('interrupted'), self.messages.pop()),
+        }
+        for name, arrange in cases.items():
+            with self.subTest(case=name):
+                self.session = None
+                arrange()
+                self.assertEqual(self.reconcile()['state'], 'uncertain')
+                self.assertIsNone(self.reconcile()['response_turn_id'])
+
+    def test_unsynchronized_empty_log_never_reaches_the_empty_replay_fallback(self):
+        # A replay without its log.synced marker is not proof of no events: it must fail closed even when the
+        # session and messages look exactly like a completed probe (which would otherwise be a false success).
+        self.finish_empty()
+        self.synced = False
+        with self.assertRaisesRegex(RuntimeError, 'did not synchronize'):
+            self.reconcile()
+
+    def test_empty_replay_is_only_a_fallback_for_a_synchronized_empty_log(self):
+        # A populated log is still judged by its own events: an extra unmatched event keeps the strict checks.
+        self.finish_empty()
+        self.event('inbox.enqueued', inboxID='msg_later')
+        self.assertEqual(self.reconcile()['state'], 'uncertain')
 
     def _project_route(self, name, **overrides):
         """A project with its own effective route for the same provider ID (example data only).

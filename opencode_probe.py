@@ -57,6 +57,10 @@ def _native_not_found(stdout: str) -> bool:
     return isinstance(doc, dict) and doc.get("_tag") == "AgentNotFoundError"
 
 
+def _timestamp(value: Any) -> bool:
+    return type(value) in (int, float) and value > 0
+
+
 def _recorded(method):
     """Keep a sanitized reason for the latest failed adapter operation.
 
@@ -607,6 +611,8 @@ class ProbeAdapter:
         events = self._log(session_id)
         if inbox:
             return observation("active" if any(row.get("id") == turn_id for row in inbox) else "uncertain")
+        if not events:
+            return self._empty_replay(model, session, messages, turn_id)
         terminal_types = {f"session.execution.{outcome}": outcome
                           for outcome in ("succeeded", "failed", "interrupted")}
         executions = [(i, event) for i, event in enumerate(events) if event["type"].startswith("session.execution.")]
@@ -636,34 +642,79 @@ class ProbeAdapter:
             return observation("uncertain")
         if any(event["type"] == "session.inbox.enqueued" for event in events[matched[0] + 1:]):
             return observation("uncertain")
+        return self._settled(messages, turn_id, model, outcome, terminal["data"].get("error"))
+
+    def _settled(self, messages: list[dict[str, Any]], turn_id: str, model: tuple[str, str, str], outcome: str,
+                 error: Any) -> dict[str, Any]:
+        """The verdict for a turn whose terminal outcome is already confirmed: shared by both replay paths."""
         if outcome == "interrupted":
-            return observation("terminal", "interrupted")
+            return self._observation("terminal", "interrupted")
+        user = self._settled_turn(messages, turn_id, outcome)
+        if user is None:
+            return self._observation("uncertain")
+        if outcome == "failed":
+            return self._failure(error)
+        if not self._completed_answer(messages, user, model):
+            return self._observation("uncertain")
+        return self._observation("terminal", "succeeded", model[1], model[0], model[2], turn_id)
+
+    def _empty_replay(self, model: tuple[str, str, str], session: dict[str, Any], messages: list[dict[str, Any]],
+                      turn_id: str) -> dict[str, Any]:
+        """A synchronized replay with no events at all (issue #305).
+
+        OpenCode can leave a finished probe's experimental log empty, so the session's own terminal fields and
+        its newest message rows are the evidence. The identity, ordering, outcome and answer checks are the ones a
+        populated replay uses. Every partial or conflicting record stays uncertain, and a shutdown claim stays active.
+        """
+        times = session.get("time") if isinstance(session.get("time"), dict) else {}
+        idle, busy, outcome = times.get("idle"), times.get("busy"), session.get("outcome")
+        if outcome is None and idle is None and busy is None:
+            # Nothing ran for this session. A turn or terminal row without any execution record is conflicting.
+            conflict = any(row.get("id") == turn_id or row.get("type") == "idle" for row in messages)
+            return self._observation("uncertain" if conflict else "absent")
+        if not _timestamp(busy) or (idle is not None and not _timestamp(idle)):
+            return self._observation("uncertain")
+        if outcome is None:
+            # A claim with no terminal row: a shutdown interrupt writes no idle row and keeps the claim.
+            return self._observation("active" if idle is None else "uncertain")
+        if (outcome not in {"succeeded", "failed", "interrupted"} or not _timestamp(idle) or busy > idle
+                or not self._model_matches(session.get("model"), model)
+                or sum(row.get("type") == "idle" for row in messages) != 1
+                # Exact turn identity and text come before any terminal outcome, interrupted included.
+                or self._settled_turn(messages, turn_id, outcome) is None):
+            return self._observation("uncertain")
+        # The newest idle row carries the failure's error (2.5.1 message-updater: idle("failed", error)).
+        return self._settled(messages, turn_id, model, outcome, messages[0].get("error"))
+
+    @staticmethod
+    def _settled_turn(messages: list[dict[str, Any]], turn_id: str, outcome: str | None) -> int | None:
+        """Index of this probe's user row when the newest row is its own terminal idle with ``outcome``."""
         user = next((i for i, row in enumerate(messages) if row.get("type") == "user"), None)
         if (user is None or messages[user].get("id") != turn_id or messages[user].get("text") != PROBE_TEXT
-                or not user or messages[0].get("type") != "idle" or messages[0].get("outcome") != outcome):
-            return observation("uncertain")
-        if any(row.get("type") == "idle" for row in messages[1:user]):
-            return observation("uncertain")
-        if outcome == "failed":
-            # Identity, ordering and outcome checks have passed, so a failed execution is a confirmed stop.
-            # A missing or non-string error type is still "other" (never ambiguous) and gets a generic reason.
-            error = terminal["data"].get("error")
-            kind = error.get("type") if isinstance(error, dict) else None
-            if not isinstance(kind, str):
-                self.diagnostic = _UNRECOGNIZED_DIAGNOSTIC
-                return observation("terminal", "other")
-            self.diagnostic = (f"probe failed: {kind}" if _ERROR_TYPE_PATTERN.fullmatch(kind)
-                               else _UNRECOGNIZED_DIAGNOSTIC)
-            return observation("terminal", "quota" if kind in QUOTA_ERROR_TYPES else "other")
+                or messages[0].get("type") != "idle" or messages[0].get("outcome") != outcome
+                or any(row.get("type") == "idle" for row in messages[1:user])):
+            return None
+        return user
+
+    def _completed_answer(self, messages: list[dict[str, Any]], user: int, model: tuple[str, str, str]) -> bool:
         assistant = next((row for row in messages[1:user] if row.get("type") == "assistant"), None)
-        if (not assistant or not self._model_matches(assistant.get("model"), model)
-                or assistant.get("finish") != "stop" or not isinstance(assistant.get("time"), dict)
-                or type(assistant["time"].get("completed")) not in (int, float)
-                or not isinstance(assistant.get("content"), list)
-                or not any(isinstance(c, dict) and c.get("type") == "text"
-                           and isinstance(c.get("text"), str) and c["text"].strip() for c in assistant["content"])):
-            return observation("uncertain")
-        return observation("terminal", "succeeded", model[1], model[0], model[2], turn_id)
+        return bool(assistant and self._model_matches(assistant.get("model"), model)
+                    and assistant.get("finish") == "stop" and isinstance(assistant.get("time"), dict)
+                    and type(assistant["time"].get("completed")) in (int, float)
+                    and isinstance(assistant.get("content"), list)
+                    and any(isinstance(c, dict) and c.get("type") == "text"
+                            and isinstance(c.get("text"), str) and c["text"].strip() for c in assistant["content"]))
+
+    def _failure(self, error: Any) -> dict[str, Any]:
+        """A confirmed failed execution: its typed error decides quota or other. Identity has already passed."""
+        # A missing or non-string error type is still "other" (never ambiguous) and gets a generic reason.
+        kind = error.get("type") if isinstance(error, dict) else None
+        if not isinstance(kind, str):
+            self.diagnostic = _UNRECOGNIZED_DIAGNOSTIC
+            return self._observation("terminal", "other")
+        self.diagnostic = (f"probe failed: {kind}" if _ERROR_TYPE_PATTERN.fullmatch(kind)
+                           else _UNRECOGNIZED_DIAGNOSTIC)
+        return self._observation("terminal", "quota" if kind in QUOTA_ERROR_TYPES else "other")
 
     @staticmethod
     def _observation(state: str, outcome: str | None = None, response_model: str | None = None,

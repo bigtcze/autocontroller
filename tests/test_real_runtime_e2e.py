@@ -833,6 +833,16 @@ class ProbeRequestTests(_Base):
             # Wait until the probe session has no execution in flight, so a further model turn would be recorded.
             while session_id in _data(self.rt, '/api/session/active') and time.monotonic() < deadline:
                 time.sleep(0.2)
+            # Issue #305: the terminal fields are written after the claim is released; wait for them, never sleep.
+            while time.monotonic() < deadline:
+                session = _data(self.rt, f'/api/session/{session_id}')
+                if session.get('outcome') is not None and (session.get('time') or {}).get('idle') is not None:
+                    break
+                time.sleep(0.2)
+            # Issue #305: this completed probe's durable replay is exactly empty (synchronized, zero events), and
+            # reconciliation confirms the turn from the session and its message rows.
+            self.assertEqual(adapter._log(session_id), [], 'the probe replay is synchronized and empty')
+            observation = adapter.reconcile(self.MODEL, session_id, turn_id)
 
         probes = self._probe_requests()
         self.assertEqual(len(probes), 1, 'exactly one probe model request reached the provider')
@@ -841,6 +851,9 @@ class ProbeRequestTests(_Base):
         self.assertFalse(body.get('tools'), 'the deny-all probe offers the model no tools')
         self.assertEqual(body['messages'][-1]['role'], 'user', 'the request does not end with an assistant prefill')
         self.assertIn(opencode_probe.PROBE_TEXT, json.dumps(body['messages'][-1]))
+        self.assertEqual(observation, {'state': 'terminal', 'outcome': 'succeeded', 'response_model': 'fixture',
+                                       'response_provider': 'fixture', 'response_variant': 'default',
+                                       'response_turn_id': turn_id})
         self.rt.assert_fixture_paths_only(self)
 
     def _probe_requests(self):
