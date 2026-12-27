@@ -843,6 +843,31 @@ class ProbeRequestTests(_Base):
         self.assertIn(opencode_probe.PROBE_TEXT, json.dumps(body['messages'][-1]))
         self.rt.assert_fixture_paths_only(self)
 
+    def test_completed_probe_with_empty_replay_reconciles_to_success(self):
+        # Issue #305: the pinned server can synchronize an empty replay for a completed probe (log.synced only).
+        # Reconciliation must confirm it from the session and its message rows, not stay uncertain.
+        self.rt.start()
+        self._warm_project_location()
+        self.rt.fixture.script({'text': 'OK'})
+        session_id, turn_id = 'ses_' + secrets.token_hex(16), 'msg_' + secrets.token_hex(16)
+        adapter = opencode_probe.ProbeAdapter(str(rr.LAUNCHER), self.rt.state, [self.rt.repo])
+        with mock.patch.dict(os.environ, self.rt.env):
+            adapter.ensure_session(self.MODEL, session_id)
+            adapter.preflight(self.MODEL, session_id, turn_id)
+            adapter.submit(self.MODEL, session_id, turn_id)
+            deadline = time.monotonic() + rr.TIMEOUT
+            while not self._probe_requests() and time.monotonic() < deadline:
+                time.sleep(0.2)
+            while session_id in _data(self.rt, '/api/session/active') and time.monotonic() < deadline:
+                time.sleep(0.2)
+            time.sleep(1.0)
+            observation = adapter.reconcile(self.MODEL, session_id, turn_id)
+        self.assertEqual(observation, {'state': 'terminal', 'outcome': 'succeeded', 'response_model': 'fixture',
+                                       'response_provider': 'fixture', 'response_variant': 'default',
+                                       'response_turn_id': turn_id})
+        self.assertEqual(len(self._probe_requests()), 1, 'reconciling never sends another prompt')
+        self.rt.assert_fixture_paths_only(self)
+
     def _probe_requests(self):
         with self.rt.fixture.lock:
             return [r for r in self.rt.fixture.requests
