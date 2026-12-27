@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -26,6 +28,7 @@ import real_runtime as rr
 from llm_fixture import QUOTA_BODY
 import ai_quota
 import controller_db as cdb
+import opencode_probe
 import controller_worker  # noqa: E402
 import management as mgmt
 import memory
@@ -792,6 +795,58 @@ class QuotaGateTests(_Base):
         self.assertEqual(len(self.rt.fixture.agent_requests()), 1, 'no paid turn while the quota gate is closed')
         self.assertIsNotNone(cdb.read_marker(self.rt.base, 'alpha'), 'the blocked cycle keeps its marker')
         self.rt.assert_fixture_paths_only(self)
+
+
+class ProbeRequestTests(_Base):
+    """Issue #304: the quota probe's model request ends with the user's probe text, never with an assistant prefill.
+
+    The real ProbeAdapter (ensure_session, preflight, submit) runs against the pinned server through the managed
+    launcher. The fixture refuses a prefill with HTTP 400 as a provider without prefill support does.
+    """
+
+    MODEL = ('fixture', 'fixture', 'default')
+
+    def _warm_project_location(self):
+        """The project location lists its providers only after a cold start (see docs/RUNTIME.md), and the probe's
+        route check reads them without polling: wait until the managed fixture provider is listed."""
+        query = urllib.parse.urlencode({'location[directory]': str(self.rt.repo)})
+        deadline = time.monotonic() + rr.TIMEOUT
+        while time.monotonic() < deadline:
+            if any(row.get('id') == 'fixture' for row in _data(self.rt, f'/api/provider?{query}')):
+                return
+            time.sleep(0.2)
+        self.fail('the project location never listed the fixture provider')
+
+    def test_probe_request_is_the_only_model_turn_and_ends_with_the_probe_text(self):
+        self.rt.start()
+        self._warm_project_location()
+        self.rt.fixture.script({'text': 'OK'})
+        session_id, turn_id = 'ses_' + secrets.token_hex(16), 'msg_' + secrets.token_hex(16)
+        adapter = opencode_probe.ProbeAdapter(str(rr.LAUNCHER), self.rt.state, [self.rt.repo])
+        with mock.patch.dict(os.environ, self.rt.env):
+            adapter.ensure_session(self.MODEL, session_id)
+            adapter.preflight(self.MODEL, session_id, turn_id)
+            adapter.submit(self.MODEL, session_id, turn_id)
+            deadline = time.monotonic() + rr.TIMEOUT
+            while not self._probe_requests() and time.monotonic() < deadline:
+                time.sleep(0.2)
+            # Wait until the probe session has no execution in flight, so a further model turn would be recorded.
+            while session_id in _data(self.rt, '/api/session/active') and time.monotonic() < deadline:
+                time.sleep(0.2)
+
+        probes = self._probe_requests()
+        self.assertEqual(len(probes), 1, 'exactly one probe model request reached the provider')
+        self.assertNotIn('error', probes[0]['step'], 'the provider refused the probe request (HTTP 400, prefill)')
+        body = probes[0]['body']
+        self.assertFalse(body.get('tools'), 'the deny-all probe offers the model no tools')
+        self.assertEqual(body['messages'][-1]['role'], 'user', 'the request does not end with an assistant prefill')
+        self.assertIn(opencode_probe.PROBE_TEXT, json.dumps(body['messages'][-1]))
+        self.rt.assert_fixture_paths_only(self)
+
+    def _probe_requests(self):
+        with self.rt.fixture.lock:
+            return [r for r in self.rt.fixture.requests
+                    if r['method'] == 'POST' and opencode_probe.PROBE_SYSTEM in json.dumps(r['body'] or {})]
 
 
 class ServerEnvironmentTests(_Base):

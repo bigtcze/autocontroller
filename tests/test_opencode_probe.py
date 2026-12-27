@@ -37,6 +37,8 @@ class ProbeAdapterTests(unittest.TestCase):
         self.config_overlays = []
         self.plugin_override = None
         self.mcp = []
+        # The live probe agent's step limit: the managed config's value unless a test overrides it.
+        self.steps = op.PROBE_AGENT_CONFIG[PROBE_AGENT]['steps']
         self.error_session = SESSION_ID
         # OpenCode's Model.Info: each variant has its own overlays, merged into that variant's requests.
         self.model = {'providerID': MODEL[0], 'id': MODEL[1], 'modelID': 'provider-model-y',
@@ -100,10 +102,11 @@ class ProbeAdapterTests(unittest.TestCase):
                 '/api/plugin': plugins,
                 '/api/mcp': self.mcp if self.mcp else [{'name': 'task', 'status': {'status': 'connected'}}],
                 '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
-                                'steps': 1, 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'},
-                                                            {'action': 'read', 'resource': '*.env', 'effect': 'ask'},
-                                                            {'action': '*', 'resource': '*', 'effect': 'allow'},
-                                                            *DENY_ALL]}],
+                                'steps': self.steps,
+                                'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'},
+                                                {'action': 'read', 'resource': '*.env', 'effect': 'ask'},
+                                                {'action': '*', 'resource': '*', 'effect': 'allow'},
+                                                *DENY_ALL]}],
                 '/api/model': self.probe_models if self.probe_models is not None else [self.model],
                 '/api/provider/openai': self.probe_provider,
             }[path]
@@ -310,6 +313,16 @@ class ProbeAdapterTests(unittest.TestCase):
         self.config_overlays = [{'type': 'document', 'path': str(self.root / 'opencode.json'), 'info': {}}]
         with self.assertRaises(RuntimeError):
             self.ensure()
+
+    def test_live_probe_agent_must_match_the_configured_step_limit(self):
+        # Issue #304: a live agent with one step gets the prefill; validation reads the managed config's limit.
+        self.assertGreater(op.PROBE_AGENT_CONFIG[PROBE_AGENT]['steps'], 1)
+        self.ensure()
+        for steps in (1, None):
+            with self.subTest(steps=steps):
+                self.steps = steps
+                with self.assertRaisesRegex(RuntimeError, 'does not match expected system and permissions'):
+                    self.ensure()
 
     def test_runtime_plugin_inventory_rejects_external_plugin_and_mcp(self):
         self.plugin_override = {'id': 'external', 'source': {'type': 'package'}, 'state': {'status': 'active'}}

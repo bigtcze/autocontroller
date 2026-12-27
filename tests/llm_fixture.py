@@ -24,6 +24,9 @@ TITLE = 'Fixture title'
 NONCE = re.compile(r'PROJECT_RECOVERY_COMPLETE_[0-9a-f]{24}')
 QUOTA_BODY = {'error': {'message': 'You exceeded your current quota.', 'type': 'insufficient_quota',
                         'code': 'insufficient_quota'}}
+# Providers without assistant-prefill support answer a request that ends with an assistant message with HTTP 400.
+PREFILL_BODY = {'error': {'message': 'This model does not support assistant message prefill.',
+                          'type': 'invalid_request_error'}}
 
 
 class LLMFixture:
@@ -52,6 +55,11 @@ class LLMFixture:
                     body = json.loads(self.rfile.read(length) or b'{}')
                 except ValueError:
                     body = {}
+                if (body.get('messages') or [{}])[-1].get('role') == 'assistant':
+                    # A prefill is refused before any scripted step is consumed, as a real provider would refuse it.
+                    fixture._record('POST', self.path, body, {'error': 400})
+                    self._json(400, PREFILL_BODY)
+                    return
                 step = dict(fixture._next(body))
                 nonce = NONCE.search(json.dumps(body))
                 if nonce and 'text' in step:
