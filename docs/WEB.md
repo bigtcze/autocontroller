@@ -789,9 +789,9 @@ snapshot, not from the click alone:
   offers **Read status again**. It never reports success, and it does not launch without a status snapshot.
 
 A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
-apply is idle, done or running, so a refusal never sits beside a later outcome. A 409 `busy` is returned while the apply unit is loaded,
-or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an uninstall), so a second apply is never queued
-behind a running one. The lock is probed without waiting. An interrupted apply leaves the lock free, so Apply can be
+apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is
+returned while the apply unit is loaded, or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an
+uninstall), so a second apply is never queued behind a running one. The lock is probed without waiting. An interrupted apply leaves the lock free, so Apply can be
 retried.
 
 - **Via CLI:** `autocontroller apply` (confirmation, or `--yes`). It refuses inside an agent session and runs under the

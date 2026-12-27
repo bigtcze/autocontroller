@@ -1,5 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { acceptApply, markApplyNeeded, markIfPending } from './applyState';
+import { acceptApply, markApplyNeeded, markIfPending, STAMP_KEY, currentSaveSeq } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -134,9 +134,16 @@ export const POLL_MS = 15_000;
 export function useStatus(options: {
   refetchInterval?: number | false | ((status: StatusResponse | undefined) => number | false);
 } = {}) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: queryKeys.status,
-    queryFn: ({ signal }) => unwrap<StatusResponse>(api.GET('/api/v1/status', { signal })),
+    // The save sequence at the moment this read starts is stamped on the snapshot, so a read that started before a save
+    // cannot establish the apply cover. A save changes the stamp, so an identical body still becomes a new object.
+    queryFn: async ({ signal }) => {
+      const seq = currentSaveSeq(queryClient);
+      const snapshot = await unwrap<StatusResponse>(api.GET('/api/v1/status', { signal }));
+      return { ...snapshot, [STAMP_KEY]: seq };
+    },
     refetchInterval: (query) => (typeof options.refetchInterval === 'function'
       ? options.refetchInterval(query.state.data)
       : options.refetchInterval ?? false),

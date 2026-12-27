@@ -2,45 +2,73 @@ import { useQuery, type QueryClient } from '@tanstack/react-query';
 import type { StatusResponse } from './client';
 
 /**
- * Apply intent of this signed-in session, held in the QueryClient cache (in memory; sign-out drops it).
- * - `awaiting`: a save said it takes effect after Apply, even when the pending flags read false (controller stopped,
- *   or runtime not live). It is cleared only by an apply that is proven to cover this save (see clearCoveredSave).
- * - `seq`: counts saves. A launch records the sequence it was made under; a save since then keeps `awaiting`.
- * - `baseline`: the apply record identity this tab compares against. `undefined` = not established yet (no status
- *   snapshot read after the latest save), `null` = no record, a string = that record's identity.
- * - `launched`: an Apply was accepted here, so only a record that changed from `baseline` is its outcome.
- * - `readsAtSave`: the status query's update count when the latest save was made. A read counts for the baseline only
- *   when it completed after this count.
+ * Apply intent of this signed-in session, held in the QueryClient cache (in memory; sign-out drops it). Two concerns,
+ * kept apart:
+ * - The launch: `launched` and `baseline` only compare an Apply's outcome. `baseline` is the record identity seen just
+ *   before the Apply (`null` = no record). Only a record that changed from it is that Apply's outcome.
+ * - The save: `awaiting` says a save needs Apply, even when the pending flags read false (controller stopped, or runtime
+ *   not live). `seq` counts saves. `cover` is the record identity seen after the latest save (`undefined` = not
+ *   established yet, `null` = no record). Only a finished apply that differs from `cover` can clear `awaiting`.
  */
 export type ApplyIntent = {
   awaiting: boolean;
   seq: number;
-  baseline: string | null | undefined;
+  cover: string | null | undefined;
   launched: boolean;
-  readsAtSave: number;
+  baseline: string | null | undefined;
 };
 
 export const APPLY_INTENT_KEY = ['apply', 'intent'] as const;
-const NO_INTENT: ApplyIntent = { awaiting: false, seq: 0, baseline: undefined, launched: false, readsAtSave: 0 };
+const NO_INTENT: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: undefined };
+
+/** The save sequence stamped on a status snapshot: the sequence the intent had when that read started. */
+export const STAMP_KEY = '__applySeq';
 
 /**
- * A saved change needs Apply. Every write the UI tells the operator to apply calls this. The status read in flight is
- * cancelled, so a response that was requested before the save cannot establish the baseline, including when no status
- * was cached at all. The baseline is established later from a read that completed after this save.
+ * A saved change needs Apply. Every write the UI tells the operator to apply calls this. It resets `cover` only: the
+ * launch's own baseline is untouched, so an Apply in progress still compares against its record. Nothing is cancelled;
+ * a read that started before this save carries an older stamp and cannot establish `cover` (see establishCover).
  */
 export function markApplyNeeded(queryClient: QueryClient) {
-  const statusQuery = queryClient.getQueryCache().find<StatusResponse>({ queryKey: ['status'], exact: true });
-  void queryClient.cancelQueries({ queryKey: ['status'], exact: true });
   queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({
     ...(previous ?? NO_INTENT),
     awaiting: true,
     seq: (previous?.seq ?? 0) + 1,
-    // A launch or adoption in progress keeps the baseline it compares against: its outcome is still a change from that
-    // record, so clearing it would turn a finished apply into "no outcome". Otherwise the baseline is re-established
-    // from a read after this save.
-    baseline: previous?.launched ? previous.baseline : undefined,
-    readsAtSave: statusQuery?.state.dataUpdateCount ?? 0,
+    cover: undefined,
   }));
+}
+
+/** The save sequence the intent has now: what a status read stamps when it starts. */
+export function currentSaveSeq(queryClient: QueryClient): number {
+  return (queryClient.getQueryData<ApplyIntent>(APPLY_INTENT_KEY) ?? NO_INTENT).seq;
+}
+
+/**
+ * Establishes `cover` from a status snapshot. Eligible only when the snapshot's stamp is at least the current save
+ * sequence (its read started after the latest save, so it cannot predate it), the unit is readable and not running, and
+ * no Apply of this tab is pending (`launching`). Anything else leaves `cover` undefined, so the prompt stays.
+ */
+export function establishCover(queryClient: QueryClient, status: StatusResponse, launching: boolean) {
+  const intent = queryClient.getQueryData<ApplyIntent>(APPLY_INTENT_KEY) ?? NO_INTENT;
+  if (!intent.awaiting || intent.cover !== undefined || launching) {
+    return;
+  }
+  if (!readAfterSave(status, intent)) {
+    return;
+  }
+  if (applyUnitState(status) === 'unknown' || applyActive(status)) {
+    return;
+  }
+  queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), cover: recordKey(status) }));
+}
+
+/**
+ * True when this snapshot comes from a status read that started after the latest save. An unstamped snapshot (pushed by
+ * the Overview live stream) proves nothing about when it was taken.
+ */
+function readAfterSave(status: StatusResponse, intent: ApplyIntent): boolean {
+  const stamp: unknown = (status as unknown as Record<string, unknown>)[STAMP_KEY];
+  return typeof stamp === 'number' && stamp >= intent.seq;
 }
 
 /** A write answered `pending_apply: true` (the runtime or controller applies it later). Other answers change nothing. */
@@ -51,35 +79,18 @@ export function markIfPending(queryClient: QueryClient, write: unknown) {
 }
 
 /**
- * Establishes the baseline from a status snapshot read after the latest save. The snapshot must have completed after
- * `readsAtSave` (the bar passes the query's update count), show a readable unit that is not running, and no apply in
- * progress, and no Apply of this tab pending (`launchPending`) or accepted. Anything else leaves the baseline undefined, so
- * the prompt stays.
- */
-export function establishBaseline(queryClient: QueryClient, status: StatusResponse, readCount: number, launchPending: boolean) {
-  const intent = queryClient.getQueryData<ApplyIntent>(APPLY_INTENT_KEY) ?? NO_INTENT;
-  if (!intent.awaiting || intent.baseline !== undefined || intent.launched || launchPending || readCount <= intent.readsAtSave) {
-    return;
-  }
-  if (applyUnitState(status) === 'unknown' || applyActive(status)) {
-    return;
-  }
-  queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), baseline: recordKey(status) }));
-}
-
-/**
- * Clears `awaiting` only when the record is an `applied` one that is newer than the baseline, the unit is readable and
- * not running, and every pending flag is exactly false. An unknown flag, an unknown unit, or an unestablished baseline
- * keeps the prompt.
+ * Clears `awaiting` when the snapshot was read after the latest save, `cover` is established, the record is `applied` with an identity different from `cover`, the
+ * unit is readable and not running, and every pending flag is exactly false. It is independent of the launch: a finished
+ * apply that began after the save is proof whether this tab launched it or not. An unknown flag, an unknown unit, or an
+ * unestablished `cover` keeps the prompt.
  */
 export function clearCoveredSave(queryClient: QueryClient, status: StatusResponse) {
   const intent = queryClient.getQueryData<ApplyIntent>(APPLY_INTENT_KEY) ?? NO_INTENT;
   const record = applyRecord(status);
-  // An apply this tab launched or adopted is not an outside apply: its outcome is handled by the bar's view and settle.
-  if (!intent.awaiting || intent.launched || intent.baseline === undefined || record?.status !== 'applied') {
+  if (!intent.awaiting || intent.cover === undefined || !readAfterSave(status, intent) || record?.status !== 'applied') {
     return;
   }
-  if (recordKey(status) === intent.baseline || applyUnitState(status) === 'unknown' || applyActive(status)) {
+  if (recordKey(status) === intent.cover || applyUnitState(status) === 'unknown' || applyActive(status)) {
     return;
   }
   if (!Object.values(status.pending).every((value) => value === false)) {
@@ -121,7 +132,7 @@ export function adoptRunningApply(queryClient: QueryClient, status: StatusRespon
   }));
 }
 
-/** The outcome of an accepted Apply was shown: stop comparing against its baseline. */
+/** The outcome of an accepted Apply was shown: stop comparing against its baseline. `cover` is left alone. */
 export function settleApply(queryClient: QueryClient) {
   queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), launched: false, baseline: undefined }));
 }
