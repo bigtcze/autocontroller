@@ -642,16 +642,21 @@ class ProbeAdapter:
             return observation("uncertain")
         if any(event["type"] == "session.inbox.enqueued" for event in events[matched[0] + 1:]):
             return observation("uncertain")
+        return self._settled(messages, turn_id, model, outcome, terminal["data"].get("error"))
+
+    def _settled(self, messages: list[dict[str, Any]], turn_id: str, model: tuple[str, str, str], outcome: str,
+                 error: Any) -> dict[str, Any]:
+        """The verdict for a turn whose terminal outcome is already confirmed: shared by both replay paths."""
         if outcome == "interrupted":
-            return observation("terminal", "interrupted")
+            return self._observation("terminal", "interrupted")
         user = self._settled_turn(messages, turn_id, outcome)
         if user is None:
-            return observation("uncertain")
+            return self._observation("uncertain")
         if outcome == "failed":
-            return self._failure(terminal["data"].get("error"))
+            return self._failure(error)
         if not self._completed_answer(messages, user, model):
-            return observation("uncertain")
-        return observation("terminal", "succeeded", model[1], model[0], model[2], turn_id)
+            return self._observation("uncertain")
+        return self._observation("terminal", "succeeded", model[1], model[0], model[2], turn_id)
 
     def _empty_replay(self, model: tuple[str, str, str], session: dict[str, Any], messages: list[dict[str, Any]],
                       turn_id: str) -> dict[str, Any]:
@@ -676,16 +681,8 @@ class ProbeAdapter:
                 or not self._model_matches(session.get("model"), model)
                 or sum(row.get("type") == "idle" for row in messages) != 1):
             return self._observation("uncertain")
-        user = self._settled_turn(messages, turn_id, outcome)
-        if user is None:
-            return self._observation("uncertain")
-        if outcome == "interrupted":
-            return self._observation("terminal", "interrupted")
-        if outcome == "failed":
-            return self._failure(messages[0].get("error"))
-        if not self._completed_answer(messages, user, model):
-            return self._observation("uncertain")
-        return self._observation("terminal", "succeeded", model[1], model[0], model[2], turn_id)
+        # The newest idle row carries the failure's error (2.5.1 message-updater: idle("failed", error)).
+        return self._settled(messages, turn_id, model, outcome, messages[0].get("error"))
 
     @staticmethod
     def _settled_turn(messages: list[dict[str, Any]], turn_id: str, outcome: str | None) -> int | None:

@@ -479,7 +479,6 @@ class ProbeAdapterTests(unittest.TestCase):
         for name, arrange in cases.items():
             with self.subTest(case=name):
                 self.session = None
-                self.adapter.route_scope = None
                 arrange()
                 self.assertEqual(self.reconcile()['state'], 'uncertain')
                 self.assertIsNone(self.reconcile()['response_turn_id'])

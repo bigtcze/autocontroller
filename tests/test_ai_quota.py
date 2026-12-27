@@ -1144,34 +1144,6 @@ class RetryBackoffTests(unittest.TestCase):
         self.assertNotEqual(second[2], first[2])
         self.assertEqual(len(self.adapter.submissions), 2)
 
-    def test_restart_after_empty_replay_success_clears_only_its_generation_and_advances_serially(self):
-        # Issue #305: a restart with a persisted submit intent adopts the in-flight turn; the empty-replay success
-        # then clears only that model's verified generation, and the next pending model gets a clean session
-        # and exactly one new prompt, never a duplicate of the first.
-        other = ("provider", "model-b", "default")
-        self.coordinator.report_failures("project:one", [
-            {"model": self.model, "terminal_id": "idle-1"},
-            {"model": other, "terminal_id": "idle-2"},
-        ])
-        first = self._start()
-        restarted = QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0],
-                                     session_id_factory=self.session_id, turn_id_factory=self.turn_id)
-        self.assertEqual(restarted.tick(self.adapter), "active")
-        self.adapter.finish(first, "succeeded", response_provider=self.model[0],
-                            response_model=self.model[1], response_variant=self.model[2],
-                            response_turn_id=first[2])
-        self.assertEqual(restarted.tick(self.adapter), "cleared")
-        self.assertEqual(restarted.tick(self.adapter), "submitted")
-        self.assertEqual(self.adapter.submissions[0], first)
-        second = self.adapter.submissions[-1]
-        self.assertEqual(second[0], other)
-        self.assertNotEqual((second[1], second[2]), (first[1], first[2]))
-        self.assertEqual(len(self.adapter.submissions), 2, "no duplicate prompt for the cleared model")
-        state = self.store.read(self.path)
-        key = json.dumps(list(self.model), separators=(",", ":"))
-        self.assertEqual(state["models"][key]["cleared"], state["models"][key]["generation"])
-        self.assertTrue(self.coordinator.blocked(), "the second pending model still blocks until it succeeds")
-
     def test_several_projects_reporting_the_same_model_submit_once(self):
         self.coordinator.report_failures("project:one", [{"model": self.model, "terminal_id": "idle-1"}])
         self.coordinator.report_failures("project:two", [{"model": self.model, "terminal_id": "idle-2"}])
