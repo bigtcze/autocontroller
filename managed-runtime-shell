@@ -65,7 +65,7 @@ while IFS= read -r var; do
 done < <(compgen -v | grep -E '^AUTOCONTROLLER_(TOOL_ORIG|TOOL_UNSET|ORIG|UNSET)_' || true)
 unset OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_SERVER_PASSWORD OPENCODE_PASSWORD
 # After the restore loop: tool-env may carry AUTOCONTROLLER_TOOL_ORIG_AUTOCONTROLLER_RUNTIME_STATE, which the loop
-# would export back. Tool commands must never resolve the runtime state dir (issue #303).
+# would export back. Unset it so a tool command never inherits the override (issue #303).
 unset AUTOCONTROLLER_RUNTIME_STATE
 unset tool_env
 
