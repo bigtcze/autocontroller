@@ -16,6 +16,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 
 import project_board_lookup

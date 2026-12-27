@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 import unittest
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303; must precede the controller load below)
+
 DIR=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('controller_releases', DIR/'autonomy-controller.py')
 ctl=importlib.util.module_from_spec(spec);spec.loader.exec_module(ctl)

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import secrets
 from pathlib import Path
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import e2e_world as ew
 import wrapper_loader
 

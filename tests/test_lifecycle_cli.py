@@ -23,6 +23,7 @@ TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 sys.path.insert(0, str(TESTS))
 sys.path.insert(0, str(ROOT))
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import lifecycle_program  # noqa: E402
 import lifecycle_snapshot  # noqa: E402
 import managed_runtime  # noqa: E402

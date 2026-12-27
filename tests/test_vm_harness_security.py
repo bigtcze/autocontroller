@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 from urllib.error import URLError
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 from vmtest import fetch, manifest, ssh, vm
 
 PUB = 'ssh-ed25519 AAAAC3TESTCLIENT vmtest-client'

@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import e2e_github as eg
 import ai_quota
 import storage

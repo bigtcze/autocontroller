@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import onboarding as o
 import lifecycle_base
 import bootstrap_policy as b

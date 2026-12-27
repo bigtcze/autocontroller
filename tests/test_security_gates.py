@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import codeql_gate as gate  # noqa: E402
 import osv_new_findings as osv  # noqa: E402
 

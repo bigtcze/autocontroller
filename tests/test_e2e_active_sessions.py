@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import e2e_world as ew
 from test_e2e_real_wrapper import RealWrapperBase
 from test_e2e_controller import R, SHA_ISSUE

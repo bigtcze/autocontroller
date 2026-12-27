@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb  # noqa: E402
 import storage  # noqa: E402
 

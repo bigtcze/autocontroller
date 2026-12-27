@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import bootstrap_policy  # noqa: E402
 from onboarding_harness import World, OWNER, ORG, USER_ID, classic_protection  # noqa: E402
 from onboarded_fixture import onboarded_project_entry  # noqa: E402

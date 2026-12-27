@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 import storage
 import wrapper_loader

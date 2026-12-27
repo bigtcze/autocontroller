@@ -21,6 +21,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import github_api as gapi  # noqa: E402
 import lifecycle_projects  # noqa: E402
 import release_policy  # noqa: E402

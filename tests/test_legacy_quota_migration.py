@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303; must precede the controller load below)
+
 SPEC = importlib.util.spec_from_file_location(
     'ac_legacy_quota', str(Path(__file__).resolve().parents[1] / 'autonomy-controller.py'))
 m = importlib.util.module_from_spec(SPEC)

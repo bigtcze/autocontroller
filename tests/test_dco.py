@@ -12,6 +12,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import dco
 
 RENOVATE_BLOCK = 'Co-authored-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>\n'

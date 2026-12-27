@@ -1,6 +1,7 @@
 """Offline release qualification tests: pure release_policy logic with injected fakes only."""
 import unittest
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import github_api
 import release_policy as rp
 

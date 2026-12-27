@@ -9,6 +9,7 @@ import os
 import tempfile
 import threading
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 import time
 import unittest

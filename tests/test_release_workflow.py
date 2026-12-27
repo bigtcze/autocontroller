@@ -13,6 +13,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import release_artifacts as ra
 import release_fixture
 from test_repository_contracts import job_block, needs_of, run_bodies, workflow_text
