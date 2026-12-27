@@ -352,7 +352,6 @@ describe('app-wide Apply bar', () => {
       'PATCH /api/v1/settings': () => json({ revision: 'rev-2', config: { projects: [] } }),
     });
     renderApp(<App />, '/settings');
-    await screen.findByLabelText(/Idle check interval/);
     const poll = await screen.findByLabelText(/Idle check interval/);
     await userEvent.clear(poll);
     await userEvent.type(poll, '600');
