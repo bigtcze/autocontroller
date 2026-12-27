@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import state_copy as sc  # noqa: E402
 
 

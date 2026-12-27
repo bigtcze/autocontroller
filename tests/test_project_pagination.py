@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 
 ROOT = Path(__file__).resolve().parents[1]

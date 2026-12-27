@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import real_runtime as rr
 from llm_fixture import QUOTA_BODY
 import ai_quota

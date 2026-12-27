@@ -15,7 +15,7 @@ import sys
 import tomllib
 import unittest
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import bootstrap_policy
 import release_artifacts
 import release_policy
@@ -211,15 +211,23 @@ def run_bodies(text):
 
 class RepositoryContractTests(unittest.TestCase):
     def test_every_test_module_imports_the_isolation_package(self):
-        # `discover -s tests` does not import tests/__init__.py by itself; without this line a module run that way
-        # keeps the ambient runtime variables (issue #303).
+        # Script mode and `discover -s tests` do not import tests/__init__.py; without this import a module run that way
+        # keeps the ambient runtime variables (issue #303). It must precede every import that is not the standard
+        # library, so no project module reads the environment first.
+        stdlib = set(sys.stdlib_module_names)
         missing = []
         for path in sorted((ROOT / 'tests').glob('test_*.py')):
             imports = [node for node in ast.parse(path.read_text(encoding='utf-8')).body
-                       if isinstance(node, ast.Import) and any(a.name == 'tests' for a in node.names)]
-            if not imports:
+                       if isinstance(node, (ast.Import, ast.ImportFrom))]
+            isolation_at = next((i for i, node in enumerate(imports)
+                                 if isinstance(node, ast.Import) and any(a.name == 'isolation' for a in node.names)), None)
+            first_other = next((i for i, node in enumerate(imports)
+                                if (node.names[0].name if isinstance(node, ast.Import) else (node.module or ''))
+                                .split('.')[0] not in stdlib and not (isinstance(node, ast.ImportFrom)
+                                                                      and node.module == '__future__')), None)
+            if isolation_at is None or (first_other is not None and first_other < isolation_at):
                 missing.append(path.name)
-        self.assertEqual(missing, [], 'test modules must `import tests  # noqa: F401` (issue #303)')
+        self.assertEqual(missing, [], 'test modules must `import isolation` before any non-stdlib import (issue #303)')
 
     def test_bootstrap_contract_is_satisfied_by_this_repository(self):
         paths = {relative(p) for p in tracked_like_files()}

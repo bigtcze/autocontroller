@@ -15,7 +15,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 from test_project_recovery import RecoveryBase, m, NOW, NAME
 import controller_db as cdb
 import controller_base  # noqa: E402

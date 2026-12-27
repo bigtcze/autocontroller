@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import test_controller_readiness as readiness  # noqa: F401  (puts the repository on sys.path)
 import storage
 import controller_base  # noqa: E402

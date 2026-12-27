@@ -13,7 +13,7 @@ import sys
 import unittest
 import unittest.mock
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 import e2e_world as ew
 import storage

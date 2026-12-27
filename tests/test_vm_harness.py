@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 from vmtest import (baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist,
                     scenario_upgrade)
 from vmtest.runner import ScenarioAbort

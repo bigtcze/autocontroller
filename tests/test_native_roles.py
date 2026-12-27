@@ -8,7 +8,7 @@ from unittest import mock
 
 spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import native_agents  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_config  # noqa: E402

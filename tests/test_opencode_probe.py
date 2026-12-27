@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 from ai_quota import UNKNOWN_PENDING_SOURCE
 import opencode_probe as op
 from opencode_probe import DENY_ALL, PROBE_AGENT, PROBE_METADATA_KEY, PROBE_SYSTEM, PROBE_TEXT, PROBE_TITLE, ProbeAdapter

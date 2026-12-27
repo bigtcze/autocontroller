@@ -23,7 +23,7 @@ for entry in (str(ROOT), str(TESTS)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import storage  # noqa: E402
 import test_controller_readiness as readiness  # noqa: E402
 import controller_activation  # noqa: E402

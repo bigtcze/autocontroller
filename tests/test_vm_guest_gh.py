@@ -26,7 +26,7 @@ SAFE_PATH = '/usr/bin:/bin'
 COMMIT = '3f9a1c2e4b5d6f70819a2b3c4d5e6f7081926374'  # 40 lowercase hex characters; a fixture value, not a real tag
 sys.path.insert(0, str(ROOT))
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 from vmtest import gh_releases  # noqa: E402
 
 import lifecycle  # noqa: E402

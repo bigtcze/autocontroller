@@ -19,7 +19,7 @@ import unittest
 import urllib.parse
 from pathlib import Path
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import management as mgmt
 
 ROOT = Path(__file__).resolve().parents[1]

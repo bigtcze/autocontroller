@@ -17,7 +17,7 @@ SPEC = importlib.util.spec_from_file_location(
 m = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(m)
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 from opencode_probe import ProbeAdapter  # noqa: E402
 from ai_quota import paid_admission  # noqa: E402
 import controller_db as cdb  # noqa: E402

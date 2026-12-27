@@ -12,7 +12,7 @@ import time
 import unittest
 import unittest.mock
 from pathlib import Path
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_stall  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]

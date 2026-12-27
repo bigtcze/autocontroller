@@ -1,13 +1,18 @@
 """Test runs never touch an inherited AutoController installation (issue #303).
 
 A test process or a managed tool command may inherit AUTOCONTROLLER_RUNTIME_STATE and the controller database
-paths. The sentinel installation below is built in a mktemp directory (runtime config, server record pointing at a
-live listening socket, secret, tool-env, controller database) and the inherited variables are pointed at it. Two
-invocation forms are run against it: a direct `python3 -m unittest` child, and the managed tool shell. Afterwards
-every sentinel file must be byte-identical with no new files, the socket must have accepted no connection, and
-the private TMPDIR must be empty.
+paths. The sentinel installation below is built in a mktemp directory: managed config, server record pointing at a
+live listening socket, secret and controller database. The inherited variables are pointed at it, and then the
+probe does what the incident did against a temporary root: it writes the managed config through the web writer,
+plants the server record and secret under runtime_base(root), resolves the controller database as production does
+and connects to the live endpoint if one resolves. Without the fix those writes and the connection reach the sentinel.
+The probe runs in three forms: a dotted `python3 -m unittest` child, `discover -s tests` limited to the probe, and
+script mode (`python3 tests/test_runtime_isolation.py ProbeTests`). The shell form runs the same probe as a tool
+command under managed-runtime-shell. After every form the sentinel must be byte-identical with no new entries, no
+connection may have been accepted, and the private TMPDIR must be empty.
 """
 import hashlib
+import http.client
 import json
 import os
 import shutil
@@ -20,35 +25,53 @@ import threading
 import unittest
 from pathlib import Path
 
-import tests  # noqa: E402, F401  (test isolation, issue #303)
+import isolation  # noqa: F401  (test isolation, issue #303; must precede the project imports below)
 import managed_runtime as mr
+import management
+import storage
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = ROOT / 'managed-runtime-shell'
 SENTINEL_SECRET = 'sentinel-secret-303'
 SENTINEL_CONFIG = '{"sentinel": "live-config-303"}\n'
-PROBE_TEST = 'tests.test_runtime_isolation.ProbeTests.test_runtime_base_is_the_temporary_root_only'
-
-
-def snapshot(root: Path) -> dict:
-    """Every entry under root: relative path -> (content sha256 or 'dir', mode, mtime_ns)."""
-    found = {}
-    for path in sorted(root.rglob('*')):
-        info = path.stat()
-        digest = 'dir' if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
-        found[str(path.relative_to(root))] = (digest, info.st_mode, info.st_mtime_ns)
-    return found
+PROBE_TEST = 'tests.test_runtime_isolation.ProbeTests.test_temporary_root_never_reaches_an_inherited_runtime'
+MARKER = 'probe-written-303'
 
 
 class ProbeTests(unittest.TestCase):
-    """Run in a child process with the inherited variables. Only the child invocation of this test is meaningful."""
+    """The incident's actions against a temporary root. Meaningful only in a child that inherited the sentinel."""
 
-    def test_runtime_base_is_the_temporary_root_only(self):
-        for name in ('AUTOCONTROLLER_RUNTIME_STATE', 'AUTOCONTROLLER_DB', 'AUTONOMY_CONTROLLER_DB'):
-            self.assertNotIn(name, os.environ, f'{name} must be removed before any test runs (issue #303)')
+    def test_temporary_root_never_reaches_an_inherited_runtime(self):
         root = Path(tempfile.mkdtemp(prefix='ac-303-probe-'))
         self.addCleanup(shutil.rmtree, root, True)
+        # The web writer: managed config under runtime_base(root) (management.managed_config_path).
+        config = management.managed_config_path(root)
+        config.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        config.write_text(json.dumps({'marker': MARKER}), encoding='utf-8')
+        # plant_runtime_record: a live server record and secret under runtime_base(root).
+        base = mr.runtime_base(root)
+        base.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (base / 'secret').write_text(MARKER, encoding='utf-8')
+        pid = os.getpid()
+        (base / 'server.json').write_text(json.dumps({'url': 'http://127.0.0.1:9', 'pid': pid,
+                                                      'started': mr._start_ticks(pid)}), encoding='utf-8')
+        # The controller database as the production readers resolve it (storage.role_db_path).
+        db = storage.role_db_path(os.environ, root)
+        self.assertEqual(db, root / 'state' / storage.DB_NAME, 'the inherited database override must not apply')
+        # The live endpoint a client would connect to: it must be the probe's own record, not the sentinel's.
+        url, _ = mr.live_endpoint(root)
+        self.assertEqual(url, 'http://127.0.0.1:9')
         self.assertEqual(mr.runtime_base(root), root / 'state' / 'runtime')
+        # A client connects to whatever endpoint resolved. Against the sentinel this is the connection that must never
+        # happen. Port 9 is the probe's own record and is refused; a sentinel listener would accept the connection.
+        conn = http.client.HTTPConnection(url.removeprefix('http://'), timeout=5)
+        try:
+            conn.request('GET', '/')
+            conn.getresponse()
+        except OSError:
+            pass
+        finally:
+            conn.close()
 
 
 class SentinelInstallation(unittest.TestCase):
@@ -63,10 +86,8 @@ class SentinelInstallation(unittest.TestCase):
         (self.state / 'config').mkdir(parents=True, mode=0o700)
         (self.state / 'config' / 'opencode.json').write_text(SENTINEL_CONFIG, encoding='utf-8')
         (self.state / 'secret').write_text(SENTINEL_SECRET + '\n', encoding='utf-8')
-        (self.state / 'secret').chmod(0o600)
         (self.state / 'tool-env').write_text(
             f"AUTOCONTROLLER_TOOL_ORIG_AUTOCONTROLLER_RUNTIME_STATE={str(self.state)!r}\n", encoding='utf-8')
-        (self.state / 'tool-env').chmod(0o600)
         self.accepted = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.bind(('127.0.0.1', 0))
@@ -108,30 +129,52 @@ class SentinelInstallation(unittest.TestCase):
         self.assertEqual(list(self.private_tmp.iterdir()), [], 'temporary state was not cleaned up')
 
 
+def snapshot(root: Path) -> dict:
+    """Every entry under root: relative path -> (content sha256 or 'dir', mode, mtime_ns)."""
+    found = {}
+    for path in sorted(root.rglob('*')):
+        info = path.stat()
+        digest = 'dir' if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+        found[str(path.relative_to(root))] = (digest, info.st_mode, info.st_mtime_ns)
+    return found
+
+
 class DirectRunIsolationTests(SentinelInstallation):
-    def test_a_direct_unittest_child_does_not_use_the_inherited_runtime(self):
-        result = subprocess.run([sys.executable, '-m', 'unittest', PROBE_TEST], cwd=ROOT, env=self.child_env(),
-                                capture_output=True, text=True, timeout=120, check=False)
+    """Three direct invocation forms, each a child process with the inherited sentinel environment."""
+
+    def run_child(self, argv):
+        return subprocess.run(argv, cwd=ROOT, env=self.child_env(), capture_output=True, text=True, timeout=180,
+                              check=False)
+
+    def test_dotted_unittest_child(self):
+        result = self.run_child([sys.executable, '-m', 'unittest', PROBE_TEST])
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-        self.assertIn('OK', result.stderr)
+        self.assert_untouched()
+
+    def test_discover_limited_to_the_probe(self):
+        result = self.run_child([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p',
+                                 'test_runtime_isolation.py', '-k', 'test_temporary_root'])
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assert_untouched()
+
+    def test_script_mode(self):
+        result = self.run_child([sys.executable, str(ROOT / 'tests' / 'test_runtime_isolation.py'), 'ProbeTests'])
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assert_untouched()
 
 
 class ManagedShellIsolationTests(SentinelInstallation):
-    def run_in_shell(self, command):
-        return subprocess.run([str(SHELL), '-c', command], cwd=ROOT, env=self.child_env(), capture_output=True,
-                              text=True, timeout=120, check=False)
-
-    def test_the_managed_shell_does_not_export_the_runtime_state_override(self):
-        result = self.run_in_shell('env')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn('AUTOCONTROLLER_RUNTIME_STATE=', result.stdout)
-        self.assertNotIn(str(self.state), result.stdout)
+    def test_a_tool_command_in_the_managed_shell_runs_the_probe_without_the_inherited_runtime(self):
+        result = subprocess.run([str(SHELL), '-c', f'{sys.executable} -m unittest {PROBE_TEST}'], cwd=ROOT,
+                                env=self.child_env(), capture_output=True, text=True, timeout=180, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assert_untouched()
 
-    def test_a_tool_command_run_by_the_managed_shell_does_not_use_the_inherited_runtime(self):
-        result = self.run_in_shell(f'{sys.executable} -m unittest {PROBE_TEST}')
-        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+    def test_the_managed_shell_does_not_export_the_runtime_state_override(self):
+        result = subprocess.run([str(SHELL), '-c', 'env'], cwd=ROOT, env=self.child_env(), capture_output=True,
+                                text=True, timeout=120, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('AUTOCONTROLLER_RUNTIME_STATE=', result.stdout)
         self.assert_untouched()
 
 
