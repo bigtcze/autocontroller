@@ -1,4 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { acceptApply, markApplyNeeded, markIfPending, STAMP_KEY, currentSaveSeq } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -130,11 +131,22 @@ export function usePasswordChange(csrfToken: string | null) {
 export const POLL_MS = 15_000;
 
 /** Overview data: the real management API. Refetch interval is the fallback when the live event stream is off. */
-export function useStatus(options: { refetchInterval?: number | false } = {}) {
+export function useStatus(options: {
+  refetchInterval?: number | false | ((status: StatusResponse | undefined) => number | false);
+} = {}) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: queryKeys.status,
-    queryFn: ({ signal }) => unwrap<StatusResponse>(api.GET('/api/v1/status', { signal })),
-    refetchInterval: options.refetchInterval ?? false,
+    // The save sequence at the moment this read starts is stamped on the snapshot, so a read that started before a save
+    // cannot establish the apply cover. A save changes the stamp, so an identical body still becomes a new object.
+    queryFn: async ({ signal }) => {
+      const seq = currentSaveSeq(queryClient);
+      const snapshot = await unwrap<StatusResponse>(api.GET('/api/v1/status', { signal }));
+      return { ...snapshot, [STAMP_KEY]: seq };
+    },
+    refetchInterval: (query) => (typeof options.refetchInterval === 'function'
+      ? options.refetchInterval(query.state.data)
+      : options.refetchInterval ?? false),
     retry: 1,
   });
 }
@@ -214,6 +226,8 @@ const SECRET_MUTATION = { gcTime: 0 } as const;
 export function invalidateProviders(queryClient: QueryClient) {
   void queryClient.invalidateQueries({ queryKey: queryKeys.providers });
   void queryClient.invalidateQueries({ queryKey: queryKeys.providerConfig });
+  // A provider change can set pending.providers, so the status (and the Apply bar that reads it) refreshes too.
+  void queryClient.invalidateQueries({ queryKey: queryKeys.status });
 }
 
 export function useConnectKey(providerId: string, csrfToken: string | null) {
@@ -346,7 +360,10 @@ export function useSaveProvider(providerId: string, csrfToken: string | null) {
         body,
         headers: csrfHeaders('PUT', csrfToken),
       })),
-    onSuccess: () => invalidateProviders(queryClient),
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
+      invalidateProviders(queryClient);
+    },
   });
 }
 
@@ -357,7 +374,10 @@ export function useDeleteProvider(providerId: string, csrfToken: string | null) 
       params: { path: { provider_id: providerId } },
       headers: csrfHeaders('DELETE', csrfToken),
     })),
-    onSuccess: () => invalidateProviders(queryClient),
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
+      invalidateProviders(queryClient);
+    },
   });
 }
 
@@ -401,7 +421,8 @@ export function useSaveProviderModel(providerId: string, csrfToken: string | nul
         body,
         headers: csrfHeaders('PUT', csrfToken),
       })),
-    onSuccess: () => {
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
       void queryClient.invalidateQueries({ queryKey: queryKeys.models });
       invalidateProviders(queryClient);
     },
@@ -416,7 +437,8 @@ export function useDeleteProviderModel(providerId: string, csrfToken: string | n
       params: { path: { provider_id: providerId, model_id: modelId } },
       headers: csrfHeaders('DELETE', csrfToken),
     })),
-    onSuccess: () => {
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
       void queryClient.invalidateQueries({ queryKey: queryKeys.models });
       invalidateProviders(queryClient);
     },
@@ -442,6 +464,7 @@ export function useSaveRole(csrfToken: string | null) {
         headers: csrfHeaders('PUT', csrfToken),
       })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
@@ -457,6 +480,7 @@ export function useClearRole(csrfToken: string | null) {
       headers: csrfHeaders('DELETE', csrfToken),
     })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
@@ -468,7 +492,10 @@ export function useSaveProviderConfig(csrfToken: string | null) {
   return useMutation({
     mutationFn: (body: Schemas['ProviderConfigIn']) =>
       unwrap<ProviderConfigResponse>(api.PUT('/api/v1/provider-config', { body, headers: csrfHeaders('PUT', csrfToken) })),
-    onSuccess: () => invalidateProviders(queryClient),
+    onSuccess: (write) => {
+      markIfPending(queryClient, write);
+      invalidateProviders(queryClient);
+    },
   });
 }
 
@@ -745,6 +772,7 @@ export function usePatchSettings(csrfToken: string | null) {
     mutationFn: (body: Schemas['SettingsPatchIn']) =>
       unwrap<SettingsResponse>(api.PATCH('/api/v1/settings', { body, headers: csrfHeaders('PATCH', csrfToken) })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<SettingsResponse>(queryKeys.settings, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
@@ -759,6 +787,7 @@ export function useReplaceSettings(csrfToken: string | null) {
     mutationFn: (body: Schemas['SettingsPutIn']) =>
       unwrap<SettingsResponse>(api.PUT('/api/v1/settings', { body, headers: csrfHeaders('PUT', csrfToken) })),
     onSuccess: (data) => {
+      markApplyNeeded(queryClient);
       queryClient.setQueryData<SettingsResponse>(queryKeys.settings, data);
       void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
@@ -766,12 +795,27 @@ export function useReplaceSettings(csrfToken: string | null) {
   });
 }
 
-/** Starts an apply of pending changes (POST). Progress comes from the status snapshot. */
+/**
+ * Starts an apply of pending changes (POST). The variable is the apply record key the operator saw before launching
+ * (the baseline). The hook owns all side effects, so they run even if the bar unmounts while the request is in flight.
+ * The mutation stays pending until a fresh status snapshot is in: the cached pre-launch status must not be read as
+ * "no outcome". Progress comes from the status snapshot.
+ */
 export function useApply(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.status }),
+    // The key lets every surface see an apply in flight (useIsMutating), so no second Apply can launch.
+    mutationKey: ['apply'],
+    mutationFn: (_launch: { baseline: string | null; seq: number }) =>
+      unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
+    onSuccess: (_result, { baseline, seq }) => {
+      acceptApply(queryClient, baseline, seq);
+      return queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+    onError: () => {
+      // A refused launch (409 loaded unit, 503 no systemd-run): re-read what the controller is doing.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
   });
 }
 

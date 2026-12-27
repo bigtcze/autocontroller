@@ -1,9 +1,8 @@
 import { Paper, Stack, Text, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { useModels, useProviders, useRoles, useSession, useStatus } from '../api/queries';
+import { useModels, useProviders, useRoles, useSession } from '../api/queries';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { RoleSelector, type RoleName } from '../components/RoleSelector';
-import { Notice } from '../components/Notice';
 import { scopedModels } from '../components/modelUtils';
 
 /** The five native agent roles, in the order the controller lists them. */
@@ -20,7 +19,6 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
   const roles = useRoles();
   const models = useModels();
   const providers = useProviders();
-  const status = useStatus();
 
   if (roles.isPending || models.isPending || providers.isPending) {
     return <LoadingState />;
@@ -37,7 +35,6 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
 
   // Only models of offered providers can be chosen; a stored value outside this list gets the warning in RoleSelector.
   const catalog = scopedModels(models.data.models, providers.data.providers);
-  const rolePending = status.data?.pending.roles === true;
 
   return (
     <Stack gap="lg">
@@ -47,7 +44,6 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
       </Stack>
 
       {catalog.length === 0 ? <EmptyState message={t('agents.catalogEmpty')} /> : null}
-      {rolePending ? <Notice tone="info">{t('overview.pendingNeedsApply')}</Notice> : null}
 
       {ROLES.map((role) => (
         <Paper key={role} withBorder p="md" radius="md">

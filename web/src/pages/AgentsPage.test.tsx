@@ -132,6 +132,27 @@ describe('AI Agents roles', () => {
     expect(put.headers.get('x-csrf-token')).toBe('csrf-1');
   });
 
+  it('a saved role offers Apply, which launches the apply that covers it', async () => {
+    // The status keeps every pending flag false after the save, so only the save itself can ask for Apply.
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET, MISTRAL], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'PUT /api/v1/roles/oracle': () => json({ ...ROLES, roles: { ...ROLES.roles, oracle: { model: 'anthropic/claude-sonnet', variant: null } } }),
+      'POST /api/v1/apply': () => json({ started: true, unit: 'autocontroller-apply' }),
+    });
+    const oracle = await screen.findByRole('region', { name: 'Oracle' });
+    await pickOption(within(oracle).getByRole('combobox', { name: 'Model' }), 'Claude Sonnet');
+    await userEvent.click(within(oracle).getByRole('button', { name: 'Save role' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/roles/oracle')).toBe(true));
+
+    // The save marks an apply as needed, so the one Apply control appears; a click launches exactly one apply.
+    const apply = await screen.findByRole('button', { name: 'Apply all pending changes' });
+    expect(screen.getAllByRole('button', { name: 'Apply all pending changes' })).toHaveLength(1);
+    await userEvent.click(apply);
+    await waitFor(() => expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(1));
+  });
+
   it('shows the runtime detail for a 422 invalid_settings refusal', async () => {
     const detail = 'anthropic/claude-sonnet has no reasoning variant \'max\'; supported: low, high';
     renderAgents({

@@ -10,7 +10,6 @@ import { useGithub, useProjects, usePatchSettings, useSession, useSettings } fro
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { StatusBadge } from '../components/StatusBadge';
-import { ApplyBar } from '../components/ApplyBar';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import { OnboardingForm } from '../components/OnboardingForm';
 
@@ -27,7 +26,6 @@ export function ProjectsPage() {
   const projects = useProjects();
   const settings = useSettings();
   const patch = usePatchSettings(csrfToken);
-  const [changed, setChanged] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
   const [adding, setAdding] = useState(false);
   const github = useGithub();
@@ -49,7 +47,6 @@ export function ProjectsPage() {
       changes: { projects: { [project.name]: { enabled: !project.enabled } } },
     }, {
       onSuccess: () => {
-        setChanged(true);
         setNotice({ tone: 'ok', text: t('projects.saved') });
       },
       onError: (failure) => setNotice(failureNotice(failure, queryClient, t('projects.conflict'), t)),
@@ -65,7 +62,6 @@ export function ProjectsPage() {
         <Button size="xs" onClick={() => setAdding(true)}>{t('projects.add')}</Button>
       </Group>
       <Text size="sm" c="dimmed">{t('projects.intro')}</Text>
-      <ApplyBar csrfToken={csrfToken} changed={changed} onApplied={() => setChanged(false)} />
       {notice ? <Notice tone={notice.tone}>{notice.text}</Notice> : null}
       {patch.isPending ? <Text size="sm">{t('status.loading')}</Text> : null}
       {rows.length === 0 ? (

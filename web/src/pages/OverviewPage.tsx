@@ -94,13 +94,6 @@ export function OverviewPage() {
               <Text size="sm" ff="monospace">{status.data.version}</Text>
             </StatCard>
           </SimpleGrid>
-
-          {(status.data.pending.config === true || status.data.pending.roles === true
-            || status.data.pending.providers === true) ? (
-            <Paper withBorder p="md" radius="md">
-              <Text size="sm">{t('overview.pendingNeedsApply')}</Text>
-            </Paper>
-          ) : null}
         </>
       ) : null}
 

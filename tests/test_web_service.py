@@ -1533,6 +1533,19 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(json.loads(raw)['error'], 'busy')
         self.assertFalse((root / 'systemd-run.log').exists())
 
+    def test_apply_while_lifecycle_lock_is_held_is_409_busy_and_launches_nothing(self):
+        # A CLI apply holds lifecycle.lock with its unit inactive. A second apply must be refused, not queued behind it.
+        import fcntl
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        held = open(root / 'lifecycle.lock', 'a')
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'busy')
+        self.assertFalse((root / 'systemd-run.log').exists(), 'a refused apply must not launch a unit')
+
     def test_systemd_run_failure_is_503_not_a_server_error(self):
         root, server = self.fixture_install(env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
         headers, csrf = self.admin(root, server)

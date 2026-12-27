@@ -6,7 +6,6 @@ import { failureNotice } from '../api/failureNotice';
 import { useReplaceSettings, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
-import { ApplyBar } from '../components/ApplyBar';
 import { JsonEditor } from '../components/JsonEditor';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import type { JsonSchema } from '../components/jsonSchema';
@@ -27,7 +26,6 @@ export function SettingsPage() {
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
   const settings = useSettings();
-  const [changed, setChanged] = useState(false);
 
   if (settings.isPending) {
     return <LoadingState />;
@@ -43,7 +41,6 @@ export function SettingsPage() {
     <Stack gap="lg">
       <Title order={2}>{t('settings.title')}</Title>
       <Text size="sm" c="dimmed">{t('settings.intro')}</Text>
-      <ApplyBar csrfToken={csrfToken} changed={changed} onApplied={() => setChanged(false)} />
       <Accordion variant="contained" defaultValue="general">
         <Accordion.Item value="github">
           <Accordion.Control>{t('github.title')}</Accordion.Control>
@@ -54,7 +51,7 @@ export function SettingsPage() {
         <Accordion.Item value="general">
           <Accordion.Control>{t('settings.general')}</Accordion.Control>
           <Accordion.Panel>
-            <SettingsForm fields={GLOBAL_FIELDS} source={config} csrfToken={csrfToken} onSaved={() => setChanged(true)} />
+            <SettingsForm fields={GLOBAL_FIELDS} source={config} csrfToken={csrfToken} />
           </Accordion.Panel>
         </Accordion.Item>
         <Accordion.Item value="web">
@@ -62,7 +59,7 @@ export function SettingsPage() {
           <Accordion.Panel>
             <Stack gap="sm">
               <Text size="sm" c="dimmed">{t('settings.webNote')}</Text>
-              <SettingsForm fields={WEB_FIELDS} source={config} csrfToken={csrfToken} onSaved={() => setChanged(true)} />
+              <SettingsForm fields={WEB_FIELDS} source={config} csrfToken={csrfToken} />
             </Stack>
           </Accordion.Panel>
         </Accordion.Item>
@@ -74,9 +71,9 @@ export function SettingsPage() {
               <Accordion.Panel>
                 <Stack gap="md">
                   <SettingsForm fields={PROJECT_FIELDS} source={project} csrfToken={csrfToken}
-                    onSaved={() => setChanged(true)} projectName={name} />
+                    projectName={name} />
                   <SettingsForm fields={RELEASE_FIELDS} source={project} csrfToken={csrfToken}
-                    onSaved={() => setChanged(true)} projectName={name} />
+                    projectName={name} />
                   <Text size="sm" fw={600}>{t('settings.identity')}</Text>
                   <SettingsForm fields={IDENTITY_FIELDS} source={project} csrfToken={csrfToken} readOnly />
                 </Stack>
@@ -87,8 +84,7 @@ export function SettingsPage() {
         <Accordion.Item value="advanced">
           <Accordion.Control>{t('settings.advanced')}</Accordion.Control>
           <Accordion.Panel>
-            <AdvancedSettings revision={settings.data.revision} config={config} csrfToken={csrfToken}
-              onSaved={() => setChanged(true)} />
+            <AdvancedSettings revision={settings.data.revision} config={config} csrfToken={csrfToken} />
           </Accordion.Panel>
         </Accordion.Item>
       </Accordion>
@@ -100,11 +96,10 @@ export function SettingsPage() {
  * One friendly form over a set of fields. `projectName` scopes the PATCH to that project; otherwise the change goes to
  * the root (or the web object, through its nested path). Fields the user did not touch are never sent.
  */
-function SettingsForm({ fields, source, csrfToken, onSaved, projectName, readOnly = false }: {
+function SettingsForm({ fields, source, csrfToken, projectName, readOnly = false }: {
   fields: FieldSpec[];
   source: Record<string, unknown>;
   csrfToken: string | null;
-  onSaved?: () => void;
   projectName?: string;
   readOnly?: boolean;
 }) {
@@ -139,7 +134,6 @@ function SettingsForm({ fields, source, csrfToken, onSaved, projectName, readOnl
     patch.mutate({ revision: settings.data?.revision ?? '', changes: body }, {
       onSuccess: () => {
         setNotice({ tone: 'ok', text: t('settings.saved') });
-        onSaved?.();
       },
       // A 422 names the field problem; it stays on this form, and the Save button stays available to retry.
       onError: (failure) => setNotice(failureNotice(failure, queryClient, t('settings.reloaded'), t)),
@@ -189,11 +183,10 @@ function FieldInput({ field, value, onChange, readOnly }: {
 }
 
 /** The whole configuration as JSON. Saved with the revision it was read at; a 409 reloads it. */
-function AdvancedSettings({ revision, config, csrfToken, onSaved }: {
+function AdvancedSettings({ revision, config, csrfToken }: {
   revision: string;
   config: Config;
   csrfToken: string | null;
-  onSaved: () => void;
 }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -211,7 +204,6 @@ function AdvancedSettings({ revision, config, csrfToken, onSaved }: {
       onSuccess: () => {
         setDraft(undefined);
         setNotice({ tone: 'ok', text: t('settings.advancedSaved') });
-        onSaved();
       },
       onError: (failure) => setNotice(failureNotice(failure, queryClient, t('settings.reloaded'), t)),
     });

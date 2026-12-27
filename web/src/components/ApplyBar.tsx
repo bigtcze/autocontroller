@@ -1,66 +1,167 @@
-import { useEffect, useState } from 'react';
-import { Button, Group } from '@mantine/core';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { Box, Button, Group, Stack } from '@mantine/core';
+import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { LIVE_POLL_MS, useApply, useStatus } from '../api/queries';
-import { Notice } from './Notice';
+import {
+  adoptRunningApply, applyActive, applyView, clearCoveredSave, establishCover, recordKey, settleApply, useApplyIntent,
+} from '../api/applyState';
+import { LIVE_POLL_MS, POLL_MS, useApply, useSession, useStatus } from '../api/queries';
+import { Notice, type NoticeTone } from './Notice';
 
-/** Longest wait for an apply to clear the controller's pending flags before the notice stops watching. */
-const APPLY_WAIT_MS = 10 * 60_000;
-
-/** True when any pending flag (config, roles, providers) still reports a change to apply. */
-export function anyPending(pending: Record<string, unknown> | undefined): boolean {
-  return Object.values(pending ?? {}).some((value) => value === true);
-}
+const CoverContext = createContext<(covered: boolean) => void>(() => undefined);
 
 /**
- * Apply for changes made outside the controller's current state. Shows the notice and Apply button while changes are
- * pending, then watches the status until the controller has taken them. Shared by Projects and Settings.
+ * Hosts the layout's one Apply bar. While a full-screen surface covers the layout (see useApplyCover), the bar is not
+ * rendered here, so the surface's own ApplyBar is the only Apply control on screen.
  */
-export function ApplyBar({ csrfToken, changed, onApplied }: {
-  csrfToken: string | null;
-  changed: boolean;
-  onApplied: () => void;
-}) {
+export function ApplyBarHost({ children }: { children: ReactNode }) {
+  const [covered, setCovered] = useState(false);
+  return (
+    <CoverContext.Provider value={setCovered}>
+      {covered ? null : <ApplyBar />}
+      {children}
+    </CoverContext.Provider>
+  );
+}
+
+/** Reports that this component's full-screen surface is open, so the layout bar steps aside for it. */
+export function useApplyCover(covered: boolean) {
+  const setCovered = useContext(CoverContext);
+  useEffect(() => {
+    setCovered(covered);
+    return () => setCovered(false);
+  }, [covered, setCovered]);
+}
+
+type Action = 'apply' | 'reread' | null;
+type Shown = { tone: NoticeTone; text: string; action: Action; label?: string };
+
+/**
+ * The one Apply action for the whole console. It applies ALL pending changes (config, roles, providers) at a session
+ * boundary, and shows progress and the actual outcome from the status snapshot. Nothing about success is latched from
+ * an earlier read: a missing or failed status read is never success.
+ */
+export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
+  // The layout bar sticks under the 52 px app header. A surface with its own scrolling body (the narrow drawer) passes
+  // 0, so the bar sticks at the top of its body, directly under the drawer's header.
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const csrfToken = useSession().data?.csrf_token ?? null;
+  const intent = useApplyIntent();
+  const status = useStatus({
+    refetchInterval: (data) => (data !== undefined ? (applyActive(data) ? LIVE_POLL_MS : POLL_MS)
+      : intent.launched ? LIVE_POLL_MS : POLL_MS),
+  });
   const apply = useApply(csrfToken);
-  const [waiting, setWaiting] = useState(false);
-  const [finished, setFinished] = useState(false);
-  const status = useStatus({ refetchInterval: waiting ? LIVE_POLL_MS : false });
-  const pending = anyPending(status.data?.pending);
+  const resetApply = apply.reset;
+  // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too.
+  const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
+  const [outcome, setOutcome] = useState<{ tone: NoticeTone; text: string } | null>(null);
 
+  const snapshot = status.isError ? undefined : status.data;
+  const view = applyView(snapshot, intent);
+  const doneMessage = view.kind === 'done' ? view.message : null;
+
+  // An apply this session did not launch (a reload, the CLI, or another tab) is in progress: adopt it, so its outcome
+  // is shown and its data refreshed when it finishes. It reads as running while the unit runs, or as interrupted when
+  // the record says applying and the unit is inactive (a CLI run). Only the `applying` record is adopted (see
+  // adoptRunningApply).
+  const adoptable = (view.kind === 'running' || view.kind === 'interrupted') && !intent.launched && snapshot !== undefined;
   useEffect(() => {
-    if (waiting && !pending) {
-      setWaiting(false);
-      setFinished(true);
+    if (adoptable && snapshot !== undefined) {
+      adoptRunningApply(queryClient, snapshot);
     }
-  }, [waiting, pending]);
+  }, [adoptable, snapshot, queryClient]);
 
+  // The save cover is taken only from a snapshot whose read started after the latest save, while no apply runs.
   useEffect(() => {
-    if (!waiting) {
-      return undefined;
+    if (snapshot !== undefined) {
+      establishCover(queryClient, snapshot, launching);
     }
-    const timer = setTimeout(() => setWaiting(false), APPLY_WAIT_MS);
-    return () => clearTimeout(timer);
-  }, [waiting]);
+  }, [snapshot, queryClient, intent, launching]);
 
-  const needed = (changed || pending) && !waiting;
+  // A finished apply that began after the save clears the prompt, whether this tab launched it or not.
+  useEffect(() => {
+    if (snapshot !== undefined) {
+      clearCoveredSave(queryClient, snapshot);
+    }
+  }, [snapshot, queryClient, intent]);
+
+  // A refused launch's error is stale once the status shows nothing to apply, an apply in progress, or a finished one.
+  // Other views, including an interrupted one (a CLI apply reads that way), keep it beside their own line.
+  const refusalStale = view.kind === 'idle' || view.kind === 'running' || view.kind === 'done';
+  useEffect(() => {
+    if (refusalStale && apply.isError) {
+      resetApply();
+    }
+  }, [refusalStale, apply.isError, resetApply]);
+
+  // A finished apply: refresh every query it can change, then stop comparing against its baseline.
+  useEffect(() => {
+    if (doneMessage !== null) {
+      settleApply(queryClient);
+      setOutcome({ tone: 'ok', text: `${t('apply.done')} ${doneMessage}` });
+      void queryClient.invalidateQueries();
+    }
+  }, [doneMessage, queryClient, t]);
+
+  // A "done" line is for the apply just finished. Once another prompt or problem is shown it is cleared, so it cannot
+  // come back later. `idle` keeps it: the settled view after a success is idle by design.
+  useEffect(() => {
+    if (outcome !== null && view.kind !== 'done' && view.kind !== 'idle') {
+      setOutcome(null);
+    }
+  }, [view.kind, outcome]);
+
+  if (status.isPending) {
+    return null;
+  }
+
+  const busy = launching || view.kind === 'running';
+  // The baseline is the snapshot the operator acted on. Without one (a failed read), Apply is not offered.
+  const launch = () => {
+    if (snapshot === undefined || busy) {
+      return;
+    }
+    setOutcome(null);
+    // The hook records the baseline and the save sequence this click was made under, and keeps the mutation pending
+    // until a fresh status snapshot is in.
+    apply.mutate({ baseline: recordKey(snapshot), seq: intent.seq });
+  };
+
+  const shown: Shown | null = status.isError ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }
+    : busy ? { tone: 'info', text: t('apply.running'), action: null }
+      : view.kind === 'needed' ? { tone: 'warn', text: t('apply.needed'), action: 'apply', label: t('apply.button') }
+        : view.kind === 'failed' ? { tone: 'error', text: t('apply.failed', { detail: view.message }), action: 'apply', label: t('apply.retry') }
+          : view.kind === 'noOutcome' ? { tone: 'warn', text: t('apply.noOutcome'), action: 'apply', label: t('apply.retry') }
+            : view.kind === 'interrupted' ? { tone: 'warn', text: t('apply.interrupted'), action: 'apply', label: t('apply.button') }
+              : view.kind === 'unknown' ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }
+                : null;
+
+  if (shown === null && outcome === null && !apply.isError) {
+    return null;
+  }
 
   return (
-    <>
-      {waiting ? <Notice tone="info">{t('projects.apply.running')}</Notice> : null}
-      {needed ? (
-        <Group justify="space-between">
-          <Notice tone="warn">{t('projects.apply.needed')}</Notice>
-          <Button size="xs" loading={apply.isPending} onClick={() => apply.mutate(undefined, {
-            onSuccess: () => { setFinished(false); setWaiting(true); onApplied(); },
-          })}>
-            {t('projects.apply.button')}
-          </Button>
-        </Group>
-      ) : null}
-      {finished && !needed && !waiting ? <Notice tone="ok">{t('projects.apply.done')}</Notice> : null}
-      {apply.isError ? <Notice tone="error">{errorText(apply.error, t)}</Notice> : null}
-    </>
+    <Box pos="sticky" top={stickyTop} bg="var(--mantine-color-body)" style={{ zIndex: 20 }}>
+      <Stack gap="xs" pb="sm">
+        {outcome !== null && shown === null ? <Notice tone={outcome.tone}>{outcome.text}</Notice> : null}
+        {shown !== null ? <Notice tone={shown.tone}>{shown.text}</Notice> : null}
+        {apply.isError ? <Notice tone="error">{errorText(apply.error, t)}</Notice> : null}
+        {shown?.action === 'apply' || (apply.isError && shown === null) ? (
+          <Group>
+            <Button size="xs" disabled={snapshot === undefined} onClick={launch}>
+              {shown?.label ?? t('apply.retry')}
+            </Button>
+          </Group>
+        ) : null}
+        {shown?.action === 'reread' ? (
+          <Group>
+            <Button size="xs" variant="default" onClick={() => void status.refetch()}>{t('apply.reread')}</Button>
+          </Group>
+        ) : null}
+      </Stack>
+    </Box>
   );
 }

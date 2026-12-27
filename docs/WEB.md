@@ -341,7 +341,7 @@ message is the server's); 404 `not_found` for an unknown scope, or a record that
 
 **Projects** lists each managed repository with its live state, the current ticket and pull request (links to GitHub), and
 the release phase. **Pause** and **Resume** write the project's `enabled` flag with the settings revision; a 409 reloads
-the settings. After a change the page shows that changes need Apply, and **Apply** starts the controller's apply.
+the settings. After a change the app shows the one Apply bar (see Apply); the page itself has no Apply control.
 **Add project** opens the onboarding form (below). Diagnose and recovery are not on this page.
 
 **Project detail** (`/projects/{name}`) has two actions. **Diagnose** reads `GET projects/{name}/diagnostics` and changes
@@ -766,7 +766,33 @@ controller's execution of the request, are covered by the lifecycle recovery tes
 
 ## Apply
 
-Some changes only take effect after a restart. `apply` makes them take effect at a session boundary.
+Some changes only take effect after a restart. `apply` makes them take effect at a session boundary. It applies **all**
+pending changes (config, AI agent roles and providers) at once; it cannot apply one of them.
+
+**In the web UI** there is one Apply bar, rendered by the app layout under the header on every page. It appears only
+while a change needs Apply: after a settings, role, or provider save that reports pending, or when the status reports a
+pending flag. It renders nothing when idle, so a page never has its own Apply control. On a phone, the open provider
+drawer takes over the bar, so there is still one Apply control on screen. The bar's state comes from the status
+snapshot, not from the click alone:
+
+- **Running:** the apply unit is active, or the record says `applying`. Apply is disabled, so a second submit cannot
+  start while one runs. The bar polls status every 2 s while an apply runs (15 s otherwise), so a reload shows it too.
+- **Applied:** a new record with `applied` (its `at` differs from the one seen when Apply was accepted) and a readable
+  unit. The bar shows the record's message, refreshes all queries, and shows the prompt again only if a pending flag is
+  still true.
+- **Failed:** a `failed` record shows its message and **Retry Apply**. A failure of an apply this tab launched or adopted
+  stays visible until a new Apply. After a reload, a failure stays visible only until the controller is running, the
+  runtime is live and no pending flag is true (the settled rule applies only after a reload).
+- **No outcome:** Apply was accepted but the record did not change, so the apply may not have run; retry is offered.
+- **Interrupted:** an `applying` record with an inactive unit (the apply was stopped, or the CLI ran it). Retry is offered.
+- **Unknown:** the status read failed or the unit state is unreadable. The bar says the state cannot be confirmed and
+  offers **Read status again**. It never reports success, and it does not launch without a status snapshot.
+
+A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
+apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is returned
+while the apply unit is loaded, or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an uninstall),
+so a second apply is never queued behind a running one. The lock is probed without waiting. An interrupted apply leaves
+the lock free, so Apply can be retried.
 
 - **Via CLI:** `autocontroller apply` (confirmation, or `--yes`). It refuses inside an agent session and runs under the
   lifecycle lock.
@@ -793,6 +819,13 @@ was started with a different config, role set or managed `opencode.json`, `false
 the marker has no digest. A pending change means `apply` (or a restart) is needed. A provider save while a controller
 process runs, including while it starts or stops, is pending until apply; a save while none runs reloads the live runtime
 at once, and a successful reload clears `pending.providers`.
+
+The flags can read false while a save still needs Apply (the controller is stopped, or the runtime is not live). So the
+web UI also remembers, in memory for the signed-in session, that a settings, role or provider write said it takes effect
+after Apply. A save that needs Apply is cleared only by an apply that is proven to cover it: a finished apply whose
+record is newer than the one seen after the save, on a readable and inactive unit, with every pending flag exactly
+false. An apply this tab launched clears its own save when no save came after its click. An `unknown` flag or unit never
+clears it. When in doubt the prompt stays. After a reload only the status flags are used.
 
 ## Limitations
 

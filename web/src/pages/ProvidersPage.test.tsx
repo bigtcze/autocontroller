@@ -363,6 +363,61 @@ describe('custom provider outcomes', () => {
 });
 
 describe('deferred apply notices while the controller runs', () => {
+  it('applies a saved provider from the same page, once, and shows the recorded outcome', async () => {
+    // Regression for #286: a pending provider save used to leave no Apply action on this page. Here the status flags
+    // read false after the save (the controller is stopped), so only the save's own pending_apply can ask for Apply.
+    // The record changes from `null` to `applied` only after the POST, the way the controller writes it.
+    let launched = false;
+    let applyCalls = 0;
+    const status = () => ({
+      ...STATUS,
+      pending: { config: false, roles: false, providers: false },
+      apply: launched
+        ? { record: { status: 'applied', message: 'Applied 1 change.', at: '2026-12-26T10:00:00Z' }, unit: { state: 'inactive' } }
+        : { record: null, unit: { state: 'inactive' } },
+    });
+    const { calls } = renderProviders({
+      'GET /api/v1/status': () => json(status()),
+      'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      'PUT /api/v1/providers/my-local': () => json({ configured: true, reloaded: false, pending_apply: true }),
+      'POST /api/v1/apply': () => {
+        applyCalls += 1;
+        launched = true;
+        return json({ started: true, unit: 'autocontroller-apply' });
+      },
+    });
+    await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save provider' }));
+    expect(await screen.findByText('Provider saved. It takes effect after Apply, because the controller is running.')).toBeTruthy();
+
+    // Exactly one Apply control on the screen. One click launches exactly one apply (asserted below).
+    const apply = await screen.findByRole('button', { name: 'Apply all pending changes' });
+    expect(screen.getAllByRole('button', { name: 'Apply all pending changes' })).toHaveLength(1);
+    await userEvent.click(apply);
+
+    expect(await screen.findByText(/^Applied\. Applied 1 change\.$/)).toBeTruthy();
+    expect(applyCalls).toBe(1);
+    expect(calls.filter((c) => c.key === 'POST /api/v1/apply')).toHaveLength(1);
+  });
+
+  it('on a narrow screen, the open AI Providers drawer shows exactly one Apply control', async () => {
+    // The layout bar is covered while the drawer is open, so the drawer's own bar is the only Apply on screen.
+    const realMatchMedia = window.matchMedia;
+    window.matchMedia = (query: string) => ({ ...realMatchMedia(query), matches: query.includes('max-width') });
+    try {
+      renderProviders({
+        'GET /api/v1/status': () => json({ ...STATUS, pending: { config: true, roles: false, providers: false } }),
+        'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),
+      });
+      await userEvent.click(await screen.findByRole('button', { name: /My Local/ }));
+      await userEvent.click(await screen.findByRole('button', { name: 'Connections' }));
+      expect(await screen.findByRole('dialog')).toBeTruthy();
+      expect(await screen.findAllByRole('button', { name: 'Apply all pending changes' })).toHaveLength(1);
+    } finally {
+      window.matchMedia = realMatchMedia;
+    }
+  });
+
   it('says the advanced JSON save takes effect after Apply when the write is pending', async () => {
     const { calls } = renderProviders({
       'GET /api/v1/providers': () => json({ providers: [MY_LOCAL] }),

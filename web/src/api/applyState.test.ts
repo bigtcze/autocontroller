@@ -1,0 +1,201 @@
+import { describe, expect, it } from 'vitest';
+import type { StatusResponse } from './client';
+import { QueryClient } from '@tanstack/react-query';
+import {
+  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, APPLY_INTENT_KEY, STAMP_KEY,
+  type ApplyIntent,
+} from './applyState';
+
+const IDLE: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: null };
+const LAUNCHED: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null };
+
+function status(overrides: Record<string, unknown> = {}): StatusResponse {
+  return {
+    version: '1.2.3',
+    controller: { running: true, unit: { state: 'active' } },
+    runtime: { live: true, unit: { state: 'active' } },
+    web: { unit: { state: 'active' } },
+    drain: { requested: false },
+    pending: { config: false, roles: false, providers: false },
+    apply: { record: null, unit: { state: 'inactive' } },
+    projects: {},
+    ...overrides,
+  } as unknown as StatusResponse;
+}
+
+/** A status snapshot stamped with the save sequence its read started under (what useStatus's queryFn does). */
+function stamped(seq: number, overrides: Record<string, unknown> = {}): StatusResponse {
+  return { ...status(overrides), [STAMP_KEY]: seq } as unknown as StatusResponse;
+}
+
+const APPLIED = { status: 'applied', message: 'Applied 2 changes.', at: '2026-12-26T10:00:00Z' };
+const FAILED = { status: 'failed', message: 'systemd refused the unit.', at: '2026-12-26T09:00:00Z' };
+
+/** The intent stored in this client. */
+function intentOf(client: QueryClient): ApplyIntent {
+  return client.getQueryData<ApplyIntent>(APPLY_INTENT_KEY)!;
+}
+
+describe('apply intent: save cover and launch baseline', () => {
+  it('a save resets only the cover: an Apply in progress keeps the record it compares against', () => {
+    // A save made during this tab's launch must not discard that launch's baseline.
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    acceptApply(client, 'old', intentOf(client).seq);
+    markApplyNeeded(client);
+    expect(intentOf(client)).toMatchObject({ awaiting: true, launched: true, baseline: 'old', cover: undefined });
+  });
+
+  // A read that started before the latest save must not establish the cover, even when it answers after the save with a
+  // finished apply. Its stamp is the older sequence. A snapshot with no stamp (never read through useStatus) is not
+  // eligible either.
+  it.each([
+    // A read started before the save, answering after it with a finished apply.
+    { label: 'pre-save stamp', snapshot: stamped(0, { apply: { record: APPLIED, unit: { state: 'inactive' } } }) },
+    // The same read with no stamp at all.
+    { label: 'no stamp', snapshot: status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }) },
+  ])('a status read that cannot prove it started after the save does not establish the cover ($label)', ({ snapshot }) => {
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    establishCover(client, snapshot, false);
+    expect(intentOf(client).cover).toBeUndefined();
+    clearCoveredSave(client, snapshot);
+    expect(intentOf(client).awaiting).toBe(true);
+  });
+
+  it('a read started after the save establishes the cover; a later record different from it clears the prompt', () => {
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    establishCover(client, stamped(currentSaveSeq(client), { apply: { record: null, unit: { state: 'inactive' } } }), false);
+    expect(intentOf(client).cover).toBe(null);
+    // A live-stream snapshot carries no stamp, so it may be older than the cover: it does not clear.
+    clearCoveredSave(client, status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }));
+    expect(intentOf(client).awaiting).toBe(true);
+    clearCoveredSave(client, stamped(currentSaveSeq(client), { apply: { record: APPLIED, unit: { state: 'inactive' } } }));
+    expect(intentOf(client).awaiting).toBe(false);
+  });
+
+  it('a finished apply that began after the save clears it, after a failed launch here and a saved fix', () => {
+    // The failed launch (accepted, then a failed record), the operator saves a fix, then a CLI apply that started after
+    // the save succeeds. The prompt must clear although this tab launched an earlier apply.
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    acceptApply(client, null, intentOf(client).seq);
+    markApplyNeeded(client);
+    establishCover(client, stamped(currentSaveSeq(client), { apply: { record: FAILED, unit: { state: 'inactive' } } }), false);
+    expect(intentOf(client).cover).toBe(String(FAILED.at));
+    clearCoveredSave(client, stamped(currentSaveSeq(client), { apply: { record: APPLIED, unit: { state: 'inactive' } } }));
+    expect(intentOf(client).awaiting).toBe(false);
+  });
+
+  it('a save with an adopted apply in progress clears when that apply then succeeds', () => {
+    // Cover t0, a CLI apply seen running at t1 (adopted: launched, baseline t1), then applied at t2 with every flag false.
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    establishCover(client, stamped(currentSaveSeq(client), { apply: { record: APPLIED, unit: { state: 'inactive' } } }), false);
+    expect(intentOf(client).cover).toBe(String(APPLIED.at));
+    client.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...previous!, launched: true, baseline: 't1' }));
+    clearCoveredSave(client, stamped(currentSaveSeq(client), { apply: { record: { status: 'applied', message: 'ok', at: 't2' }, unit: { state: 'inactive' } } }));
+    expect(intentOf(client).awaiting).toBe(false);
+  });
+
+  it.each([
+    // An unreadable unit cannot prove the apply finished.
+    { label: 'unknown unit state', unit: { state: 'unknown' } },
+    // A unit still running is not a finished apply.
+    { label: 'unit still active', unit: { state: 'active' } },
+  ])('does not clear the prompt for a record that is not proven finished ($label)', ({ unit }) => {
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    establishCover(client, stamped(currentSaveSeq(client), { apply: { record: null, unit: { state: 'inactive' } } }), false);
+    clearCoveredSave(client, stamped(currentSaveSeq(client), { apply: { record: APPLIED, unit } }));
+    expect(intentOf(client).awaiting).toBe(true);
+  });
+
+  it('does not establish the cover while this tab\'s Apply is in flight', () => {
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    establishCover(client, stamped(currentSaveSeq(client), { apply: { record: null, unit: { state: 'inactive' } } }), true);
+    expect(intentOf(client).cover).toBeUndefined();
+  });
+
+  it('a launch that answers after a save keeps its prompt; a launch with no save since the click clears its own', () => {
+    const client = new QueryClient();
+    markApplyNeeded(client);
+    const clicked = intentOf(client).seq;
+    markApplyNeeded(client);
+    acceptApply(client, null, clicked);
+    expect(intentOf(client).awaiting).toBe(true);
+    const own = new QueryClient();
+    markApplyNeeded(own);
+    acceptApply(own, null, intentOf(own).seq);
+    expect(intentOf(own).awaiting).toBe(false);
+  });
+});
+
+describe('applyView', () => {
+  it('reads an absent or malformed status as unknown, never as success', () => {
+    expect(applyView(undefined, LAUNCHED).kind).toBe('unknown');
+    expect(applyView(status({ pending: 'nope' }), LAUNCHED).kind).toBe('unknown');
+  });
+
+  it('shows nothing when no change is pending and nothing was launched', () => {
+    expect(applyView(status(), IDLE).kind).toBe('idle');
+  });
+
+  it('asks for Apply when a pending flag is true, and treats unknown as not done', () => {
+    expect(applyView(status({ pending: { config: 'unknown', roles: false, providers: true } }), IDLE).kind).toBe('needed');
+    expect(applyView(status({ pending: { config: 'unknown', roles: false, providers: 'unknown' } }), IDLE).kind).toBe('idle');
+  });
+
+  it('asks for Apply after a save even when the server flags read false', () => {
+    expect(applyView(status(), { ...IDLE, awaiting: true }).kind).toBe('needed');
+  });
+
+  it('is running while the unit is active, and blocks a second submit', () => {
+    expect(applyView(status({ apply: { record: null, unit: { state: 'activating' } } }), LAUNCHED).kind).toBe('running');
+    expect(applyView(status({ apply: { record: { status: 'applying', message: '', at: 't1' }, unit: { state: 'unknown' } } }), LAUNCHED).kind)
+      .toBe('running');
+  });
+
+  it('is success only for a record that changed from the launch baseline', () => {
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: 'old' };
+    expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }), launched)).toEqual({
+      kind: 'done', message: 'Applied 2 changes.',
+    });
+    // The same record as before the launch is not this apply's outcome.
+    const same: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
+    expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }), same).kind).toBe('noOutcome');
+  });
+
+  it('never reports success when the unit state is unreadable after a launch', () => {
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null };
+    expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'unknown' } } }), launched).kind).toBe('unknown');
+  });
+
+  it('shows a fresh failure with its message while the controller is not settled, as after a reload', () => {
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
+    const stopped = status({ controller: { running: false }, apply: { record: FAILED, unit: { state: 'inactive' } } });
+    expect(applyView(stopped, launched)).toEqual({ kind: 'failed', message: 'systemd refused the unit.' });
+  });
+
+  it('keeps a fresh failure of an apply launched here visible even when the controller is settled', () => {
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
+    const settled = status({ apply: { record: FAILED, unit: { state: 'inactive' } } });
+    expect(applyView(settled, launched)).toEqual({ kind: 'failed', message: 'systemd refused the unit.' });
+  });
+
+  it('keeps an old failure visible after a reload until the controller is settled', () => {
+    const stopped = status({ controller: { running: false }, apply: { record: FAILED, unit: { state: 'inactive' } } });
+    expect(applyView(stopped, IDLE).kind).toBe('failed');
+    const settled = status({ apply: { record: FAILED, unit: { state: 'inactive' } } });
+    expect(applyView(settled, IDLE).kind).toBe('idle');
+  });
+
+  it('says an unrecorded launch has no outcome, and a dangling applying record is interrupted', () => {
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null };
+    expect(applyView(status({ pending: { config: false, roles: false, providers: true } }), launched).kind).toBe('noOutcome');
+    expect(applyView(status({ apply: { record: { status: 'applying', message: '', at: 'x' }, unit: { state: 'inactive' } } }), IDLE).kind)
+      .toBe('interrupted');
+  });
+});
