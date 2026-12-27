@@ -22,13 +22,13 @@ It runs `python3 -m unittest discover -s tests -v` with an isolated temporary
 `HOME`, no credentials and blocking shims for `gh`, `opencode`, `systemctl`,
 `loginctl`, `sudo`, `curl` and `engram`.
 
-Direct runs such as `python3 -m unittest tests.<module>[.Class.test]` and discover mode both
-remove the ambient `AUTOCONTROLLER_*`, `AUTONOMY_*`, `OPENCODE_*`, `OPENCODE` and `ENGRAM_*`
-variables from the test process (`tests/__init__.py`, imported by every `tests/test_*.py`;
-issue #303). Test subprocesses therefore never inherit an installed runtime or controller
-database from the shell that started them. Without the shims in `scripts/offline-tests.sh`,
-a bare run does not block `gh` or `opencode`, so use a temporary `HOME` and
-`GIT_CONFIG_GLOBAL=/dev/null`:
+Every test module removes the ambient `AUTOCONTROLLER_*`, `AUTONOMY_*`, `OPENCODE_*`, `OPENCODE` and
+`ENGRAM_*` variables from the test process before any project import (`tests/isolation.py`, imported by
+every `tests/test_*.py`; issue #303). This covers dotted runs (`python3 -m unittest tests.<module>[.Class.test]`,
+which also loads `tests/__init__.py`), discover mode and script mode (`python3 tests/test_x.py`). Test
+subprocesses therefore never inherit an installed runtime or controller database from the shell that started
+them. Without the shims in `scripts/offline-tests.sh`, a bare run does not block `gh` or `opencode`, so use a
+temporary `HOME` and `GIT_CONFIG_GLOBAL=/dev/null`:
 
 ```sh
 H=$(mktemp -d /tmp/e2e-home-XXXX)

@@ -210,10 +210,10 @@ def run_bodies(text):
 
 
 class RepositoryContractTests(unittest.TestCase):
-    def test_every_test_module_imports_the_isolation_package(self):
-        # Script mode and `discover -s tests` do not import tests/__init__.py; without this import a module run that way
-        # keeps the ambient runtime variables (issue #303). It must precede every import that is not the standard
-        # library, so no project module reads the environment first.
+    def test_every_test_module_imports_the_isolation_module(self):
+        # Script mode and `discover -s tests` do not import tests/__init__.py; without `import isolation` a module
+        # run that way keeps the ambient runtime variables (issue #303). It must precede every import that is not the
+        # standard library, so no project module reads the environment first.
         stdlib = set(sys.stdlib_module_names)
         missing = []
         for path in sorted((ROOT / 'tests').glob('test_*.py')):
