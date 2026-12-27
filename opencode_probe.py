@@ -33,9 +33,12 @@ PROBE_METADATA_KEY = "autocontroller_probe"
 DENY_ALL = [{"action": "*", "resource": "*", "effect": "deny"}]
 # Single source for the probe agent. It is delivered by the managed inline config (managed_runtime.managed_env):
 # OpenCode 2.5.1 does not load a location opencode.json while project config is disabled.
+# ``steps`` must be above 1: OpenCode appends an assistant "maximum steps" message to the request once the step count
+# reaches it, so ``steps: 1`` makes the first request end with that prefill (HTTP 400 on providers without prefill).
+# Two keeps the bound; no tool is available to the probe, so one model request is sent (issue #304).
 PROBE_AGENT_CONFIG = {PROBE_AGENT: {"mode": "primary", "hidden": True,
                                     "description": "Isolated quota availability probe", "system": PROBE_SYSTEM,
-                                    "steps": 1, "permissions": DENY_ALL}}
+                                    "steps": 2, "permissions": DENY_ALL}}
 # Built-in plugins that must be active for the probe; provider plugins are added per model.
 REQUIRED_PLUGINS = frozenset({"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
                               "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"})
@@ -485,7 +488,7 @@ class ProbeAdapter:
         deny_last = bool(stars) and all(isinstance(r, dict) and r.get("effect") == "deny"
                                         for r in permissions[stars[-1]:])
         if (agent.get("mode") != "primary" or agent.get("system") != PROBE_SYSTEM
-                or agent.get("instructions") or agent.get("steps") != 1
+                or agent.get("instructions") or agent.get("steps") != PROBE_AGENT_CONFIG[PROBE_AGENT]["steps"]
                 or not isinstance(permissions, list) or not deny_last):
             raise RuntimeError("Probe agent configuration does not match expected system and permissions")
         if not any(self._entry_matches(row, model) for row in self._rows(self._location_data("/api/model"))):
