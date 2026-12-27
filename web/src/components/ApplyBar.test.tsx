@@ -413,7 +413,7 @@ describe('app-wide Apply bar', () => {
 
   it.each([
     { code: 503, error: 'runtime_unavailable', text: /The AI runtime is not reachable/ },
-    { code: 409, error: 'busy', text: new RegExp(REFUSED.replace(/\./g, '\\.')) },
+    { code: 409, error: 'busy', text: REFUSED },
   ])('an Apply refused on an adopted interrupted view shows its refusal ($code), and it stays visible', async ({ code, error, text }) => {
     // A CLI run is interrupted (record applying, unit inactive): adopted here, the view stays interrupted. This tab's own
     // Apply is then refused. The refusal must show, not be cleared because the view is interrupted.
