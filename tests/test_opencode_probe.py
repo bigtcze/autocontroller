@@ -33,6 +33,8 @@ class ProbeAdapterTests(unittest.TestCase):
         self.messages = []
         self.inbox = []
         self.events = []
+        # The durable replay is synchronized (ends with log.synced) unless a test models a partial replay.
+        self.synced = True
         self.prompts = []
         self.config_overlays = []
         self.plugin_override = None
@@ -133,7 +135,8 @@ class ProbeAdapterTests(unittest.TestCase):
             marker = {'type': 'log.synced', 'aggregateID': SESSION_ID}
             if self.events:
                 marker['seq'] = self.events[-1]['durable']['seq']
-            sse = ''.join(f'data: {json.dumps(row)}\n\n' for row in [*self.events, marker])
+            rows = [*self.events, marker] if self.synced else list(self.events)
+            sse = ''.join(f'data: {json.dumps(row)}\n\n' for row in rows)
             return subprocess.CompletedProcess(argv, 0, sse, '')
         elif path == f'/api/session/{SESSION_ID}/model' and method == 'POST':
             self.session['model'] = payload['model']
@@ -475,6 +478,12 @@ class ProbeAdapterTests(unittest.TestCase):
             'wrong turn id': lambda: (self.finish_empty(), self.messages[2].update(id='msg_other')),
             'no completed assistant answer': lambda: (self.finish_empty(), self.messages[1].pop('time')),
             'empty assistant text': lambda: (self.finish_empty(), self.messages[1].update(content=[])),
+            # An interrupted terminal is still a turn claim: identity is checked before the outcome is trusted.
+            'interrupted with wrong turn id': lambda: (self.finish_empty('interrupted'),
+                                                       self.messages[2].update(id='msg_other')),
+            'interrupted with wrong probe text': lambda: (self.finish_empty('interrupted'),
+                                                          self.messages[2].update(text='Something else')),
+            'interrupted without the user row': lambda: (self.finish_empty('interrupted'), self.messages.pop()),
         }
         for name, arrange in cases.items():
             with self.subTest(case=name):
@@ -482,6 +491,14 @@ class ProbeAdapterTests(unittest.TestCase):
                 arrange()
                 self.assertEqual(self.reconcile()['state'], 'uncertain')
                 self.assertIsNone(self.reconcile()['response_turn_id'])
+
+    def test_unsynchronized_empty_log_never_reaches_the_empty_replay_fallback(self):
+        # A replay without its log.synced marker is not proof of no events: it must fail closed even when the
+        # session and messages look exactly like a completed probe (which would otherwise be a false success).
+        self.finish_empty()
+        self.synced = False
+        with self.assertRaisesRegex(RuntimeError, 'did not synchronize'):
+            self.reconcile()
 
     def test_empty_replay_is_only_a_fallback_for_a_synchronized_empty_log(self):
         # A populated log is still judged by its own events: an extra unmatched event keeps the strict checks.

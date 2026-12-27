@@ -679,7 +679,9 @@ class ProbeAdapter:
             return self._observation("active" if idle is None else "uncertain")
         if (outcome not in {"succeeded", "failed", "interrupted"} or not _timestamp(idle) or busy > idle
                 or not self._model_matches(session.get("model"), model)
-                or sum(row.get("type") == "idle" for row in messages) != 1):
+                or sum(row.get("type") == "idle" for row in messages) != 1
+                # Exact turn identity and text come before any terminal outcome, interrupted included.
+                or self._settled_turn(messages, turn_id, outcome) is None):
             return self._observation("uncertain")
         # The newest idle row carries the failure's error (2.5.1 message-updater: idle("failed", error)).
         return self._settled(messages, turn_id, model, outcome, messages[0].get("error"))
