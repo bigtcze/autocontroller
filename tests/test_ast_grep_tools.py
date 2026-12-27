@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import ast_grep_tools as agt  # noqa: E402
 import managed_runtime as mr  # noqa: E402
 import task_tools as tt  # noqa: E402

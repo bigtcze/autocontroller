@@ -7,6 +7,7 @@ outcome-line rules are unit-tested in test_review_evidence_gate.py.
 The controller reads only the session structure and the single final ORACLE_REVIEW_OUTCOME line; it
 does not inspect review depth or content.
 """
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 from test_e2e_controller import R, SHA_ISSUE
 from test_e2e_real_wrapper import RealWrapperBase
 

@@ -1,5 +1,6 @@
 """Offline tests for the Engram policy and lifecycle; upstream binary not mocked as real."""
 import hashlib
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 import controller_worker  # noqa: E402
 import importlib.util

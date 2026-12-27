@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 import project_board_lookup
 import storage

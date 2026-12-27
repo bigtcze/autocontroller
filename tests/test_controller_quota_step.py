@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import unittest
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db  # noqa: F401  (puts the repository root on sys.path, as the other tests do)
 import storage
 

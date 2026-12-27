@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / 'tests'
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import release_artifacts as ra  # noqa: E402
 import release_fixture  # noqa: E402
 

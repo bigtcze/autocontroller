@@ -5,6 +5,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import dco  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_db as cdb

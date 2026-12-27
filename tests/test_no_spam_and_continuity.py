@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 
 SPEC=importlib.util.spec_from_file_location('ac_continuity',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))

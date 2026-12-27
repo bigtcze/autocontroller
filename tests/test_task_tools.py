@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import managed_runtime as mr
 import task_tools
 

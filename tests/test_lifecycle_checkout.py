@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import lifecycle as lc  # noqa: E402
 import lifecycle_removal  # noqa: E402
 from test_lifecycle_update import Base, REPO  # noqa: E402

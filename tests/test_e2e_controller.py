@@ -14,6 +14,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import e2e_github as eg
 import e2e_world as ew
 import storage

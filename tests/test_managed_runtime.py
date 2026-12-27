@@ -18,6 +18,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import managed_runtime as mr
 import storage
 
@@ -1035,6 +1036,18 @@ class ShellGuardTests(unittest.TestCase):
         result = self._shell(None)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self._seen(result)['HOME'], '/tmp/state/rt-home')
+
+    def test_the_runtime_state_override_is_not_passed_to_tool_commands(self):
+        # The override selects the state dir for the shell's own tool-env load only; a tool command that inherits it
+        # would resolve runtime_base() to the live installation (issue #303).
+        self._tool_env("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'\n"
+                       "AUTOCONTROLLER_TOOL_ORIG_AUTOCONTROLLER_RUNTIME_STATE='/live/state/runtime'\n")
+        result = self._shell(self.state)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = self._seen(result)
+        self.assertNotIn('AUTOCONTROLLER_RUNTIME_STATE', seen)
+        self.assertNotIn('AUTOCONTROLLER_TOOL_ORIG_AUTOCONTROLLER_RUNTIME_STATE', seen)
+        self.assertEqual(seen['SSH_AUTH_SOCK'], '/run/ssh.sock')
 
     def test_operator_passwords_are_absent_from_the_tool_command(self):
         self._tool_env("AUTOCONTROLLER_TOOL_ORIG_SSH_AUTH_SOCK='/run/ssh.sock'\n")

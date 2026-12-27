@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 
 spec=importlib.util.spec_from_file_location('quality_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))

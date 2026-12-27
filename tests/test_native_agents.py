@@ -2,6 +2,7 @@
 import copy
 import unittest
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import native_agents as na
 
 LOCATION = '?location[directory]=%2Fexample%2Frepo'

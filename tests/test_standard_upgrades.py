@@ -4,6 +4,7 @@ import base64
 import unittest
 from unittest.mock import patch
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import bootstrap_policy
 import controller_db as cdb
 import controller_github

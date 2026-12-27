@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import managed_runtime  # noqa: E402
 import native_agents  # noqa: E402
 import controller_db as cdb

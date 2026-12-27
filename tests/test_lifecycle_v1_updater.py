@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / 'tests'
 sys.path.insert(0, str(ROOT))
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import release_artifacts as ra  # noqa: E402  (this release's packaging)
 import release_fixture as rf  # noqa: E402
 

@@ -22,9 +22,11 @@ It runs `python3 -m unittest discover -s tests -v` with an isolated temporary
 `HOME`, no credentials and blocking shims for `gh`, `opencode`, `systemctl`,
 `loginctl`, `sudo`, `curl` and `engram`.
 
-To run one module by hand, use a temporary `HOME` and discover mode. Do not run
-`python3 -m unittest tests.<module>`: `tests/` is not a package and is not on
-`sys.path`, so that form fails. Without the shims in `scripts/offline-tests.sh`,
+Direct runs such as `python3 -m unittest tests.<module>[.Class.test]` and discover mode both
+remove the ambient `AUTOCONTROLLER_*`, `AUTONOMY_*`, `OPENCODE_*`, `OPENCODE` and `ENGRAM_*`
+variables from the test process (`tests/__init__.py`, imported by every `tests/test_*.py`;
+issue #303). Test subprocesses therefore never inherit an installed runtime or controller
+database from the shell that started them. Without the shims in `scripts/offline-tests.sh`,
 a bare run does not block `gh` or `opencode`, so use a temporary `HOME` and
 `GIT_CONFIG_GLOBAL=/dev/null`:
 

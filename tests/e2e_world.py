@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
+import tests as tests_package  # noqa: E402
 import storage  # noqa: E402
 import controller_db as cdb  # noqa: E402
 import e2e_github as eg  # noqa: E402  (loads autonomy-controller as eg.ctl)
@@ -38,12 +39,7 @@ STANDIN_VERSION = '3.2.0'  # must match tests/e2e_engram_standin.py STANDIN_VERS
 GIT_TIMEOUT = 60
 # Ambient controller/OpenCode/Engram state. ProjectWorker.env() copies os.environ, so any of
 # these inherited from a shell would reach the fake agent. The E2E world removes them.
-AMBIENT_PREFIXES = ('AUTOCONTROLLER_', 'AUTONOMY_', 'OPENCODE_', 'ENGRAM_')
-AMBIENT_NAMES = ('OPENCODE',)
-
-
-def _is_ambient(name: str) -> bool:
-    return name in AMBIENT_NAMES or name.startswith(AMBIENT_PREFIXES)
+_is_ambient = tests_package.is_ambient
 
 
 @contextmanager

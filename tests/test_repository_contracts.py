@@ -15,6 +15,7 @@ import sys
 import tomllib
 import unittest
 
+import tests  # noqa: E402, F401  (test isolation, issue #303)
 import bootstrap_policy
 import release_artifacts
 import release_policy
@@ -209,6 +210,17 @@ def run_bodies(text):
 
 
 class RepositoryContractTests(unittest.TestCase):
+    def test_every_test_module_imports_the_isolation_package(self):
+        # `discover -s tests` does not import tests/__init__.py by itself; without this line a module run that way
+        # keeps the ambient runtime variables (issue #303).
+        missing = []
+        for path in sorted((ROOT / 'tests').glob('test_*.py')):
+            imports = [node for node in ast.parse(path.read_text(encoding='utf-8')).body
+                       if isinstance(node, ast.Import) and any(a.name == 'tests' for a in node.names)]
+            if not imports:
+                missing.append(path.name)
+        self.assertEqual(missing, [], 'test modules must `import tests  # noqa: F401` (issue #303)')
+
     def test_bootstrap_contract_is_satisfied_by_this_repository(self):
         paths = {relative(p) for p in tracked_like_files()}
         self.assertEqual(bootstrap_policy.missing(paths), [])
