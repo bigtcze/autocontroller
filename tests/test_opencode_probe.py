@@ -323,7 +323,6 @@ class ProbeAdapterTests(unittest.TestCase):
                 self.steps = steps
                 with self.assertRaisesRegex(RuntimeError, 'does not match expected system and permissions'):
                     self.ensure()
-        self.steps = op.PROBE_AGENT_CONFIG[PROBE_AGENT]['steps']
 
     def test_runtime_plugin_inventory_rejects_external_plugin_and_mcp(self):
         self.plugin_override = {'id': 'external', 'source': {'type': 'package'}, 'state': {'status': 'active'}}
