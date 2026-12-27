@@ -799,10 +799,10 @@ export function useApply(csrfToken: string | null) {
   return useMutation({
     // The key lets every surface see an apply in flight (useIsMutating), so no second Apply can launch.
     mutationKey: ['apply'],
-    mutationFn: (_baseline: string | null) =>
+    mutationFn: (_launch: { baseline: string | null; seq: number }) =>
       unwrap<ApplyLaunch>(api.POST('/api/v1/apply', { headers: csrfHeaders('POST', csrfToken) })),
-    onSuccess: (_launch, baseline) => {
-      acceptApply(queryClient, baseline);
+    onSuccess: (_result, { baseline, seq }) => {
+      acceptApply(queryClient, baseline, seq);
       return queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
     onError: () => {

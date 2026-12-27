@@ -780,14 +780,16 @@ snapshot, not from the click alone:
 - **Applied:** a new record with `applied` (its `at` differs from the one seen when Apply was accepted) and a readable
   unit. The bar shows the record's message, refreshes all queries, and shows the prompt again only if a pending flag is
   still true.
-- **Failed:** a `failed` record shows its message and **Retry Apply**. It stays after a reload until the controller is
-  running, the runtime is live and no pending flag is true.
+- **Failed:** a `failed` record shows its message and **Retry Apply**. A failure of an apply this tab launched or adopted
+  stays visible until a new Apply. After a reload, a failure stays visible only until the controller is running, the
+  runtime is live and no pending flag is true (the settled rule applies only after a reload).
 - **No outcome:** Apply was accepted but the record did not change, so the apply may not have run; retry is offered.
 - **Interrupted:** an `applying` record with an inactive unit (the apply was stopped, or the CLI ran it). Retry is offered.
 - **Unknown:** the status read failed or the unit state is unreadable. The bar says the state cannot be confirmed and
   offers **Read status again**. It never reports success, and it does not launch without a status snapshot.
 
-A refused launch (409, 503) shows the error and re-reads status. A 409 `busy` is returned while the apply unit is loaded,
+A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
+apply is idle, done or running, so a refusal never sits beside a later outcome. A 409 `busy` is returned while the apply unit is loaded,
 or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an uninstall), so a second apply is never queued
 behind a running one. The lock is probed without waiting. An interrupted apply leaves the lock free, so Apply can be
 retried.
@@ -820,8 +822,10 @@ at once, and a successful reload clears `pending.providers`.
 
 The flags can read false while a save still needs Apply (the controller is stopped, or the runtime is not live). So the
 web UI also remembers, in memory for the signed-in session, that a settings, role or provider write said it takes effect
-after Apply. That memory is cleared when an apply is accepted, and is lost on reload; after a reload only the status
-flags are used.
+after Apply. A save that needs Apply is cleared only by an apply that is proven to cover it: a finished apply whose record
+is newer than the one seen after the save, on a readable and inactive unit, with every pending flag exactly false. An
+apply this tab launched clears its own save when no save came after its click. An `unknown` flag or unit never clears
+it. When in doubt the prompt stays. After a reload only the status flags are used.
 
 ## Limitations
 

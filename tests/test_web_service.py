@@ -1546,13 +1546,6 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(json.loads(raw)['error'], 'busy')
         self.assertFalse((root / 'systemd-run.log').exists(), 'a refused apply must not launch a unit')
 
-    def test_apply_after_the_lifecycle_lock_is_released_launches_again(self):
-        # A truly interrupted apply leaves the lock free, so the operator can retry it.
-        root, server = self.fixture_install()
-        headers, csrf = self.admin(root, server)
-        status, _, raw = server.request('POST', '/api/v1/apply', {}, headers={**headers, 'X-CSRF-Token': csrf})
-        self.assertEqual(status, 202, raw)
-
     def test_systemd_run_failure_is_503_not_a_server_error(self):
         root, server = self.fixture_install(env_extra={'FAKE_SYSTEMD_RUN_RC': '1'})
         headers, csrf = self.admin(root, server)

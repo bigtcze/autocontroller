@@ -3,8 +3,10 @@ import { Box, Button, Group, Stack } from '@mantine/core';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { adoptRunningApply, applyActive, applyView, clearCoveredSave, recordKey, settleApply, useApplyIntent } from '../api/applyState';
-import { LIVE_POLL_MS, POLL_MS, useApply, useSession, useStatus } from '../api/queries';
+import {
+  adoptRunningApply, applyActive, applyView, clearCoveredSave, establishBaseline, recordKey, settleApply, useApplyIntent,
+} from '../api/applyState';
+import { LIVE_POLL_MS, POLL_MS, queryKeys, useApply, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
 
 const CoverContext = createContext<(covered: boolean) => void>(() => undefined);
@@ -52,6 +54,7 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
       : intent.launched ? LIVE_POLL_MS : POLL_MS),
   });
   const apply = useApply(csrfToken);
+  const resetApply = apply.reset;
   // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too.
   const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
   const [outcome, setOutcome] = useState<{ tone: NoticeTone; text: string } | null>(null);
@@ -59,6 +62,8 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   const snapshot = status.isError ? undefined : status.data;
   const view = applyView(snapshot, intent);
   const doneMessage = view.kind === 'done' ? view.message : null;
+  // The status query's update count of this snapshot: a read counts for the baseline only if it completed after a save.
+  const readCount = queryClient.getQueryState(queryKeys.status)?.dataUpdateCount ?? 0;
 
   // An apply this session did not launch (a reload, the CLI, or another tab) is in progress: adopt it, so its outcome
   // is shown and its data refreshed when it finishes. It reads as running while the unit runs, or as interrupted when
@@ -68,26 +73,43 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   useEffect(() => {
     if (adoptable && snapshot !== undefined) {
       adoptRunningApply(queryClient, snapshot);
-      apply.reset();
     }
-  }, [adoptable, snapshot, queryClient, apply]);
+  }, [adoptable, snapshot, queryClient]);
 
-  // An outside apply that started and finished between two polls still covers this session's save.
+  // The baseline is taken only from a read that completed after the latest save, while no apply runs.
+  useEffect(() => {
+    if (snapshot !== undefined) {
+      establishBaseline(queryClient, snapshot, readCount, launching);
+    }
+  }, [snapshot, readCount, queryClient, intent, launching]);
+
+  // An outside apply that finished (even one that started and ended between two polls) clears a covered save.
   useEffect(() => {
     if (snapshot !== undefined) {
       clearCoveredSave(queryClient, snapshot);
     }
   }, [snapshot, queryClient, intent]);
 
+  // A refused launch's error is stale once the status shows the apply is idle, done, running, or adopted from outside
+  // (an interrupted record this tab adopted reads as running). Those views have no launch error to show beside them.
+  // The reset runs whenever the view changes and the error is still set, so a refusal that arrives after the view
+  // already shows a change is cleared too.
+  const refusalStale = view.kind === 'idle' || view.kind === 'running' || view.kind === 'done'
+    || (view.kind === 'interrupted' && intent.launched);
+  useEffect(() => {
+    if (refusalStale && apply.isError) {
+      resetApply();
+    }
+  }, [refusalStale, apply.isError, resetApply]);
+
   // A finished apply: refresh every query it can change, then stop comparing against its baseline.
   useEffect(() => {
     if (doneMessage !== null) {
       settleApply(queryClient);
-      apply.reset();
       setOutcome({ tone: 'ok', text: `${t('apply.done')} ${doneMessage}` });
       void queryClient.invalidateQueries();
     }
-  }, [doneMessage, queryClient, t, apply]);
+  }, [doneMessage, queryClient, t]);
 
   // A "done" line is for the apply just finished. Once another prompt or problem is shown it is cleared, so it cannot
   // come back later. `idle` keeps it: the settled view after a success is idle by design.
@@ -108,8 +130,9 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
       return;
     }
     setOutcome(null);
-    // The hook records the baseline and keeps the mutation pending until a fresh status snapshot is in.
-    apply.mutate(recordKey(snapshot));
+    // The hook records the baseline and the save sequence this click was made under, and keeps the mutation pending
+    // until a fresh status snapshot is in.
+    apply.mutate({ baseline: recordKey(snapshot), seq: intent.seq });
   };
 
   const shown: Shown | null = status.isError ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }

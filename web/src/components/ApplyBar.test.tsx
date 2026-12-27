@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
-import { apiError, json, mockApi, renderApp } from '../test/render';
+import { APPLY_INTENT_KEY, type ApplyIntent } from '../api/applyState';
+import { apiError, json, lastQueryClient, mockApi, renderApp } from '../test/render';
 
 const SIGNED_IN = {
   'GET /api/v1/setup': () => json({ required: false }),
@@ -30,6 +31,8 @@ function status(overrides: Record<string, unknown> = {}) {
 }
 
 const APPLY = 'Apply all pending changes';
+const REFUSED = 'Another change is in progress. Wait a moment and retry.';
+const APPLIED_OLD = { status: 'applied', message: 'Applied 1 change.', at: 't0' };
 
 describe('app-wide Apply bar', () => {
   it('shows nothing when no change is pending', async () => {
@@ -194,9 +197,10 @@ describe('app-wide Apply bar', () => {
 
   it.each([
     // A save at rest, then an outside apply (the CLI) that starts and ends between two polls: its record is newer than
-    // the save, so it covers the save and the prompt goes.
+    // the baseline the rest-state read established, so it covers the save and the prompt goes.
     { label: 'outside apply after the save', before: { record: null }, covers: true },
-    // An apply was already running when the save was made: it may not include the save, so the prompt must stay.
+    // An apply was already running when the save was made: the baseline is not established from it, so the prompt
+    // stays (the bar reads the running apply and shows its retry line, not a clear).
     { label: 'apply already running at save time', before: { record: { status: 'applying', message: 'applying', at: 't0' } }, covers: false },
   ])('after a save, an outside apply clears the prompt only when it began after the save ($label)', async ({ before, covers }) => {
     // The save reports pending, but the status flags read false (the controller is stopped), so only the save can ask.
@@ -214,19 +218,26 @@ describe('app-wide Apply bar', () => {
     await userEvent.clear(poll);
     await userEvent.type(poll, '600');
     await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
-    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+    // A save with a running apply adopts it (no Apply label); the save's prompt is the intent, read below.
+    if (covers) {
+      expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+    }
+    // The save's read after the change: a rest state establishes the baseline. A running apply at save time does not.
+    if (covers) {
+      await waitFor(() => expect(lastQueryClient()?.getQueryData<ApplyIntent>(APPLY_INTENT_KEY)?.baseline).toBe(null));
+    }
 
     // The outside apply starts and finishes between polls: the status now reports a newer applied record and no pending
-    // change. A status read that sees it is forced the way the app does after a write (a second save invalidates
-    // status), because the idle poll is 15 s and the test cannot wait for it.
+    // change. The next status read sees it. The idle poll is 15 s, so the test forces a read by invalidating status the
+    // way the app does after a write, without a second save (a second save would reset the baseline).
     outsideApplied = true;
-    await userEvent.clear(poll);
-    await userEvent.type(poll, '900');
-    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
+    await act(async () => {
+      await lastQueryClient()?.invalidateQueries({ queryKey: ['status'] });
+    });
     if (covers) {
       await waitFor(() => expect(screen.queryByRole('button', { name: APPLY })).toBeNull());
     } else {
-      expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+      await waitFor(() => expect(lastQueryClient()?.getQueryData<ApplyIntent>(APPLY_INTENT_KEY)?.awaiting).toBe(true));
     }
   });
 
@@ -249,12 +260,68 @@ describe('app-wide Apply bar', () => {
     });
     renderApp(<App />, '/projects');
     await userEvent.click(await screen.findByRole('button', { name: APPLY }));
-    // The bar adopts the running apply in the same pass that shows the refusal, and adoption resets the refusal. So the
-    // refusal is not on screen while the running apply is adopted, and it never sits beside the outcome either.
+    expect(await screen.findByText(REFUSED)).toBeTruthy();
+    // The refusal is stale once the apply is adopted, so it must not stay beside the running apply or its outcome.
     expect(await screen.findByText(/outcome is not recorded/, {}, { timeout: 8000 })).toBeTruthy();
-    expect(screen.queryByText('Another change is in progress. Wait a moment and retry.')).toBeNull();
+    expect(screen.queryByText(REFUSED)).toBeNull();
     phase = 'done';
     expect(await screen.findByText(/^Applied\. Applied 1 change\.$/, {}, { timeout: 8000 })).toBeTruthy();
-    expect(screen.queryByText('Another change is in progress. Wait a moment and retry.')).toBeNull();
+    expect(screen.queryByText(REFUSED)).toBeNull();
   });
+
+  it('a save made with no cached status, after an apply already finished, keeps its prompt until a read confirms it', async () => {
+    // Verifier case: the save has no cached status (the status query has not loaded), and the apply finished before the
+    // save. The stale finished record must not clear the prompt: only an apply that began after the save can.
+    let statusReads = 0;
+    mockApi({
+      ...SIGNED_IN,
+      // The first status read (the one the save would have seen) is held until the save is made.
+      'GET /api/v1/status': () => {
+        statusReads += 1;
+        return json(status({ apply: { record: APPLIED_OLD, unit: { state: 'inactive' } } }));
+      },
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'PATCH /api/v1/settings': () => json({ revision: 'rev-2', config: { projects: [] } }),
+    });
+    renderApp(<App />, '/settings');
+    const poll = await screen.findByLabelText(/Idle check interval/);
+    await userEvent.clear(poll);
+    await userEvent.type(poll, '600');
+    await userEvent.click(screen.getAllByRole('button', { name: 'Save' })[0]!);
+    await waitFor(() => expect(statusReads).toBeGreaterThan(0));
+    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+    expect(lastQueryClient()?.getQueryData<ApplyIntent>(APPLY_INTENT_KEY)?.awaiting).toBe(true);
+  });
+
+  it('a refused launch is cleared once a status read shows the apply is no longer pending', async () => {
+    // Verifier case: 409, then the status jumps straight to applied (no running state seen). The refusal is shown while
+    // the status still reads pending, then the read that shows the apply finished clears it: no refusal survives beside
+    // a view that no longer offers a launch.
+    let applied = false;
+    let releaseRead: (() => void) | null = null;
+    const held = new Promise<void>((resolve) => { releaseRead = resolve; });
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': async () => {
+        if (!applied) {
+          return json(status({ pending: { config: true, roles: false, providers: false } }));
+        }
+        // The re-read after the refusal is held, so the refusal is on screen before the status can clear it.
+        await held;
+        return json(status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } }));
+      },
+      'POST /api/v1/apply': () => {
+        applied = true;
+        return apiError(409, 'busy');
+      },
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: APPLY }));
+    expect(await screen.findByText(REFUSED)).toBeTruthy();
+    (releaseRead as (() => void) | null)?.();
+    // The re-read reports the applied record and no pending change: the refusal is cleared with it. This tab launched
+    // nothing (the refusal set no baseline), so the record is not claimed as this tab's "Applied" outcome.
+    await waitFor(() => expect(screen.queryByText(REFUSED)).toBeNull(), { timeout: 8000 });
+    expect(screen.queryByText(/^Applied\. Applied 1 change\.$/)).toBeNull();
+  }, 15000);
 });
