@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import signal
+import json
 import sqlite3
 import subprocess
 import sys
@@ -727,9 +728,16 @@ class PruneTests(unittest.TestCase):
 
 
 def drop_schema_seven(conn):
-    """The project_runtime shape of a database created before schema 7."""
+    """The project_runtime shape of a database created before schema 7 (and the quota_models shape before schema 8)."""
     conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_issue")
     conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
+    drop_schema_eight(conn)
+
+
+def drop_schema_eight(conn):
+    """The quota_models shape of a database created before schema 8 (issue #306 retirement columns)."""
+    for column in ("retired_generation", "retired_reason", "retired_at"):
+        conn.execute(f"ALTER TABLE quota_models DROP COLUMN {column}")
 
 
 class RoleModelTests(unittest.TestCase):
@@ -891,6 +899,40 @@ class RoleModelTests(unittest.TestCase):
         self.assertEqual((probe["session_id"], probe["turn_id"], probe["due_at"], probe["phase"]),
                          ("s1", "t1", 3.0, "retry-wait"))
         self.assertEqual(probe["failures"], 0)
+
+    def test_schema_seven_database_upgrades_and_keeps_pending_and_cleared_models(self):
+        # Issue #306: schema 8 adds the retirement columns; a v7 pending block and a cleared one survive unchanged.
+        path = new_db(self)
+        store = storage.Store(path)
+        self.addCleanup(store.close)
+        pending = ["provider", "model-a", "default"]
+        cleared = ["provider", "model-b", "default"]
+        KEY_PENDING = json.dumps(pending, separators=(",", ":"))
+        KEY_CLEARED = json.dumps(cleared, separators=(",", ":"))
+        with store.write() as tx:
+            tx.save_quota({"schema": 1, "models": {
+                KEY_PENDING: {"generation": 2, "cleared": 1, "pending_sources": ["project:alpha"]},
+                KEY_CLEARED: {"generation": 1, "cleared": 1, "pending_sources": []}},
+                "sources": {}, "unresolved": {}, "probe": None, "legacy_blocked": False})
+        store.close()
+        conn = sqlite3.connect(path)
+        drop_schema_eight(conn)
+        conn.execute("PRAGMA user_version = 7")
+        conn.commit()
+        conn.close()
+        # Read-only on v7 (no retirement columns) reads every row as never retired.
+        readonly = storage.Store(path, readonly=True)
+        self.addCleanup(readonly.close)
+        self.assertNotIn("retired", readonly.load_quota()["models"][KEY_PENDING])
+        readonly.close()
+        self.assertEqual(storage.migrate_existing(path), 7)
+        upgraded = storage.Store(path, readonly=True)
+        self.addCleanup(upgraded.close)
+        models = upgraded.load_quota()["models"]
+        self.assertEqual(models[KEY_PENDING], {"generation": 2, "cleared": 1,
+                                                        "pending_sources": ["project:alpha"]})
+        self.assertEqual(models[KEY_CLEARED], {"generation": 1, "cleared": 1, "pending_sources": []})
+        self.assertEqual(storage.user_version(sqlite3.connect(path)), storage.SCHEMA_VERSION)
 
     def test_schema_five_makes_only_an_unsent_observe_probe_idle(self):
         cases = (("observe", 0, "idle", 0.0), ("pending-submit", 1, "pending-submit", 9.0),

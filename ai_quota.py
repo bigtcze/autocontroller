@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -82,6 +84,11 @@ def ref_identity(ref: object) -> Model | None:
 
 
 QUOTA_LOCK_NAME = "ai-quota.lock"
+# Same logger as controller_base.LOG; this module does not import controller_base.
+LOG = logging.getLogger("autonomous-dev")
+# Fixed retirement reason; must match the schema 8 CHECK in storage_schema.py.
+RETIRED_REASON = "required-models-excluded"
+_LOG_TOKEN = re.compile(r"[A-Za-z0-9._/:-]{1,64}")
 
 
 def _lock_path(db_path: Path) -> Path:
@@ -195,10 +202,16 @@ def _validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
 
     for key, record in models.items():
         _parse_model(key)
-        if (not isinstance(record, dict) or set(record) - {"generation", "cleared", "pending_sources"} or
+        if (not isinstance(record, dict) or set(record) - {"generation", "cleared", "pending_sources", "retired"} or
                 type(record.get("generation")) is not int or
                 type(record.get("cleared")) is not int):
             raise ValueError("invalid model quota record")
+        if "retired" in record:
+            retired = record["retired"]
+            if (not isinstance(retired, dict) or set(retired) != {"generation", "reason", "at"} or
+                    type(retired["generation"]) is not int or not 0 <= retired["generation"] <= record["generation"] or
+                    retired["reason"] != RETIRED_REASON or type(retired["at"]) not in (int, float)):
+                raise ValueError("invalid model retirement record")
         if "pending_sources" in record:
             pending_sources = record["pending_sources"]
             if (not isinstance(pending_sources, list) or
@@ -224,8 +237,12 @@ def _state_allows_admission(raw: Any) -> bool:
 
 
 def _pending(record: Any) -> bool:
-    return (isinstance(record, dict) and
-            int(record.get("generation", 0)) > int(record.get("cleared", 0)))
+    """The single pending rule: a generation newer than both the last probe success and any retirement."""
+    if not isinstance(record, dict):
+        return False
+    retired = record.get("retired")
+    retired_generation = int(retired.get("generation", 0)) if isinstance(retired, dict) else 0
+    return int(record.get("generation", 0)) > max(int(record.get("cleared", 0)), retired_generation)
 
 
 def validate_state(raw: Any, *, legacy_ok: bool = True) -> dict:
@@ -267,7 +284,7 @@ def _bump_generation(state: dict, model: Model, source_id: str | None = None,
     key = _model_key(model)
     models = state.setdefault("models", {})
     record = models.setdefault(key, {"generation": 0, "cleared": 0, "pending_sources": []})
-    pending = int(record.get("generation", 0)) > int(record.get("cleared", 0))
+    pending = _pending(record)
     if pending and "pending_sources" not in record:
         # Pre-feature pending records have no trustworthy source scope; fail closed.
         record["pending_sources"] = [UNKNOWN_PENDING_SOURCE]
@@ -307,6 +324,13 @@ def _model_key(model: Model) -> str:
     return json.dumps(list(model), ensure_ascii=False, separators=(",", ":"))
 
 
+def _log_model(model: Model) -> str:
+    """A model identity safe to print: bounded identifier characters per part, else a fixed placeholder."""
+    if all(_LOG_TOKEN.fullmatch(part) for part in model):
+        return "/".join(model)
+    return "unrecognized-model"
+
+
 def _parse_model(key: str) -> Model:
     parsed = json.loads(key)
     if (not isinstance(parsed, list) or len(parsed) != 3 or
@@ -338,7 +362,8 @@ class QuotaCoordinator:
                  session_id_factory: Callable[[], str] | None = None,
                  turn_id_factory: Callable[[], str] | None = None,
                  legacy_model_resolver: Callable[[], Model | None] | None = None,
-                 release_model_resolver: Callable[[], Model | None] | None = None) -> None:
+                 release_model_resolver: Callable[[], Model | None] | None = None,
+                 required_models_resolver: Callable[[], set[Model] | None] | None = None) -> None:
         self.path = Path(db_path)
         self.lock = lock
         # Opened on first use, so constructing a coordinator (for example in --check) never creates or opens the DB.
@@ -351,6 +376,8 @@ class QuotaCoordinator:
         # Release-decision identities are attributed only from the decision agent's own model,
         # never from the paid orchestrator/project resolver above.
         self.release_model_resolver = release_model_resolver
+        # The models the effective configuration still requires (issue #306). None retains every block.
+        self.required_models_resolver = required_models_resolver
 
     @classmethod
     def _retry_delay(cls, failures: int) -> float:
@@ -705,8 +732,85 @@ class QuotaCoordinator:
         except (TypeError, ValueError, KeyError):
             return None
 
+    def _required_model_keys(self) -> set[str] | None:
+        """Serialized keys of the models the configuration requires; None when unavailable, malformed or empty."""
+        if self.required_models_resolver is None:
+            return None
+        try:
+            required = self.required_models_resolver()
+            # An empty set is indistinguishable from a configuration that is still being applied: keep protection.
+            if not isinstance(required, (set, frozenset)) or not required:
+                return None
+            return {_model_key(model) for model in required}
+        except Exception:
+            return None
+
+    def _move_probe_off_retired(self, state: dict, retired: set[str]) -> None:
+        """Move a probe whose model was just retired to the next pending model, or to idle.
+
+        Both native identities rotate, so late results of the obsolete turn compare unequal and return "stale".
+        The failure run and its backoff do not carry over to the newly selected model.
+        """
+        probe = state.get("probe")
+        if not probe or _model_key(tuple(probe["model"])) not in retired:
+            return
+        pending = [(key, record) for key, record in state.get("models", {}).items() if _pending(record)]
+        probe["failures"] = 0
+        probe["due_at"] = 0.0
+        probe["submit_intent"] = False
+        self._fresh_identities(probe)
+        if pending:
+            key, record = pending[0]
+            probe["model"] = json.loads(key)
+            probe["generation"] = int(record["generation"])
+            probe["phase"] = "observe"
+        else:
+            probe["generation"] = 0
+            probe["phase"] = "idle"
+
+    def _retire_unrequired(self, allow_mutation: Callable[[], bool]) -> None:
+        """Retire pending model blocks that the effective configuration no longer requires (issue #306).
+
+        The resolver runs outside the lock. Only snapshot models still pending at the same generation are retired,
+        so evidence that arrives during the resolver call is never retired. Legacy and unresolved blocks are not
+        model-scoped: while either exists, nothing is retired (fail closed). Nothing is retired while a drain or
+        stop is in progress (allow_mutation False), because an apply may be changing the configuration.
+        """
+        if self.required_models_resolver is None or not allow_mutation():
+            return
+        with self.lock, _file_lock(self.path):
+            state = self._read()
+        if state.get("legacy_blocked") or state.get("unresolved"):
+            return
+        snapshot = {key: int(record["generation"]) for key, record in state.get("models", {}).items()
+                    if _pending(record)}
+        if not snapshot:
+            return
+        required = self._required_model_keys()
+        if required is None:
+            return
+        retired: list[str] = []
+        with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
+            if not allow_mutation():
+                return
+            now = self.clock()
+            for key, generation in snapshot.items():
+                record = state.get("models", {}).get(key)
+                if key in required or not _pending(record) or int(record["generation"]) != generation:
+                    continue
+                record["retired"] = {"generation": generation, "reason": RETIRED_REASON, "at": now}
+                record["pending_sources"] = []
+                retired.append(key)
+            if not retired:
+                return
+            self._move_probe_off_retired(state, set(retired))
+            mark()
+        for key in retired:
+            LOG.info("AI quota block retired for %s: %s", _log_model(_parse_model(key)), RETIRED_REASON)
+
     def tick(self, adapter: QuotaAdapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
         """Perform one bounded step; return fixed non-sensitive status tokens only."""
+        self._retire_unrequired(allow_mutation)
         self._resolve_legacy()
         with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             probe = state.get("probe")
@@ -789,8 +893,7 @@ class QuotaCoordinator:
                     if current_is_latest:
                         record["cleared"] = int(current.get("generation", 0))
                         record["pending_sources"] = []
-                    pending = [(key, item) for key, item in state.get("models", {}).items()
-                               if int(item.get("generation", 0)) > int(item.get("cleared", 0))]
+                    pending = [(key, item) for key, item in state.get("models", {}).items() if _pending(item)]
                     # A verified success ends the failure run for the backoff schedule.
                     current["failures"] = 0
                     if pending:

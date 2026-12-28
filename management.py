@@ -567,13 +567,8 @@ LOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 
 def _json_file(path: Path):
     """A parsed JSON object from a regular, non-symlink file; None for anything else (never raises)."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        doc = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    return doc if isinstance(doc, dict) else None
+    import managed_runtime
+    return managed_runtime.read_json_object(path)
 
 
 def unit_state(unit: str, timeout: float = UNIT_TIMEOUT) -> dict | None:
@@ -613,25 +608,9 @@ def pending_changes(current_config_sha256: str | None, roles_now: str | None,
 
 
 def pending_providers(providers_now: str | None, runtime_record: dict | None, providers_loaded: dict | None):
-    """pending.providers: whether the live runtime serves a different managed opencode.json than the file now.
-
-    The server loaded the digest serve recorded in server.json when it started. A successful hot reload by the web
-    service makes it load the file as it is then, so _apply_saved records that digest in providers-loaded.json,
-    bound to the server's pid and start ticks. While that marker names the live server it is the newer loaded digest;
-    a marker for an earlier server is ignored, because that server's restart already loaded the file through serve.
-    No live runtime means the file takes effect at its next start, so nothing is pending.
-    """
-    if runtime_record is None:
-        return False
-    if providers_now is None:
-        return 'unknown'
-    served = runtime_record.get('providers_sha256')
-    if isinstance(providers_loaded, dict) and providers_loaded.get('pid') == runtime_record.get('pid') \
-            and providers_loaded.get('started') == runtime_record.get('started'):
-        served = providers_loaded.get('providers_sha256')
-    if not isinstance(served, str):
-        return 'unknown'
-    return served != providers_now
+    """pending.providers, owned by managed_runtime (the controller's rule too); see managed_runtime.pending_providers."""
+    import managed_runtime
+    return managed_runtime.pending_providers(providers_now, runtime_record, providers_loaded)
 
 
 def config_digest(install_root: Path) -> str | None:
@@ -673,6 +652,7 @@ def status(install_root: Path, now: float | None = None) -> dict:
     Reads only; a missing or unreadable piece is reported as unknown or null. Reuses lifecycle's project and drain
     views (no new state machine).
     """
+    import managed_runtime
     import lifecycle
     now = time.time() if now is None else now
     controller = _controller_marker(install_root)
@@ -681,7 +661,7 @@ def status(install_root: Path, now: float | None = None) -> dict:
              'apply': unit_state(f'{APPLY_UNIT}.service')}
     pending = pending_changes(config_digest(install_root), roles_digest(install_root),
                               controller, runtime, _providers_now(install_root),
-                              _json_file(install_root / 'state' / PROVIDERS_LOADED))
+                              _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
     summary = {}
     for project in projects(install_root, now):
         summary[project['name']] = project['state']
@@ -1402,7 +1382,6 @@ def _write_managed(install_root: Path, document: dict, *, expected_raw) -> None:
     _write_private(path, json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
 
 
-PROVIDERS_LOADED = 'providers-loaded.json'
 
 
 def _providers_now(install_root: Path) -> str | None:
@@ -1423,6 +1402,7 @@ def _apply_saved(install_root: Path, provider_id: str | None = None, present: bo
     evidence pending.providers uses after a reload: the server started earlier served the older file. A record for a
     server that has since restarted is ignored, because that restart loaded the file through serve.
     """
+    import managed_runtime
     import lifecycle
     if lifecycle.controller_running(install_root) or lifecycle.controller_lock_held(install_root):
         return {'reloaded': False, 'pending_apply': True}
@@ -1433,7 +1413,7 @@ def _apply_saved(install_root: Path, provider_id: str | None = None, present: bo
     if reloaded:
         runtime = _runtime_record(install_root)
         if runtime is not None and digest is not None:
-            _write_private(install_root / 'state' / PROVIDERS_LOADED, json.dumps({
+            _write_private(install_root / 'state' / managed_runtime.PROVIDERS_LOADED, json.dumps({
                 'pid': runtime['pid'], 'started': runtime['started'], 'providers_sha256': digest,
             }, sort_keys=True) + '\n')
     return {'reloaded': reloaded, 'pending_apply': False}
@@ -4228,6 +4208,7 @@ def models_refresh(install_root: Path) -> dict:
 
     A cold runtime (no answer, a 404 or an empty list) is RuntimeUnavailable and leaves the catalog untouched. Only
     model_catalog is written; the managed config and the roles are not changed."""
+    import managed_runtime
     try:
         doc = runtime_call(install_root, 'GET', MODEL_LIST_PATH)
     except NotFound as exc:
@@ -4247,7 +4228,7 @@ def models_refresh(install_root: Path) -> dict:
         # selectable models, so the refresh waits for apply (the same pending notion GET status reports). A pending
         # state that cannot be decided is refused too (fail closed).
         pending = pending_providers(_providers_now(install_root), _runtime_record(install_root),
-                                    _json_file(install_root / 'state' / PROVIDERS_LOADED))
+                                    _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
         if pending is not False:
             raise ProviderRefusal('provider changes are pending apply: apply them first, then refresh the catalog')
         rows = {}

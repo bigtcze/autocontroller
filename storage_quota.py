@@ -32,11 +32,19 @@ def _model_key(model: Any) -> str:
 def _load_quota(conn: sqlite3.Connection) -> dict:
     q = conn.execute
     models = {}
-    for provider, model, variant, generation, cleared in q("SELECT * FROM quota_models ORDER BY rowid"):
-        models[_model_key((provider, model, variant))] = {
+    # Schema 1-7 read-only opens have no retirement columns: those rows read as never retired.
+    has_retirement = any(column[1] == "retired_generation" for column in q("PRAGMA table_info(quota_models)"))
+    retirement_sql = "retired_generation, retired_reason, retired_at" if has_retirement else "NULL, NULL, NULL"
+    for (provider, model, variant, generation, cleared,
+         retired_generation, retired_reason, retired_at) in q(
+            f"SELECT provider, model, variant, generation, cleared, {retirement_sql} FROM quota_models ORDER BY rowid"):
+        record = {
             "generation": generation, "cleared": cleared,
             "pending_sources": [r[0] for r in q("SELECT source FROM quota_pending_sources WHERE provider=? AND "
                                                 "model=? AND variant=? ORDER BY source", (provider, model, variant))]}
+        if retired_generation is not None:
+            record["retired"] = {"generation": retired_generation, "reason": retired_reason, "at": retired_at}
+        models[_model_key((provider, model, variant))] = record
     sources = {}
     for source_id, attempt in q("SELECT source_id, attempt FROM quota_sources ORDER BY source_id"):
         if attempt is not None:
@@ -122,10 +130,17 @@ class QuotaWrites(Writes):
             self.conn.execute(f"DELETE FROM {table}")
         for key, record in models.items():
             provider, model, variant = _triple(json.loads(key))
-            if set(record) - {"generation", "cleared", "pending_sources"}:
+            if set(record) - {"generation", "cleared", "pending_sources", "retired"}:
                 raise ValueError("unknown quota model fields")
-            self.conn.execute("INSERT INTO quota_models VALUES (?, ?, ?, ?, ?)",
-                              (provider, model, variant, record["generation"], record["cleared"]))
+            retired = record.get("retired")
+            if retired is not None and (not isinstance(retired, dict) or
+                                        set(retired) != {"generation", "reason", "at"}):
+                raise ValueError("quota model retirement must be {generation, reason, at}")
+            retired_parts = (None, None, None) if retired is None else (
+                retired["generation"], retired["reason"], retired["at"])
+            self.conn.execute("INSERT INTO quota_models (provider, model, variant, generation, cleared, "
+                              "retired_generation, retired_reason, retired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                              (provider, model, variant, record["generation"], record["cleared"], *retired_parts))
             for source in record.get("pending_sources", []):
                 self.conn.execute("INSERT INTO quota_pending_sources VALUES (?, ?, ?, ?)",
                                   (provider, model, variant, source))

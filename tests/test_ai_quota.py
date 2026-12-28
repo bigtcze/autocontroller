@@ -910,6 +910,196 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.coordinator.tick(self.adapter, allow_mutation=lambda: False), "draining")
         self.assertEqual(self.adapter.submissions, [])
 
+    def _incident_coordinator(self, required, *, now=None):
+        """A coordinator whose configuration requires exactly ``required`` (None: resolver unavailable)."""
+        return QuotaCoordinator(self.path, threading.Lock(), clock=lambda: self.now[0] if now is None else now,
+                                session_id_factory=self.session_id, turn_id_factory=self.turn_id,
+                                required_models_resolver=required)
+
+    def test_incident_obsolete_block_is_retired_so_the_remaining_model_clears_the_gate(self):
+        # #306 incident: Haiku (A) and Big Pickle (B) both blocked. The effective configuration now requires only A.
+        obsolete = ("provider", "model-b", "default")
+        self.coordinator.report_failures("project:alpha", [
+            {"model": self.model, "terminal_id": "idle-a"},
+            {"model": obsolete, "terminal_id": "idle-b"}])
+        coord = self._incident_coordinator(lambda: {self.model})
+        with self.assertLogs("autonomous-dev", "INFO") as logs:
+            self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(logs.output, [
+            "INFO:autonomous-dev:AI quota block retired for provider/model-b/default: required-models-excluded"])
+        self.assertEqual([sub[0] for sub in self.adapter.submissions], [self.model], "obsolete B is never probed")
+        sub_a = self.adapter.submissions[-1]
+        self.adapter.finish(sub_a, "succeeded", response_provider=self.model[0],
+                            response_model=self.model[1], response_variant=self.model[2],
+                            response_turn_id=sub_a[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertEqual(coord.models(), [])
+        self.assertFalse(coord.blocked())
+        self.assertTrue(self._admission())
+        # The retirement keeps the failure history and never marks B as probe-tested.
+        state = self.store.read(self.path)
+        key_b = json.dumps(list(obsolete), separators=(",", ":"))
+        self.assertEqual(state["models"][key_b]["cleared"], 0)
+        self.assertEqual(state["models"][key_b]["retired"]["reason"], "required-models-excluded")
+        self.assertEqual(state["sources"]["project:alpha"]["reports"][1]["terminal_id"], "idle-b")
+        # A restart (new coordinator over the same database) keeps the gate open and never probes B.
+        restarted = self._incident_coordinator(lambda: {self.model})
+        self.assertFalse(restarted.blocked())
+        self.assertEqual(restarted.tick(self.adapter), "clear")
+        self.assertEqual([sub[0] for sub in self.adapter.submissions], [self.model])
+
+    def test_incident_obsolete_model_in_flight_is_retired_and_the_probe_moves_to_the_required_model(self):
+        obsolete = ("provider", "model-a", "default")
+        required = ("provider", "model-z", "default")
+        self.coordinator.report_failures("project:alpha", [
+            {"model": obsolete, "terminal_id": "idle-old"},
+            {"model": required, "terminal_id": "idle-req"}])
+        # Before the configuration changed, the probe selected the obsolete model (no resolver yet).
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], obsolete)
+        coord = self._incident_coordinator(lambda: {required})
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], required)
+        sub = self.adapter.submissions[-1]
+        self.adapter.finish(sub, "succeeded", response_provider=required[0], response_model=required[1],
+                            response_variant=required[2], response_turn_id=sub[2])
+        self.assertEqual(coord.tick(self.adapter), "cleared")
+        self.assertTrue(self._admission())
+
+    def test_required_pending_models_are_retained_and_still_probed_serially(self):
+        other = ("provider", "model-b", "default")
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
+        self.coordinator.report_failures("project:beta", [{"model": other, "terminal_id": "idle-b"}])
+        coord = self._incident_coordinator(lambda: {self.model, other})
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(coord.models(), [self.model, other])
+        self.assertFalse(self._admission())
+
+    def test_resolver_none_raise_empty_or_malformed_retains_every_block(self):
+        def raising():
+            raise RuntimeError("configuration unreadable")
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
+        for name, resolver in (("none", lambda: None), ("raise", raising), ("empty", lambda: set()),
+                               ("not-a-set", lambda: ["provider", "model-a", "default"]),
+                               ("malformed-member", lambda: {("only-one",)})):
+            with self.subTest(resolver=name):
+                coord = self._incident_coordinator(resolver)
+                self.assertNotEqual(coord.tick(self.adapter), "clear")
+                self.assertEqual(coord.models(), [self.model])
+                self.assertTrue(coord.blocked())
+                self.assertFalse(self._admission())
+                state = self.store.read(self.path)
+                self.assertNotIn("retired", state["models"][json.dumps(list(self.model), separators=(",", ":"))])
+
+    def test_generation_bumped_during_the_resolver_call_is_not_retired(self):
+        # New evidence for the same model arrives while the resolver runs outside the lock.
+        def resolver():
+            self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-late"}])
+            return {("provider", "model-b", "default")}
+        self.coordinator.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
+        coord = self._incident_coordinator(resolver)
+        coord.tick(self.adapter)
+        state = self.store.read(self.path)
+        key = json.dumps(list(self.model), separators=(",", ":"))
+        self.assertNotIn("retired", state["models"][key], "the generation changed after the snapshot")
+        self.assertEqual(coord.models(), [self.model])
+
+    def test_late_result_of_a_turn_whose_model_was_retired_is_stale_and_clears_nothing(self):
+        obsolete = ("provider", "model-b", "default")
+        self.coordinator.report_failures("project:alpha", [{"model": obsolete, "terminal_id": "idle-b"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        old_session, old_turn = self.adapter.submissions[-1][1], self.adapter.submissions[-1][2]
+        coord = self._incident_coordinator(lambda: {self.model})
+
+        class RetireWhileObserving(Adapter):
+            """The obsolete turn reports success only after the retiring coordinator has moved the probe away."""
+            def reconcile(inner, model, session_id, turn_id):
+                if (session_id, turn_id) == (old_session, old_turn):
+                    coord.tick(self.adapter)
+                    return {"state": "terminal", "outcome": "succeeded", "response_provider": obsolete[0],
+                            "response_model": obsolete[1], "response_variant": obsolete[2],
+                            "response_turn_id": turn_id}
+                return {"state": "absent"}
+
+        self.assertEqual(self.coordinator.tick(RetireWhileObserving()), "stale")
+        self.assertEqual(coord.models(), [])
+        self.assertFalse(coord.blocked())
+        # The retired model still blocks again on genuinely new evidence; the stale result cleared nothing.
+        self.assertTrue(coord.report_failures("project:alpha", [{"model": obsolete, "terminal_id": "idle-new"}]))
+        self.assertTrue(coord.blocked())
+
+    def test_legacy_and_unresolved_blocks_are_never_retired(self):
+        # Neither block names a model, so a retirement of the model beside it must not happen: the probe still runs.
+        required = lambda: {("provider", "model-z", "default")}
+        key_a = json.dumps(list(self.model), separators=(",", ":"))
+        for name in ("legacy", "unresolved"):
+            with self.subTest(block=name):
+                path = Path(self.tmp.name) / f"{name}.db"
+                storage.create_database(path, origin="fresh")
+                coord = QuotaCoordinator(path, threading.Lock(), clock=lambda: self.now[0],
+                                         session_id_factory=self.session_id, turn_id_factory=self.turn_id,
+                                         required_models_resolver=required)
+                if name == "legacy":
+                    self.store.write(path, {"until": 1, "recorded_at": 10, "failures": 2})
+                else:
+                    coord.report_unresolved("project:beta", "ses_1", ["ses_1"])
+                coord.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
+                self.assertEqual(coord.tick(self.adapter), "submitted")
+                self.assertEqual(self.adapter.submissions[-1][0], self.model)
+                state = self.store.read(path)
+                self.assertNotIn("retired", state["models"][key_a])
+                self.assertTrue(state.get("legacy_blocked") or state.get("unresolved"))
+                self.assertTrue(coord.blocked())
+
+    def test_obsolete_probe_in_retry_wait_is_retired_and_the_required_model_is_probed_at_once(self):
+        # The #306 incident shape: the obsolete model is the probe and sits in a quota retry wait.
+        obsolete = ("provider", "model-b", "default")
+        self.coordinator.report_failures("project:alpha", [{"model": obsolete, "terminal_id": "idle-b"}])
+        self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-a"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        old = self.adapter.submissions[-1]
+        self.assertEqual(old[0], obsolete)
+        self.adapter.finish(old, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        # Same clock, still inside the 60 s wait: the retirement alone moves the probe to the required model now.
+        coord = self._incident_coordinator(lambda: {self.model})
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        new = self.adapter.submissions[-1]
+        self.assertEqual(new[0], self.model)
+        self.assertNotEqual(new[1:], old[1:], "the next attempt has fresh session and turn identities")
+        probe = self.store.read(self.path)["probe"]
+        self.assertEqual((probe["failures"], probe["due_at"]), (0, 0))
+
+    def test_replay_of_retired_evidence_is_retired_again_only_after_its_fingerprint_leaves_the_window(self):
+        # Two entry points carry the same evidence:
+        # - report_failures: the source slot keeps the last 32 fingerprints in ``seen``. While the old fingerprint
+        #   is in that window, an exact replay is ignored. After 32 later distinct snapshots of the slot evict it,
+        #   the same evidence counts as new again, bumps the model, and the next tick retires it again.
+        # - report_project_observation: the same attempt keeps its identities, so re-reading them never bumps.
+        # A genuinely new terminal identity always blocks again.
+        required = ("provider", "model-z", "default")
+        old_reports = [{"model": self.model, "terminal_id": "idle-old"}]
+        observed = [{"model": self.model, "terminal_id": "ses_root/m1"}]
+        self.coordinator.report_failures("project:alpha", old_reports)
+        self.coordinator.report_project_observation("project:obs", "ses_root", observed, [])
+        coord = self._incident_coordinator(lambda: {required})
+        self.assertEqual(coord.tick(self.adapter), "clear")
+        self.assertEqual(coord.models(), [])
+        self.assertFalse(coord.report_failures("project:alpha", old_reports))
+        self.assertFalse(coord.report_project_observation("project:obs", "ses_root", observed, []))
+        self.assertFalse(coord.blocked())
+        for index in range(32):
+            coord.report_failures("project:alpha", [{"model": required, "terminal_id": f"idle-z{index}"}])
+        self.assertTrue(coord.report_failures("project:alpha", old_reports))
+        self.assertTrue(coord.blocked())
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], required)
+        self.assertEqual(coord.models(), [required])
+        record = self.store.read(self.path)["models"][json.dumps(list(self.model), separators=(",", ":"))]
+        self.assertEqual(record["retired"]["generation"], record["generation"])
+        self.assertTrue(coord.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-new"}]))
+        self.assertIn(self.model, coord.models())
+
     def _admission(self):
         with paid_admission(self.path) as allowed:
             return allowed

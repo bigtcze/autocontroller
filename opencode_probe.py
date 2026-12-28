@@ -24,6 +24,36 @@ from native_agents import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
 # (including message text) is replaced by a fixed reason.
 _ERROR_TYPE_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _UNRECOGNIZED_DIAGNOSTIC = "probe failed: unrecognized error"
+# Bounds of the session-tree walk for the availability retirement (issue #306). A bound hit is an unknown answer.
+TREE_DEADLINE_SECONDS = 15.0
+TREE_PAGE_CAP = 20
+TREE_NODE_CAP = 500
+_CHILD_PAGE = 100
+_MESSAGE_PAGE = 100
+_FINISHED_OUTCOMES = frozenset({"succeeded", "failed"})
+
+
+def _finished(session: dict[str, Any]) -> bool:
+    """A session that has finished: an outcome that is final, or idle time that is positive and not older than busy.
+
+    Idle time alone is enough (task_tools and guard_settlement both treat an idle session without an outcome as
+    completed), because a finished child often has no outcome. Any other outcome is not finished, whatever its idle
+    time: an interrupted session can still be continued on its persisted model, and an unknown outcome fails closed.
+    A session that never ran has no idle time, and it stays in flight. An unknown or malformed time block is not
+    finished.
+    """
+    outcome = session.get("outcome")
+    if isinstance(outcome, str) and outcome in _FINISHED_OUTCOMES:
+        return True
+    if outcome is not None:
+        return False
+    times = session.get("time")
+    if not isinstance(times, dict):
+        return False
+    idle, busy = times.get("idle"), times.get("busy")
+    if not _timestamp(idle):
+        return False
+    return busy is None or (_timestamp(busy) and busy <= idle)
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -614,6 +644,111 @@ class ProbeAdapter:
         if result.returncode:
             raise RuntimeError("Probe durable log request failed")
         return self._synced_events(result.stdout, session_id)
+
+    def _children(self, parent_id: str) -> list[dict[str, Any]]:
+        """Full child session rows of one session, from the parentID list (cursor-paged, bounded).
+
+        The list rows are full Session.Info (time, outcome, model, agent), so no child needs its own GET. Any row not
+        naming this parent, or without an id, is refused.
+        """
+        query = "parentID=" + urllib.parse.quote(parent_id, safe="") + f"&limit={_CHILD_PAGE}"
+        rows: list[dict[str, Any]] = []
+        cursor = None
+        for _ in range(TREE_PAGE_CAP):
+            path = "/api/session?" + query + (f"&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else "")
+            envelope = self._api("GET", path)
+            if not isinstance(envelope, dict):
+                raise RuntimeError("Malformed session list")
+            page = self._rows(envelope)
+            for row in page:
+                if not isinstance(row.get("id"), str) or not row["id"] or row.get("parentID") != parent_id:
+                    raise RuntimeError("Invalid child session")
+                rows.append(row)
+            info = envelope.get("cursor") or {}
+            nxt = info.get("next") if isinstance(info, dict) else None
+            # The pinned list always returns a next cursor, even after the last page: a short page is the last one.
+            if not nxt or len(page) < _CHILD_PAGE:
+                return rows
+            if not isinstance(nxt, str) or nxt == cursor:
+                raise RuntimeError("Invalid session cursor")
+            cursor = nxt
+        raise RuntimeError("Session list page cap reached")
+
+    @staticmethod
+    def _ref_model(value: Any) -> tuple[str, str, str]:
+        identity = ref_identity(value)
+        if identity is None:
+            raise RuntimeError("Malformed session model")
+        return identity
+
+    def _in_flight(self, session: dict[str, Any], session_id: str, active: dict) -> bool:
+        """A descendant still counts unless it is finished (see _finished).
+
+        A child that is active, or has a pending inbox item, counts. A child with no idle time at all counts as well.
+        """
+        if session_id in active or not _finished(session):
+            return True
+        return bool(self._inbox(session_id))
+
+    def _session_models(self, session: dict[str, Any], session_id: str, configured_agents: set[str],
+                        default_configured: bool) -> set[tuple[str, str, str]]:
+        """The model a counting session runs on: session.model, else its agent's model, else its newest assistant."""
+        if session.get("model") is not None:
+            return {self._ref_model(session["model"])}
+        if session.get("agent") in configured_agents:
+            # The agent's own configured model is the one OpenCode resolves (the role and managed rows cover it).
+            return set()
+        # No session model and no agent model: the newest assistant message names the model the session last ran.
+        # Without a default model that answer is the only evidence, so a missing one is unknown.
+        messages = self._messages(session_id)
+        for message in messages:
+            if message.get("type") == "assistant":
+                return {self._ref_model(message.get("model"))}
+        if len(messages) >= _MESSAGE_PAGE or not default_configured:
+            raise RuntimeError("Session model cannot be determined")
+        return set()
+
+    def session_tree_models(self, roots: list[str], configured_agents: set[str],
+                            default_configured: bool, known: frozenset = frozenset()) -> set[tuple[str, str, str]]:
+        """Models of the work still under the root sessions, for the availability retirement (issue #306).
+
+        Each root's tree is walked root first with a bounded deadline, one list call per expanded session. A root
+        always counts. A descendant counts only while in flight (see _in_flight): a finished child is history, so
+        its failure never keeps a block. ``known`` is the set the caller unions into its result: a child whose row
+        model is already in it (or already found) adds nothing, so it needs no inbox read, but it is still expanded.
+        Every other answer or bound (unreadable, malformed, cyclic, too large, deadline) raises, so the caller keeps
+        every block.
+        """
+        end = time.monotonic() + TREE_DEADLINE_SECONDS
+        self._deadline = end
+        active = self._active()
+        found: set[tuple[str, str, str]] = set()
+        for root in roots:
+            root_row = self._session_optional(root)
+            # A root that the native API no longer knows contributes nothing (its stored model is still collected).
+            if root_row is None:
+                continue
+            found |= self._session_models(root_row, root, configured_agents, default_configured)
+            queue: list[dict[str, Any]] = [root_row]
+            seen: set[str] = {root}
+            while queue:
+                # The walk's own deadline, checked before each expansion: a late bound is a refusal, never a partial set.
+                if time.monotonic() >= end:
+                    raise RuntimeError("Session tree walk deadline reached")
+                parent = queue.pop(0)
+                for child in self._children(parent["id"]):
+                    child_id = child["id"]
+                    if child_id in seen or len(seen) >= TREE_NODE_CAP:
+                        raise RuntimeError("Session tree is cyclic or too large")
+                    seen.add(child_id)
+                    # Every child is expanded: a finished child can still have a running grandchild. Only counting
+                    # children contribute their model. A row model already in ``known | found`` needs no inbox read; a
+                    # malformed one takes the ordinary path, so it never raises here.
+                    row = ref_identity(child.get("model"))
+                    if (row is None or row not in (known | found)) and self._in_flight(child, child_id, active):
+                        found |= self._session_models(child, child_id, configured_agents, default_configured)
+                    queue.append(child)
+        return found
 
     @_recorded
     def reconcile(self, model: tuple[str, str, str], session_id: str, turn_id: str) -> dict[str, Any]:

@@ -93,6 +93,15 @@ class ExecutionReads(Reads):
         names = [d[0] for d in cursor.description]
         return {k: v for k, v in zip(names, row, strict=True) if k != "project_id" and v is not None}
 
+    def unreleased_executions(self) -> list[tuple[str | None, str | None]]:
+        """(session_id, stored model) of every unreleased execution of every project not removed (disabled included).
+
+        The availability retirement (issue #306) needs every outstanding execution, not only the enabled projects'.
+        """
+        return [(row[0], row[1]) for row in self._conn().execute(
+            "SELECT e.session_id, e.model FROM executions e JOIN projects p ON p.id = e.project_id "
+            "WHERE p.removed_at IS NULL AND e.released_at IS NULL")]
+
     def load_marker(self, project: str) -> Marker | None:
         """The wrapper's pending marker as the dict the wrapper and controller read (None when absent)."""
         row = self.load_execution(project)
