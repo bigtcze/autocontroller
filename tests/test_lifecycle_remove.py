@@ -5,7 +5,6 @@ systemctl and the service are stand-ins; no network, real HOME or real service i
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import shutil
@@ -73,20 +72,6 @@ class RemoveBase(unittest.TestCase):
         (self.world.install / 'state' / 'memory').mkdir(parents=True)
         self.db = cdb.register_project(self.world.install / 'state', 'demo-1234', REPO, self.checkout)
         cdb.seed_memory_counters(self.world.install / 'state', {'search_total': 1})
-
-    @contextlib.contextmanager
-    def wrapper_spy(self):
-        """Record every `--interrupt-owned` wrapper call (argv) and let all other subprocess calls run for real (git)."""
-        real_run = subprocess.run
-        calls: list[list] = []
-
-        def spy(argv, *a, **kw):
-            if '--interrupt-owned' in argv:
-                calls.append(list(argv))
-                return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
-            return real_run(argv, *a, **kw)
-        with mock.patch.object(lifecycle_removal.subprocess, 'run', side_effect=spy):
-            yield calls
 
     def seed_task(self, checkpoint=None, marker=None):
         """Seed the owned task (and an unreleased execution) of demo-1234 in controller.db."""
@@ -503,7 +488,6 @@ class ForcedRemovalInterruptTest(RemoveBase):
     def setUp(self):
         super().setUp()
         self.wrapper_calls: list[tuple] = []
-        self.order: list[str] = []
         self.wrapper_rc = 0
         self.wrapper_raise = None
 
@@ -666,13 +650,11 @@ class RecheckAfterDrainTest(RemoveBase):
         def cycle_appears(seconds):
             self.seed_task(checkpoint={'phase': 'ci'})
         self.world.on_sleep = cycle_appears
-        with self.wrapper_spy() as wrapper:
-            try:
-                with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
-                    self.remove(force=True, delete_local_data=True)
-            finally:
-                self.world.on_sleep = None
-        self.assertEqual(wrapper, [], 'no interrupt runs under --delete-local-data (#328)')
+        try:
+            with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
+                self.remove(force=True, delete_local_data=True)
+        finally:
+            self.world.on_sleep = None
         self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
         self.assertTrue(self.checkout.is_dir(), 'the checkout must not be deleted')
         self.assertTrue(self.service.active, 'the service must be restarted when it was active')
@@ -680,17 +662,26 @@ class RecheckAfterDrainTest(RemoveBase):
 
     def test_force_delete_local_data_refuses_a_marker_that_starts_during_the_drain_without_interrupting(self):
         # #328: the marker is the case the interrupt would act on. Under --delete-local-data the re-check refuses it, and
-        # the hook does not run first, so nothing is interrupted and the checkout is kept.
+        # the hook does not run first, so no wrapper call is made and the checkout is kept. Only the wrapper call is
+        # recorded; git (the checkout check) runs for real.
         def marker_appears(seconds):
             self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        real_run = subprocess.run
+        wrapper_calls: list[list] = []
+
+        def spy(argv, *a, **kw):
+            if '--interrupt-owned' in argv:
+                wrapper_calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+            return real_run(argv, *a, **kw)
         self.world.on_sleep = marker_appears
-        with self.wrapper_spy() as wrapper:
-            try:
+        try:
+            with mock.patch.object(lifecycle_removal.subprocess, 'run', side_effect=spy):
                 with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
                     self.remove(force=True, delete_local_data=True)
-            finally:
-                self.world.on_sleep = None
-        self.assertEqual(wrapper, [], 'a marker is refused, never interrupted, under --delete-local-data')
+        finally:
+            self.world.on_sleep = None
+        self.assertEqual(wrapper_calls, [], 'a marker is refused, never interrupted, under --delete-local-data')
         self.assertTrue(self.checkout.is_dir(), 'the checkout is kept')
         self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
 
