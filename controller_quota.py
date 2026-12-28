@@ -239,7 +239,7 @@ def required_models(state_home: Path, config: dict, adapter: ProbeAdapter, paid_
         if rows is None or not _applied(state_home, rows):
             return None
         roles = _role_identities(rows)
-        managed_raw, managed = managed_runtime.read_managed_config(state_home.parent)
+        _managed_raw, managed = managed_runtime.read_managed_config(state_home.parent)
         managed_ids = _managed_identities(managed)
         if roles is None or managed_ids is None:
             return None

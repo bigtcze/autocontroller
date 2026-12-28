@@ -186,12 +186,30 @@ class RequiredModelsTests(unittest.TestCase):
             store.close()
 
     def test_applied_configuration_collects_roles_managed_paid_and_release_models(self):
+        # Each source names its own model, so removing any one source from the union changes the exact set.
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.set_role_model("fixer", "provider/model-role", None)
+        finally:
+            store.close()
+        managed = {"model": "provider/model-managed"}
+        config = dict(self.config, release_decision_model="provider/model-release")
         self.api.add("ses_root", model=NEW, outcome="succeeded")
         self.execution("ses_root")
-        self.assertEqual(self.collect(), {NEW, ("provider", "model-new", "default")})
+        paid = ("provider", "model-paid", "default")
+        self.assertEqual(self.collect(managed=managed, config=config, paid=paid),
+                         {NEW, ("provider", "model-role", "default"), ("provider", "model-managed", "default"),
+                          paid, ("provider", "model-release", "default")})
 
     def test_role_still_referencing_the_obsolete_model_retains_it(self):
-        self.set_roles("provider/model-old", None)
+        # Only one non-orchestrator role names OLD: no other source (orchestrator, managed, paid, release) supplies it.
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.set_role_model("fixer", "provider/model-old", None)
+        finally:
+            store.close()
         self.api.add("ses_root", model=NEW)
         self.execution("ses_root")
         self.assertIn(OLD, self.collect())
@@ -360,9 +378,6 @@ class RequiredModelsTests(unittest.TestCase):
     def test_session_api_failures_return_none(self):
         self.api.add("ses_root", model=NEW)
         self.execution("ses_root")
-        self.api.sessions.clear()
-        self.api.sessions["ses_root"] = {"id": "ses_root", "parentID": None, "agent": "orchestrator"}
-        self.api.messages["ses_root"] = [{"type": "user"}]
         self.adapter._api = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("API unavailable"))
         self.assertIsNone(self.collect())
 

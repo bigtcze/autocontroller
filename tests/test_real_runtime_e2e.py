@@ -1848,6 +1848,8 @@ class RequiredModelsRealRuntimeTests(unittest.TestCase):
             with store.write() as tx:
                 for role in native_agents.ROLES:
                     tx.set_role_model(role, 'fixture/fixture', 'low')
+                # A role the walked root does not run on: only its row names fixture-alt, so dropping the role rows fails.
+                tx.set_role_model('fixer', 'fixture/fixture-alt', 'high')
         finally:
             store.close()
         self.rt.env['AUTOCONTROLLER_DB'] = str(db)
@@ -1869,9 +1871,10 @@ class RequiredModelsRealRuntimeTests(unittest.TestCase):
         try:
             with store.write() as tx:
                 tx.save_checkpoint('alpha', {'kind': 'issue', 'number': 1, 'url': '', 'phase': 'code'})
+                # A distinct variant: the marker's triple is not one a role row also names, so dropping the roles fails.
                 tx.create_marker('alpha', {'title': 'alpha code #1', 'session_id': root_id, 'status': 'running',
                                            'started': time.time(), 'pid': 1,
-                                           'model': 'fixture/fixture#low'})
+                                           'model': 'fixture/fixture#high'})
         finally:
             store.close()
 
@@ -1884,9 +1887,10 @@ class RequiredModelsRealRuntimeTests(unittest.TestCase):
         required = controller_quota.required_models(state_home, config, adapter, 'orchestrator',
                                                     [self.rt.repo], config_path, loaded)
         self.assertIsNotNone(required, 'the unmocked collector must not fail closed against the pinned runtime')
-        # Exactly the applied set: the role rows (low), the paid agent's resolved model (default), and the stored
-        # marker of the walked root. The real child carries no model, so it adds nothing.
-        self.assertEqual(required, {('fixture', 'fixture', 'low'), ('fixture', 'fixture', 'default')})
+        # Exactly the applied set: the role rows (low; fixer's own fixture-alt high), the paid agent's resolved model
+        # (default), and the stored marker of the walked root (fixture high). The real child carries no model.
+        self.assertEqual(required, {('fixture', 'fixture', 'low'), ('fixture', 'fixture-alt', 'high'),
+                                    ('fixture', 'fixture', 'default'), ('fixture', 'fixture', 'high')})
         self.assertTrue(child_id, 'a real child session exists in the walked tree')
 
 if __name__ == '__main__':

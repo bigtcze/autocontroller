@@ -33,10 +33,6 @@ _MESSAGE_PAGE = 100
 _FINISHED_OUTCOMES = frozenset({"succeeded", "failed"})
 
 
-def _positive_time(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
-
-
 def _finished(session: dict[str, Any]) -> bool:
     """A session that has finished: an outcome that is final, or idle time that is positive and not older than busy.
 
@@ -55,9 +51,9 @@ def _finished(session: dict[str, Any]) -> bool:
     if not isinstance(times, dict):
         return False
     idle, busy = times.get("idle"), times.get("busy")
-    if not _positive_time(idle):
+    if not _timestamp(idle):
         return False
-    return busy is None or (_positive_time(busy) and busy <= idle)
+    return busy is None or (_timestamp(busy) and busy <= idle)
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
