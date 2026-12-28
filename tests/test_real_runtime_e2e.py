@@ -6,6 +6,7 @@ OpenAI-compatible fixture (the only simulated part). Needs the installed pinned 
 them (the failure message names the fetch/install commands).
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1822,6 +1823,71 @@ class MemoryBrowserEngramTests(unittest.TestCase):
             self.assertEqual(mgmt.memory_detail(self.install, alpha, victim)['revision'], revision)
         self.assertEqual(mgmt.memory_detail(self.install, alpha, victim)['revision'], revision)
 
+
+
+class RequiredModelsRealRuntimeTests(unittest.TestCase):
+    """Issue #306 over the real pinned runtime: the unmocked collector reads the live server record and the real
+    session tree. Offline: the only endpoint is the LLMFixture, and the fixture's models are the configured ones."""
+
+    def setUp(self):
+        rr.require_real_runtime(self)
+        self.rt = rr.RealRuntime(self, default_state=True)
+
+    def test_collector_returns_the_applied_set_for_a_real_tree_on_the_pinned_runtime(self):
+        import controller_quota
+        import controller_db as cdb
+        import opencode_probe
+        install = self.rt.install_root
+        state_home = install / 'state'
+        # One controller database under the install state: `runtime serve` reads it through AUTOCONTROLLER_DB, and the
+        # collector reads state/controller.db. Both name the same file, so the served digests are the collector's.
+        state_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        db = cdb.register_project(state_home, 'alpha', 'example-owner/alpha', str(self.rt.repo))
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                for role in native_agents.ROLES:
+                    tx.set_role_model(role, 'fixture/fixture', 'low')
+        finally:
+            store.close()
+        self.rt.env['AUTOCONTROLLER_DB'] = str(db)
+        info = self.rt.start()
+        self.assertTrue(info['roles_sha256'], 'the live record carries the served roles digest')
+        self.assertTrue(info['providers_sha256'], 'the live record carries the served providers digest')
+
+        # A real root session (created by the pinned client) and a real child session under it.
+        result, events = self.rt.run_json('reply briefly', title='required-root')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root_id = next(e['sessionID'] for e in events if 'sessionID' in e)
+        created = self.rt.launcher('api', 'POST', '/api/session',
+                                   '--data', json.dumps({'parentID': root_id, 'title': 'required-child'}))
+        self.assertEqual(created.returncode, 0, created.stderr)
+        child_doc = json.loads(created.stdout)
+        child_id = (child_doc.get('data') or child_doc)['id']
+
+        store = storage.Store(db)
+        try:
+            with store.write() as tx:
+                tx.save_checkpoint('alpha', {'kind': 'issue', 'number': 1, 'url': '', 'phase': 'code'})
+                tx.create_marker('alpha', {'title': 'alpha code #1', 'session_id': root_id, 'status': 'running',
+                                           'started': time.time(), 'pid': 1,
+                                           'model': 'fixture/fixture#low'})
+        finally:
+            store.close()
+
+        config = {'projects': [{'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.rt.repo)}],
+                  'agent': 'orchestrator'}
+        config_path = install / 'config.json'
+        config_path.write_text(json.dumps(config), encoding='utf-8')
+        loaded = hashlib.sha256(config_path.read_bytes()).hexdigest()
+        adapter = opencode_probe.ProbeAdapter(str(self.rt.launcher_path), state_home, [self.rt.repo])
+        required = controller_quota.required_models(state_home, config, adapter, 'orchestrator',
+                                                    [self.rt.repo], config_path, loaded)
+        self.assertIsNotNone(required, 'the unmocked collector must not fail closed against the pinned runtime')
+        # Exactly the applied set: the role rows (low), the paid agent's resolved model (default), and the stored
+        # marker of the walked root. The real child carries no model, so it adds nothing.
+        self.assertEqual(required, {('fixture', 'fixture', 'low'), ('fixture', 'fixture', 'default')})
+        self.assertTrue(child_id, 'a real child session exists in the walked tree')
 
 if __name__ == '__main__':
     unittest.main()

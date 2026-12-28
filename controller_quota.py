@@ -2,13 +2,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-import json
+import hashlib
 import re
 import sqlite3
 import threading
 
 import ai_quota
-import management
 import managed_runtime
 import storage
 from opencode_probe import ProbeAdapter
@@ -194,32 +193,48 @@ def _applied(state_home: Path, rows: dict) -> bool:
         return False
     if managed_runtime.roles_digest(rows) != record.get("roles_sha256"):
         return False
-    providers_loaded = management._json_file(install / "state" / management.PROVIDERS_LOADED)
-    return management.pending_providers(managed_runtime.providers_digest(install), record,
-                                        providers_loaded) is False
+    providers_loaded = managed_runtime.read_json_object(install / "state" / managed_runtime.PROVIDERS_LOADED)
+    return managed_runtime.pending_providers(managed_runtime.providers_digest(install), record,
+                                             providers_loaded) is False
 
 
-def _unreleased_executions(state_home: Path) -> list[tuple]:
+def _unreleased_executions(state_home: Path) -> list[tuple[str | None, str | None]]:
     """(session_id, stored model) of every unreleased execution of every project not removed (disabled included)."""
     store = storage.Store(state_home / storage.DB_NAME, readonly=True)
     try:
-        return store.read().execute(
-            "SELECT e.session_id, e.model FROM executions e JOIN projects p ON p.id = e.project_id "
-            "WHERE p.removed_at IS NULL AND e.released_at IS NULL").fetchall()
+        return store.unreleased_executions()
     finally:
         store.close()
 
 
+def _config_file_is_loaded(config_path: Path, loaded_sha256: str | None) -> bool:
+    """True only when config.json on disk is byte-identical to the file the controller loaded (its sha256).
+
+    The loaded config (agent, projects, release model) is the one the controller runs with. A file edited since then
+    is a configuration not yet applied, so nothing is retired until a restart loads it.
+    """
+    if loaded_sha256 is None or config_path.is_symlink() or not config_path.is_file():
+        return False
+    try:
+        return hashlib.sha256(config_path.read_bytes()).hexdigest() == loaded_sha256
+    except OSError:
+        return False
+
+
 def required_models(state_home: Path, config: dict, adapter: ProbeAdapter, paid_agent: str,
-                    paid_directories: list[Path], config_path: Path) -> set[ai_quota.Model] | None:
+                    paid_directories: list[Path], config_path: Path,
+                    loaded_sha256: str | None) -> set[ai_quota.Model] | None:
     """The (provider, model, variant) triples the configuration and outstanding work still require (issue #306).
 
     The union of: the applied role rows and managed models, the paid agent's effective model, the release decision
-    model (in memory and in the on-disk config.json), the stored marker model of every unreleased execution, and the
-    models of the session trees still in flight. None ("unknown, retain everything") whenever any input is unreadable,
-    malformed, incomplete or not yet applied. A walk that reaches a cap or deadline is never a partial answer.
+    model, the stored marker model of every unreleased execution, and the models of the session trees still in flight.
+    None ("unknown, retain everything") whenever any input is unreadable, malformed, incomplete or not yet applied,
+    and whenever config.json on disk is not the file the controller loaded. A walk that reaches a cap or deadline is
+    never a partial answer.
     """
     try:
+        if not _config_file_is_loaded(config_path, loaded_sha256):
+            return None
         rows = storage.read_role_models_checked(state_home / storage.DB_NAME)
         if rows is None or not _applied(state_home, rows):
             return None
@@ -234,16 +249,10 @@ def required_models(state_home: Path, config: dict, adapter: ProbeAdapter, paid_
         if paid is None:
             return None
         required.add(paid)
-        if config_path.is_symlink():
+        identity = _release_model_identity(state_home, config)
+        if identity is None:
             return None
-        disk = json.loads(config_path.read_bytes().decode("utf-8"))
-        if not isinstance(disk, dict):
-            return None
-        for decision_config in (config, disk):
-            identity = _release_model_identity(state_home, decision_config)
-            if identity is None:
-                return None
-            required.add(identity)
+        required.add(identity)
         roots: list[str] = []
         for session_id, stored in _unreleased_executions(state_home):
             if session_id is None:
@@ -263,7 +272,8 @@ def required_models(state_home: Path, config: dict, adapter: ProbeAdapter, paid_
         return None
 
 
-def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lock, config_path: Path | None = None):
+def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lock,
+               config_path: Path | None = None, config_sha256: str | None = None):
     """Production shared quota gate and its native probe adapter.
 
     A legacy block without owned evidence is attributed only to the model the paid
@@ -286,6 +296,6 @@ def quota_gate(state_home: Path, config: dict, workers: list, lock: threading.Lo
                             release_model_resolver=_release_model_resolver(state_home,config),
                             required_models_resolver=lambda: required_models(
                                 state_home,config,probe_adapter,paid_agent,paid_directories,
-                                config_path or state_home.parent/"config.json"))
+                                config_path or state_home.parent/"config.json", config_sha256))
     probe_adapter.route_scope=quota.evidence_sources
     return quota,probe_adapter

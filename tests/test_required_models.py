@@ -3,6 +3,7 @@
 Offline: the managed runtime record, the managed config and the OpenCode session API are fixtures. The adapter is a
 real ProbeAdapter whose read-only API calls are answered in memory. No process, provider or network.
 """
+import hashlib
 import json
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from unittest import mock
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb  # noqa: E402
 import controller_quota  # noqa: E402
-import management  # noqa: E402
+import opencode_probe  # noqa: E402
 import managed_runtime  # noqa: E402
 import native_agents  # noqa: E402
 import storage  # noqa: E402
@@ -134,22 +135,42 @@ class RequiredModelsTests(unittest.TestCase):
         finally:
             store.close()
 
-    def collect(self, *, applied=True, managed=None, config=None, rows=None, paid=NEW, providers_pending=False):
-        """required_models with every external source a fixture: a live runtime serving the current rows (or not)."""
+    def reset_state(self):
+        """A fresh database and fake API for one case, so table rows never share sessions or executions."""
+        self.tmp_db = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        self.state = self.tmp_db / "state"
+        self.state.mkdir(mode=0o700)
+        self.db = cdb.register_project(self.state, "alpha", "example-owner/alpha", "/home/example/alpha")
+        self.api = Api()
+        self.adapter = ProbeAdapter("opencode", self.state, [Path("/home/example/alpha")])
+        self.adapter._api = self.api.api
+        self.adapter._request = self.api.request
+        self.set_roles("provider/model-new", None)
+
+    def collect(self, *, applied=True, managed=None, config=None, rows=None, paid=NEW, providers_pending=False,
+                loaded_sha256=None):
+        """required_models with every external source a fixture: a live runtime serving the current rows (or not).
+
+        The controller "loaded" the config.json it writes here, unless loaded_sha256 names another digest (a changed
+        file on disk). The default is the digest of exactly what was written.
+        """
         doc = self.config if config is None else config
         managed_doc = self.managed if managed is None else managed
         current = storage.read_role_models_checked(self.db) if rows is None else rows
         served = managed_runtime.roles_digest(current) if applied else "stale"
         record = {"pid": 1, "started": 1, "roles_sha256": served, "providers_sha256": "p"}
-        (self.install / "config.json").write_text(json.dumps(doc), encoding="utf-8")
+        raw = json.dumps(doc).encode("utf-8")
+        (self.install / "config.json").write_bytes(raw)
+        if loaded_sha256 is None:
+            loaded_sha256 = hashlib.sha256(raw).hexdigest()
         self.adapter.paid_agent_model = lambda agent, dirs: paid
         loaded = "other" if providers_pending else "p"
         with mock.patch.object(managed_runtime, "live_server_record", return_value=record), \
                 mock.patch.object(managed_runtime, "read_managed_config", return_value=(b"", managed_doc)), \
-                mock.patch.object(managed_runtime, "providers_digest", return_value=loaded), \
-                mock.patch.object(management, "_json_file", return_value=None):
+                mock.patch.object(managed_runtime, "providers_digest", return_value=loaded):
             return controller_quota.required_models(self.state, doc, self.adapter, "orchestrator",
-                                                    [Path("/home/example/alpha")], self.install / "config.json")
+                                                    [Path("/home/example/alpha")], self.install / "config.json",
+                                                    loaded_sha256)
 
     def execution(self, session_id, model=None):
         """An unreleased task execution row, as the wrapper's marker stores it (a stored model is provider/model[#v])."""
@@ -185,11 +206,66 @@ class RequiredModelsTests(unittest.TestCase):
         self.execution("ses_root")
         self.assertNotIn(OLD, self.collect())
 
-    def test_in_flight_child_on_the_old_model_keeps_it(self):
-        self.api.add("ses_root", model=NEW)
+    def test_finished_child_without_outcome_is_history_but_running_or_unrun_children_keep_their_model(self):
+        # Finding 1: idle time with no outcome is completed (task_tools and guard_settlement agree). A child that never
+        # ran has no idle time, and a child still busy (busy newer than idle) or with a pending inbox item is in flight.
+        cases = {
+            "completed without outcome": (dict(time={"idle": 5}), False),
+            "completed, idle recorded with busy": (dict(time={"busy": 2, "idle": 5}), False),
+            "never ran (no time block)": (dict(), True),
+            "running (active)": (dict(time={"idle": 5}, active=True), True),
+            "busy newer than idle": (dict(time={"busy": 9, "idle": 5}), True),
+            "zero idle time": (dict(time={"idle": 0}), True),
+            "completed with pending inbox": (dict(time={"idle": 5}, inbox=[{"id": "m"}]), True),
+        }
+        for name, (shape, keeps) in cases.items():
+            with self.subTest(case=name):
+                self.reset_state()
+                active = {"ses_child": 1} if shape.get("active") else {}
+                self.adapter._active = lambda active=active: active
+                self.api.add("ses_root", model=NEW, outcome=None)
+                row = self.api.add("ses_child", "ses_root", model=OLD, outcome=None,
+                                   inbox=shape.get("inbox"))
+                if "time" in shape:
+                    row["time"] = shape["time"]
+                self.execution("ses_root")
+                self.assertEqual(OLD in self.collect(), keeps)
+                self.assertIn(NEW, self.collect())
+
+    def test_walk_cap_or_deadline_retains_everything_never_a_partial_set(self):
+        # A walk that reaches a bound answers None (retain), not the part it read before the bound.
+        self.api.add("ses_root", model=NEW, outcome=None)
         self.api.add("ses_child", "ses_root", model=OLD, outcome=None)
         self.execution("ses_root")
-        self.assertIn(OLD, self.collect())
+        self.assertIsNotNone(self.collect(), "control: the unbounded walk answers")
+        with mock.patch.object(opencode_probe, "TREE_NODE_CAP", 1):
+            self.assertIsNone(self.collect(), "node cap reached")
+        with mock.patch.object(opencode_probe, "TREE_PAGE_CAP", 1):
+            endless = self.api.api
+
+            def never_last_page(method, path, body=None, *, empty=False):
+                # Full pages that always name a next cursor: a short page would end the walk, a full one must not.
+                if "/api/session?parentID=" in path:
+                    return {"data": [self.api.sessions["ses_child"]] * opencode_probe._CHILD_PAGE,
+                            "cursor": {"next": "more"}}
+                return endless(method, path, body, empty=empty)
+
+            self.adapter._api = never_last_page
+            self.assertIsNone(self.collect(), "page cap reached")
+        self.adapter._api = self.api.api
+        # The walk's deadline passes while it runs: the clock is past it once the root has been expanded, so the walk's
+        # own check before the next expansion refuses, and the collector answers None, not the part read so far.
+        clock = {"now": 0.0}
+        self.adapter._api = self.api.api
+
+        def expand_then_expire(method, path, body=None, *, empty=False):
+            if "/api/session?parentID=" in path:
+                clock["now"] = opencode_probe.TREE_DEADLINE_SECONDS + 1.0
+            return self.api.api(method, path, body, empty=empty)
+
+        self.adapter._api = expand_then_expire
+        with mock.patch.object(opencode_probe.time, "monotonic", side_effect=lambda: clock["now"]):
+            self.assertIsNone(self.collect(), "deadline passed mid-walk")
 
     def test_stored_marker_model_is_required_with_its_variant(self):
         self.api.add("ses_root", model=NEW)
@@ -207,6 +283,7 @@ class RequiredModelsTests(unittest.TestCase):
             "paid agent unresolved": dict(paid=None),
             "release decision unusable": dict(config={"projects": [PROJECT], "release_decision_model": "nomodel"}),
             "malformed role variant": dict(rows={"orchestrator": {"model": "p/m", "variant": " "}}),
+            "config.json changed since load": dict(loaded_sha256="0" * 64),
         }
         for name, kwargs in cases.items():
             with self.subTest(case=name):
@@ -225,14 +302,6 @@ class RequiredModelsTests(unittest.TestCase):
         self.execution(None)
         self.assertIsNone(self.collect())
 
-    def test_two_model_incident_after_apply_resumes_once_the_remaining_model_passes(self):
-        # #306: NEW passed its probe; OLD is blocked by a failure and an outstanding root has a failed OLD child.
-        self.api.add("ses_root", model=NEW, outcome=None)
-        self.api.add("ses_child", "ses_root", model=OLD, outcome="failed")
-        self.execution("ses_root")
-        self.assertNotIn(OLD, self.collect())
-        self.assertIn(NEW, self.collect())
-
     def test_drain_or_stop_never_retires_an_obsolete_block(self):
         # allow_mutation() False: the coordinator must leave the obsolete block pending even though nothing requires it.
         self.api.add("ses_root", model=NEW, outcome="succeeded")
@@ -244,13 +313,14 @@ class RequiredModelsTests(unittest.TestCase):
         self.assertTrue(coordinator.blocked())
         self.assertIn(OLD, coordinator.models())
 
-    def test_quota_gate_retires_obsolete_block_and_clears_after_the_remaining_model_passes(self):
-        # The production wiring: quota_gate's coordinator reads this collector on every tick.
+    def test_two_model_incident_retires_after_apply_and_survives_a_restart(self):
+        # #306 incident through the production gate: NEW passed, OLD still blocks, the outstanding root's tree holds a
+        # failed OLD child. The obsolete block retires, the remaining model clears it, and a restart keeps both.
         self.api.add("ses_root", model=NEW, outcome=None)
         self.api.add("ses_child", "ses_root", model=OLD, outcome="failed")
         self.execution("ses_root")
-        coordinator = controller_quota.quota_coordinator(
-            self.state, threading.Lock(), required_models_resolver=lambda: self.collect())
+        resolver = lambda: self.collect()
+        coordinator = controller_quota.quota_coordinator(self.state, threading.Lock(), required_models_resolver=resolver)
         coordinator.report_failures("project:alpha", [{"model": OLD, "terminal_id": "idle-old"},
                                                       {"model": NEW, "terminal_id": "idle-new"}])
         probe = _SingleModelProbe(NEW)
@@ -259,4 +329,8 @@ class RequiredModelsTests(unittest.TestCase):
         probe.finish_succeeded()
         self.assertEqual(coordinator.tick(probe), "cleared")
         self.assertFalse(coordinator.blocked())
-        self.assertEqual(coordinator.models(), [])
+        # Restart: a fresh coordinator on the same database keeps the gate open, and nothing is probed again.
+        restarted = controller_quota.quota_coordinator(self.state, threading.Lock(), required_models_resolver=resolver)
+        self.assertFalse(restarted.blocked())
+        self.assertEqual(restarted.models(), [])
+        self.assertEqual(restarted.tick(_SingleModelProbe(NEW)), "clear")

@@ -415,6 +415,43 @@ def _write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def read_json_object(path: Path):
+    """A parsed JSON object from a regular, non-symlink file; None for anything else (never raises)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+# The providers digest the runtime loaded, written by the web service after a successful hot reload (see management).
+PROVIDERS_LOADED = 'providers-loaded.json'
+
+
+def pending_providers(providers_now: str | None, runtime_record: dict | None, providers_loaded: dict | None):
+    """pending.providers: whether the live runtime serves a different managed opencode.json than the file now.
+
+    The server loaded the digest serve recorded in server.json when it started. A successful hot reload by the web
+    service makes it load the file as it is then, so the web service records that digest in providers-loaded.json,
+    bound to the server's pid and start ticks. While that marker names the live server it is the newer loaded digest;
+    a marker for an earlier server is ignored, because that server's restart already loaded the file through serve.
+    No live runtime means the file takes effect at its next start, so nothing is pending.
+    """
+    if runtime_record is None:
+        return False
+    if providers_now is None:
+        return 'unknown'
+    served = runtime_record.get('providers_sha256')
+    if isinstance(providers_loaded, dict) and providers_loaded.get('pid') == runtime_record.get('pid') \
+            and providers_loaded.get('started') == runtime_record.get('started'):
+        served = providers_loaded.get('providers_sha256')
+    if not isinstance(served, str):
+        return 'unknown'
+    return served != providers_now
+
+
 TOOL_ENV_FILE = 'tool-env'
 # The only names tool-env may carry: plain shell identifiers. Anything else is never sourced.
 TOOL_ENV_NAME_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')

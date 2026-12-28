@@ -2700,7 +2700,7 @@ class ProviderApplyDeferralTests(ProviderRuntimeFixture):
                     self.root, 'local', {'name': 'L', 'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
         self.assertEqual(reloaded, ['/api/location/reload'])
         self.assertEqual(result, {'configured': True, 'reloaded': True, 'pending_apply': False})
-        marker = json.loads((self.root / 'state' / mgmt.PROVIDERS_LOADED).read_text(encoding='utf-8'))
+        marker = json.loads((self.root / 'state' / mr.PROVIDERS_LOADED).read_text(encoding='utf-8'))
         self.assertEqual(marker, {'pid': 7, 'started': 99,
                                   'providers_sha256': mgmt._providers_now(self.root)},
                          'the reloaded file is the digest the live server now serves')
