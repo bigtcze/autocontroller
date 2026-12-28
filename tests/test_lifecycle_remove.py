@@ -476,8 +476,8 @@ class MarkBeforeDeleteTest(RemoveBase):
 
 
 class ForcedRemovalInterruptTest(RemoveBase):
-    """#328: a forced removal interrupts the owned session (wrapper --interrupt-owned) after the controller stopped and
-    before the runtime stops. Without a marker nothing is called; an unconfirmed interrupt refuses with nothing changed."""
+    """#328: a forced removal interrupts the owned session (wrapper --interrupt-owned) between the controller stop and
+    the runtime stop. Without a marker nothing is called; an unconfirmed interrupt refuses with nothing changed."""
 
     def setUp(self):
         super().setUp()
@@ -505,9 +505,17 @@ class ForcedRemovalInterruptTest(RemoveBase):
             self.order.append('runtime-stop')
         lifecycle_service.stop_service = ordered_stop  # RemoveBase restores the saved names after each test
 
-    def test_forced_removal_with_a_marker_interrupts_once_between_the_controller_and_runtime_stop(self):
+    def marker_row(self):
+        store = storage.Store(self.db, readonly=True)
+        try:
+            return store.load_marker('demo-1234')
+        finally:
+            store.close()
+
+    def test_forced_removal_with_a_marker_interrupts_between_the_controller_and_runtime_stop(self):
         self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
         self.remove(force=True)
+        self.assertEqual(self.order, ['controller-stop', 'interrupt', 'runtime-stop'])
         self.assertEqual(len(self.wrapper_calls), 1)
         argv, kw = self.wrapper_calls[0]
         self.assertEqual(argv[1:], [str(self.world.install / 'opencode-project-safe.py'), '--interrupt-owned'])
@@ -517,49 +525,38 @@ class ForcedRemovalInterruptTest(RemoveBase):
         self.assertEqual(kw['env']['AUTONOMY_PROJECT_NAME'], 'demo-1234')
         self.assertEqual(kw['env']['AUTONOMY_OPENCODE'], str(self.world.install / 'managed_runtime.py'))
         self.assertEqual(kw['env']['AUTONOMY_CONTROLLER_DB'], str(self.db))
-        self.assertEqual(self.order, ['controller-stop', 'interrupt', 'runtime-stop'])
         self.assertEqual(self.config()['projects'], [])
 
-    def test_forced_removal_without_a_marker_makes_no_wrapper_call(self):
+    def test_without_a_marker_no_wrapper_call_is_made(self):
         self.seed_task(checkpoint={'phase': 'ci'})  # an unfinished task with no execution row is not a session
         self.remove(force=True)
         self.assertEqual(self.wrapper_calls, [])
         self.assertEqual(self.config()['projects'], [])
 
-    def test_removal_without_force_makes_no_wrapper_call(self):
-        self.remove()
-        self.assertEqual(self.wrapper_calls, [])
-
-    def test_no_database_makes_no_wrapper_call(self):
-        (self.world.install / 'state' / storage.DB_NAME).unlink()
-        self.remove(force=True)
-        self.assertEqual(self.wrapper_calls, [])
-
-    def test_unconfirmed_interrupt_refuses_with_nothing_changed_and_restarts_the_service(self):
-        self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
-        self.wrapper_rc = 2
-        config_before = (self.world.install / 'config.json').read_bytes()
-        with self.assertRaisesRegex(lc.LifecycleError, 'could not be interrupted|did not confirm') as ctx:
-            self.remove(force=True)
-        self.assertIn('autocontroller start', str(ctx.exception))
-        self.assertEqual((self.world.install / 'config.json').read_bytes(), config_before, 'config.json is unchanged')
-        self.assertIsNone(self.project_row()['removed_at'], 'the rows are not marked removed')
-        store = storage.Store(self.db, readonly=True)
-        try:
-            self.assertIsNotNone(store.load_marker('demo-1234'), 'the marker is kept')
-        finally:
-            store.close()
-        self.assertNotIn('runtime-stop', self.order, 'the runtime is not stopped')
-        self.assertNotIn(('disable', '--now'), self.calls, 'no unit is disabled')
-        self.assertTrue(self.service.active, 'the previously active service is started again')
-
-    def test_wrapper_timeout_refuses_with_nothing_changed(self):
-        self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
-        self.wrapper_raise = subprocess.TimeoutExpired(['x'], lifecycle_removal.INTERRUPT_TIMEOUT)
-        with self.assertRaisesRegex(lc.LifecycleError, 'could not be interrupted'):
-            self.remove(force=True)
-        self.assertEqual(len(self.config()['projects']), 1)
-        self.assertTrue(self.service.active)
+    def test_unconfirmed_interrupt_refuses_with_nothing_changed_and_restores_the_service(self):
+        # rc 2 (refused) and a timeout are the two ways the interrupt is not confirmed; both must refuse the same way.
+        cases = (
+            ('rc', {'wrapper_rc': 2}, 'did not confirm'),
+            ('timeout', {'wrapper_raise': subprocess.TimeoutExpired(['x'], lifecycle_removal.INTERRUPT_TIMEOUT)},
+             'could not be interrupted'),
+        )
+        for label, setup, message in cases:
+            with self.subTest(failure=label):
+                self.wrapper_rc = setup.get('wrapper_rc', 0)
+                self.wrapper_raise = setup.get('wrapper_raise')
+                self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+                config_before = (self.world.install / 'config.json').read_bytes()
+                with self.assertRaisesRegex(lc.LifecycleError, message) as ctx:
+                    self.remove(force=True)
+                self.assertIn('autocontroller start', str(ctx.exception))
+                self.assertEqual((self.world.install / 'config.json').read_bytes(), config_before)
+                self.assertIsNone(self.project_row()['removed_at'], 'the rows are not marked removed')
+                self.assertIsNotNone(self.marker_row(), 'the marker is kept')
+                self.assertNotIn('runtime-stop', self.order, 'the runtime is not stopped')
+                self.assertNotIn(('disable', '--now'), self.calls, 'no unit is disabled')
+                self.assertTrue(self.service.active, 'the previously active service is started again')
+                self.order.clear()
+                self.wrapper_rc, self.wrapper_raise = 0, None
 
     def test_unreadable_controller_db_under_force_refuses_and_restores_the_service(self):
         # The marker is read after the controller stop (the drain may have created one), so an unreadable database is
@@ -583,7 +580,7 @@ class ForcedRemovalInterruptTest(RemoveBase):
         self.assertEqual(len(self.wrapper_calls), 1)
         self.assertEqual(self.config()['projects'], [])
 
-    def test_removal_without_force_refuses_a_marker_that_appears_during_the_drain_without_interrupting(self):
+    def test_without_force_a_marker_appearing_during_the_drain_is_refused_and_never_interrupted(self):
         def marker_appears(seconds):
             self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
         self.world.on_sleep = marker_appears

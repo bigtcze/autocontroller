@@ -135,43 +135,38 @@ def interrupt_owned_for_removal(target: Path, repo: str, entry: dict, name: str,
     The pending marker is the only proof of ownership, so the wrapper runs only when one exists. A missing
     controller.db means the install never activated, so nothing can be owned. An unreadable controller.db
     cannot be decided and fails closed. The wrapper is the one the controller runs, with the same env contract
-    (controller_state.ProjectState.env) and the managed launcher of this install (controller_config.resolve_opencode).
+    (controller_state.ProjectState.env) and the install's managed launcher (controller_config.OPENCODE_LAUNCHER).
     Any nonzero rc, timeout or OSError raises: the caller then changes nothing.
     """
     db = target / 'state' / storage.DB_NAME
     if not db.exists() and not db.is_symlink():
         return
+    unreadable = 'controller.db is unreadable; the owned session cannot be ruled out, nothing was changed'
     try:
         store = storage.Store(db, readonly=True)
-    except (storage.StorageError, sqlite3.Error, OSError) as exc:
-        raise lifecycle_base.LifecycleError('controller.db is unreadable; cannot confirm the owned session is interrupted, '
-                                            'nothing was changed') from exc
-    try:
-        marker = store.load_marker(name)
-    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
-        raise lifecycle_base.LifecycleError('controller.db is unreadable; cannot confirm the owned session is interrupted, '
-                                            'nothing was changed') from exc
-    finally:
-        store.close()
+        try:
+            marker = store.load_marker(name)
+        finally:
+            store.close()
+    except (storage.StorageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError) as exc:
+        raise lifecycle_base.LifecycleError(unreadable) from exc
     if marker is None:
         return
     directory = Path(str(entry.get('directory', '')))
-    wrapper = target / 'opencode-project-safe.py'
     env = {**environ, 'AUTONOMY_PROJECT_ROOT': str(directory), 'AUTONOMY_PROJECT_NAME': name,
            'AUTONOMY_OPENCODE': str(target / 'managed_runtime.py'), 'AUTONOMY_QUOTA_STATE': str(db),
            'AUTONOMY_CONTROLLER_DB': str(db)}
+    retry = 'nothing was changed; make sure the service is running (autocontroller start), then retry'
     try:
-        proc = subprocess.run([sys.executable, str(wrapper), '--interrupt-owned'], cwd=str(directory), env=env,
-                              capture_output=True, text=True, timeout=INTERRUPT_TIMEOUT, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise lifecycle_base.LifecycleError(f'{repo} has an owned session that could not be interrupted ({exc}); '
-                                            'nothing was changed. Start the service (autocontroller start) so the managed '
-                                            'runtime is up, then retry the removal') from exc
-    if proc.returncode != 0:
+        proc = subprocess.run([sys.executable, str(target / 'opencode-project-safe.py'), '--interrupt-owned'],
+                              cwd=str(directory), env=env, capture_output=True, text=True,
+                              timeout=INTERRUPT_TIMEOUT, check=False)
         detail = (proc.stderr or proc.stdout).strip()[-400:]
-        raise lifecycle_base.LifecycleError(f'{repo} has an owned session that the interrupt did not confirm (rc '
-                                            f'{proc.returncode}): {detail}; nothing was changed. Start the service '
-                                            '(autocontroller start) so the managed runtime is up, then retry the removal')
+        failure = None if proc.returncode == 0 else f'did not confirm (rc {proc.returncode}): {detail}'
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failure = f'could not be interrupted ({exc})'
+    if failure is not None:
+        raise lifecycle_base.LifecycleError(f'{repo} has an owned session that {failure}; {retry}')
 
 
 def _git_out(checkout: Path, *args: str) -> str:

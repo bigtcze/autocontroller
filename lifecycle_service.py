@@ -388,6 +388,10 @@ def verified(target: Path, *, active: bool, health_seconds: int, check=None, sle
     return ok
 
 
+class StopRefused(lifecycle_base.LifecycleError):
+    """A `before_runtime_stop` hook refused the stop after the controller was already stopped (#328)."""
+
+
 # Drain covers only the stop: the request is withdrawn before the new service starts,
 # otherwise the new workers would see the request and park at boot.
 def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic, units=None,
@@ -397,37 +401,40 @@ def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time
     S4: `stop` is always issued, even when the unit reads as inactive. A unit that is starting or
     reloading can read as not running yet still hold files open, so the stop is never skipped.
     `units` is the unit set of the tree that is running now (see tree_units); None keeps the V2 default.
-    `before_runtime_stop` is passed to stop_service (#328). When it fails, the controller is already stopped, so a
-    unit that was active is started again before the error propagates.
+    `before_runtime_stop` (#328) runs between the controller stop and the runtime stop. Only its refusal (StopRefused)
+    restarts an active unit, because the controller is already stopped then; any other failure, such as a drain timeout,
+    leaves the service and its readiness marker as they were.
     """
     state = unit_state()
     active = needs_stop(state)
-    refused = []
-    stop_kwargs = {}
-    if before_runtime_stop is not None:
-        def hook():
-            try:
-                before_runtime_stop()
-            except BaseException:
-                refused.append(True)
-                raise
-        stop_kwargs['before_runtime_stop'] = hook
+    kwargs = {} if before_runtime_stop is None else {'before_runtime_stop': _refusing(before_runtime_stop)}
     try:
         if can_drain(state):
             # N1: only a really running controller is drained. activating (auto-restart wait) or a unit
             # with no MainPID has no workers to park, so waiting for them would only stall for the timeout.
             with drain(target / 'state', timeout=timeout, sleep=sleep, clock=clock):
-                stop_service(units, **stop_kwargs)
+                stop_service(units, **kwargs)
         else:
-            stop_service(units, **stop_kwargs)
-    except BaseException as exc:
-        # The drain request is withdrawn now (the with block exited). Only then may the service start again.
+            stop_service(units, **kwargs)
+    except StopRefused as exc:
+        # The drain request is withdrawn (the with block exited) and the controller is stopped: readiness is stale and a
+        # unit that was active is started again, or the caller is told to start it.
         _forget_readiness(target)
-        if refused and active and not start_service(units):
+        if active and not start_service(units):
             raise lifecycle_base.LifecycleError(f'{exc}; the service did not restart, run autocontroller start') from exc
         raise
     _forget_readiness(target)
     return active
+
+
+def _refusing(hook):
+    """Wrap a before_runtime_stop hook so that its failure is a StopRefused (the controller has already stopped)."""
+    def run():
+        try:
+            hook()
+        except Exception as exc:
+            raise StopRefused(str(exc) or type(exc).__name__) from exc
+    return run
 
 
 def _stop_unhealthy(target: Path, units=None):
