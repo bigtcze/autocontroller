@@ -24,6 +24,12 @@ from native_agents import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
 # (including message text) is replaced by a fixed reason.
 _ERROR_TYPE_PATTERN = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _UNRECOGNIZED_DIAGNOSTIC = "probe failed: unrecognized error"
+# Bounds of the session-tree walk for the availability retirement (issue #306). A bound hit is an unknown answer.
+TREE_DEADLINE_SECONDS = 15.0
+TREE_PAGE_CAP = 20
+TREE_NODE_CAP = 500
+_MESSAGE_PAGE = 100
+_FINISHED_OUTCOMES = frozenset({"succeeded", "failed"})
 
 PROBE_AGENT = "autocontroller-probe"
 PROBE_TITLE = "AutoController availability probe"
@@ -614,6 +620,92 @@ class ProbeAdapter:
         if result.returncode:
             raise RuntimeError("Probe durable log request failed")
         return self._synced_events(result.stdout, session_id)
+
+    def _children(self, parent_id: str) -> list[str]:
+        """Child session IDs of one session (cursor-paged, bounded). Any child not naming this parent is refused."""
+        query = "parentID=" + urllib.parse.quote(parent_id, safe="") + "&limit=100"
+        ids: list[str] = []
+        cursor = None
+        for _ in range(TREE_PAGE_CAP):
+            path = "/api/session?" + query + (f"&cursor={urllib.parse.quote(cursor, safe='')}" if cursor else "")
+            envelope = self._api("GET", path)
+            if not isinstance(envelope, dict):
+                raise RuntimeError("Malformed session list")
+            for row in self._rows(envelope):
+                child = row.get("id")
+                if not isinstance(child, str) or not child:
+                    raise RuntimeError("Invalid child session")
+                ids.append(child)
+            info = envelope.get("cursor") or {}
+            nxt = info.get("next") if isinstance(info, dict) else None
+            if not nxt:
+                return ids
+            if not isinstance(nxt, str) or nxt == cursor:
+                raise RuntimeError("Invalid session cursor")
+            cursor = nxt
+        raise RuntimeError("Session list page cap reached")
+
+    @staticmethod
+    def _ref_model(value: Any) -> tuple[str, str, str]:
+        identity = ref_identity(value)
+        if identity is None:
+            raise RuntimeError("Malformed session model")
+        return identity
+
+    def _in_flight(self, session: dict[str, Any], session_id: str, active: dict) -> bool:
+        """A descendant is in flight or resumable: active, outcome not finished, or a pending inbox item."""
+        outcome = session.get("outcome")
+        if session_id in active or not (isinstance(outcome, str) and outcome in _FINISHED_OUTCOMES):
+            return True
+        return bool(self._inbox(session_id))
+
+    def _session_models(self, session: dict[str, Any], session_id: str, configured_agents: set[str],
+                        default_configured: bool) -> set[tuple[str, str, str]]:
+        """The model a counting session runs on: session.model, else its agent's model, else its newest assistant."""
+        if session.get("model") is not None:
+            return {self._ref_model(session["model"])}
+        if session.get("agent") in configured_agents:
+            # The agent's own configured model is the one OpenCode resolves (the role and managed rows cover it).
+            return set()
+        # No session model and no agent model: the newest assistant message names the model the session last ran.
+        # Without a default model that answer is the only evidence, so a missing one is unknown.
+        messages = self._messages(session_id)
+        for message in messages:
+            if message.get("type") == "assistant":
+                return {self._ref_model(message.get("model"))}
+        if len(messages) >= _MESSAGE_PAGE or not default_configured:
+            raise RuntimeError("Session model cannot be determined")
+        return set()
+
+    def session_tree_models(self, roots: list[str], configured_agents: set[str],
+                            default_configured: bool) -> set[tuple[str, str, str]]:
+        """Models of the work still under the root sessions, for the availability retirement (issue #306).
+
+        Each root's tree is walked root first with a bounded deadline. A root always counts. A descendant counts only
+        while in flight (see _in_flight): a finished child is history, so its failure never keeps a block. Every
+        other answer or bound (unreadable, malformed, cyclic, too large) raises, so the caller keeps every block.
+        """
+        self._deadline = time.monotonic() + TREE_DEADLINE_SECONDS
+        active = self._active()
+        found: set[tuple[str, str, str]] = set()
+        for root in roots:
+            queue: list[tuple[str, str | None]] = [(root, None)]
+            seen: set[str] = set()
+            while queue:
+                session_id, parent_id = queue.pop(0)
+                if session_id in seen or len(seen) >= TREE_NODE_CAP:
+                    raise RuntimeError("Session tree is cyclic or too large")
+                seen.add(session_id)
+                # A root that the native API no longer knows contributes nothing (its stored model is still collected).
+                session = self._session_optional(session_id) if parent_id is None else self._session(session_id)
+                if session is None:
+                    continue
+                if parent_id is not None and session.get("parentID") != parent_id:
+                    raise RuntimeError("Session parent chain mismatch")
+                if parent_id is None or self._in_flight(session, session_id, active):
+                    found |= self._session_models(session, session_id, configured_agents, default_configured)
+                queue.extend((child, session_id) for child in self._children(session_id))
+        return found
 
     @_recorded
     def reconcile(self, model: tuple[str, str, str], session_id: str, turn_id: str) -> dict[str, Any]:

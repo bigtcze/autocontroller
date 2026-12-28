@@ -34,6 +34,17 @@ Each repository has its own Project, checkout, checkpoint, retry state and local
 - **Persistent retries.** Rate limits and task or infrastructure retries persist across restarts. *Enforced.*
 - **Shared AI availability recovery.** Structured native evidence of a failed AI execution (quota, authentication or any other error type) is recorded in private shared state. While it is unresolved, one controller-owned, tool-denied neutral probe checks the explicitly identified provider/model; paid project dispatch is serialized against that shared gate. The first probe is sent as soon as possible. Unsuccessful probes are retried after 1, 2, 4, 8 and then every 10 minutes, each in a new session. A legacy cooldown record (imported once from `ai-cooldown.json` into `quota_legacy`, without a model) is never cleared by its elapsed deadline. It is attributed to an explicit model, and that model's normal probe must then succeed, through either owned structured quota evidence or the paid agent's model read from OpenCode. Missing or ambiguous model identity and unreadable OpenCode state keep the block. *Enforced by the quota coordinator and wrapper integration; live provider behavior is not verified.*
 
+**Retiring a block for a model no longer needed (issue #306).** A pending model block is recorded as retired (reason `required-models-excluded`) only when neither the applied configuration nor the outstanding work still requires its exact (provider, model, variant). The required set is the union of:
+- every role row in `controller.db` and every model in the managed config (the default `model` and each `agent`/`agents` entry). A `provider/model#variant` default names both that variant and the default variant;
+- the paid agent's effective model, as OpenCode resolves it;
+- the release decision model, from memory and from the on-disk `config.json`;
+- the stored model of every unreleased execution of every project that is not removed (disabled projects included);
+- the models of each such execution's session tree that is still in flight.
+
+A tree's root always counts. A descendant counts only while it is active, has a pending inbox item, or has no `succeeded` or `failed` outcome. A finished child's failure is history and never keeps its model. A continuation that is later started and fails blocks again. Retirement needs the live runtime to serve the current role rows (matching `roles_sha256`) with no pending provider change, and it never runs while `allow_mutation()` is false (drain or stop). Once a changed configuration is applied, work resumes when the remaining required model passes its probe, with no database edit.
+
+Any unreadable, malformed or incomplete input, an unapplied configuration, a missing or failing session API, a session model that cannot be determined, or a walk that reaches its page, node or deadline cap is unknown and retains every block. The collector does not read the model catalog, so an empty catalog never retires anything; an OpenCode or provider outage makes the paid-agent or session read fail, which is also unknown. *Enforced by `controller_quota.required_models` and the quota coordinator; tested in `tests/test_required_models.py`. Live behavior against a provider is not verified.*
+
 ## Work cycle
 
 ```mermaid

@@ -768,14 +768,15 @@ class QuotaCoordinator:
             probe["generation"] = 0
             probe["phase"] = "idle"
 
-    def _retire_unrequired(self) -> None:
+    def _retire_unrequired(self, allow_mutation: Callable[[], bool]) -> None:
         """Retire pending model blocks that the effective configuration no longer requires (issue #306).
 
         The resolver runs outside the lock. Only snapshot models still pending at the same generation are retired,
         so evidence that arrives during the resolver call is never retired. Legacy and unresolved blocks are not
-        model-scoped: while either exists, nothing is retired (fail closed).
+        model-scoped: while either exists, nothing is retired (fail closed). Nothing is retired while a drain or
+        stop is in progress (allow_mutation False), because an apply may be changing the configuration.
         """
-        if self.required_models_resolver is None:
+        if self.required_models_resolver is None or not allow_mutation():
             return
         with self.lock, _file_lock(self.path):
             state = self._read()
@@ -790,6 +791,8 @@ class QuotaCoordinator:
             return
         retired: list[str] = []
         with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
+            if not allow_mutation():
+                return
             now = self.clock()
             for key, generation in snapshot.items():
                 record = state.get("models", {}).get(key)
@@ -807,7 +810,7 @@ class QuotaCoordinator:
 
     def tick(self, adapter: QuotaAdapter, *, allow_mutation: Callable[[], bool] = lambda: True) -> str:
         """Perform one bounded step; return fixed non-sensitive status tokens only."""
-        self._retire_unrequired()
+        self._retire_unrequired(allow_mutation)
         self._resolve_legacy()
         with self.lock, _file_lock(self.path), self._rmw() as (state, mark):
             probe = state.get("probe")

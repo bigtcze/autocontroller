@@ -165,7 +165,7 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
     return store
 
 
-def become_active(state_dir: Path, config: dict, stop, quota_lock, workers: list, admission):
+def become_active(state_dir: Path, config: dict, stop, quota_lock, workers: list, admission, config_path: Path | None = None):
     """The one active-path sequence, used at startup and by the main loop after a transition clears (D6 item 1).
 
     Returns (store, quota, probe_adapter). Any failure closes the store and propagates to the caller.
@@ -173,7 +173,7 @@ def become_active(state_dir: Path, config: dict, stop, quota_lock, workers: list
     store = activate_in_process(state_dir, config)
     try:
         github_api.API.configure(store, stop=stop, admission=admission)
-        quota, probe_adapter = controller_quota.quota_gate(state_dir, config, workers, quota_lock)
+        quota, probe_adapter = controller_quota.quota_gate(state_dir, config, workers, quota_lock, config_path)
     except BaseException:
         store.close()
         raise
@@ -288,7 +288,7 @@ def main():
     try:
         if not candidate:
             try:
-                github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+                github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission,config_path)
             except controller_activation.ActivationBusy:
                 # Startup lost the race to an operation: stay a candidate and let the loop activate later.
                 # The same candidate gate as startup (above): its storage check, exit 2 on failure, then the GitHub budget.
@@ -324,7 +324,7 @@ def main():
                 # The transition cleared: activate in-process, then start workers. Failure is the fatal path.
                 # A held lifecycle.lock (a rollback or update has begun) keeps the candidate and retries next loop.
                 try:
-                    github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission)
+                    github_store,quota,probe_adapter=become_active(state_dir,config,stop,quota_lock,workers,admission,config_path)
                 except controller_activation.ActivationBusy:
                     controller_base.LOG.info("activation waits: lifecycle.lock is held; staying a candidate")
                 else:
