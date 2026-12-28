@@ -99,7 +99,7 @@ class ProbeAdapterTests(unittest.TestCase):
             if self.plugin_drop != op.CONTROLLER_PLUGIN_ID:
                 plugins.append({'id': op.CONTROLLER_PLUGIN_ID,
                                 'source': {'type': 'local',
-                                           'path': op.controller_plugin_path(self.adapter.plugin_root)},
+                                           'path': op.controller_plugin_path(Path(op.__file__).resolve().parent)},
                                 'state': {'status': 'active'}, 'features': {'server': True}})
             if self.plugin_override is not None:
                 plugins.append(self.plugin_override)
@@ -334,13 +334,9 @@ class ProbeAdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'does not match expected system and permissions'):
                     self.ensure()
 
-    def test_exact_controller_background_shell_plugin_is_admitted(self):
-        # Issue #314: only the controller's own plugin (exact id and exact install path) is an admitted external plugin.
-        self.ensure()
-
     def test_controller_plugin_lookalikes_and_a_missing_plugin_are_refused(self):
         exact = {'id': op.CONTROLLER_PLUGIN_ID,
-                 'source': {'type': 'local', 'path': op.controller_plugin_path(self.adapter.plugin_root)},
+                 'source': {'type': 'local', 'path': op.controller_plugin_path(Path(op.__file__).resolve().parent)},
                  'state': {'status': 'active'}, 'features': {'server': True}}
         lookalikes = {
             'same id at another path': {**exact, 'source': {'type': 'local', 'path': '/tmp/elsewhere/background-shell'}},

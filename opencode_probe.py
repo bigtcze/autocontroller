@@ -44,8 +44,8 @@ REQUIRED_PLUGINS = frozenset({"opencode.config.agent", "opencode.models.dev", "o
                               "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"})
 # The one external plugin the runtime admits: the controller-owned background shell plugin (issue #314). It ships in the
 # release as a directory under the install root, and managed_runtime.managed_env loads it by that absolute path. The
-# probe requires it present and admits no other external plugin: without it a background shell timeout would kill
-# long-running commands again, so its absence must fail closed.
+# quota probe requires it present and admits no other external plugin. Only the probe checks it: ordinary agent runs do
+# not, and without the plugin a background shell timeout would kill long-running commands again.
 CONTROLLER_PLUGIN_ID = "autocontroller.background-shell"
 CONTROLLER_PLUGIN_RELPATH = ("opencode-plugin", "background-shell")
 
@@ -53,11 +53,6 @@ CONTROLLER_PLUGIN_RELPATH = ("opencode-plugin", "background-shell")
 def controller_plugin_path(root: Path) -> str:
     """The exact configured path of the controller plugin directory under an install root."""
     return str(Path(root).joinpath(*CONTROLLER_PLUGIN_RELPATH))
-
-
-def _default_plugin_root() -> Path:
-    """The install root this module lives in: the same directory managed_runtime.ROOT resolves to."""
-    return Path(__file__).resolve().parent
 
 
 class _ColdRead(RuntimeError):
@@ -100,11 +95,9 @@ class ProbeAdapter:
     """Reconcile, create and submit to one neutral, controller-owned session."""
 
     def __init__(self, opencode: str, state_home: Path, project_roots: list[Path],
-                 project_sources: dict[str, Path] | None = None, route_scope=None, plugin_root: Path | None = None):
+                 project_sources: dict[str, Path] | None = None, route_scope=None):
         self.opencode = str(opencode)
         self.state_home = Path(state_home)
-        # The install root the managed runtime loads the controller plugin from (managed_runtime.ROOT in production).
-        self.plugin_root = Path(plugin_root) if plugin_root is not None else _default_plugin_root()
         self.project_roots = [Path(p).resolve() for p in project_roots]
         # ``project:<name>`` evidence slots mapped to their roots, and the coordinator's
         # lookup of which slots hold evidence for a model (None means: compare every project).
@@ -484,7 +477,8 @@ class ProbeAdapter:
         # The only external plugin admitted is the controller's background-shell plugin, matched by its exact id AND its
         # exact configured source path under this install root. Every other external plugin, and any lookalike (same
         # id at another path, another source type), refuses the probe.
-        expected_source = {"type": "local", "path": controller_plugin_path(self.plugin_root)}
+        # This module's directory is the install root (managed_runtime.ROOT).
+        expected_source = {"type": "local", "path": controller_plugin_path(Path(__file__).resolve().parent)}
         controller = [plugin for plugin in plugins if plugin.get("id") == CONTROLLER_PLUGIN_ID]
         if len(controller) != 1 or controller[0].get("source") != expected_source \
                 or controller[0].get("state") != {"status": "active"}:

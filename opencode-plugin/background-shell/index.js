@@ -9,9 +9,8 @@ export default {
   id: "autocontroller.background-shell",
   setup(ctx) {
     ctx.tool.hook("execute.before", (event) => {
-      // `bash` is the name the runtime's input repair maps to `shell`; the hook order relative to that repair is not
-      // assumed, so both names are guarded.
-      if ((event.tool === "shell" || event.tool === "bash") && event.input && event.input.background === true) {
+      // The built-in input repair runs before configured plugins, so aliases and string booleans are already normalized.
+      if (event.tool === "shell" && event.input && event.input.background === true) {
         delete event.input.timeout
       }
     })

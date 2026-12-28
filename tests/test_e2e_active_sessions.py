@@ -134,6 +134,16 @@ class ActiveSessionBase(RealWrapperBase):
         self.world.seed_opencode_session(sid, title=title, directory=self.checkout, parent=parent,
                                          active_polls=active_polls)
 
+    def seed_job(self, job_id: str, session_id: str, *, owner: str | None = None, ignore_cancel: bool = False) -> None:
+        """A listed background job; `owner` is its `sessionID` (default: the session that lists it)."""
+        job = {'id': job_id, 'sessionID': owner or session_id, 'kind': 'shell', 'status': 'running'}
+        if ignore_cancel:
+            job['ignore_cancel'] = True
+        self.world.opencode_store(lambda doc: doc.setdefault('jobs', {}).setdefault(session_id, []).append(job))
+
+    def cancelled_jobs(self) -> list[str]:
+        return [r['job_id'] for r in self.log_rows() if r.get('kind') == 'job_cancel']
+
 
 class DescendantSettleTests(ActiveSessionBase):
     def test_active_descendants_settle_then_recovery_turns_reconcile_in_the_same_root(self):
@@ -597,16 +607,6 @@ class InterruptOwnedTests(ActiveSessionBase):
         op._execution(self.world.e2e, child, 'started')
         op._execution(self.world.e2e, child, 'interrupted', reason='user')
 
-    def seed_job(self, job_id: str, session_id: str, *, owner: str | None = None, ignore_cancel: bool = False) -> None:
-        """A listed background job; `owner` is its `sessionID` (default: the session that lists it)."""
-        job = {'id': job_id, 'sessionID': owner or session_id, 'kind': 'shell', 'status': 'running'}
-        if ignore_cancel:
-            job['ignore_cancel'] = True
-        self.world.opencode_store(lambda doc: doc.setdefault('jobs', {}).setdefault(session_id, []).append(job))
-
-    def cancelled_jobs(self) -> list[str]:
-        return [r['job_id'] for r in self.log_rows() if r.get('kind') == 'job_cancel']
-
     def cancelled_inbox_items(self) -> list[str]:
         return [r['item_id'] for r in self.log_rows() if r.get('kind') == 'inbox_cancel']
 
@@ -858,9 +858,11 @@ class PendingDeadlineTests(ActiveSessionBase):
     def test_expired_attempt_is_interrupted_retired_and_the_same_task_gets_one_fresh_root(self):
         issue = self.add_backlog('Feature P')
         root = self.seed_expired_attempt(issue, started_ago=20000)
+        self.seed_job('job_deadline', root)  # issue #314: the deadline also ends a still-running background shell
         self.world.script('alpha', [{'output': 'fresh root finished', 'actions': [pr_action(issue)]}])
         self.drive('alpha', 1)  # deadline: interrupt, re-observe (stopped), retire, same-task retry
         self.assertEqual([r['session_id'] for r in self.log_rows() if r.get('kind') == 'interrupt'], [root])
+        self.assertEqual(self.cancelled_jobs(), ['job_deadline'])
         self.assertFalse(self.pending_marker().exists(), 'the retired attempt marker is released')
         self.assertEqual(self.checkpoint()['number'], issue)
         self.assertTrue(self.checkpoint()['retry_same_task'])
