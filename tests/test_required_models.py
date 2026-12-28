@@ -290,6 +290,51 @@ class RequiredModelsTests(unittest.TestCase):
         with mock.patch.object(opencode_probe.time, "monotonic", side_effect=lambda: clock["now"]):
             self.assertIsNone(self.collect(), "deadline passed mid-walk")
 
+    def test_unreleased_execution_of_a_disabled_project_keeps_its_model_and_a_removed_one_does_not(self):
+        # Outstanding work counts for every project not removed, disabled included: a disabled project's unreleased
+        # execution can still resume on its stored model. A removed project's execution is history, not outstanding.
+        for name, repo in (("beta", "example-owner/beta"), ("gamma", "example-owner/gamma")):
+            store = storage.Store(self.db)
+            try:
+                with store.write() as tx:
+                    storage.sync_projects(tx, {"projects": [{"name": name, "repo": repo,
+                                                             "directory": f"/home/example/{name}"}]})
+            finally:
+                store.close()
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                for name in ("beta", "gamma"):
+                    tx.save_checkpoint(name, {"kind": "issue", "number": 1, "url": "", "phase": "code"})
+                    tx.create_marker(name, {"title": f"{name} code #1", "session_id": f"ses_{name}",
+                                            "status": "running", "started": 1000.0, "pid": 1,
+                                            "model": "provider/model-old"})
+                tx.retire_project("gamma", now=1.0)
+        finally:
+            store.close()
+        self.api.add("ses_alpha", model=NEW, outcome="succeeded")
+        self.execution("ses_alpha")
+        self.api.add("ses_beta", model=NEW, outcome="succeeded")
+        self.api.add("ses_gamma", model=NEW, outcome="succeeded")
+        self.assertIn(OLD, self.collect(), "the disabled project's unreleased execution keeps its model")
+        # Retire the disabled project too: OLD can then come only from the removed project's stored marker, which must not
+        # count. The answer is a set, never None (a None would hide the check).
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.retire_project("beta", now=1.0)
+        finally:
+            store.close()
+        only_removed = self.collect()
+        self.assertIsNotNone(only_removed, "the collector answers a set")
+        self.assertNotIn(OLD, only_removed, "a removed project's stored model is not outstanding work")
+        removed = storage.Store(self.db, readonly=True)
+        try:
+            self.assertEqual(sorted(removed.unreleased_executions()), [("ses_alpha", None)],
+                             "removed projects' executions are not outstanding work")
+        finally:
+            removed.close()
+
     def test_stored_marker_model_is_required_with_its_variant(self):
         self.api.add("ses_root", model=NEW)
         self.execution("ses_root", model="provider/model-old#high")
@@ -379,3 +424,11 @@ class RequiredModelsTests(unittest.TestCase):
             self.assertFalse(restarted.blocked())
             self.assertEqual(restarted.models(), [])
             self.assertEqual(restarted.tick(_SingleModelProbe(NEW)), "clear")
+            # A retired block stays retired: replaying the same old failure report creates no generation, and only a new
+            # OLD failure blocks again (a new terminal identity).
+            self.assertFalse(restarted.report_failures("project:alpha", [{"model": OLD, "terminal_id": "idle-old"},
+                                                                         {"model": NEW, "terminal_id": "idle-new"}]))
+            self.assertFalse(restarted.blocked())
+            self.assertTrue(restarted.report_failures("project:alpha", [{"model": OLD, "terminal_id": "idle-old-2"}]))
+            self.assertTrue(restarted.blocked())
+            self.assertIn(OLD, restarted.models())
