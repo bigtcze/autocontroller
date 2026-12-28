@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -611,6 +612,55 @@ class ResumeTests(_Base):
         self.assertEqual(len(agent), 2)
         self.assertIn('first turn prompt', json.dumps(agent[1]['body']['messages']),
                       'second agent request carries the first turn history')
+
+
+class RestartContinuityTests(_Base):
+    """Issue #323: the runtime dies abruptly (SIGKILL, as the OOM killer does) while a subagent works. The next
+    production start resumes the ticket by itself: no API interrupt ran first, so the claims of the killed turns
+    survive the crash and must be recovered by the runtime, not by hand."""
+
+    def test_sigkill_during_a_fixer_turn_resumes_the_ticket_after_a_production_restart(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'fixer': ('fixture/fixture', 'low')})
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'probe', 'prompt': 'FIXER-TASK-323'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Fixer', {'hold': True, 'text': 'FIXER-PARTIAL-323'},
+                                    {'text': 'FIXER-DONE-323'})
+        proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'K', 'ship the fix'],
+                                cwd=str(self.rt.repo), env=self.rt.wrapper_env(), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(self.rt.fixture.held.wait(rr.TIMEOUT), 'the fixer turn is held mid-work')
+            # The OpenCode server the launcher started (its PID, from our own server.json), killed without an API call.
+            server_pid = self.rt.server_info['pid']
+            os.kill(server_pid, signal.SIGKILL)
+            self.assertNotEqual(self.rt.server.wait(timeout=rr.TIMEOUT), 0, 'the launcher exits non-zero (systemd restarts)')
+            proc.communicate(timeout=rr.TIMEOUT)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            self.rt.fixture.release()
+        self.assertNotEqual(proc.returncode, 0, 'the guarded run did not succeed')
+        self.rt.stop()
+
+        self.rt.start()
+        deadline = time.monotonic() + rr.TIMEOUT
+        sessions = []
+        while time.monotonic() < deadline:
+            sessions = _data(self.rt, '/api/session')
+            if len(sessions) >= 2 and all(s.get('outcome') is not None for s in sessions):
+                break
+            time.sleep(0.2)
+        self.assertEqual(_data(self.rt, '/api/session/active'), {}, 'no execution claim is left after the restart')
+        outcomes = {s['title']: s.get('outcome') for s in sessions}
+        self.assertTrue(any(s['title'].startswith('K [guard:') and s.get('outcome') == 'succeeded' for s in sessions),
+                        f'the guarded root completes by itself: {outcomes}')
+        fixer_requests = self.rt.fixture.agent_requests('You are Fixer')
+        self.assertEqual(len(fixer_requests), 2, 'the interrupted fixer turn plus exactly one resumed turn')
+        self.rt.assert_fixture_paths_only(self)
 
 
 class ToolTests(_Base):

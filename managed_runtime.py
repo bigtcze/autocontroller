@@ -827,7 +827,19 @@ def serve(root: Path = ROOT) -> int:
     # providers_sha256: the managed opencode.json as it is before the server starts. The server reads it at start and
     # on each reload, so the web service compares this digest with the file now to report pending provider changes.
     providers_sha256 = providers_digest(root)
-    env['OPENCODE_SERVER_PASSWORD'] = password
+    # A live server from an earlier start (its launcher died without stopping it) is a concurrent writer on the same
+    # database. `serve --service` does not refuse it: with --port 0 its incumbent check never matches, so this start
+    # refuses first. A stale record (dead PID or reused PID) is not live and does not block.
+    try:
+        _server_record(base)
+    except _Unavailable:
+        pass
+    else:
+        _fail('a managed server from an earlier start is still running; stop that process first (see server.json)')
+    # Issue #323: OpenCode restarts a crashed turn's session only in service mode (`serve --service`), and that mode takes
+    # its password from the service config, never from the environment. The managed secret is written there (private,
+    # in the managed config dir), so the server and every client read one value.
+    _write_private(base / 'config' / 'service.json', json.dumps({'password': password}) + '\n')
     server_file = base / 'server.json'
     if server_file.is_symlink() or server_file.exists():
         server_file.unlink()
@@ -844,7 +856,7 @@ def serve(root: Path = ROOT) -> int:
     previous = {sig: signal.signal(sig, forward) for sig in (signal.SIGTERM, signal.SIGINT)}
     child = None
     try:
-        child = subprocess.Popen([opencode, 'serve', '--hostname', '127.0.0.1', '--port', _port()], env=env,
+        child = subprocess.Popen([opencode, 'serve', '--service', '--hostname', '127.0.0.1', '--port', _port()], env=env,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         state['child'] = child
         if state['requested']:

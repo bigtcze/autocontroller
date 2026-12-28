@@ -546,6 +546,49 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertIs(seen.get('role_rows'), rows)
         self.assertEqual(mr.roles_digest(seen['role_rows']), mr.roles_digest(rows))
 
+    def _serve_until_spawn(self, *, live_record=False):
+        """Run serve with everything stubbed except the launch: returns the Popen argv recorded, or {} if none started.
+        Nothing starts: the fake Popen raises, and serve's `finally` only touches server.json."""
+        from unittest import mock
+        spawned = {}
+
+        def popen(argv, **kw):
+            spawned['argv'] = argv
+            raise OSError('stop before any process starts')
+
+        patches = [mock.patch.object(mr, 'load_lock', return_value={'components': {}}),
+                   mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'),
+                   mock.patch.object(mr, '_read_secret', return_value='managed-secret-323'),
+                   mock.patch.object(mr, '_role_models', return_value={}),
+                   mock.patch.object(mr, 'managed_env', return_value={}),
+                   mock.patch.object(mr.subprocess, 'Popen', side_effect=popen)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        if live_record:
+            mr.state_dir(self.root)
+            (self.state / 'server.json').write_text(json.dumps({
+                'url': 'http://127.0.0.1:41234', 'pid': os.getpid(), 'started': mr._start_ticks(os.getpid())}),
+                encoding='utf-8')
+        with self.assertRaises((OSError, mr.ManagedRuntimeError)):
+            mr.serve(self.root)
+        return spawned
+
+    def test_serve_starts_service_mode_with_the_managed_secret_as_its_password(self):
+        # Issue #323: restart continuity exists only in service mode, and that mode reads its password from the service
+        # config, not from the environment. The managed secret is pre-seeded there, private, so clients keep one value.
+        spawned = self._serve_until_spawn()
+        argv = spawned['argv']
+        self.assertEqual(argv[1:], ['serve', '--service', '--hostname', '127.0.0.1', '--port', '0'])
+        config = self.state / 'config' / 'service.json'
+        self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {'password': 'managed-secret-323'})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+
+    def test_serve_refuses_to_start_beside_a_live_managed_server(self):
+        # With --port 0, `serve --service` cannot see an incumbent and would run a second server on the same database.
+        spawned = self._serve_until_spawn(live_record=True)
+        self.assertEqual(spawned, {}, 'no second server is spawned')
+
     def test_database_path_must_be_absolute_and_is_never_created(self):
         with self.assertRaises(mr.ManagedRuntimeError):
             mr.managed_env({'AUTOCONTROLLER_DB': 'relative/controller.db'}, self.root)
