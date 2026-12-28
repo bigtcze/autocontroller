@@ -213,6 +213,19 @@ class RequiredModelsTests(unittest.TestCase):
         self.api.add("ses_root", model=NEW)
         self.execution("ses_root")
         self.assertIn(OLD, self.collect())
+        # The orchestrator row alone names OLD. The release model is set to another model and the paid agent is on a
+        # third, so no fallback (release decision, default paid agent) can supply OLD: only the role row does.
+        with self.subTest("orchestrator row alone names the obsolete model"):
+            store = storage.Store(self.db)
+            try:
+                with store.write() as tx:
+                    tx.set_role_model("fixer", "provider/model-new", None)
+                    tx.set_role_model("orchestrator", "provider/model-old", None)
+            finally:
+                store.close()
+            config = dict(self.config, release_decision_model="provider/model-release")
+            required = self.collect(config=config, paid=("provider", "model-paid", "default"))
+            self.assertIn(OLD, required, "the orchestrator role row keeps OLD")
 
     def test_outstanding_task_on_the_old_model_retains_it(self):
         self.api.add("ses_root", model=OLD, outcome="failed")
@@ -293,11 +306,9 @@ class RequiredModelsTests(unittest.TestCase):
 
             self.adapter._api = never_last_page
             self.assertIsNone(self.collect(), "page cap reached")
-        self.adapter._api = self.api.api
         # The walk's deadline passes while it runs: the clock is past it once the root has been expanded, so the walk's
         # own check before the next expansion refuses, and the collector answers None, not the part read so far.
         clock = {"now": 0.0}
-        self.adapter._api = self.api.api
 
         def expand_then_expire(method, path, body=None, *, empty=False):
             if "/api/session?parentID=" in path:
