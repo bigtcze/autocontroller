@@ -10,7 +10,7 @@ import sqlite3
 
 from storage_connection import StorageError
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
 PHASES_RELEASE = ("create", "prepare", "qualify", "approval", "publish", "verify")
@@ -454,9 +454,19 @@ ALTER TABLE project_runtime ADD COLUMN standard_issue INTEGER;
 ALTER TABLE project_runtime ADD COLUMN standard_target INTEGER;
 """
 
+# Schema 8 (issue #306): a model block retired because the effective configuration no longer requires it. The retired
+# generation is kept apart from ``cleared``: a retirement is not a probe success and never marks the model as tested.
+# The reason literal is frozen here; ai_quota.RETIRED_REASON must match it.
+_SCHEMA_V8 = """
+ALTER TABLE quota_models ADD COLUMN retired_generation INTEGER CHECK (retired_generation IS NULL OR retired_generation >= 0);
+ALTER TABLE quota_models ADD COLUMN retired_reason TEXT CHECK (retired_reason IS NULL OR
+  retired_reason = 'required-models-excluded');
+ALTER TABLE quota_models ADD COLUMN retired_at REAL;
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
 MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6),
-              (7, _SCHEMA_V7)]
+              (7, _SCHEMA_V7), (8, _SCHEMA_V8)]
 
 
 def _statements(sql: str) -> list[str]:
