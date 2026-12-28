@@ -119,7 +119,7 @@ jobs:
       fail-fast: false
       # Groups are defined in scripts/test-groups.txt; the contract test keeps this list equal to that file.
       matrix:
-        group: [settled, active, real-runtime, onboarding-web, rest]
+        group: [settled, settled-unsafe, active, real-runtime, onboarding-web, controller, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

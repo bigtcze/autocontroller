@@ -1,6 +1,6 @@
 """Resolve offline test groups from scripts/test-groups.txt (see that file for the format).
 
-Usage: python3 scripts/test_groups.py ROOT GROUP
+Usage: python3 scripts/test_groups.py ROOT GROUP | python3 scripts/test_groups.py --names ROOT
 Prints the module names of GROUP, one per line. `rest` is every tests/test_*.py that no listed group names.
 Exits non-zero, printing the reason to stderr, for an unknown group, a listed module that does not exist, or a
 module listed twice. Shared by scripts/offline-tests.sh and tests/test_repository_contracts.py.
@@ -44,8 +44,17 @@ def resolve(root: Path, wanted: str) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[1] == '--names':
+        # Every group name, the listed ones in file order and `rest` last: what the no-argument runner executes.
+        try:
+            names = [*parse(Path(argv[2])), 'rest']
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        print('\n'.join(names))
+        return 0
     if len(argv) != 3:
-        print('usage: test_groups.py ROOT GROUP', file=sys.stderr)
+        print('usage: test_groups.py ROOT GROUP | test_groups.py --names ROOT', file=sys.stderr)
         return 2
     try:
         modules = resolve(Path(argv[1]), argv[2])

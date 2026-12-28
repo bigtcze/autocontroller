@@ -743,6 +743,58 @@ class SyntaxScriptTests(unittest.TestCase):
             self.assertNotIn('gone.py', proc.stdout)
 
 
+class OfflineRunnerTests(unittest.TestCase):
+    """The no-argument scripts/offline-tests.sh runs every group as a child and must fail when any group fails,
+    crashes or runs no tests. Runs the real runner and test_groups.py in a temporary tree with one tiny module per
+    group (the whole run is a few seconds, inside the same hermetic environment)."""
+
+    def _tree(self, tmp, bodies):
+        import shutil
+        repo = Path(tmp)
+        (repo / 'scripts').mkdir()
+        for name in ('offline-tests.sh', 'test_groups.py', 'test-groups.txt'):
+            shutil.copy(ROOT / 'scripts' / name, repo / 'scripts' / name)
+        (repo / 'tests').mkdir()
+        for module in test_groups.resolve(ROOT, 'rest') + [m for g in test_groups.parse(ROOT).values() for m in g]:
+            body = bodies.get(module, 'import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n')
+            (repo / 'tests' / f'{module}.py').write_text(body, encoding='utf-8')
+        return repo
+
+    def _run(self, repo):
+        env = {**os.environ, 'TEST_JOBS': '3'}
+        return subprocess.run(['bash', 'scripts/offline-tests.sh'], cwd=repo, capture_output=True, text=True,
+                              env=env, timeout=300)
+
+    def test_all_groups_passing_exit_zero_with_a_summary_row_per_group(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run(self._tree(tmp, {}))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('offline suite: all', proc.stdout)
+            for name in test_groups.parse(ROOT):
+                self.assertRegex(proc.stdout, rf'(?m)^  {re.escape(name)}\s+\d+ tests\s+ok$')
+
+    def test_a_failing_group_exits_non_zero_and_is_named_in_the_summary(self):
+        import tempfile
+        failing = 'import unittest\n\nclass T(unittest.TestCase):\n    def test_bad(self):\n        self.fail("x")\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run(self._tree(tmp, {'test_e2e_memory_cli': failing}))
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertRegex(proc.stdout, r'(?m)^  settled\s+\d+ tests\s+FAILED \(exit \d+\)$')
+            self.assertIn('group(s) failed', proc.stderr)
+
+    def test_a_group_that_runs_no_tests_is_a_failure_not_a_pass(self):
+        import tempfile
+        # A module with no tests makes unittest exit 5 ("NO TESTS RAN"): the group must be reported as failed, and
+        # the whole run must exit non-zero.
+        empty = 'import unittest\n\nclass Nothing(unittest.TestCase):\n    pass\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run(self._tree(tmp, {'test_e2e_settled_completion': empty, 'test_e2e_memory_cli': empty}))
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertRegex(proc.stdout, r'(?m)^  settled\s+0 tests\s+FAILED \(')
+            self.assertIn('group(s) failed', proc.stderr)
+
+
 class ReleaseFixtureContractTests(unittest.TestCase):
     """tests/fixtures/release_v1_0_0 must be the v1.0.0 updater, byte for byte (Issue #95 AC5, D6 item 12)."""
     FILES = ('lifecycle.py', 'release_artifacts.py', 'release_policy.py')

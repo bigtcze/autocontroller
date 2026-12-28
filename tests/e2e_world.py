@@ -195,6 +195,30 @@ def install_engram_backend(folder: Path) -> Path:
     return target
 
 
+# memory.Runtime.start_process (production) sleeps 1 s after each failed probe, and its first probe always fails:
+# it runs right after Popen, before the Engram process has created its socket. The harness shortens only that sleep,
+# and only while start_process runs; the 30 s readiness deadline, the probe and the production module are unchanged.
+ENGRAM_STARTUP_POLL_SECONDS = 0.1
+
+
+class _FastStartupClock:
+    """Stands in for memory's `time` module: the real clock, with a shorter sleep."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def sleep(self, seconds):
+        self._real.sleep(min(float(seconds), ENGRAM_STARTUP_POLL_SECONDS))
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def fast_engram_startup_poll(learning):
+    """Replace memory's `time` name for one with-block (Engram startup only), then restore it."""
+    return patch.object(learning, 'time', _FastStartupClock(learning.time))
+
+
 def record_engram_backend(runtime) -> dict:
     """Probe the running Engram and record which backend answered (identity, not just health)."""
     health = runtime.api.health()
@@ -368,7 +392,8 @@ class World:
             folder = runtime.root / 'gen-0123456789abcdef'  # reused on restart: the store persists
             folder.mkdir(mode=0o700, exist_ok=True)
             install_engram_backend(folder)
-            runtime.start_process(folder)
+            with fast_engram_startup_poll(learning):
+                runtime.start_process(folder)
         except BaseException:
             if runtime is not None:
                 runtime.close()
@@ -411,8 +436,10 @@ class World:
             folder = runtime.root / 'gen-0123456789abcdef'
             standin_sha = learning.sha256_file(folder / 'engram')
             learning.atomic(runtime.active, {'generation': folder.name, 'version': 'v1.0.0'})
+            unavailable = learning.BundleUnavailable('offline: no bundle')
             with patch.object(learning, 'pinned_identity', return_value=('v1.0.0', standin_sha)), \
-                    patch.object(learning, 'pinned_binary', side_effect=learning.BundleUnavailable('offline: no bundle')):
+                    patch.object(learning, 'pinned_binary', side_effect=unavailable), \
+                    fast_engram_startup_poll(learning):
                 runtime.startup()
         except BaseException:
             if runtime is not None:  # Runtime() itself may have raised before it existed

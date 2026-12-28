@@ -69,11 +69,14 @@ bash scripts/offline-tests.sh
 The web service tests also need its private venv: run `python3 management.py web-env install` once (network).
 They fail with that command when it is missing.
 
-`scripts/offline-tests.sh` runs `python3 -m unittest discover -s tests -v`
-with an isolated temporary `HOME`, no GitHub/provider tokens and blocking shims
-for `gh`, `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram`.
-`scripts/offline-tests.sh GROUP` runs one static group from `scripts/test-groups.txt`
-in the same environment (for example `bash scripts/offline-tests.sh settled`).
+`scripts/offline-tests.sh` with no argument runs every group of `scripts/test-groups.txt` plus `rest`
+(every other `tests/test_*.py`) as concurrent child runs, at most `TEST_JOBS` at a time (default: `nproc`,
+capped by the group count; `TEST_JOBS=1` is sequential). Each child is a single-group run, so each has its own
+hermetic environment: a temporary `HOME`, git config and shims for `gh`, `opencode`, `systemctl`, `systemd-run`,
+`loginctl`, `sudo`, `curl` and `engram`, and no GitHub/provider tokens. Each group's output is printed whole, then a
+summary; the script exits non-zero if any group fails, crashes or runs no tests.
+`scripts/offline-tests.sh GROUP` runs one group from `scripts/test-groups.txt` in that same environment
+(for example `bash scripts/offline-tests.sh settled`); CI runs the same groups as matrix jobs.
 CI (`.github/workflows/required.yml` → `regression.yml`) runs the syntax checks,
 one `tests` job per group (together the full hermetic suite on every PR and
 `main` push), `mise run lint`, `mise run format-check`, `mise run typecheck`, `mise run web` and the README screenshot check (`checks` job, after `web`; it fails on a pixel difference and never regenerates images), and a lightweight compatibility smoke (`scripts/compat-smoke.sh`) in
