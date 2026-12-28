@@ -5,8 +5,9 @@
 #
 # No argument: every group of scripts/test-groups.txt plus `rest`, each run as its own hermetic child
 # (`scripts/offline-tests.sh GROUP`, with its own temporary HOME, git config and shims), at most TEST_JOBS at a time
-# (default: min(nproc, groups); TEST_JOBS=1 runs them one after another). Each group's output is printed whole, in
-# order, after it finishes, followed by a summary. Exits non-zero if any group fails, crashes or runs no tests.
+# (default: min(nproc, groups); TEST_JOBS=1 runs them one after another). Each group's output is printed whole, as
+# each group finishes (completion order), followed by a summary. Exits non-zero if any group fails, crashes or runs
+# no tests.
 # With one argument, a group name from scripts/test-groups.txt: only that group's modules, verbose, one process.
 # Usage: scripts/offline-tests.sh [GROUP]
 set -euo pipefail
@@ -45,9 +46,10 @@ if [[ $# -eq 0 ]]; then
     JOBS=$total
   fi
 
-  # Each group runs in its own session (setsid, util-linux), so a stop reaches all of its test processes.
+  # Each group runs in its own session (setsid, util-linux), so a stop reaches all of its test processes. This is
+  # needed by every no-argument run, including TEST_JOBS=1. A single group (`offline-tests.sh GROUP`) does not use it.
   if ! command -v setsid >/dev/null 2>&1; then
-    echo "the concurrent offline suite needs setsid (util-linux); use TEST_JOBS=1 with a single group instead" >&2
+    echo "the no-argument offline run needs setsid (util-linux); run one group with: scripts/offline-tests.sh GROUP" >&2
     exit 2
   fi
 
@@ -138,16 +140,14 @@ if [[ $# -eq 0 ]]; then
   exit 0
 fi
 
-# ----- one group (or nothing): the hermetic single process --------------------------------------------------------
+# ----- one group: the hermetic single process ---------------------------------------------------------------------
+# Reached only with exactly one argument (the no-argument case returned above, and extra arguments were refused).
 # Group modules come from the one definition file. Unknown groups and a listed module that does not exist fail here,
 # before anything runs.
-GROUP_MODULES=()
-if [[ $# -eq 1 ]]; then
-  if ! GROUP_TEXT="$(python3 "$ROOT/scripts/test_groups.py" "$ROOT" "$1")"; then
-    exit 2  # the helper has already printed the reason
-  fi
-  mapfile -t GROUP_MODULES <<< "$GROUP_TEXT"
+if ! GROUP_TEXT="$(python3 "$ROOT/scripts/test_groups.py" "$ROOT" "$1")"; then
+  exit 2  # the helper has already printed the reason
 fi
+mapfile -t GROUP_MODULES <<< "$GROUP_TEXT"
 
 TMP="$(mktemp -d)"
 cleanup() { rm -rf -- "$TMP"; }
@@ -189,13 +189,9 @@ done
 export PATH="$TMP/shims:$PATH"
 
 cd -- "$ROOT"
-if [[ $# -eq 0 ]]; then
-  python3 -m unittest discover -s tests -v
-else
-  # Same test ids and verbosity as discovery (`test_x.Class.test_y`). tests/ is put at the front of sys.path inside
-  # this process only, as discovery does; PYTHONPATH is never exported, so child processes see the same environment
-  # as in the full run. unittest.main exits non-zero on failures, import errors and zero tests.
-  python3 -c 'import sys, unittest
+# Test ids and verbosity are those of discovery (`test_x.Class.test_y`). tests/ is put at the front of sys.path inside
+# this process only; PYTHONPATH is never exported, so child processes see the same environment. unittest.main exits
+# non-zero on failures, import errors and zero tests.
+python3 -c 'import sys, unittest
 sys.path.insert(0, sys.argv.pop(1))
 unittest.main(module=None, argv=["unittest", "-v", *sys.argv[1:]])' "$ROOT/tests" "${GROUP_MODULES[@]}"
-fi
