@@ -5,6 +5,7 @@ systemctl and the service are stand-ins; no network, real HOME or real service i
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -53,11 +54,14 @@ class RemoveBase(unittest.TestCase):
         self.checkout = self.repositories / 'demo-1234'
         self.make_checkout()
         self.calls: list[tuple] = []
+        self.order: list[str] = []  # the systemctl stop order, as the real stop_service issues it
         self.service = FakeService(self.world.install)
         # The service-state names are read by lifecycle_service's own functions: patch the owner.
         saved = {n: getattr(lifecycle_service, n) for n in ('systemctl', 'service_active', 'unit_state', 'stop_service',
                                                             'start_service')}
         self.addCleanup(lambda: [setattr(lifecycle_service, n, v) for n, v in saved.items()])
+        self.real_stop_service = saved['stop_service']
+        self.real_start_service = saved['start_service']
         lifecycle_service.service_active = self.service.is_active
         lifecycle_service.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
         lifecycle_service.stop_service = self.service.stop
@@ -69,6 +73,20 @@ class RemoveBase(unittest.TestCase):
         (self.world.install / 'state' / 'memory').mkdir(parents=True)
         self.db = cdb.register_project(self.world.install / 'state', 'demo-1234', REPO, self.checkout)
         cdb.seed_memory_counters(self.world.install / 'state', {'search_total': 1})
+
+    @contextlib.contextmanager
+    def wrapper_spy(self):
+        """Record every `--interrupt-owned` wrapper call (argv) and let all other subprocess calls run for real (git)."""
+        real_run = subprocess.run
+        calls: list[list] = []
+
+        def spy(argv, *a, **kw):
+            if '--interrupt-owned' in argv:
+                calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+            return real_run(argv, *a, **kw)
+        with mock.patch.object(lifecycle_removal.subprocess, 'run', side_effect=spy):
+            yield calls
 
     def seed_task(self, checkpoint=None, marker=None):
         """Seed the owned task (and an unreleased execution) of demo-1234 in controller.db."""
@@ -87,10 +105,13 @@ class RemoveBase(unittest.TestCase):
         finally:
             store.close()
 
-    def fake_systemctl(self, *verb, timeout=120):
+    def fake_systemctl(self, *verb, timeout=120, unit=lifecycle_service.UNIT):
         self.calls.append(verb)
         if verb == ('disable', '--now'):
             self.service.active = False
+        if verb in (('stop',), ('start',)):
+            # The real stop_service and start_service issue these for the controller and the runtime unit; record each.
+            self.order.append(f'{verb[0]}-{"controller" if unit == lifecycle_service.UNIT else "runtime"}')
         return 0
 
     def make_checkout(self, *, push=True):
@@ -495,15 +516,11 @@ class ForcedRemovalInterruptTest(RemoveBase):
         patcher = mock.patch.object(lifecycle_removal.subprocess, 'run', side_effect=fake_run)
         patcher.start()
         self.addCleanup(patcher.stop)
-
-        def ordered_stop(units=None, before_runtime_stop=None):
-            # Mirrors lifecycle_service.stop_service: controller stop, then the hook, then the runtime stop.
-            self.order.append('controller-stop')
-            self.service.active = False
-            if before_runtime_stop is not None:
-                before_runtime_stop()
-            self.order.append('runtime-stop')
-        lifecycle_service.stop_service = ordered_stop  # RemoveBase restores the saved names after each test
+        # The product stop and start run for real (#328 review): RemoveBase swapped them for FakeService, whose own copy
+        # of the ordering would keep passing if the hook call were deleted from lifecycle_service.stop_service.
+        # Only the process boundary is faked: systemctl (recorded by fake_systemctl) and unit_state (FakeService).
+        lifecycle_service.stop_service = self.real_stop_service
+        lifecycle_service.start_service = self.real_start_service
 
     def marker_row(self):
         store = storage.Store(self.db, readonly=True)
@@ -515,7 +532,7 @@ class ForcedRemovalInterruptTest(RemoveBase):
     def test_forced_removal_with_a_marker_interrupts_between_the_controller_and_runtime_stop(self):
         self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
         self.remove(force=True)
-        self.assertEqual(self.order, ['controller-stop', 'interrupt', 'runtime-stop'])
+        self.assertEqual(self.order, ['stop-controller', 'interrupt', 'stop-runtime'])
         self.assertEqual(len(self.wrapper_calls), 1)
         argv, kw = self.wrapper_calls[0]
         self.assertEqual(argv[1:], [str(self.world.install / 'opencode-project-safe.py'), '--interrupt-owned'])
@@ -526,6 +543,16 @@ class ForcedRemovalInterruptTest(RemoveBase):
         self.assertEqual(kw['env']['AUTONOMY_OPENCODE'], str(self.world.install / 'managed_runtime.py'))
         self.assertEqual(kw['env']['AUTONOMY_CONTROLLER_DB'], str(self.db))
         self.assertEqual(self.config()['projects'], [])
+
+    def test_a_home_relative_directory_is_resolved_as_the_controller_resolves_it(self):
+        # controller_state resolves cfg['directory'] with expanduser().resolve(); the wrapper gets the resolved path.
+        self.write_config([self.project(directory='~/repositories/demo-1234')])
+        self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        with mock.patch.dict(os.environ, {'HOME': str(self.base)}):
+            self.remove(force=True)
+        argv, kw = self.wrapper_calls[0]
+        self.assertEqual(kw['cwd'], str(self.checkout))
+        self.assertEqual(kw['env']['AUTONOMY_PROJECT_ROOT'], str(self.checkout))
 
     def test_without_a_marker_no_wrapper_call_is_made(self):
         self.seed_task(checkpoint={'phase': 'ci'})  # an unfinished task with no execution row is not a session
@@ -552,8 +579,10 @@ class ForcedRemovalInterruptTest(RemoveBase):
                 self.assertEqual((self.world.install / 'config.json').read_bytes(), config_before)
                 self.assertIsNone(self.project_row()['removed_at'], 'the rows are not marked removed')
                 self.assertIsNotNone(self.marker_row(), 'the marker is kept')
-                self.assertNotIn('runtime-stop', self.order, 'the runtime is not stopped')
+                self.assertNotIn('stop-runtime', self.order, 'the runtime is not stopped')
                 self.assertNotIn(('disable', '--now'), self.calls, 'no unit is disabled')
+                # The real start_service ran after the refused stop: the runtime first, then the controller.
+                self.assertEqual(self.order, ['stop-controller', 'interrupt', 'start-runtime', 'start-controller'])
                 self.assertTrue(self.service.active, 'the previously active service is started again')
                 self.order.clear()
                 self.wrapper_rc, self.wrapper_raise = 0, None
@@ -565,7 +594,8 @@ class ForcedRemovalInterruptTest(RemoveBase):
         with self.assertRaisesRegex(lc.LifecycleError, 'controller.db is unreadable'):
             self.remove(force=True)
         self.assertEqual(self.wrapper_calls, [])
-        self.assertEqual(self.order, ['controller-stop'], 'the runtime is never stopped')
+        self.assertEqual(self.order, ['stop-controller', 'start-runtime', 'start-controller'],
+                         'the runtime is never stopped; the service is started again')
         self.assertTrue(self.service.active, 'the previously active service is started again')
         self.assertEqual(len(self.config()['projects']), 1)
 
@@ -636,15 +666,33 @@ class RecheckAfterDrainTest(RemoveBase):
         def cycle_appears(seconds):
             self.seed_task(checkpoint={'phase': 'ci'})
         self.world.on_sleep = cycle_appears
-        try:
-            with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
-                self.remove(force=True, delete_local_data=True)
-        finally:
-            self.world.on_sleep = None
+        with self.wrapper_spy() as wrapper:
+            try:
+                with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
+                    self.remove(force=True, delete_local_data=True)
+            finally:
+                self.world.on_sleep = None
+        self.assertEqual(wrapper, [], 'no interrupt runs under --delete-local-data (#328)')
         self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
         self.assertTrue(self.checkout.is_dir(), 'the checkout must not be deleted')
         self.assertTrue(self.service.active, 'the service must be restarted when it was active')
         self.assertEqual(self.project_row()['removed_at'], None, 'the rows are not marked removed')
+
+    def test_force_delete_local_data_refuses_a_marker_that_starts_during_the_drain_without_interrupting(self):
+        # #328: the marker is the case the interrupt would act on. Under --delete-local-data the re-check refuses it, and
+        # the hook does not run first, so nothing is interrupted and the checkout is kept.
+        def marker_appears(seconds):
+            self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        self.world.on_sleep = marker_appears
+        with self.wrapper_spy() as wrapper:
+            try:
+                with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
+                    self.remove(force=True, delete_local_data=True)
+            finally:
+                self.world.on_sleep = None
+        self.assertEqual(wrapper, [], 'a marker is refused, never interrupted, under --delete-local-data')
+        self.assertTrue(self.checkout.is_dir(), 'the checkout is kept')
+        self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
 
     def test_force_without_local_data_still_removes_under_a_cycle_that_starts_during_the_drain(self):
         # The post-drain refusal is scoped to --delete-local-data; plain --force keeps its documented behaviour.

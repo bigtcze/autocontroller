@@ -152,7 +152,8 @@ def interrupt_owned_for_removal(target: Path, repo: str, entry: dict, name: str,
         raise lifecycle_base.LifecycleError(unreadable) from exc
     if marker is None:
         return
-    directory = Path(str(entry.get('directory', '')))
+    # The controller's own expression (controller_state.ProjectState), so a `~/...` directory resolves the same way.
+    directory = Path(str(entry.get('directory', ''))).expanduser().resolve()
     env = {**environ, 'AUTONOMY_PROJECT_ROOT': str(directory), 'AUTONOMY_PROJECT_NAME': name,
            'AUTONOMY_OPENCODE': str(target / 'managed_runtime.py'), 'AUTONOMY_QUOTA_STATE': str(db),
            'AUTONOMY_CONTROLLER_DB': str(db)}
@@ -275,7 +276,10 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
                 yes=yes, ask=ask)
         # #328: a forced removal must not leave an owned session to resume on the next runtime start. The interrupt runs
         # after the controller stopped and before the runtime stops. Without --force a marker is refused by the re-check below.
-        hook = (lambda: interrupt_owned_for_removal(target, repo, entry, name, environ=environ)) if force else None
+        # With --delete-local-data the re-check refuses every in-flight state (a marker, an unreadable controller.db), so the
+        # interrupt would only stop a session before a refusal: it is not run there.
+        hook = (lambda: interrupt_owned_for_removal(target, repo, entry, name, environ=environ)) \
+            if force and not delete_local_data else None
         was_active = lifecycle_service._stop_after_drain(target, drain_timeout, sleep, clock, before_runtime_stop=hook)
         # B5: the drain may have taken minutes. A cycle or an unpushed commit that appeared after
         # confirmation must refuse now, before any config write, and the service comes back.
