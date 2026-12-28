@@ -62,6 +62,11 @@ class DerivedAgentsTests(unittest.TestCase):
         for role in na.ROLES:
             self.assertIn('AGENTS.md', na.PROMPTS[role], role)
 
+    def test_every_role_prompt_states_that_a_background_shell_timeout_is_ignored(self):
+        # Issue #314: the controller plugin drops a background `timeout`; every role's prompt says so (AGENTS_RULE).
+        for role in na.ROLES:
+            self.assertIn('`timeout` on a `background: true` shell command is ignored', na.PROMPTS[role], role)
+
     def test_invalid_stored_values_are_refused_when_derived(self):
         with self.assertRaises(ValueError):
             expected_for({'fixer': {'model': 'no-slash', 'variant': None}})

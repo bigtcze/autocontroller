@@ -32,7 +32,9 @@ ORCHESTRATOR_PERMISSION = {'*': 'allow', 'subagent': {'*': 'deny', **{r: 'allow'
 AGENTS_RULE = (
     'Before acting, read the repository root AGENTS.md and any contract it references that bears on your task. '
     'Project instructions are not loaded for you automatically. '
-    'Never send secrets, credentials or private source code to a research tool, including the public Grep.app code search.'
+    'Never send secrets, credentials or private source code to a research tool, including the public Grep.app code search. '
+    'A `timeout` on a `background: true` shell command is ignored: stop long-lived processes explicitly, or bound them '
+    'with coreutils `timeout` inside the command.'
 )
 
 # The final-review output contract (issue #171). Single source: the Oracle prompt, the Orchestrator's delegation

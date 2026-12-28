@@ -22,6 +22,7 @@ Therefore:
   the network reach of the service as shell access to the controller account. The MCP pages are for the signed-in
   administrator only, as an owner-authorized scope of Issue #123. MCP tools follow the agents' native permissions
   (`'*': 'allow'`), so an administrator should add only servers whose tools are acceptable to every role.
+- The managed server loads one controller-owned plugin, `opencode-plugin/background-shell` under the install root (issue #314). It is loaded by its exact path from the managed inline config, is shipped in the release, and only removes the `timeout` of background shell calls; the operator cannot add plugins to the managed config. The quota probe admits it by exact id and path only.
 - **Default remote MCP servers send queries to third-party public services.** Exa (`exa`), Context7 (`context7`) and Grep.app
   (`gh_grep`, public GitHub code search) are remote defaults of a new managed config. Each query an agent sends to them
   leaves the host, so agents must not put secrets, credentials or private source code into those queries. Every role's prompt

@@ -566,8 +566,8 @@ class WebDistTests(ArchiveFixture):
     def test_dist_for_a_commit_that_does_not_declare_web_is_refused(self):
         # The fixture commit declares web (the real lists); a commit that does not must refuse a dist.
         text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
-        text = text.replace("DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web')",
-                            "DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses')")
+        text = text.replace("DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web', 'opencode-plugin')",
+                            "DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'opencode-plugin')")
         (self.repo / 'release_artifacts.py').write_text(text, encoding='utf-8')
         git(self.repo, 'add', '-A')
         git(self.repo, 'commit', '-q', '-m', 'no web')
@@ -637,8 +637,8 @@ class UndeclaredWebTreeTests(ArchiveFixture):
 
     def test_non_declaring_commit_with_a_web_tree_is_refused_not_archived(self):
         text = (ROOT / 'release_artifacts.py').read_text(encoding='utf-8')
-        text = text.replace("DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web')",
-                            "DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses')")
+        text = text.replace("DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web', 'opencode-plugin')",
+                            "DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'opencode-plugin')")
         (self.repo / 'release_artifacts.py').write_text(text, encoding='utf-8')
         (self.repo / 'web' / 'src').mkdir(parents=True)
         (self.repo / 'web' / 'src' / 'main.tsx').write_text('// source\n', encoding='utf-8')

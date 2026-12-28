@@ -42,6 +42,17 @@ PROBE_AGENT_CONFIG = {PROBE_AGENT: {"mode": "primary", "hidden": True,
 # Built-in plugins that must be active for the probe; provider plugins are added per model.
 REQUIRED_PLUGINS = frozenset({"opencode.config.agent", "opencode.models.dev", "opencode.config.provider",
                               "opencode.provider.dynamic", "opencode.config.compaction", "opencode.config.policy"})
+# The one external plugin the runtime admits: the controller-owned background shell plugin (issue #314). It ships in the
+# release as a directory under the install root, and managed_runtime.managed_env loads it by that absolute path. The
+# quota probe requires it present and admits no other external plugin. Only the probe checks it: ordinary agent runs do
+# not, and without the plugin a background shell timeout would kill long-running commands again.
+CONTROLLER_PLUGIN_ID = "autocontroller.background-shell"
+CONTROLLER_PLUGIN_RELPATH = ("opencode-plugin", "background-shell")
+
+
+def controller_plugin_path(root: Path) -> str:
+    """The exact configured path of the controller plugin directory under an install root."""
+    return str(Path(root).joinpath(*CONTROLLER_PLUGIN_RELPATH))
 
 
 class _ColdRead(RuntimeError):
@@ -463,10 +474,20 @@ class ProbeAdapter:
         # disabled), so the per-location list cannot be narrowed to the probe's own providers without changing every
         # managed role. The enforced allowlist is: builtin and active only, the required set present, and only
         # built-in `opencode.` ids. Any external or differently sourced plugin still refuses the probe.
+        # The only external plugin admitted is the controller's background-shell plugin, matched by its exact id AND its
+        # exact configured source path under this install root. Every other external plugin, and any lookalike (same
+        # id at another path, another source type), refuses the probe.
+        # This module's directory is the install root (managed_runtime.ROOT).
+        expected_source = {"type": "local", "path": controller_plugin_path(Path(__file__).resolve().parent)}
+        controller = [plugin for plugin in plugins if plugin.get("id") == CONTROLLER_PLUGIN_ID]
+        if len(controller) != 1 or controller[0].get("source") != expected_source \
+                or controller[0].get("state") != {"status": "active"}:
+            raise RuntimeError("Controller background-shell plugin is missing or not the exact install plugin")
+        others = [plugin for plugin in plugins if plugin.get("id") != CONTROLLER_PLUGIN_ID]
         if any(plugin.get("source") != {"type": "builtin"} or plugin.get("state") != {"status": "active"}
-               or not isinstance(plugin.get("id"), str) for plugin in plugins):
+               or not isinstance(plugin.get("id"), str) for plugin in others):
             raise RuntimeError("Unexpected or non-active probe plugin")
-        ids = {plugin["id"] for plugin in plugins}
+        ids = {plugin["id"] for plugin in others}
         if not required <= ids or any(not name.startswith("opencode.") for name in ids):
             raise RuntimeError("Probe plugin inventory does not match the allowlist")
         # The managed task server must be present. Other MCP servers are operator choices (issue #123: Exa and Context7,

@@ -477,7 +477,8 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual(env['OPENCODE_DISABLE_PROJECT_CONFIG'], '1')
         config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
         self.assertEqual({k: v for k, v in config.items() if k not in ('agent', 'agents', 'mcp')},
-                         {'update': 'disable', 'share': 'disabled', 'shell': str(self.root / 'managed-runtime-shell')})
+                         {'update': 'disable', 'share': 'disabled', 'shell': str(self.root / 'managed-runtime-shell'),
+                          'plugins': [str(self.root / 'opencode-plugin' / 'background-shell')]})
         # The decision and probe agents are both in the one merged `agents` block, each from its single source.
         import opencode_probe
         import release_policy

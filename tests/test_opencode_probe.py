@@ -38,6 +38,7 @@ class ProbeAdapterTests(unittest.TestCase):
         self.prompts = []
         self.config_overlays = []
         self.plugin_override = None
+        self.plugin_drop = None
         self.mcp = []
         # The live probe agent's step limit: the managed config's value unless a test overrides it.
         self.steps = op.PROBE_AGENT_CONFIG[PROBE_AGENT]['steps']
@@ -94,6 +95,12 @@ class ProbeAdapterTests(unittest.TestCase):
             names = set(op.REQUIRED_PLUGINS) | ProbeAdapter._provider_plugins(MODEL)
             plugins = [{'id': name, 'source': {'type': 'builtin'}, 'state': {'status': 'active'}, 'features': {}}
                        for name in sorted(names)]
+            # The controller background-shell plugin (issue #314), loaded by its exact path under the install root.
+            if self.plugin_drop != op.CONTROLLER_PLUGIN_ID:
+                plugins.append({'id': op.CONTROLLER_PLUGIN_ID,
+                                'source': {'type': 'local',
+                                           'path': op.controller_plugin_path(Path(op.__file__).resolve().parent)},
+                                'state': {'status': 'active'}, 'features': {'server': True}})
             if self.plugin_override is not None:
                 plugins.append(self.plugin_override)
             result = {
@@ -326,6 +333,30 @@ class ProbeAdapterTests(unittest.TestCase):
                 self.steps = steps
                 with self.assertRaisesRegex(RuntimeError, 'does not match expected system and permissions'):
                     self.ensure()
+
+    def test_controller_plugin_lookalikes_and_a_missing_plugin_are_refused(self):
+        exact = {'id': op.CONTROLLER_PLUGIN_ID,
+                 'source': {'type': 'local', 'path': op.controller_plugin_path(Path(op.__file__).resolve().parent)},
+                 'state': {'status': 'active'}, 'features': {'server': True}}
+        lookalikes = {
+            'same id at another path': {**exact, 'source': {'type': 'local', 'path': '/tmp/elsewhere/background-shell'}},
+            'same id from a package': {**exact, 'source': {'type': 'package'}},
+            'same id not active': {**exact, 'state': {'status': 'error'}},
+            'similar id at the exact path': {**exact, 'id': 'autocontroller.background-shell.copy'},
+        }
+        for name, row in lookalikes.items():
+            with self.subTest(name):
+                # The exact plugin is dropped, so the lookalike is the only controller-id row, and it must be refused.
+                self.plugin_drop = op.CONTROLLER_PLUGIN_ID
+                self.plugin_override = row
+                with self.assertRaises(RuntimeError):
+                    self.ensure()
+        # Missing entirely: with no controller row at all, the probe refuses (fail closed).
+        self.plugin_override = None
+        self.plugin_drop = op.CONTROLLER_PLUGIN_ID
+        with self.assertRaisesRegex(RuntimeError, 'background-shell plugin is missing'):
+            self.ensure()
+        self.plugin_drop = None
 
     def test_runtime_plugin_inventory_rejects_external_plugin_and_mcp(self):
         self.plugin_override = {'id': 'external', 'source': {'type': 'package'}, 'state': {'status': 'active'}}

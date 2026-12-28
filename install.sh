@@ -73,7 +73,7 @@ for file in VERSION MANIFEST.sha256 PROGRAM.json BUNDLE.json; do
   rm -f "$TARGET/$file"
  fi
 done
-for dir in skills standards tests licenses; do
+for dir in skills standards tests licenses opencode-plugin; do
  mkdir -p "$TARGET/$dir"
  if [[ "$SOURCE" != "$TARGET" ]]; then cp -R "$SOURCE/$dir/." "$TARGET/$dir/"; fi
 done
