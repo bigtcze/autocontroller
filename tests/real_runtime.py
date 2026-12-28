@@ -114,6 +114,9 @@ class RealRuntime:
                 shutil.copy2(ROOT / name, self.install_root / name)
             for name in ('runtime.lock.json', 'runtime', 'licenses'):
                 (self.install_root / name).symlink_to(ROOT / name)
+            # The controller plugin (issue #314) is loaded by its exact path under the install root: copied, as it is
+            # a directory the server must read as a plain local plugin.
+            shutil.copytree(ROOT / 'opencode-plugin', self.install_root / 'opencode-plugin')
             self.state = self.install_root / 'state' / 'runtime'
         else:
             self.env['AUTOCONTROLLER_RUNTIME_STATE'] = str(self.base / 'state')

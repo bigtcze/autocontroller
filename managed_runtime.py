@@ -607,6 +607,9 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         'agent': _native_agents().derived_agents(role_rows if role_rows is not None else _role_models(base_env, root)),
         # Controller-owned hidden agents (release decision, quota probe), each single-sourced in its module.
         'agents': _controller_agents(),
+        # The controller-owned background-shell plugin (issue #314): a local directory under this install root, loaded
+        # by its exact absolute path. A background shell `timeout` would otherwise kill long-running commands.
+        'plugins': [_controller_plugin(root)],
         # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
         'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
                          'codemode': False},
@@ -639,6 +642,12 @@ def _native_agents():
     """native_agents and storage are imported lazily: `runtime install` runs from older trees that lack them."""
     import native_agents
     return native_agents
+
+
+def _controller_plugin(root: Path) -> str:
+    """The exact path of the controller background-shell plugin (single-sourced in opencode_probe)."""
+    import opencode_probe
+    return opencode_probe.controller_plugin_path(Path(root))
 
 
 def _controller_agents() -> dict:

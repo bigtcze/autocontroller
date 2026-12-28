@@ -54,7 +54,7 @@ EXECUTABLE_PROGRAM_FILES = ('guard_api.py', 'guard_sessions.py', 'guard_checkout
 DATA_PROGRAM_FILES = ('README.md', 'config.example.json', 'autocontroller.service', 'autocontroller-runtime.service',
                       'autocontroller-web.service', 'web-requirements.txt', 'runtime.lock.json', 'LICENSE',
                       'THIRD_PARTY.md')
-DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web')
+DATA_PROGRAM_DIRS = ('skills', 'standards', 'tests', 'licenses', 'web', 'opencode-plugin')
 GENERATED_FILES = ('VERSION', 'MANIFEST.sha256', 'PROGRAM.json', 'BUNDLE.json')
 # The web program dir is supplied by the build (--web-dist), never taken from the git tree: the commit's web/ holds
 # sources, node_modules and package files. Only web/dist/** is archived, and only when this dir is declared.

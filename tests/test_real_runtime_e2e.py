@@ -422,7 +422,9 @@ class InterruptOwnedTests(_Base):
         # Request 1 starts a background shell job owned by the root. Request 2, the reply after the job starts, is
         # held. Cancelling the job queues a cancellation notice that would wake the root into request 3; the
         # interrupt must leave no such turn, so request 3 is scripted as the reply that must never be requested.
-        self.rt.fixture.script({'tool': 'shell', 'args': {'command': 'sleep 90', 'background': True}},
+        # The job also carries a short `timeout` (issue #314): the plugin drops it, so cancellation, not a deadline,
+        # is what ends this job.
+        self.rt.fixture.script({'tool': 'shell', 'args': {'command': 'sleep 90', 'background': True, 'timeout': 500}},
                                {'hold': True, 'text': 'working'},
                                {'text': 'DONE after the cancellation notice'})
         env = self.rt.wrapper_env()
@@ -661,6 +663,22 @@ class ToolTests(_Base):
         self.assertIn('1 match in 1 file', results[0])
         self.assertEqual(rr.git(['status', '--porcelain'], repo).stdout.strip(), '',
                          'the search left the project unchanged')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_h_background_shell_ignores_a_short_timeout_and_finishes(self):
+        # Issue #314: the agent sends `timeout: 500` with `background: true`. OpenCode treats a background `timeout`
+        # as a hard kill deadline, so without the controller plugin the 3 s job is killed at 500 ms and never writes
+        # its marker. The plugin drops the timeout for background calls, so the job runs to completion.
+        self.rt.start()
+        marker = self.rt.base / 'job-finished.txt'
+        self.rt.fixture.script(
+            {'tool': 'shell', 'args': {'command': f'sleep 3 && echo FINISHED > {marker}', 'background': True,
+                                       'timeout': 500}},
+            {'text': 'DONE'})
+        result, _ = self.rt.run_json('start a long background job', title='H')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.exists(), 'the background job finished; a 500 ms timeout did not kill it')
+        self.assertEqual(marker.read_text(encoding='utf-8').strip(), 'FINISHED')
         self.rt.assert_fixture_paths_only(self)
 
 
