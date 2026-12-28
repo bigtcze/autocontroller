@@ -546,6 +546,49 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertIs(seen.get('role_rows'), rows)
         self.assertEqual(mr.roles_digest(seen['role_rows']), mr.roles_digest(rows))
 
+    def _stub_serve(self):
+        """Stub everything serve touches except the launch. Returns the Popen mock; its fake raises OSError,
+        so a launch that is reached stops there and nothing starts."""
+        from unittest import mock
+
+        def popen(argv, **kw):
+            raise OSError('stop before any process starts')
+
+        popen_stub = mock.Mock(side_effect=popen)
+        patches = [mock.patch.object(mr, 'load_lock', return_value={'components': {}}),
+                   mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'),
+                   mock.patch.object(mr, '_read_secret', return_value='managed-secret-323'),
+                   mock.patch.object(mr, '_role_models', return_value={}),
+                   mock.patch.object(mr, 'managed_env', return_value={}),
+                   mock.patch.object(mr.subprocess, 'Popen', popen_stub)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return popen_stub
+
+    def test_serve_starts_service_mode_with_the_managed_secret_as_its_password(self):
+        # Issue #323: restart continuity exists only in service mode, and that mode reads its password from the service
+        # config, not from the environment. The managed secret is pre-seeded there, private, so clients keep one value.
+        popen = self._stub_serve()
+        with self.assertRaises(OSError):  # the stub Popen stops the launch here, and only here
+            mr.serve(self.root)
+        argv = popen.call_args.args[0]
+        self.assertEqual(argv[1:], ['serve', '--service', '--hostname', '127.0.0.1', '--port', '0'])
+        config = self.state / 'config' / 'service.json'
+        self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {'password': 'managed-secret-323'})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+
+    def test_serve_refuses_to_start_beside_a_live_managed_server(self):
+        # With --port 0, `serve --service` cannot see an incumbent and would run a second server on the same database.
+        popen = self._stub_serve()
+        mr.state_dir(self.root)
+        (self.state / 'server.json').write_text(json.dumps({
+            'url': 'http://127.0.0.1:41234', 'pid': os.getpid(), 'started': mr._start_ticks(os.getpid())}),
+            encoding='utf-8')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'a managed server from an earlier start is still running'):
+            mr.serve(self.root)
+        popen.assert_not_called()
+
     def test_database_path_must_be_absolute_and_is_never_created(self):
         with self.assertRaises(mr.ManagedRuntimeError):
             mr.managed_env({'AUTOCONTROLLER_DB': 'relative/controller.db'}, self.root)

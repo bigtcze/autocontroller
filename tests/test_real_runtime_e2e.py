@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -611,6 +612,103 @@ class ResumeTests(_Base):
         self.assertEqual(len(agent), 2)
         self.assertIn('first turn prompt', json.dumps(agent[1]['body']['messages']),
                       'second agent request carries the first turn history')
+
+
+class RestartContinuityTests(_Base):
+    """Issue #323: the runtime dies abruptly (SIGKILL, as the OOM killer does) while a subagent works, with no API
+    interrupt first. A production restart resumes the interrupted child and delivers its result to the parent; the
+    next production wrapper run finishes the same pending cycle and releases its marker. No DB edit at any point."""
+
+    def test_sigkill_during_a_fixer_turn_resumes_the_ticket_after_a_production_restart(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'fixer': ('fixture/fixture', 'low')})
+        self.rt.start()
+        _seed_owned_task(self.rt)
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'probe', 'prompt': 'FIXER-TASK-323'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Fixer', {'hold': True, 'text': 'FIXER-PARTIAL-323'},
+                                    {'text': 'FIXER-DONE-323'})
+        proc = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'K', 'ship the fix'],
+                                cwd=str(self.rt.repo), env=self.rt.wrapper_env(), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(self.rt.fixture.held.wait(rr.TIMEOUT), 'the fixer turn is held mid-work')
+            # The OpenCode server the launcher started (its PID, from our own server.json), killed without an API call.
+            server_pid = self.rt.server_info['pid']
+            os.kill(server_pid, signal.SIGKILL)
+            self.assertNotEqual(self.rt.server.wait(timeout=rr.TIMEOUT), 0, 'the launcher exits non-zero (systemd restarts)')
+            proc.communicate(timeout=rr.TIMEOUT)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+            self.rt.fixture.release()
+        self.assertNotEqual(proc.returncode, 0, 'the guarded run did not succeed')
+        self.rt.stop()
+
+        # The resumed fixer turn is held: the restart sweep owns the claim and nothing else is dispatched. Its lane is
+        # one hold step that ends with the child's text on release (the pre-kill turn keeps PARTIAL).
+        self.rt.fixture.script({'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Fixer', {'hold': True, 'text': 'FIXER-DONE-323'})
+        self.rt.start()
+        self.assertTrue(self.rt.fixture.held.wait(rr.TIMEOUT), 'the resumed fixer turn is held mid-work')
+        self.assertEqual(len(self.rt.fixture.agent_requests('You are Fixer')), 2, 'the interrupted turn plus the resumed one')
+        # The parent's restart continuation can land after `held` (measured): wait for the claims to narrow to the
+        # child alone, which is the state the parent continuation is part of. Then that count is the baseline.
+        deadline = time.monotonic() + rr.TIMEOUT
+        while time.monotonic() < deadline and len(_data(self.rt, '/api/session/active')) != 1:
+            time.sleep(0.1)
+        orchestrator_before = len(self._orchestrator_requests())
+        claims = _data(self.rt, '/api/session/active')
+        self.assertEqual(len(claims), 1, f'only the resumed child is active while the turn is held: {sorted(claims)}')
+
+        # The production wrapper runs again against the same task while the child is still running. Measured: it
+        # refuses ("Pending root is not positively stopped", exit 78) and sends no model request.
+        again = subprocess.Popen([sys.executable, str(rr.WRAPPER), 'run', '--auto', '--title', 'K', 'ship the fix'],
+                                 cwd=str(self.rt.repo), env=self.rt.wrapper_env(), stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        try:
+            again_out, again_err = again.communicate(timeout=rr.TIMEOUT)
+        finally:
+            if again.poll() is None:
+                again.kill()
+                again.communicate()
+        self.assertNotEqual(again.returncode, 0, 'a second wrapper refuses while the resumed turn is running')
+        self.assertIn('not positively stopped', again_out + again_err)
+        self.assertEqual(len(self.rt.fixture.agent_requests('You are Fixer')), 2, 'no second fixer dispatch')
+        self.assertEqual(len(self._orchestrator_requests()), orchestrator_before, 'no further parent turn while held')
+        self.assertEqual(sorted(_data(self.rt, '/api/session/active')), sorted(claims), 'the same single claim')
+        self.assertEqual(len([s for s in _data(self.rt, '/api/session') if s['title'].startswith('K [guard:')]), 1,
+                         'no second guarded root')
+
+        # Release: the child ends with its text and goes idle, and the parent receives it once.
+        self.rt.fixture.release()
+        deadline = time.monotonic() + rr.TIMEOUT
+        while time.monotonic() < deadline and _data(self.rt, '/api/session/active'):
+            time.sleep(0.2)
+        self.assertEqual(_data(self.rt, '/api/session/active'), {}, 'no execution claim is left after release')
+        self.assertEqual(len(self._orchestrator_requests()), orchestrator_before + 1,
+                         'the parent is resumed exactly once with the child result')
+        final = self._orchestrator_requests()[-1]['body']['messages']
+        delivered = [m['content'] for m in final if m.get('role') == 'user'
+                     and '<background-result kind=' in json.dumps(m.get('content'))]
+        self.assertEqual(len(delivered), 1, 'exactly one delivered background result in the final parent request')
+        self.assertIn('FIXER-DONE-323', delivered[0], 'the delivered block carries the resumed child text')
+
+        # The production wrapper finishes the same pending cycle: its recovery releases the marker, no DB edit.
+        self.rt.fixture.script({'text': 'RECOVERED {NONCE}'})
+        finish = self.rt.wrapper(title='K', prompt='ship the fix')
+        self.assertEqual(finish.returncode, 0, finish.stdout + finish.stderr)
+        roots = [s for s in _data(self.rt, '/api/session') if s['title'].startswith('K [guard:')]
+        self.assertEqual(len(roots), 1, 'the same single guarded root')
+        self.assertEqual(roots[0]['outcome'], 'succeeded', 'the root completes through the production wrapper')
+        self.assertIsNone(cdb.read_marker(self.rt.base, 'alpha'), 'the pending marker is released as completed')
+        self.assertEqual(len(self.rt.fixture.agent_requests('You are Fixer')), 2, 'no fixer turn beyond the resumed one')
+        self.rt.assert_fixture_paths_only(self)
+
+    def _orchestrator_requests(self):
+        return [r for r in self.rt.fixture.agent_requests()
+                if 'You are Orchestrator' in json.dumps(r['body'].get('messages') or [])]
 
 
 class ToolTests(_Base):
