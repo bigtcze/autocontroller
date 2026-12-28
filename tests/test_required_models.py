@@ -3,6 +3,7 @@
 Offline: the managed runtime record, the managed config and the OpenCode session API are fixtures. The adapter is a
 real ProbeAdapter whose read-only API calls are answered in memory. No process, provider or network.
 """
+import contextlib
 import hashlib
 import json
 import tempfile
@@ -217,6 +218,9 @@ class RequiredModelsTests(unittest.TestCase):
             "busy newer than idle": (dict(time={"busy": 9, "idle": 5}), True),
             "zero idle time": (dict(time={"idle": 0}), True),
             "completed with pending inbox": (dict(time={"idle": 5}, inbox=[{"id": "m"}]), True),
+            # An interrupted child is not history: its orchestrator can continue it by sessionID (native_agents), on its
+            # persisted model. Idle time never finishes it, so this row fails on a rule that finishes any idle child.
+            "interrupted, idle recorded": (dict(time={"busy": 10, "idle": 20}, outcome="interrupted"), True),
         }
         for name, (shape, keeps) in cases.items():
             with self.subTest(case=name):
@@ -224,13 +228,32 @@ class RequiredModelsTests(unittest.TestCase):
                 active = {"ses_child": 1} if shape.get("active") else {}
                 self.adapter._active = lambda active=active: active
                 self.api.add("ses_root", model=NEW, outcome=None)
-                row = self.api.add("ses_child", "ses_root", model=OLD, outcome=None,
+                row = self.api.add("ses_child", "ses_root", model=OLD, outcome=shape.get("outcome"),
                                    inbox=shape.get("inbox"))
                 if "time" in shape:
                     row["time"] = shape["time"]
                 self.execution("ses_root")
                 self.assertEqual(OLD in self.collect(), keeps)
                 self.assertIn(NEW, self.collect())
+
+    def test_finished_child_with_a_malformed_model_does_not_make_the_walk_fail(self):
+        # The skip reads its row model without raising: a finished child whose model is malformed is history, so the
+        # answer stays the set (not None), exactly as before the skip existed.
+        self.api.add("ses_root", model=NEW, outcome=None)
+        self.api.add("ses_child", "ses_root", model=OLD, outcome="failed")
+        self.api.sessions["ses_child"]["model"] = {"providerID": " ", "id": "model-old", "variant": "default"}
+        self.execution("ses_root")
+        self.assertEqual(self.collect(), {NEW})
+
+    def test_child_on_a_required_model_is_still_expanded_for_its_obsolete_grandchild(self):
+        # The skip for a child whose row model is already required must not stop the walk: its in-flight grandchild on
+        # the obsolete model still keeps that model.
+        self.api.add("ses_root", model=NEW, outcome=None)
+        self.api.add("ses_child", "ses_root", model=NEW, outcome="succeeded")
+        self.api.add("ses_grand", "ses_child", model=OLD, outcome=None)
+        self.adapter._active = lambda: {"ses_grand": 1}
+        self.execution("ses_root")
+        self.assertIn(OLD, self.collect())
 
     def test_walk_cap_or_deadline_retains_everything_never_a_partial_set(self):
         # A walk that reaches a bound answers None (retain), not the part it read before the bound.
@@ -314,23 +337,45 @@ class RequiredModelsTests(unittest.TestCase):
         self.assertIn(OLD, coordinator.models())
 
     def test_two_model_incident_retires_after_apply_and_survives_a_restart(self):
-        # #306 incident through the production gate: NEW passed, OLD still blocks, the outstanding root's tree holds a
-        # failed OLD child. The obsolete block retires, the remaining model clears it, and a restart keeps both.
+        # #306 incident through the production gate: quota_gate builds the coordinator, its real required_models wiring
+        # and its real config digest (read from the loaded config.json on disk). NEW passed, OLD still blocks, the
+        # outstanding root's tree holds a failed OLD child. The obsolete block retires, the remaining model clears it,
+        # and a restart through quota_gate keeps both.
         self.api.add("ses_root", model=NEW, outcome=None)
         self.api.add("ses_child", "ses_root", model=OLD, outcome="failed")
         self.execution("ses_root")
-        resolver = lambda: self.collect()
-        coordinator = controller_quota.quota_coordinator(self.state, threading.Lock(), required_models_resolver=resolver)
-        coordinator.report_failures("project:alpha", [{"model": OLD, "terminal_id": "idle-old"},
-                                                      {"model": NEW, "terminal_id": "idle-new"}])
-        probe = _SingleModelProbe(NEW)
-        self.assertEqual(coordinator.tick(probe), "submitted")
-        self.assertEqual([sub[0] for sub in probe.submissions], [NEW], "obsolete OLD is never probed")
-        probe.finish_succeeded()
-        self.assertEqual(coordinator.tick(probe), "cleared")
-        self.assertFalse(coordinator.blocked())
-        # Restart: a fresh coordinator on the same database keeps the gate open, and nothing is probed again.
-        restarted = controller_quota.quota_coordinator(self.state, threading.Lock(), required_models_resolver=resolver)
-        self.assertFalse(restarted.blocked())
-        self.assertEqual(restarted.models(), [])
-        self.assertEqual(restarted.tick(_SingleModelProbe(NEW)), "clear")
+        raw = json.dumps(self.config).encode("utf-8")
+        (self.install / "config.json").write_bytes(raw)
+        loaded_sha256 = hashlib.sha256(raw).hexdigest()
+        record = {"pid": 1, "started": 1, "roles_sha256": managed_runtime.roles_digest(
+            storage.read_role_models_checked(self.db)), "providers_sha256": "p"}
+        gate_patches = [
+            mock.patch.object(ProbeAdapter, "_api", lambda adapter, *a, **k: self.api.api(*a, **k)),
+            mock.patch.object(ProbeAdapter, "_request", lambda adapter, *a, **k: self.api.request(*a, **k)),
+            mock.patch.object(ProbeAdapter, "_active", lambda adapter: {}),
+            mock.patch.object(ProbeAdapter, "paid_agent_model", lambda adapter, agent, dirs: NEW),
+            mock.patch.object(controller_quota.controller_config, "resolve_opencode", return_value="opencode"),
+            mock.patch.object(managed_runtime, "live_server_record", return_value=record),
+            mock.patch.object(managed_runtime, "read_managed_config", return_value=(b"", self.managed)),
+            mock.patch.object(managed_runtime, "providers_digest", return_value="p"),
+        ]
+        workers = [dict(PROJECT, name="alpha", directory="/home/example/alpha")]
+        with contextlib.ExitStack() as stack:
+            for patch in gate_patches:
+                stack.enter_context(patch)
+            quota, _adapter = controller_quota.quota_gate(self.state, self.config, workers, threading.Lock(),
+                                                         self.install / "config.json", loaded_sha256)
+            quota.report_failures("project:alpha", [{"model": OLD, "terminal_id": "idle-old"},
+                                                    {"model": NEW, "terminal_id": "idle-new"}])
+            probe = _SingleModelProbe(NEW)
+            self.assertEqual(quota.tick(probe), "submitted")
+            self.assertEqual([sub[0] for sub in probe.submissions], [NEW], "obsolete OLD is never probed")
+            probe.finish_succeeded()
+            self.assertEqual(quota.tick(probe), "cleared")
+            self.assertFalse(quota.blocked())
+            # Restart: a fresh quota_gate on the same database and the same loaded config keeps the gate open.
+            restarted, _adapter = controller_quota.quota_gate(self.state, self.config, workers, threading.Lock(),
+                                                             self.install / "config.json", loaded_sha256)
+            self.assertFalse(restarted.blocked())
+            self.assertEqual(restarted.models(), [])
+            self.assertEqual(restarted.tick(_SingleModelProbe(NEW)), "clear")

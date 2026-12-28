@@ -265,7 +265,8 @@ def required_models(state_home: Path, config: dict, adapter: ProbeAdapter, paid_
                 required.add(marker)
             roots.append(session_id)
         if roots:
-            required |= adapter.session_tree_models(roots, configured_agents, bool(managed.get("model")))
+            required |= adapter.session_tree_models(roots, configured_agents, bool(managed.get("model")),
+                                                    frozenset(required))
         return required
     except (managed_runtime.ManagedRuntimeError, storage.StorageError, sqlite3.Error, OSError, ValueError,
             TypeError, KeyError, RuntimeError):

@@ -41,12 +41,16 @@ def _finished(session: dict[str, Any]) -> bool:
     """A session that has finished: an outcome that is final, or idle time that is positive and not older than busy.
 
     Idle time alone is enough (task_tools and guard_settlement both treat an idle session without an outcome as
-    completed), because a finished child often has no outcome. A session that never ran has no idle time, and it
-    stays in flight. An unknown or malformed time block is not finished.
+    completed), because a finished child often has no outcome. Any other outcome is not finished, whatever its idle
+    time: an interrupted session can still be continued on its persisted model, and an unknown outcome fails closed.
+    A session that never ran has no idle time, and it stays in flight. An unknown or malformed time block is not
+    finished.
     """
     outcome = session.get("outcome")
     if isinstance(outcome, str) and outcome in _FINISHED_OUTCOMES:
         return True
+    if outcome is not None:
+        return False
     times = session.get("time")
     if not isinstance(times, dict):
         return False
@@ -709,13 +713,15 @@ class ProbeAdapter:
         return set()
 
     def session_tree_models(self, roots: list[str], configured_agents: set[str],
-                            default_configured: bool) -> set[tuple[str, str, str]]:
+                            default_configured: bool, known: frozenset = frozenset()) -> set[tuple[str, str, str]]:
         """Models of the work still under the root sessions, for the availability retirement (issue #306).
 
         Each root's tree is walked root first with a bounded deadline, one list call per expanded session. A root
         always counts. A descendant counts only while in flight (see _in_flight): a finished child is history, so
-        its failure never keeps a block. Every other answer or bound (unreadable, malformed, cyclic, too large,
-        deadline) raises, so the caller keeps every block.
+        its failure never keeps a block. ``known`` is the set the caller unions into its result: a child whose row
+        model is already in it (or already found) adds nothing, so it needs no inbox read, but it is still expanded.
+        Every other answer or bound (unreadable, malformed, cyclic, too large, deadline) raises, so the caller keeps
+        every block.
         """
         end = time.monotonic() + TREE_DEADLINE_SECONDS
         self._deadline = end
@@ -740,8 +746,10 @@ class ProbeAdapter:
                         raise RuntimeError("Session tree is cyclic or too large")
                     seen.add(child_id)
                     # Every child is expanded: a finished child can still have a running grandchild. Only counting
-                    # children contribute their model.
-                    if self._in_flight(child, child_id, active):
+                    # children contribute their model. A row model already in ``known | found`` needs no inbox read; a
+                    # malformed one takes the ordinary path, so it never raises here.
+                    row = ref_identity(child.get("model"))
+                    if (row is None or row not in (known | found)) and self._in_flight(child, child_id, active):
                         found |= self._session_models(child, child_id, configured_agents, default_configured)
                     queue.append(child)
         return found
