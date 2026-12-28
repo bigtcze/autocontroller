@@ -335,13 +335,15 @@ Locks: `lifecycle_base.operation` takes lifecycle.lock (blocking) and onboarding
 
 Imports go one way: `storage.py` imports the parts, and no part imports `storage.py`. The domain modules do not import each other. They hold operations, not transactions: `Store` inherits every domain's reads and `Tx` every domain's writes, so one `with store.write() as tx:` still covers changes to several domains atomically. *Enforced* (`tests/test_repository_contracts.py`). `SCHEMA_READ_WRITE` must stay a literal in `storage.py`, because `lifecycle_database` reads it from a target release's file with `ast` without importing it. In the program list the parts come before `storage.py`, so an interrupted copy never leaves a new `storage.py` without them.
 
-The schema version (currently 7, which added the Golden Standard upgrade columns) is recorded in `PRAGMA user_version`. Migrations are an ordered list, each applied in its own transaction together with its `user_version` bump. A database whose version is not in `SCHEMA_READ_WRITE` is refused, never recreated or cleared.
+The schema version (currently 8, which added the model quota retirement columns) is recorded in `PRAGMA user_version`. Migrations are an ordered list, each applied in its own transaction together with its `user_version` bump. A database whose version is not in `SCHEMA_READ_WRITE` is refused, never recreated or cleared.
 
 Schema 3 adds `retries.deferred`: a structured flag, not text, that marks a retry entry as an external dependency reported by the agent (issue #185). A completed agent run ends with the one line `AUTOCONTROLLER_TASK_DEFERRED: until=<UTC ISO-8601 or unknown> reason=<one line>`, the last non-empty line of its final message. The controller then posts a system comment on the Issue (or the Renovate PR) and, when the hand-off is safe, releases the settled marker and checkout and finishes the task with outcome `deferred` (otherwise it keeps ownership; see [Agent obstacles](#agent-obstacles)). The retry blocks selection and release until `until` exactly; an unknown or out-of-range deadline uses the exponential backoff. When due, the task resumes the standard `code` workflow on the same PR and branch.
 
 Schema 5 adds `quota_probe.failures`: the number of consecutive unsuccessful availability probes, which selects the next retry delay (issue #152).
 
 Schema 7 adds the nullable `project_runtime.standard_issue` and `project_runtime.standard_target` columns (issue #129): the project's upgrade Issue and the version it targets. They are separate from the `bootstrap_*` proof.
+
+Schema 8 adds `quota_models.retired_generation`, `retired_reason` and `retired_at` (issue #306). A model block whose model the effective configuration no longer requires is retired at the generation the coordinator snapshotted, with the fixed reason `required-models-excluded`. The retirement is kept apart from `cleared`, so it is never a probe success. Retirement only applies while no legacy or unresolved block exists.
 
 Schema 6 adds the `issue_blockers` table and the nullable `tasks.selection_snapshot` column (issue #150). The snapshot holds the reply cursor and a digest of each actionable Issue's facts, taken before each selector run.
 

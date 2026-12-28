@@ -1028,31 +1028,77 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(coord.report_failures("project:alpha", [{"model": obsolete, "terminal_id": "idle-new"}]))
         self.assertTrue(coord.blocked())
 
-    def test_repeated_observation_of_the_same_attempt_does_not_reblock_a_retired_model(self):
-        # Native evidence is re-read every tick for the same attempt; known identities never bump again.
-        source, attempt = "project:alpha", "ses_root"
-        self.coordinator.report_project_observation(source, attempt, [{"model": self.model, "terminal_id": "ses_root/m1"}], [])
-        coord = self._incident_coordinator(lambda: {("provider", "model-z", "default")})
-        self.assertEqual(coord.tick(self.adapter), "clear")
-        self.assertFalse(coord.blocked())
-        self.assertFalse(coord.report_project_observation(
-            source, attempt, [{"model": self.model, "terminal_id": "ses_root/m1"}], []))
-        self.assertFalse(coord.blocked())
+    def test_legacy_and_unresolved_blocks_are_never_retired(self):
+        # Neither block names a model, so a retirement of the model beside it must not happen: the probe still runs.
+        required = lambda: {("provider", "model-z", "default")}
+        key_a = json.dumps(list(self.model), separators=(",", ":"))
+        for name in ("legacy", "unresolved"):
+            with self.subTest(block=name):
+                path = Path(self.tmp.name) / f"{name}.db"
+                storage.create_database(path, origin="fresh")
+                coord = QuotaCoordinator(path, threading.Lock(), clock=lambda: self.now[0],
+                                         session_id_factory=self.session_id, turn_id_factory=self.turn_id,
+                                         required_models_resolver=required)
+                if name == "legacy":
+                    self.store.write(path, {"until": 1, "recorded_at": 10, "failures": 2})
+                else:
+                    coord.report_unresolved("project:beta", "ses_1", ["ses_1"])
+                coord.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-a"}])
+                self.assertEqual(coord.tick(self.adapter), "submitted")
+                self.assertEqual(self.adapter.submissions[-1][0], self.model)
+                state = self.store.read(path)
+                self.assertNotIn("retired", state["models"][key_a])
+                self.assertTrue(state.get("legacy_blocked") or state.get("unresolved"))
+                self.assertTrue(coord.blocked())
 
-    def test_replayed_old_failure_does_not_reblock_a_retired_model_but_a_new_failure_does(self):
+    def test_obsolete_probe_in_retry_wait_is_retired_and_the_required_model_is_probed_at_once(self):
+        # The #306 incident shape: the obsolete model is the probe and sits in a quota retry wait.
+        obsolete = ("provider", "model-b", "default")
+        self.coordinator.report_failures("project:alpha", [{"model": obsolete, "terminal_id": "idle-b"}])
+        self.coordinator.report_failures("project:beta", [{"model": self.model, "terminal_id": "idle-a"}])
+        self.assertEqual(self.coordinator.tick(self.adapter), "submitted")
+        old = self.adapter.submissions[-1]
+        self.assertEqual(old[0], obsolete)
+        self.adapter.finish(old, "quota")
+        self.assertEqual(self.coordinator.tick(self.adapter), "quota-wait")
+        # Same clock, still inside the 60 s wait: the retirement alone moves the probe to the required model now.
+        coord = self._incident_coordinator(lambda: {self.model})
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        new = self.adapter.submissions[-1]
+        self.assertEqual(new[0], self.model)
+        self.assertNotEqual(new[1:], old[1:], "the next attempt has fresh session and turn identities")
+        probe = self.store.read(self.path)["probe"]
+        self.assertEqual((probe["failures"], probe["due_at"]), (0, 0))
+
+    def test_replay_of_retired_evidence_is_retired_again_only_after_its_fingerprint_leaves_the_window(self):
+        # Two entry points carry the same evidence:
+        # - report_failures: the source slot keeps the last 32 fingerprints in ``seen``. While the old fingerprint
+        #   is in that window, an exact replay is ignored. After 32 later distinct snapshots of the slot evict it,
+        #   the same evidence counts as new again, bumps the model, and the next tick retires it again.
+        # - report_project_observation: the same attempt keeps its identities, so re-reading them never bumps.
+        # A genuinely new terminal identity always blocks again.
+        required = ("provider", "model-z", "default")
         old_reports = [{"model": self.model, "terminal_id": "idle-old"}]
+        observed = [{"model": self.model, "terminal_id": "ses_root/m1"}]
         self.coordinator.report_failures("project:alpha", old_reports)
-        coord = self._incident_coordinator(lambda: {("provider", "model-z", "default")})
+        self.coordinator.report_project_observation("project:obs", "ses_root", observed, [])
+        coord = self._incident_coordinator(lambda: {required})
         self.assertEqual(coord.tick(self.adapter), "clear")
-        self.assertEqual(self.adapter.submissions, [], "the model was retired before any probe")
-        self.assertFalse(coord.blocked())
-        # Replay of the exact old evidence hits the 32-fingerprint seen window: no change, no block.
+        self.assertEqual(coord.models(), [])
         self.assertFalse(coord.report_failures("project:alpha", old_reports))
+        self.assertFalse(coord.report_project_observation("project:obs", "ses_root", observed, []))
         self.assertFalse(coord.blocked())
-        # A genuinely new terminal identity for the same model blocks again, because it is newer than the retirement.
-        self.assertTrue(coord.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-new"}]))
+        for index in range(32):
+            coord.report_failures("project:alpha", [{"model": required, "terminal_id": f"idle-z{index}"}])
+        self.assertTrue(coord.report_failures("project:alpha", old_reports))
         self.assertTrue(coord.blocked())
-        self.assertFalse(self._admission())
+        self.assertEqual(coord.tick(self.adapter), "submitted")
+        self.assertEqual(self.adapter.submissions[-1][0], required)
+        self.assertEqual(coord.models(), [required])
+        record = self.store.read(self.path)["models"][json.dumps(list(self.model), separators=(",", ":"))]
+        self.assertEqual(record["retired"]["generation"], record["generation"])
+        self.assertTrue(coord.report_failures("project:alpha", [{"model": self.model, "terminal_id": "idle-new"}]))
+        self.assertIn(self.model, coord.models())
 
     def _admission(self):
         with paid_admission(self.path) as allowed:
