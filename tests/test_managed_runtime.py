@@ -546,14 +546,12 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertIs(seen.get('role_rows'), rows)
         self.assertEqual(mr.roles_digest(seen['role_rows']), mr.roles_digest(rows))
 
-    def _serve_with_stubs(self, *, live_record=False):
-        """Run serve with everything stubbed except the launch. Returns (Popen argv recorded or {}, the stub Popen).
-        With live_record, server.json names this live process, so serve must refuse before any launch."""
+    def _stub_serve(self):
+        """Stub everything serve touches except the launch. Returns the Popen mock; its fake raises OSError,
+        so a launch that is reached stops there and nothing starts."""
         from unittest import mock
-        spawned = {}
 
         def popen(argv, **kw):
-            spawned['argv'] = argv
             raise OSError('stop before any process starts')
 
         popen_stub = mock.Mock(side_effect=popen)
@@ -566,29 +564,15 @@ class ManagedEnvTests(unittest.TestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        if live_record:
-            mr.state_dir(self.root)
-            (self.state / 'server.json').write_text(json.dumps({
-                'url': 'http://127.0.0.1:41234', 'pid': os.getpid(), 'started': mr._start_ticks(os.getpid())}),
-                encoding='utf-8')
-            try:
-                mr.serve(self.root)
-            except mr.ManagedRuntimeError as exc:
-                self.assertIn('a managed server from an earlier start is still running', str(exc))
-            except OSError:  # the stub Popen: serve got past the guard and tried to launch
-                self.fail('serve started beside a live managed server')
-            else:
-                self.fail('serve started beside a live managed server')
-        else:
-            with self.assertRaises(OSError):  # the stub Popen stops the launch here, and only here
-                mr.serve(self.root)
-        return spawned, popen_stub
+        return popen_stub
 
     def test_serve_starts_service_mode_with_the_managed_secret_as_its_password(self):
         # Issue #323: restart continuity exists only in service mode, and that mode reads its password from the service
         # config, not from the environment. The managed secret is pre-seeded there, private, so clients keep one value.
-        spawned, _ = self._serve_with_stubs()
-        argv = spawned['argv']
+        popen = self._stub_serve()
+        with self.assertRaises(OSError):  # the stub Popen stops the launch here, and only here
+            mr.serve(self.root)
+        argv = popen.call_args.args[0]
         self.assertEqual(argv[1:], ['serve', '--service', '--hostname', '127.0.0.1', '--port', '0'])
         config = self.state / 'config' / 'service.json'
         self.assertEqual(json.loads(config.read_text(encoding='utf-8')), {'password': 'managed-secret-323'})
@@ -596,8 +580,13 @@ class ManagedEnvTests(unittest.TestCase):
 
     def test_serve_refuses_to_start_beside_a_live_managed_server(self):
         # With --port 0, `serve --service` cannot see an incumbent and would run a second server on the same database.
-        spawned, popen = self._serve_with_stubs(live_record=True)
-        self.assertEqual(spawned, {}, 'no second server is spawned')
+        popen = self._stub_serve()
+        mr.state_dir(self.root)
+        (self.state / 'server.json').write_text(json.dumps({
+            'url': 'http://127.0.0.1:41234', 'pid': os.getpid(), 'started': mr._start_ticks(os.getpid())}),
+            encoding='utf-8')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'a managed server from an earlier start is still running'):
+            mr.serve(self.root)
         popen.assert_not_called()
 
     def test_database_path_must_be_absolute_and_is_never_created(self):
