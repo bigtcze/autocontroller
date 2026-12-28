@@ -546,7 +546,7 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertIs(seen.get('role_rows'), rows)
         self.assertEqual(mr.roles_digest(seen['role_rows']), mr.roles_digest(rows))
 
-    def _serve_until_spawn(self, *, live_record=False):
+    def _serve_until_spawn(self):
         """Run serve with everything stubbed except the launch: returns the Popen argv recorded, or {} if none started.
         Nothing starts: the fake Popen raises, and serve's `finally` only touches server.json."""
         from unittest import mock
@@ -565,12 +565,7 @@ class ManagedEnvTests(unittest.TestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        if live_record:
-            mr.state_dir(self.root)
-            (self.state / 'server.json').write_text(json.dumps({
-                'url': 'http://127.0.0.1:41234', 'pid': os.getpid(), 'started': mr._start_ticks(os.getpid())}),
-                encoding='utf-8')
-        with self.assertRaises((OSError, mr.ManagedRuntimeError)):
+        with self.assertRaises(OSError):  # the stub Popen stops the launch here, and only here
             mr.serve(self.root)
         return spawned
 
@@ -586,8 +581,19 @@ class ManagedEnvTests(unittest.TestCase):
 
     def test_serve_refuses_to_start_beside_a_live_managed_server(self):
         # With --port 0, `serve --service` cannot see an incumbent and would run a second server on the same database.
-        spawned = self._serve_until_spawn(live_record=True)
-        self.assertEqual(spawned, {}, 'no second server is spawned')
+        mr.state_dir(self.root)
+        (self.state / 'server.json').write_text(json.dumps({
+            'url': 'http://127.0.0.1:41234', 'pid': os.getpid(), 'started': mr._start_ticks(os.getpid())}),
+            encoding='utf-8')
+        with mock.patch.object(mr.subprocess, 'Popen') as popen, \
+                mock.patch.object(mr, 'load_lock', return_value={'components': {}}), \
+                mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'), \
+                mock.patch.object(mr, '_read_secret', return_value='managed-secret-323'), \
+                mock.patch.object(mr, '_role_models', return_value={}), \
+                mock.patch.object(mr, 'managed_env', return_value={}):
+            with self.assertRaisesRegex(mr.ManagedRuntimeError, 'a managed server from an earlier start is still running'):
+                mr.serve(self.root)
+        popen.assert_not_called()
 
     def test_database_path_must_be_absolute_and_is_never_created(self):
         with self.assertRaises(mr.ManagedRuntimeError):
