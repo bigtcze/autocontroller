@@ -31,7 +31,7 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `--tag vX.Y.Z` | update | Installs this release instead of the latest stable one. Downgrades are refused. |
 | `--health-seconds N` | update, rollback | How long the service must stay active and ready after a change. Default 30. |
 | `--drain-timeout S` | update, rollback, remove, uninstall | How long to wait for workers to park at a safe point. Default 3600 seconds. |
-| `--force` | remove | Removes a repository even while it has an unfinished cycle. Its checkout, GitHub state and memory are kept. |
+| `--force` | remove | Removes a repository even while it has an unfinished cycle. Its checkout, GitHub state and memory are kept. A session the wrapper still owns is interrupted before the runtime stops (#328); if that cannot be confirmed, nothing changes. See [OPERATIONS.md](OPERATIONS.md#force-and-the-owned-session-328). |
 | `--delete-local-data` | remove | Also deletes the repository's checkout, under the safety rules in [OPERATIONS.md](OPERATIONS.md). |
 | `--purge` | uninstall | Also deletes `config.json` and `state/`. You must type `purge` at the prompt. |
 | `--recover` | rollback | Resolves an interrupted rollback. |

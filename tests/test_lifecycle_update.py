@@ -137,10 +137,13 @@ class FakeService:
             return {'ActiveState': 'active', 'SubState': 'running', 'MainPID': self.pid, 'NRestarts': self.restarts}
         return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': self.restarts}
 
-    def stop(self, units=None):
+    def stop(self, units=None, before_runtime_stop=None):
         # `units` is the unit set of the tree being stopped (#127 2b). The fake models only the controller's state.
+        # The hook (#328) runs after the controller stop, as in lifecycle_service.stop_service.
         self.verbs.append('stop')
         self.active = False
+        if before_runtime_stop is not None:
+            before_runtime_stop()
 
     def start(self, units=None) -> bool:
         self.verbs.append('start')

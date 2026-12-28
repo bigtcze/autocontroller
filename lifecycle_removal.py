@@ -1,12 +1,14 @@
 """Project removal and uninstall: the removal checks (in-flight work, checkout state), the
 removed-project marks and the uninstall of program, unit and state files. `remove` and `uninstall` are defined here.
 `remove` runs the agent guard, then takes `operation`, then checks and confirms inside it. `uninstall` confirms first
-and takes `operation` after the confirmation."""
+and takes `operation` after the confirmation. A forced `remove` interrupts the owned session (#328) between the controller
+stop and the runtime stop, and refuses with nothing changed when the interrupt cannot be confirmed."""
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 import sqlite3
@@ -124,6 +126,54 @@ def in_flight(state: Path, name: str) -> list[str]:
         store.close()
 
 
+INTERRUPT_TIMEOUT = 90  # the controller's own bound for --interrupt-owned (controller_execution.interrupt_owned_execution)
+
+
+def interrupt_owned_for_removal(target: Path, repo: str, entry: dict, name: str, *, environ) -> None:
+    """Interrupt the sessions a forced removal would otherwise leave to resume after a restart (#328).
+
+    The pending marker is the only proof of ownership, so the wrapper runs only when one exists. A missing
+    controller.db means the install never activated, so nothing can be owned. An unreadable controller.db
+    cannot be decided and fails closed. The wrapper is the one the controller runs, with the same env contract
+    (controller_state.ProjectState.env) and the managed launcher of this install (controller_config.resolve_opencode).
+    Any nonzero rc, timeout or OSError raises: the caller then changes nothing.
+    """
+    db = target / 'state' / storage.DB_NAME
+    if not db.exists() and not db.is_symlink():
+        return
+    try:
+        store = storage.Store(db, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError) as exc:
+        raise lifecycle_base.LifecycleError('controller.db is unreadable; cannot confirm the owned session is interrupted, '
+                                            'nothing was changed') from exc
+    try:
+        marker = store.load_marker(name)
+    except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+        raise lifecycle_base.LifecycleError('controller.db is unreadable; cannot confirm the owned session is interrupted, '
+                                            'nothing was changed') from exc
+    finally:
+        store.close()
+    if marker is None:
+        return
+    directory = Path(str(entry.get('directory', '')))
+    wrapper = target / 'opencode-project-safe.py'
+    env = {**environ, 'AUTONOMY_PROJECT_ROOT': str(directory), 'AUTONOMY_PROJECT_NAME': name,
+           'AUTONOMY_OPENCODE': str(target / 'managed_runtime.py'), 'AUTONOMY_QUOTA_STATE': str(db),
+           'AUTONOMY_CONTROLLER_DB': str(db)}
+    try:
+        proc = subprocess.run([sys.executable, str(wrapper), '--interrupt-owned'], cwd=str(directory), env=env,
+                              capture_output=True, text=True, timeout=INTERRUPT_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise lifecycle_base.LifecycleError(f'{repo} has an owned session that could not be interrupted ({exc}); '
+                                            'nothing was changed. Start the service (autocontroller start) so the managed '
+                                            'runtime is up, then retry the removal') from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[-400:]
+        raise lifecycle_base.LifecycleError(f'{repo} has an owned session that the interrupt did not confirm (rc '
+                                            f'{proc.returncode}): {detail}; nothing was changed. Start the service '
+                                            '(autocontroller start) so the managed runtime is up, then retry the removal')
+
+
 def _git_out(checkout: Path, *args: str) -> str:
     try:
         proc = subprocess.run(['git', '-C', str(checkout), *args], capture_output=True, text=True,
@@ -228,7 +278,10 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
             check_deletable(directory, repo, root)
         lifecycle_base.confirm(f'Remove {repo} from AutoController' + (' and delete its local checkout' if delete_local_data else ''),
                 yes=yes, ask=ask)
-        was_active = lifecycle_service._stop_after_drain(target, drain_timeout, sleep, clock)
+        # #328: a forced removal must not leave an owned session to resume on the next runtime start. The interrupt runs
+        # after the controller stopped and before the runtime stops. Without --force a marker is refused by the re-check below.
+        hook = (lambda: interrupt_owned_for_removal(target, repo, entry, name, environ=environ)) if force else None
+        was_active = lifecycle_service._stop_after_drain(target, drain_timeout, sleep, clock, before_runtime_stop=hook)
         # B5: the drain may have taken minutes. A cycle or an unpushed commit that appeared after
         # confirmation must refuse now, before any config write, and the service comes back.
         try:

@@ -327,7 +327,7 @@ Each `ProjectWorker` builds one object per concern and passes it the objects it 
 | `lifecycle_engram.py` | Engram backend diagnostics |
 | `lifecycle_units.py` | Unit links, the web unit, daemon reload and unit retirement |
 | `lifecycle_diagnostics.py` | The `status` and `doctor` reports |
-| `lifecycle_removal.py` | `remove` and `uninstall` |
+| `lifecycle_removal.py` | `remove` and `uninstall`; a forced `remove` interrupts the project's owned session through the wrapper before the runtime stops (#328) |
 | `lifecycle_transition.py` | The transition record, the update and rollback sequences, and recovery |
 
 Locks: `lifecycle_base.operation` takes lifecycle.lock (blocking) and onboarding.lock (non-blocking). Its callers are `lifecycle.update` and `rollback`, `lifecycle_transition.recover`, `lifecycle_removal.remove` and `uninstall`, and the onboarding apply. `lifecycle_database._create_fresh_database`, reached from `open_current_store` and so from `write_role` when controller.db is missing, takes lifecycle.lock without blocking. `_lifecycle_lock_held` is a momentary shared non-blocking probe that never creates the file; `lifecycle_database`, `lifecycle_diagnostics`, `lifecycle_service` and `management` use it to refuse or report while an operation holds the lock.

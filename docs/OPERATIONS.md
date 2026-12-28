@@ -181,6 +181,16 @@ Several operations drain workers first: `update`, `rollback`, `remove` and `unin
 
 The checkout, GitHub state and memory are kept. Memory is never deleted by `remove`.
 
+### `--force` and the owned session (#328)
+
+`--force` removes a project even while it has an unfinished task or an unreleased execution. The removal is not allowed to leave that session to resume after the next runtime start. After the service has drained and the controller unit is stopped, and before the managed runtime is stopped, `remove` runs the wrapper's `--interrupt-owned` for the project. It runs only when the project's pending marker exists after the drain (a marker that appears during the drain counts). Without a marker nothing is called, and the runtime does not have to be running.
+
+- If the interrupt is confirmed, the removal continues as described above.
+- If it cannot be confirmed (a nonzero exit, the 90-second bound, or a `controller.db` that exists but cannot be read), nothing changes: `config.json`, the checkout, the state rows and the marker are kept, and the runtime is not stopped. A service that was active is started again. The error asks you to start the service (`autocontroller start`) so the managed runtime is up, then retry.
+- `remove` never starts the runtime and waits for it.
+
+Without `--force`, a marker that appears during the drain refuses the removal and nothing is interrupted.
+
 ### `--delete-local-data`
 
 This also deletes the checkout, but only when all of these hold:
