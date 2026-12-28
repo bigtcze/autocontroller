@@ -72,7 +72,6 @@ sys.path.insert(0, str(HERE))
 import e2e_agent as agent  # noqa: E402  (shared step engine and invocation log)
 sys.path.insert(0, str(HERE.parent))
 import native_agents  # noqa: E402  (the role definitions the real wrapper verifies)
-import storage  # noqa: E402  (the role rows the wrapper verifies against)
 
 VERSION = json.loads((HERE.parent / 'runtime.lock.json').read_text(encoding='utf-8'))['components']['opencode']['version']
 
@@ -161,7 +160,11 @@ def _active_poll(root: Path) -> dict:
 def role_rows() -> dict:
     """The role rows the wrapper verifies against: the controller database it runs with (AUTONOMY_CONTROLLER_DB)."""
     db = os.environ.get('AUTONOMY_CONTROLLER_DB')
-    return storage.read_role_models(db) if db else {}
+    if not db:
+        return {}
+    # Imported here: the storage package is ~11 ms of import per fake API call, and only this path reads it.
+    import storage  # noqa: E402  (the role rows the wrapper verifies against)
+    return storage.read_role_models(db)
 
 
 def served_model(want: dict) -> dict:
