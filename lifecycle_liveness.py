@@ -2,7 +2,11 @@
 for the legacy retirement and for diagnostics. Read-only: it takes no lock and writes nothing."""
 from __future__ import annotations
 
+import base64
+import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 
@@ -25,10 +29,6 @@ class _ActivityUnknown(Exception):
 
 def _runtime_get(url: str, password: str, path: str, budget: list) -> dict:
     """One read-only GET to the loopback runtime. Shares the request budget; any failure raises _ActivityUnknown."""
-    import base64
-    import json
-    import urllib.error
-    import urllib.request
     if budget[0] <= 0:
         raise _ActivityUnknown('request budget exhausted')
     budget[0] -= 1
