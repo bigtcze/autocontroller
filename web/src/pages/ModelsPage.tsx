@@ -67,7 +67,9 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
                 data={customProviders.map((p) => ({ value: p.id, label: p.name ?? p.id }))}
                 onChange={(value) => value && setEditing({ provider: value, model: null })} />
             ) : null}
-            <Button size="xs" variant="default" onClick={() => refresh.mutate(undefined)} loading={refresh.isPending}>
+            {/* Refused by the server while the database is pending (docs/WEB.md), so it is not offered (#301). */}
+            <Button size="xs" variant="default" onClick={() => refresh.mutate(undefined)} loading={refresh.isPending}
+              disabled={pendingMigration}>
               {t('models.refresh')}
             </Button>
           </Group>

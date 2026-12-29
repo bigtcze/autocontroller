@@ -204,6 +204,7 @@ describe('custom models', () => {
     expect(await screen.findByText(/Model catalog is not available until the controller migrates the database/)).toBeTruthy();
     expect(screen.queryByText(/refresh it after the AI runtime has started/)).toBeNull();
     expect(calls.some((c) => c.key === 'POST /api/v1/models/refresh')).toBe(false);
+    expect((screen.getByRole('button', { name: 'Refresh catalog' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('removes a custom model after confirmation, and shows the 409 refusal naming what still uses it', async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { screen } from '@testing-library/react';
+import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from '../App';
 import { json, mockApi, pickOption, renderApp } from '../test/render';
@@ -90,6 +90,26 @@ describe('setup wizard', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: 'I understand and allow these actions.' }));
     await userEvent.click(screen.getByRole('button', { name: 'Start setup' }));
     expect(await screen.findByText(detail)).toBeTruthy();
+  });
+
+  it('on a pending database the models and agents steps say "Pending migration", not "To do" (#301)', async () => {
+    // A stopped upgrade: a provider is offered (so the resume point is Models), but the catalog and roles read empty.
+    mockApi({
+      ...wizardRoutes({}),
+      'GET /api/v1/status': () => json({ ...STATUS, database: { state: 'pending_migration' } }),
+      'GET /api/v1/models': () => json({ models: [], source: 'cache' }),
+    });
+    renderApp(<App />, '/setup');
+
+    expect(await screen.findByRole('heading', { name: 'Models' })).toBeTruthy();
+    // The Models step's stepper description and badge both say "Pending migration" (the badge is the active step).
+    expect(screen.getAllByText('Pending migration').length).toBeGreaterThanOrEqual(2);
+    // First project and Finish are not pending: they keep "To do" (they have no data on a stopped upgrade either).
+    expect(screen.getAllByText('To do').length).toBeGreaterThan(0);
+    // The AI agents step is pending too: its stepper description is "Pending migration", never "To do".
+    const agentsStep = screen.getByText('AI agents').closest('button') as HTMLElement;
+    expect(within(agentsStep).queryByText('To do')).toBeNull();
+    expect(within(agentsStep).getByText('Pending migration')).toBeTruthy();
   });
 
   it('a migrated install with a configured project resumes at Finish, not at the setup steps', async () => {

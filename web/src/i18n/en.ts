@@ -125,6 +125,8 @@ export const en = {
     },
     done: 'Done',
     toDo: 'To do',
+    // #301: a required step that reads empty on a stopped upgrade. Its data is not read until the migration.
+    pendingMigration: 'Pending migration',
     optional: 'Optional',
     mcpIntro: 'New installs come with Exa, Context7 and Grep.app; none needs a key. Skip this step if you do not need more tools.',
     projectBlocked: 'Finish the required steps first: {{steps}}.',
