@@ -444,7 +444,8 @@ class ProjectWorker:
             problems=self.checkout.checkout_problems(branch,dirty,self.checkout.checkout_problem())
             if problems:
                 checkpoint.update(phase="code",review_feedback=(
-                    "; ".join(problems)+". Restore a clean, pushed branch before finishing."))
+                    "; ".join(problems)+". Restore a clean checkout on the task branch before finishing; push only after "
+                    "the oracle approve and complete local verification of that exact tree."))
                 self.state.save_checkpoint(checkpoint)
                 self.state.retry(key,"Dirty checkout before CI verification",min_seconds=600)
                 return

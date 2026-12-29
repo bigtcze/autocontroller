@@ -68,7 +68,11 @@ class RejectionReasonTests(SettledBase):
 
     def test_missing_upstream_is_named(self):
         prompt = self.rejected_once([["switch", "-q", "-c", "feature"]])
-        self.assertIn(self.REJECTED + "branch feature has no usable upstream", prompt)
+        self.assertIn(
+            self.REJECTED + "branch feature has no usable upstream; push it with its upstream set only after "
+            "the oracle approve and complete local verification of that exact tree",
+            prompt,
+        )
 
     def test_dirty_checkout_is_named(self):
         # Every tracked file leaves the index but stays on disk: uncommitted work on a pushed branch.

@@ -82,7 +82,8 @@ class Checkout:
         elif not branch:
             problems.append("HEAD is detached; switch to the task branch without losing commits")
         if dirty:
-            problems.append("Checkout is dirty; preserve and commit legitimate changes, then push")
+            problems.append("Checkout is dirty; preserve and commit legitimate changes; push only after the oracle approve "
+                            "and complete local verification of that exact tree")
         return problems
 
     def push_problem(self, branch: str) -> str:
@@ -93,9 +94,11 @@ class Checkout:
         upstream,_,track=controller_github.command(["git","-C",str(self.state.directory),"for-each-ref",
                                   "--format=%(upstream)|%(upstream:track)",f"refs/heads/{branch}"]).strip().partition("|")
         if not upstream or track=="[gone]":
-            return f"branch {branch} has no usable upstream; push it with its upstream set"
+            return (f"branch {branch} has no usable upstream; push it with its upstream set only after the oracle approve "
+                    "and complete local verification of that exact tree")
         if "ahead" in track:
-            return f"branch {branch} has commits that are not pushed to its upstream"
+            return (f"branch {branch} has commits that are not pushed to its upstream; push them only after the oracle "
+                    "approve and complete local verification of that exact tree")
         raise controller_base.ControllerError(f"Cannot compare branch {branch} with its upstream")
 
     def cleanup_checkout(self):
