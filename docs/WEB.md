@@ -40,7 +40,9 @@ failed to start and the database has not been migrated. It does not claim the mi
 state alone does not show that. It names the Logs page and `journalctl --user -u autocontroller.service` as where to look.
 
 When the database leaves `pending_migration` (the controller's activation migrated it), the console refetches every
-loaded view once, so no page stays empty or unknown until a reload. The project list lists the configured projects:
+loaded view once, so no page stays empty or unknown until a reload. The activation restarts the runtime, so the
+runtime-backed reads that can answer 503 while it starts (the provider list and the Overview runtime card) poll every
+15 seconds while they answer `runtime_unavailable` or `runtime_not_ready`, and stop on the first success. The project list lists the configured projects:
 with their real states on a readable older schema, and with state `unknown` on a schema the readers cannot read. It is
 never a 500 and never silently empty.
 Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,

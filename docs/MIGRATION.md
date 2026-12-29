@@ -80,6 +80,9 @@ controller first starts. Until then the database is a **pending migration**, not
   Fix the cause, then run `autocontroller start` again.
 - While the database is pending, agent role and model catalog changes are refused. Provider and other settings still
   save.
+- The migration does not fill the model catalog. After `autocontroller start` migrates the database, refresh the catalog
+  once on the Models page (or with the models refresh route), because only a refresh reads the runtime's models. Until
+  then the Models page and the AI Agents page show the catalog as empty.
 - A stopped upgraded install stays stopped after the upgrade, and it runs no workers for the web console. Only the
   start migrates it.
 

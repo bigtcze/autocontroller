@@ -259,7 +259,7 @@ export const en = {
     empty: 'No models match.',
     catalogEmpty: 'The model catalog is empty. Refresh it after the AI runtime has started.',
     // #301: a stopped upgrade. The catalog is not read yet and refresh is refused until the controller migrates the database.
-    catalogPending: 'Model catalog is not available until the controller migrates the database. Run `autocontroller start` on the host, then the catalog loads.',
+    catalogPending: 'Model catalog is not available until the controller migrates the database. Run `autocontroller start` on the host, then refresh the catalog here.',
     refresh: 'Refresh catalog',
     refreshed: 'Catalog refreshed.',
     refreshUnavailable: 'The AI runtime is not running or not ready yet, so the catalog could not be refreshed. The cached catalog is still in use.',
@@ -344,7 +344,7 @@ export const en = {
     catalogEmpty: 'No model is offered yet. Connect or configure a provider on AI Providers, then refresh the catalog on the Models page.',
     // #301: a stopped upgrade. Roles are not read yet and role writes are refused until the controller migrates the database.
     rolesPending: 'Agent roles are not available until the controller migrates the database. Run `autocontroller start` on the host, then the roles load.',
-    catalogPending: 'Model choices are not available until the controller migrates the database. Run `autocontroller start` on the host, then they load.',
+    catalogPending: 'Model choices are not available until the controller migrates the database. Run `autocontroller start` on the host, then refresh the catalog on the Models page.',
     save: 'Save role',
     useDefault: 'Use runtime default',
     saved: 'Saved. It takes effect after Apply, or when the runtime restarts.',

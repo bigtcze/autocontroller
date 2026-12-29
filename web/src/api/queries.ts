@@ -175,6 +175,7 @@ export function useRuntime() {
     queryKey: queryKeys.runtime,
     queryFn: ({ signal }) => unwrap<RuntimeResponse>(api.GET('/api/v1/runtime', { signal })),
     retry: 0,
+    refetchInterval: runtimeWarmingPoll,
   });
 }
 
@@ -182,12 +183,28 @@ export function useRuntime() {
 // a stale view after a change. Secret values never enter the query cache: key mutations take the key as a variable
 // that the caller clears, and the response is a status only.
 
-/** Provider list (the runtime catalog). 503 runtime_unavailable is a retryable error, never an empty list. */
+/**
+ * The poll interval for a runtime-backed read that a restart can leave in error: POLL_MS while the last answer was a
+ * 503 the runtime sends while it starts (runtime_unavailable, runtime_not_ready), otherwise no poll. TanStack re-reads
+ * this on every state change, so the poll stops on the first success and does not run for other errors (#301).
+ */
+export function runtimeWarmingPoll(query: { state: { error: unknown } }): number | false {
+  const error = query.state.error;
+  return error instanceof ApiError && (error.code === 'runtime_unavailable' || error.code === 'runtime_not_ready')
+    ? POLL_MS
+    : false;
+}
+
+/**
+ * Provider list (the runtime catalog). 503 runtime_unavailable and runtime_not_ready are retryable, never an empty list:
+ * while the runtime restarts after activation the list polls until it answers (#301).
+ */
 export function useProviders() {
   return useQuery({
     queryKey: queryKeys.providers,
     queryFn: ({ signal }) => unwrap<ProvidersResponse>(api.GET('/api/v1/providers', { signal })),
     retry: false,
+    refetchInterval: runtimeWarmingPoll,
   });
 }
 

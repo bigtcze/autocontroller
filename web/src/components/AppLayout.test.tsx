@@ -3,7 +3,7 @@ import { Route, Routes } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { POLL_MS } from '../api/queries';
-import { json, mockApi, renderApp } from '../test/render';
+import { apiError, json, mockApi, renderApp } from '../test/render';
 import { AppLayout } from './AppLayout';
 
 // #301: a stopped upgraded install (schema 1) shows one app-wide notice on every view, not 500s or "unreadable".
@@ -61,6 +61,9 @@ describe('AppLayout pending migration notice', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'], shouldAdvanceTime: true });
     try {
       let migrated = false;
+      // The activation restarts the runtime: after it, providers answers 503 twice (the refetch on activation and the
+      // first poll), then 200. The page must recover with no user action (#301).
+      let providerColdReads = 2;
       const { calls } = mockApi({
         'GET /api/v1/setup': () => json({ required: false }),
         'GET /api/v1/session': () => json(SESSION),
@@ -72,7 +75,13 @@ describe('AppLayout pending migration notice', () => {
         // active roles, models and providers queries (#301). After activation the stored roles and catalog are read.
         'GET /api/v1/roles': () => json(migrated ? ROLES : { restart_hint: '', roles: {} }),
         'GET /api/v1/models': () => json({ models: migrated ? [AGENT_MODEL] : [], source: 'cache' }),
-        'GET /api/v1/providers': () => json({ providers: migrated ? [AGENT_PROVIDER] : [] }),
+        'GET /api/v1/providers': () => {
+          if (migrated && providerColdReads > 0) {
+            providerColdReads -= 1;
+            return apiError(503, 'runtime_unavailable');
+          }
+          return json({ providers: migrated ? [AGENT_PROVIDER] : [] });
+        },
       });
       renderApp(<App />, '/ai-agents');
       expect(await screen.findByText(/database upgrade is pending/i)).toBeTruthy();
@@ -88,10 +97,17 @@ describe('AppLayout pending migration notice', () => {
 
       // The controller activates: the next status poll reads normal. The layout must refetch the mounted views too.
       migrated = true;
-      await vi.advanceTimersByTimeAsync(POLL_MS + 1);
+      const providerReadsBefore = calls.filter((call) => call.key === 'GET /api/v1/providers').length;
+      // Each tick is past one poll interval: the status poll sees normal, the layout refetches once, and the providers
+      // query's own poll repeats while it answers 503. Three ticks cover the refetch and two polls.
+      for (let tick = 0; tick < 3; tick += 1) {
+        await vi.advanceTimersByTimeAsync(POLL_MS + 1);
+      }
       await waitFor(() => expect(screen.queryByText(/database upgrade is pending/i)).toBeNull());
       await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/roles').length)
         .toBeGreaterThan(rolesBefore));
+      await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/providers').length)
+        .toBeGreaterThanOrEqual(providerReadsBefore + 3));
       // After activation the stored roles are shown and editable; the pending text is gone.
       expect(await screen.findByRole('region', { name: 'Fixer' })).toBeTruthy();
       expect(screen.queryByText(/Agent roles are not available until/)).toBeNull();
