@@ -681,6 +681,8 @@ def _runtime_health(install_root: Path, record: dict | None) -> str:
     return 'healthy'
 
 
+# Per socket read, not a strict overall limit: a runtime that trickles bytes can run longer. The overall bound is the
+# status or troubleshooting deadline.
 RUNTIME_PROBE_TIMEOUT = 2
 
 
@@ -707,7 +709,7 @@ def _controller_marker(install_root: Path) -> dict | None:
     return _json_file(install_root / 'state' / 'ready.json') if lifecycle.controller_running(install_root) else None
 
 
-def status(install_root: Path, now: float | None = None) -> dict:
+def status(install_root: Path, now: float | None = None, probe_deadline: float | None = None) -> dict:
     """GET status: install version, controller/runtime/web unit state, pending changes, project summary.
 
     Reads only; a missing or unreadable piece is reported as unknown or null. Reuses lifecycle's project and drain
@@ -725,7 +727,8 @@ def status(install_root: Path, now: float | None = None) -> dict:
                               _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
     summary = {}
     # One overall time budget for every project's activity probe in this read; it is not multiplied per project.
-    deadline = time.monotonic() + lifecycle.STATUS_PROBE_SECONDS
+    # The troubleshooting document passes its own deadline so its sections share one budget.
+    deadline = probe_deadline if probe_deadline is not None else time.monotonic() + lifecycle.STATUS_PROBE_SECONDS
     for project in projects(install_root, now, deadline):
         summary[project['name']] = project['state']
     return {
@@ -809,12 +812,12 @@ def _resolved_name(install_root: Path, name: str) -> str:
         raise NotFound(str(exc), detail=public_text(exc, 'no such project')) from exc
 
 
-def project_diagnostics(install_root: Path, name: str, now: float | None = None) -> dict:
-    """lifecycle.project_diagnostics (read-only). Unknown project => NotFound (404)."""
+def project_diagnostics(install_root: Path, name: str, now: float | None = None, deadline: float | None = None) -> dict:
+    """lifecycle.project_diagnostics (read-only). Unknown project => NotFound (404). `deadline`: see lifecycle.status_state."""
     import lifecycle
     _resolved_name(install_root, name)
     try:
-        return lifecycle.project_diagnostics(install_root, name, now, scrub=_failure_scrub(install_root))
+        return lifecycle.project_diagnostics(install_root, name, now, scrub=_failure_scrub(install_root), deadline=deadline)
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
 
@@ -3182,7 +3185,12 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
         except Exception as exc:
             out[name] = {'state': 'unknown', 'reason': exc.__class__.__name__}
 
-    section('status', lambda: status(install_root, now))
+    # One activity-probe deadline for the whole document: status, projects and every project's diagnostics share it, and
+    # it never runs past the page's own remaining budget (the web client aborts the request at 15 s).
+    import lifecycle
+    # The probes compare against time.monotonic(), so the page's remaining budget is converted to that clock here.
+    probe_deadline = time.monotonic() + min(lifecycle.STATUS_PROBE_SECONDS, _budget_left(deadline, clock))
+    section('status', lambda: status(install_root, now, probe_deadline))
     section('engram', lambda: engram(install_root))
 
     def versions():
@@ -3203,11 +3211,11 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
 
     def project_rows():
         rows = []
-        for entry in projects(install_root, now):
+        for entry in projects(install_root, now, probe_deadline):
             name = entry['name']
             row = {'name': name, 'state': entry['state']}
             try:
-                diag = project_diagnostics(install_root, name, now)
+                diag = project_diagnostics(install_root, name, now, probe_deadline)
                 row['recovery'] = {'pending': diag.get('recovery_request', {}).get('pending'),
                                    'latest_result': diag.get('recovery_request', {}).get('latest_result')}
             except ManagementError as exc:

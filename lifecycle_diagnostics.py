@@ -179,7 +179,7 @@ DIAGNOSTICS_SCHEMA = 1
 
 
 GUARD_ASSESSMENT = {
-    'live': 'guard process is running: wrapper activity observed (OpenCode sessions not queried)',
+    'live': 'guard process is running: wrapper activity observed (the state reads the runtime session separately)',
     'not running': 'unresolved execution: pending marker only; not proof of live OpenCode execution, may be stale',
     'unknown': 'unknown: guard process liveness could not be read',
 }
@@ -251,11 +251,12 @@ def _unavailable(base: dict, problem: str) -> dict:
     return base
 
 
-def project_diagnostics(target: Path, project: str, now: float | None = None, *, scrub=str) -> dict:
+def project_diagnostics(target: Path, project: str, now: float | None = None, *, scrub=str,
+                        deadline: float | None = None) -> dict:
     """Read-only structured diagnostics for one configured project. Raises LifecycleError for an unknown project.
 
     Sources: config.json (enabled flag), controller.db through one read-only Store (task, execution, retries,
-    backoff, recovery, notices, runtime, quota). OpenCode sessions are never queried; a guard process is only
+    backoff, recovery, notices, runtime, quota). The state reads the runtime's active-session list (read-only, bounded); a guard process is only
     checked through /proc. Unreadable evidence is reported as None or 'unknown', never inferred. Recorded failure text
     (retry and backoff reasons, the newest notice, the recovery result) goes through `scrub` before it is cut.
     """
@@ -266,7 +267,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
     drain_requested = (target / 'state' / lifecycle_service.DRAIN_REQUEST).exists()
     drain_live = drain_requested and lifecycle_base._lifecycle_lock_held(target / lifecycle_base.LIFECYCLE_LOCK)
     base = {'schema': DIAGNOSTICS_SCHEMA, 'project': {'name': name, 'repo': entry.get('repo'), 'enabled': not disabled},
-            'opencode': 'not queried by diagnostics', 'generated_at': lifecycle_projects._iso_utc(now),
+            'opencode': 'state read from the runtime active-session list (read-only)', 'generated_at': lifecycle_projects._iso_utc(now),
             'drain': {'requested': drain_requested, 'live': drain_live, 'scope': 'install-wide'}}
     store, problem = lifecycle_projects._open_status_store(target / 'state' / storage.DB_NAME)
     if store is None:
@@ -337,7 +338,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
         problems.append('malformed recovery request')
     base.update({
         'state': lifecycle_projects.status_state(views, target, disabled=disabled, quota_blocked=quota_blocked,
-                                                 now=now, scrub=scrub),
+                                                 now=now, scrub=scrub, deadline=deadline),
         'recovery_request': recovery_request,
         'controller_db': 'readable', 'task': task,
         'execution': execution,

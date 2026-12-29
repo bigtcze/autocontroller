@@ -23,6 +23,8 @@ BOOT_ID_FILE = Path('/proc/sys/kernel/random/boot_id')
 ACTIVITY_REQUESTS = 16
 ACTIVITY_TIMEOUT = 2
 ACTIVITY_DEPTH = 8
+# ACTIVITY_TIMEOUT and the runtime probe timeouts bound each socket read, not the whole request: a server that trickles
+# bytes can exceed them. The overall limit of a status read is STATUS_PROBE_SECONDS (the deadline below).
 # One time budget for all activity probes of one status read, shared by every project (not per project). The web
 # client aborts a status request after 15 s (web/src/api/client.ts TIMEOUT_MS), and the rest of the read also takes time.
 STATUS_PROBE_SECONDS = 8

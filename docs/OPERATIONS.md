@@ -233,7 +233,7 @@ For `--install-only` from a source checkout, see [INSTALLATION.md](INSTALLATION.
 
 ## Checking state
 
-Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.md](USAGE.md#commands). For one project, run `autocontroller status <project>` or `autocontroller doctor <project>`; these are read-only and do not query OpenCode.
+Use `autocontroller status` and `autocontroller doctor` as described in [USAGE.md](USAGE.md#commands). For one project, run `autocontroller status <project>` or `autocontroller doctor <project>`; these are read-only. The state reads the runtime's active-session list, and the guard process is checked through `/proc`; neither signals a process.
 
 ## Recovering a project with `recover`
 

@@ -633,7 +633,7 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         child.wait()
         return child.pid
 
-    def test_live_guard_process_is_known_activity_and_opencode_is_not_queried(self):
+    def test_live_guard_process_is_known_activity_and_the_runtime_read_is_named(self):
         self.register()
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', 'opencode-project-safe'])
         self.addCleanup(lambda: (child.kill(), child.wait()))
@@ -645,7 +645,7 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         self.assertEqual(d['execution']['resume_attempts'], 2)
         self.assertEqual(d['execution']['last_resume']['age_seconds'], 50)
         self.assertNotIn('pending marker without a live guard process', d['problems'])
-        self.assertEqual(d['opencode'], 'not queried by diagnostics')
+        self.assertEqual(d['opencode'], 'state read from the runtime active-session list (read-only)')
 
     def test_marker_whose_guard_is_not_running_is_an_unresolved_execution_problem(self):
         self.register()

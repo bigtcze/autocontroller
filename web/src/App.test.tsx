@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { onlineManager } from '@tanstack/react-query';
 // Testing-library's findBy* / getBy* throw when nothing matches, so plain truthy checks are sufficient here.
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -153,6 +154,36 @@ describe('overview and navigation', () => {
     // The controller and runtime health badges come from the status snapshot: none remains. Engram is its own query
     // and still answers, so its one Healthy badge is correct.
     expect(screen.queryAllByText('Healthy')).toHaveLength(1);
+  });
+
+  it('shows no stale Healthy when the browser goes offline, and recovers on reconnect (#330 review)', async () => {
+    let offline = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(STATUS)),
+      'GET /api/v1/projects': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(PROJECTS)),
+      'GET /api/v1/engram': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(ENGRAM)),
+      'GET /api/v1/runtime': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(RUNTIME)),
+    });
+    renderApp(<App />);
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+    offline = true;
+    await act(async () => {
+      onlineManager.setOnline(false);
+      for (const key of ['status', 'projects', 'engram', 'runtime']) {
+        await lastQueryClient()?.refetchQueries({ queryKey: [key] });
+      }
+    });
+    // Offline, the queries fail rather than pausing: the cards show the error, and no retained Healthy or Running stays.
+    expect(await screen.findAllByRole('button', { name: /retry/i })).not.toHaveLength(0);
+    expect(screen.queryByText('Healthy')).toBeNull();
+    expect(screen.queryByText('Running')).toBeNull();
+    // Reconnect: the browser is back and the server answers, so the queries refetch and the badges return.
+    offline = false;
+    await act(async () => {
+      onlineManager.setOnline(true);
+    });
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
   });
 
   it('shows no stale Healthy after a failed Engram or runtime refetch (#330 review)', async () => {
