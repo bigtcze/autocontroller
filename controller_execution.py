@@ -24,6 +24,9 @@ import controller_activation
 # --retire-timed-out-root exit code (issue #260): the wrapper verified the recovery root stopped but kept its marker
 # because the checkout is detached or mid-operation. Must match RETIRE_CHECKOUT_REFUSED in guard_pending.py.
 RETIRE_CHECKOUT_REFUSED = 3
+# #338: how long a wrapper exit by SIGTERM waits for the controller's own stop (signal delivery ordering under systemd's
+# control-group stop). A real stop sets the event at once and the wait returns early, so this bounds only a failure.
+STOP_SIGNAL_GRACE_SECONDS = 2
 
 
 class Execution:
@@ -479,9 +482,20 @@ class Execution:
                         break
                     self.state.stop.wait(1)
                 rc=process.wait()
+                if stop_cause is None and rc==-signal.SIGTERM and not self.state.stop.is_set():
+                    # #338: `systemctl stop` signals the wrapper and the controller together (KillMode=control-group). The
+                    # wrapper has no handler, so it can exit -SIGTERM a moment before the controller's handler sets stop.
+                    # Wait briefly for that stop; a SIGTERM exit with no stop after the wait is still a run failure.
+                    self.state.stop.wait(STOP_SIGNAL_GRACE_SECONDS)
                 self.drain_group(process.pid)
             finally:
                 self.current=None
+            if stop_cause is None and self.state.stop.is_set():
+                # #338: the wrapper exited (its SIGTERM, or the group's) and the controller is stopping. That is the
+                # operator stop, not a run failure: the stopped path below keeps the marker, interrupts the owned session
+                # and returns 124, with no failure, retry, backoff or memory_gate refusal.
+                stop_cause="stop"
+                stopped=True
             if stop_cause=="operator":
                 # Operator interruption: the group is stopped, and no failure, retry, handoff or fresh-root path runs.
                 # The request itself is processed by run() (see RecoveryInterrupted).

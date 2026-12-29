@@ -28,6 +28,9 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TESTS))
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import lifecycle as lc  # noqa: E402
+import controller_db as cdb  # noqa: E402
+import dco  # noqa: E402
+import storage  # noqa: E402
 import lifecycle_service  # noqa: E402
 from test_lifecycle_update import Base, FakeClock, fake_start_ticks, good_marker  # noqa: E402
 from test_drain import DrainFixture, wait_until  # noqa: E402
@@ -262,6 +265,56 @@ class WorkerStartupTest(DrainFixture):
         time.sleep(0.3)
         self.assertEqual(counts['validate'], 1)
         self.assertFalse(w.initialized.is_set())
+
+    def test_operator_stop_killed_wrapper_records_no_backoff(self):
+        """#338: `systemctl stop` SIGTERMs the wrapper too. A wrapper that exits -15 as the stop is set must end the
+        iteration as an operator stop: no worker_pause (no failures+1, no backoff) and no restart delay."""
+        import subprocess as sp
+        from unittest import mock as mk
+
+        class SignalKilled:
+            pid = 4246
+            def poll(self): return -15
+            def wait(self, timeout=None): return -15
+
+        ran = {'iterations': 0}
+
+        def fake_popen(*args, **kwargs):
+            self.stop.set()  # the same SIGTERM that killed the wrapper sets the controller stop (the worker's event)
+            return SignalKilled()
+
+        def one_iteration():
+            # The real run_wrapper, the SIGTERM ordering and the real post-run path. Process-group signals and the
+            # real gates are replaced; everything from the spawn to the return value is the production code.
+            ran['iterations'] += 1
+            rc, _ = w.execution.run_wrapper('PROMPT', 'issue', 1, timeout_seconds=60)
+            ran['rc'] = rc
+            return 300
+        w = self.make(one_iteration)
+        class _MemoryRuntime:
+            """A memory runtime that verifies: the real memory_gate runs, so its stop check is exercised."""
+            def verify(self, stop): return True
+        w.state.global_cfg['_memory_runtime'] = _MemoryRuntime()
+        w.state.pdir.mkdir(parents=True, exist_ok=True)
+        # Native roles need a model before any paid run (the worker otherwise pauses before the wrapper is reached).
+        cdb.assign_roles(w.state.state_home / storage.DB_NAME)
+        # The commit-identity and hook steps (DCO) need a configured Git identity; this test is about the stop, so both
+        # are stubbed, as test_regressions.py does. Their order is not under test here.
+        with mk.patch.object(dco, 'operator_identity', return_value='Example Operator <operator@example.invalid>'), \
+             mk.patch.object(dco, 'install_commit_hook', return_value='current'), \
+             mk.patch.object(w.execution.__class__, 'drain_group'), \
+             mk.patch.object(w.execution.__class__, 'prune_logs'), \
+             mk.patch.object(w.execution.__class__, 'interrupt_memory_session'), \
+             mk.patch.object(sp, 'Popen', side_effect=fake_popen), \
+             mk.patch.object(sp, 'run', return_value=sp.CompletedProcess([], 0, '', '')), \
+             mk.patch.object(w.state, 'env', return_value={}):
+            self.start(w)
+            self.assertTrue(wait_until(w.state.stop.is_set))
+            self.assertTrue(wait_until(lambda: 'rc' in ran or w.state.db.load_backoff('alpha')['failures'] > 0),
+                            'the iteration must finish or record a backoff')
+        self.assertEqual(w.state.db.load_backoff('alpha')['failures'], 0,
+                         'a stop-killed wrapper is an operator stop, not a failure: no backoff is persisted')
+        self.assertEqual(ran.get('rc'), 124, 'the stop-killed wrapper returns the stopped rc')
 
     def test_idle_worker_is_initialized_without_completing_a_task(self):
         # An idle poll (nothing to do) and a CI-waiting poll both return a wait; neither completes a task.
