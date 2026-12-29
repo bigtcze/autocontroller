@@ -125,8 +125,8 @@ class Tasks:
         old_feedback=str(cp.get("review_feedback") or "").strip()
         note=("Migrated from the former standalone review stage. Reconcile the "
               "current PR and any previous reviewer findings in its history/"
-              "session logs. Complete required local verification, then perform a fresh independent `oracle` review "
-              "inside the main orchestrator workflow, resolving real blockers "
+              "session logs. Perform a fresh independent `oracle` review first, then complete required local "
+              "verification, inside the main orchestrator workflow, resolving real blockers "
               "through `fixer` before returning.")
         cp["review_feedback"]=(old_feedback+"\n"+note).strip()[-6000:]
         self.state.save_checkpoint(cp)
