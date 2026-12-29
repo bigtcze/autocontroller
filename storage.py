@@ -197,8 +197,8 @@ class Store(ProjectReads, TaskReads, ExecutionReads, ReleaseReads, QuotaReads):
 def migrate_existing(path: str | os.PathLike[str]) -> int:
     """Apply pending migrations to an existing writable database (the controller's activation path only).
 
-    Returns the schema version the database had before this call (equal to SCHEMA_VERSION when it was already current),
-    so the caller can tell which upgrade ran. Refuses a missing file, a newer schema, or one this release cannot read.
+    Returns the schema version the database had before this call (equal to SCHEMA_VERSION when it was already current).
+    The controller's activation ignores it; the tests read it. Refuses a missing file, a newer schema, or one this release cannot read.
     Other data is left untouched. Below schema 2 the one-time role import is marked owed first, in its own transaction,
     so a failure in any later migration step or in the import itself leaves it owed for the next activation (issue #333).
     """
