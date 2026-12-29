@@ -833,7 +833,7 @@ the lock free, so Apply can be retried.
   `/usr/bin/python3` (the same interpreter as the unit files) and a 30 s launch timeout. The unit runs past a web
   restart. A loaded apply unit returns 409; a missing or failing `systemd-run` returns 503.
 - **Controller running:** a controller process holds `state/controller.lock`, including while it starts or stops. The
-  controller is stopped at once, with no drain (#338: a running session is interrupted and resumes from its checkpoint after the restart), then the runtime and controller are started and verified
+  controller is stopped at once, with no drain (#338: a running session is interrupted, its checkpoint is kept, and the restarted controller resumes the same root session), then the runtime and controller are started and verified
   with the same health check as `update`. A failed check stops the services and records `failed`. If the lock state
   cannot be decided, the controller counts as running.
 - **Controller not running:** no process holds `state/controller.lock`. If the runtime is active it is restarted to
