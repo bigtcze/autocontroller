@@ -17,8 +17,8 @@ const GITHUB_NOT_CONNECTED = { logged_in: false, token_env: false, scopes: [], r
 function status(overrides: Record<string, unknown> = {}) {
   return {
     version: '1.2.3',
-    controller: { running: true, unit: { state: 'active' } },
-    runtime: { live: true, unit: { state: 'active' } },
+    controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+    runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
     web: { unit: { state: 'active' } },
     drain: { requested: false },
     pending: { config: false, roles: false, providers: false },
@@ -101,7 +101,7 @@ describe('project detail: recovery and diagnosis', () => {
 
   it('disables recovery when the controller is not running', async () => {
     mockApi(detailRoutes({
-      'GET /api/v1/status': () => json(status({ controller: { running: false, unit: { state: 'inactive' } } })),
+      'GET /api/v1/status': () => json(status({ controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
     }));
     renderDetail();
 

@@ -157,6 +157,33 @@ UNIT_ACTIVE_STATES = frozenset({'active', 'activating', 'reloading', 'deactivati
                                 'maintenance', 'refreshing'})
 
 
+def activation_time(unit: str, timeout: float = 10) -> float | None:
+    """Epoch seconds when the unit's current activation began, or None when unknown.
+
+    Locale-independent: systemd's monotonic activation stamp is compared with CLOCK_MONOTONIC and the wall clock now.
+    A unit that is not active has no activation time (None). Raises LifecycleError when systemctl cannot be read.
+    """
+    argv = ['systemctl', '--user', 'show', unit, '-pActiveState', '-pActiveEnterTimestampMonotonic']
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise lifecycle_base.LifecycleError(f'systemctl show failed: {exc}',
+                                            public='systemctl show failed; see the service log') from exc
+    if proc.returncode != 0:
+        raise lifecycle_base.LifecycleError(f'systemctl show exited {proc.returncode}')
+    values = dict(line.partition('=')[::2] for line in proc.stdout.splitlines() if '=' in line)
+    if values.get('ActiveState') != 'active':
+        return None
+    try:
+        entered_us = int(values['ActiveEnterTimestampMonotonic'])
+    except (KeyError, ValueError):
+        return None
+    if entered_us <= 0:
+        return None
+    monotonic_now = time.clock_gettime(time.CLOCK_MONOTONIC)
+    return time.time() - (monotonic_now - entered_us / 1_000_000)
+
+
 def unit_state(unit: str = UNIT, timeout: float = 120) -> dict:
     """Parse `systemctl --user show` for the unit (the controller by default). Raises LifecycleError on any unreadable
     or unknown value, or when systemctl does not answer within `timeout` seconds."""

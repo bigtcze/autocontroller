@@ -4,12 +4,86 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 
 GUARD_PROCESS_MARK = b'opencode-project-safe'
 
 
 BOOT_ID_FILE = Path('/proc/sys/kernel/random/boot_id')
+
+# The activity probe is bounded: at most ACTIVITY_REQUESTS loopback requests, each ACTIVITY_TIMEOUT seconds, walking at
+# most ACTIVITY_DEPTH parents per active session. Exceeding any bound is "not confirmed", never a guess.
+ACTIVITY_REQUESTS = 16
+ACTIVITY_TIMEOUT = 2
+ACTIVITY_DEPTH = 8
+
+
+class _ActivityUnknown(Exception):
+    """The runtime could not answer within the probe's bounds."""
+
+
+def _runtime_get(url: str, password: str, path: str, budget: list) -> dict:
+    """One read-only GET to the loopback runtime. Shares the request budget; any failure raises _ActivityUnknown."""
+    import base64
+    import json
+    import urllib.error
+    import urllib.request
+    if budget[0] <= 0:
+        raise _ActivityUnknown('request budget exhausted')
+    budget[0] -= 1
+    request = urllib.request.Request(url + path, method='GET', headers={
+        'Authorization': 'Basic ' + base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')})
+    # An empty ProxyHandler: loopback must never be routed through an HTTP proxy from the environment.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=ACTIVITY_TIMEOUT) as response:
+            doc = json.loads(response.read(1024 * 1024).decode('utf-8'))
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError, UnicodeDecodeError) as exc:
+        raise _ActivityUnknown(exc.__class__.__name__) from None
+    data = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(data, dict):
+        raise _ActivityUnknown('unexpected answer')
+    return data
+
+
+def session_active(marker: dict, root: Path) -> bool | None:
+    """Whether the runtime confirms the marker's session is active: True, False, or None (not confirmed).
+
+    Read-only. True when `/api/session/active` lists the marker's session or one of its descendants (followed through
+    `parentID`). False when the runtime answers and no listed session belongs to that tree. None for everything else: no
+    session id, no live managed server, an unreadable answer, or a probe that exceeds its bounds. Never signals a process.
+    """
+    import managed_runtime
+    session_id = marker.get('session_id')
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        url, password = managed_runtime.live_endpoint(Path(root))
+    except Exception:
+        return None
+    budget = [ACTIVITY_REQUESTS]
+    try:
+        active = _runtime_get(url, password, '/api/session/active', budget)
+        if session_id in active:
+            return True
+        for start in active:
+            current, seen = start, set()
+            for _ in range(ACTIVITY_DEPTH):
+                if current == session_id:
+                    return True
+                if current in seen:
+                    break
+                seen.add(current)
+                parent = _runtime_get(url, password, f'/api/session/{quote(current, safe="")}', budget).get('parentID')
+                if not isinstance(parent, str) or not parent:
+                    break
+                current = parent
+            else:
+                raise _ActivityUnknown('parent chain is deeper than the probe walks')
+        return False
+    except _ActivityUnknown:
+        return None
 
 
 def guard_liveness(marker: dict) -> str:

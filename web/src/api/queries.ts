@@ -151,10 +151,11 @@ export function useStatus(options: {
   });
 }
 
-export function useProjects() {
+export function useProjects(options: { refetchInterval?: number | false } = {}) {
   return useQuery({
     queryKey: queryKeys.projects,
     queryFn: ({ signal }) => unwrap<ProjectsResponse>(api.GET('/api/v1/projects', { signal })),
+    refetchInterval: options.refetchInterval ?? false,
     retry: 1,
   });
 }

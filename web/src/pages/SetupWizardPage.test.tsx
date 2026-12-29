@@ -6,8 +6,8 @@ import { json, mockApi, pickOption, renderApp } from '../test/render';
 
 const STATUS = {
   version: '1.2.3',
-  controller: { running: false, unit: { state: 'inactive' } },
-  runtime: { live: true, unit: { state: 'active' } },
+  controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+  runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
   web: { unit: { state: 'active' } },
   drain: { requested: false },
   pending: { config: false, roles: false, providers: false },

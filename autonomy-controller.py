@@ -352,6 +352,9 @@ def main():
                     previous_quota_status=quota_status
             if any(not t.is_alive() for t in threads):
                 raise controller_base.ControllerError("A worker exited unexpectedly")
+            if published:
+                # Liveness heartbeat for status (issue #322): ready.json's mtime. Monitoring only; a failure never stops the loop.
+                controller_activation.touch_ready(state_dir)
         clean=True
     except Exception as exc:
         failed=True; failure=exc

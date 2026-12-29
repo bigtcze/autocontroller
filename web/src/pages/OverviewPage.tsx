@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
-import { StatusBadge, isKnownStatus } from '../components/StatusBadge';
+import { ProjectState, StatusBadge, isKnownStatus } from '../components/StatusBadge';
 import type { ProjectSummary, StatusResponse } from '../api/client';
 
 /**
@@ -28,8 +28,9 @@ export function OverviewPage() {
   const queryClient = useQueryClient();
   const [live, setLive] = useState(false);
   // Status is pushed by the live stream when it works; otherwise it polls. Projects come from the status snapshot too.
+  // Polls on every view: a silent SSE stream (open but no events) must not freeze the status, projects or runtime.
   const status = useStatus({ refetchInterval: live ? false : POLL_MS });
-  const projects = useProjects();
+  const projects = useProjects({ refetchInterval: POLL_MS });
   const engram = useEngram();
   const runtime = useRuntime();
   const updatedAt = status.dataUpdatedAt ? new Date(status.dataUpdatedAt) : null;
@@ -82,10 +83,18 @@ export function OverviewPage() {
         <>
           <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }} spacing="md">
             <StatCard title={t('overview.controller')}>
-              <StatusBadge kind="unit" value={status.data.controller.unit.state} />
+              <UnitHealth unit={status.data.controller.unit} health={status.data.controller.health} />
             </StatCard>
             <StatCard title={t('overview.runtime')}>
-              <StatusBadge kind="unit" value={status.data.runtime.unit.state} />
+              <UnitHealth unit={status.data.runtime.unit} health={status.data.runtime.health} />
+              {status.data.runtime.last_restart ? (
+                <Text size="xs" c="yellow.8" w="100%">
+                  {t('overview.restartNotice', {
+                    time: status.data.runtime.last_restart.at,
+                    count: status.data.runtime.last_restart.restarts,
+                  })}
+                </Text>
+              ) : null}
             </StatCard>
             <StatCard title={t('overview.web')}>
               <StatusBadge kind="unit" value={status.data.web.unit.state} />
@@ -126,7 +135,7 @@ export function OverviewPage() {
                           {/* A known state keeps its label width in a narrow column (no "R…"). Raw text such as
                               "WAITING until …" may still truncate, as it does everywhere else. */}
                           <Box miw={isKnownStatus('project', state) ? 'max-content' : undefined}>
-                            <StatusBadge kind="project" value={state} />
+                            <ProjectState value={state} />
                           </Box>
                         </Table.Td>
                       </Table.Tr>
@@ -161,6 +170,14 @@ export function OverviewPage() {
       </Paper>
     </Stack>
   );
+}
+
+/**
+ * A unit's state plus its health. The unit badge shows while the unit is not active (its state is the news); once it is
+ * active the health badge shows, so an active unit with an unresponsive runtime reads Unhealthy, never Active.
+ */
+function UnitHealth({ unit, health }: { unit: StatusResponse['controller']['unit']; health: 'healthy' | 'unhealthy' | 'unknown' }) {
+  return unit.state === 'active' ? <StatusBadge kind="health" value={health} /> : <StatusBadge kind="unit" value={unit.state} />;
 }
 
 function StatCard({ title, children }: { title: string; children: ReactNode }) {

@@ -11,6 +11,7 @@ import ai_quota
 import storage
 
 import lifecycle_base
+import lifecycle_liveness
 
 
 GITHUB_API_STALE_SECONDS = 900
@@ -134,7 +135,8 @@ def _quota_blocked(store: storage.Store) -> bool:
 def _project_views(store: storage.Store, name: str) -> dict:
     """The per-project inputs of project_state, all read through the one status Store."""
     return {'checkpoint': store.load_checkpoint(name), 'marker': store.load_marker(name),
-            'retries': store.load_retries(name), 'recovery': store.load_recovery(name)}
+            'retries': store.load_retries(name), 'recovery': store.load_recovery(name),
+            'backoff': store.load_backoff(name)}
 
 
 def _open_status_store(db_path: Path):
@@ -149,6 +151,13 @@ def _open_status_store(db_path: Path):
         store.close()
         return None, 'unreadable'
     return store, None
+
+
+def status_state(views: dict, target: Path, *, disabled: bool = False, quota_blocked: bool = False,
+                 now: float | None = None, scrub=str) -> str:
+    """project_state with the runtime's activity answer for the marker. The one entry point every status view uses."""
+    active = None if disabled or views.get('marker') is None else lifecycle_liveness.session_active(views['marker'], target)
+    return project_state(views, disabled=disabled, quota_blocked=quota_blocked, now=now, scrub=scrub, active=active)
 
 
 def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
@@ -167,7 +176,7 @@ def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
             pending = ' (wrapper execution pending)' if views['marker'] is not None else ''
             lines.append(f'project {name}: phase {phase}{pending}')
             lines.append(f'project {name}: state '
-                         f'{project_state(views, disabled=name in disabled, quota_blocked=quota_blocked)}')
+                         f'{status_state(views, target, disabled=name in disabled, quota_blocked=quota_blocked)}')
         if not names:
             lines.append('projects: none with state')
         lines.extend(budget_lines(_store_view(store, 'load_budget')))
@@ -178,51 +187,85 @@ def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
         store.close()
 
 
-def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None,
-                  scrub=str) -> str:
-    """One derived execution state per project, computed from existing files only (no persisted state machine).
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
-    Decision order: DISABLED, then RUNNING (a present wrapper marker: an admitted run whose settlement the controller
-    has not yet reconciled; the marker is not proof that OpenCode is live), then WAITING (a retry in the future), then
-    VERIFYING (ci/merge/postmerge), then WAITING for the shared AI availability check (code/repair only), then RECOVERING
-    (code/repair with recovery evidence), then DUE (code/repair with no retry, block or marker: the next pass
-    reconciles it), else IDLE. The retry reason is recorded failure text: `scrub` (the web's redaction) runs on it before
-    it is cut, so no part of a credential survives at the cut. The quota reason is a fixed string.
+
+def _stamp(value) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def _state(code: str, until: float, reason, now: float, scrub, default: str = '') -> str:
+    """`CODE until <ISO> (<reason>)`: the future `until` and the bounded, scrubbed reason; each part only when present."""
+    text = scrub(str(reason or default))[:STATUS_REASON_LIMIT]
+    parts = [code]
+    if until > now:
+        parts.append(f'until {_iso_utc(until)}')
+    if text:
+        parts.append(f'({text})')
+    return ' '.join(parts)
+
+
+def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = False, now: float | None = None,
+                  scrub=str, active: bool | None = None) -> str:
+    """One derived execution state per project, computed from existing files and one optional activity probe.
+
+    `active` is the runtime's answer for the marker's session (project_activity): True only when OpenCode confirms it.
+    Decision order:
+    - DISABLED.
+    - Recovery failure (code/repair or a marker): two or more consecutive failures of a non-deferred retry or of the
+      worker backoff, shown as RECOVERY_FAILED with its next retry. A confirmed activity whose retry time has passed is RUNNING.
+    - A marker: RUNNING only with confirmed activity. Otherwise RECOVERING when code/repair has recovery evidence, else
+      UNVERIFIED. A marker is never proof on its own that OpenCode is live.
+    - WAITING (a retry in the future), VERIFYING (ci/merge/postmerge), WAITING for the shared AI availability check
+      (code/repair), RECOVERING (code/repair with recovery evidence), IDLE (no checkpoint), else DUE (the next pass reconciles it).
+    The retry and backoff reasons are recorded failure text: `scrub` (the web's redaction) runs on them before they are cut,
+    so no part of a credential survives at the cut. The quota reason is a fixed string.
     """
     if disabled:
         return 'DISABLED'
     now = time.time() if now is None else now
     checkpoint = views.get('checkpoint') if isinstance(views.get('checkpoint'), dict) else {}
     phase = checkpoint.get('phase')
-    if views.get('marker') is not None:
-        # The wrapper's unreleased execution: settlement is not reconciled yet.
-        return 'RUNNING'
+    marker = views.get('marker')
+    recovery_phase = phase in RECOVERY_STATUS_PHASES
     retries = views.get('retries') if isinstance(views.get('retries'), dict) else {}
     key = f"{checkpoint.get('kind')}:{checkpoint.get('number')}" if checkpoint else 'selection:0'
     entry = retries.get(key) if isinstance(retries.get(key), dict) else None
-    if entry is not None:
-        try:
-            until = float(entry.get('until', 0))
-        except (TypeError, ValueError):
-            until = 0.0
-        if until > now:
-            reason = scrub(str(entry.get('reason') or 'retry scheduled'))[:STATUS_REASON_LIMIT]
-            when = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(until))
-            return f'WAITING until {when} ({reason})'
+    entry_until = _stamp(entry.get('until')) if entry is not None else 0.0
+    backoff = views.get('backoff') if isinstance(views.get('backoff'), dict) else {}
+    backoff_failures = _count(backoff.get('failures'))
+    backoff_until = _stamp(backoff.get('until'))
+    # The retry or backoff that the recovery states report: the checkpoint's own retry when there is one.
+    pending = (entry_until, entry.get('reason')) if entry is not None else (backoff_until, backoff.get('reason'))
+    if marker is not None and entry is not None and not entry.get('deferred') and _count(entry.get('failures')) >= 2 \
+            and entry_until > now:
+        return _state('RECOVERY_FAILED', entry_until, entry.get('reason'), now, scrub)
+    if (marker is not None or recovery_phase) and backoff_failures >= 2:
+        if marker is not None and active is True and backoff_until <= now:
+            return 'RUNNING'  # OpenCode is active and the backoff has expired: the run has resumed.
+        return _state('RECOVERY_FAILED', backoff_until, backoff.get('reason'), now, scrub)
+    if marker is not None:
+        if active is True:
+            return 'RUNNING'
+        if backoff_failures >= 1 or views.get('recovery') or (recovery_phase and entry is not None):
+            return _state('RECOVERING', *pending, now, scrub)
+        return _state('UNVERIFIED', 0.0, 'no active OpenCode session' if active is False else
+                      'OpenCode activity not confirmed', now, scrub)
+    if entry is not None and entry_until > now:
+        return _state('WAITING', entry_until, entry.get('reason'), now, scrub, default='retry scheduled')
     if phase in VERIFY_PHASES:
         # ci/merge/postmerge reconcile through a block: no agent session starts there.
         return 'VERIFYING'
-    if quota_blocked and phase in RECOVERY_STATUS_PHASES:
+    if quota_blocked and recovery_phase:
         # code/repair never start a paid run while the shared quota is blocked.
         return f'WAITING for the shared AI availability check ({QUOTA_WAIT_REASON})'
-    if phase in RECOVERY_STATUS_PHASES and (entry is not None or views.get('recovery')):
-        return 'RECOVERING'
+    if recovery_phase and (entry is not None or views.get('recovery') or backoff_failures > 0):
+        return _state('RECOVERING', *pending, now, scrub)
     if phase is None:
         return 'IDLE'
-    if phase in RECOVERY_STATUS_PHASES and entry is None:
-        # Due: no retry, no block and no marker. The next controller pass reconciles it; nothing is in flight.
-        return 'DUE'
-    return 'RUNNING'
+    # Due: no retry, no block and no marker. The next controller pass reconciles it; nothing is in flight.
+    return 'DUE'
 
 
 def resolve_project(target: Path, value) -> dict:

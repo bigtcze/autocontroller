@@ -1101,6 +1101,11 @@ export interface components {
         };
         /** ControllerOut */
         ControllerOut: {
+            /**
+             * Health
+             * @enum {string}
+             */
+            health: "healthy" | "unhealthy" | "unknown";
             /** Running */
             running: boolean;
             unit: components["schemas"]["UnitSummaryOut"];
@@ -1868,6 +1873,20 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * RestartOut
+         * @description The runtime's automatic restart: when its current activation began and how many restarts systemd counted.
+         */
+        RestartOut: {
+            /** Age Seconds */
+            age_seconds: number;
+            /** At */
+            at: string;
+            /** Restarts */
+            restarts: number;
+        } & {
+            [key: string]: unknown;
+        };
         /** RoleIn */
         RoleIn: {
             /** Model */
@@ -1911,6 +1930,12 @@ export interface components {
         };
         /** RuntimeUnitOut */
         RuntimeUnitOut: {
+            /**
+             * Health
+             * @enum {string}
+             */
+            health: "healthy" | "unhealthy" | "unknown";
+            last_restart?: components["schemas"]["RestartOut"] | null;
             /** Live */
             live: boolean;
             unit: components["schemas"]["UnitSummaryOut"];

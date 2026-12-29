@@ -336,8 +336,8 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
     if pending_request is not None and not pending_request['requested']['valid']:
         problems.append('malformed recovery request')
     base.update({
-        'state': lifecycle_projects.project_state(views, disabled=disabled, quota_blocked=quota_blocked, now=now,
-                                                  scrub=scrub),
+        'state': lifecycle_projects.status_state(views, target, disabled=disabled, quota_blocked=quota_blocked,
+                                                 now=now, scrub=scrub),
         'recovery_request': recovery_request,
         'controller_db': 'readable', 'task': task,
         'execution': execution,

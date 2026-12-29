@@ -49,8 +49,8 @@ const projects: Schemas['ProjectOut'][] = [
 
 const status: Schemas['StatusOut'] = {
   version: '2.0.0',
-  controller: { running: true, unit: unit('active') },
-  runtime: { live: true, unit: unit('active') },
+  controller: { running: true, health: 'healthy', unit: unit('active') },
+  runtime: { live: true, health: 'healthy', last_restart: null, unit: unit('active') },
   web: { unit: unit('active') },
   drain: { requested: false },
   pending: {},

@@ -396,7 +396,8 @@ class StatusTest(unittest.TestCase):
                           marker={'title': 'demo issue 1', 'status': 'running'})
         lines = self.lines()
         self.assertIn('project demo-1234: phase ci (wrapper execution pending)', lines)
-        self.assertIn('project demo-1234: state RUNNING', lines)
+        # No runtime answers in this test, so a marker alone is not proof of activity (issue #322).
+        self.assertIn('project demo-1234: state UNVERIFIED (OpenCode activity not confirmed)', lines)
 
     def test_derived_execution_state_for_checkpoint_retry_and_disabled_projects(self):
         now = 5_000.0
@@ -405,7 +406,10 @@ class StatusTest(unittest.TestCase):
             return {'checkpoint': {'phase': phase, 'kind': kind, 'number': number}, 'marker': None,
                     'retries': {}, 'recovery': None, **extra}
         self.assertEqual(lc.project_state(view('ci', number=7), now=now), 'VERIFYING')
-        self.assertEqual(lc.project_state(view('ci', number=8, marker={'title': 't'}), now=now), 'RUNNING')
+        # A marker is RUNNING only with confirmed activity; without it the state is UNVERIFIED, never green.
+        self.assertEqual(lc.project_state(view('ci', number=8, marker={'title': 't'}), now=now, active=True), 'RUNNING')
+        self.assertEqual(lc.project_state(view('ci', number=8, marker={'title': 't'}), now=now),
+                         'UNVERIFIED (OpenCode activity not confirmed)')
 
         # A future retry is WAITING with its bounded reason and next eligible time.
         long_reason = 'x' * 500
@@ -471,11 +475,13 @@ class StatusTest(unittest.TestCase):
         self.addCleanup(conn.close)
         self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4, 'status never migrates')
 
-    def test_pending_marker_stays_running_and_is_documented_as_admitted_only(self):
-        """Finding 7: a present marker is RUNNING. It is not claimed to observe OpenCode."""
+    def test_pending_marker_is_running_only_with_confirmed_activity(self):
+        """Issue #322: a present marker alone is UNVERIFIED. RUNNING needs the runtime to confirm the session."""
         views = {'checkpoint': {'phase': 'code', 'kind': 'issue', 'number': 5}, 'marker': {'title': 'm'},
                  'retries': {}, 'recovery': None}
-        self.assertEqual(lc.project_state(views, now=5_000.0), 'RUNNING')
+        self.assertEqual(lc.project_state(views, now=5_000.0, active=True), 'RUNNING')
+        self.assertEqual(lc.project_state(views, now=5_000.0), 'UNVERIFIED (OpenCode activity not confirmed)')
+        self.assertEqual(lc.project_state(views, now=5_000.0, active=False), 'UNVERIFIED (no active OpenCode session)')
 
     def test_code_checkpoint_without_retry_quota_or_marker_is_a_due_action_not_recovering(self):
         """Finding 7: no retry, no block and no marker is a due action (no prior recovery evidence)."""
@@ -698,7 +704,9 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         self.assertEqual(d['waiting']['task_retry']['remaining_seconds'], 600)
         self.assertEqual(d['waiting']['worker_backoff']['remaining_seconds'], 120)
         self.assertEqual(d['waiting']['task_retry']['reason'], 'rate limited')
-        self.assertTrue(d['state'].startswith('WAITING until '), d['state'])
+        # Two worker backoff failures on a code checkpoint are a failed recovery; the next retry time is shown.
+        self.assertTrue(d['state'].startswith('RECOVERY_FAILED until '), d['state'])
+        self.assertTrue(d['state'].endswith('(infra down)'), d['state'])
         self.assertTrue(d['next_step'].startswith('no action: task retry waits until'), d['next_step'])
 
     def test_diagnostics_never_modify_controller_db(self):

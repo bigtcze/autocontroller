@@ -11,8 +11,8 @@ function doc(overrides: Record<string, unknown> = {}) {
     generated_at: 1_767_000_000,
     status: {
       version: '1.2.3',
-      controller: { running: false, unit: { state: 'inactive' } },
-      runtime: { live: false, unit: { state: 'active' } },
+      controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+      runtime: { live: false, health: 'unknown', unit: { state: 'active' } },
       web: { unit: { state: 'active' } },
       drain: { requested: false },
       pending: { config: true, roles: false, providers: 'unknown' },

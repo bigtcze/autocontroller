@@ -36,10 +36,12 @@ from lifecycle_base import (
 from lifecycle_liveness import guard_liveness
 from lifecycle_database import open_current_store, write_role
 from lifecycle_program import installed_program, installed_version
-from lifecycle_projects import _open_status_store, _project_views, canonical_repo, project_state, resolve_project
+from lifecycle_projects import (
+    _open_status_store, _project_views, _quota_blocked, canonical_repo, project_state, resolve_project, status_state,
+)
 from lifecycle_release import LiveGitHub
 from lifecycle_service import (
-    DEFAULT_DRAIN_TIMEOUT, RUNTIME_UNIT, WEB_UNIT, _stop_after_drain, _stop_unhealthy, controller_lock_held,
+    DEFAULT_DRAIN_TIMEOUT, RUNTIME_UNIT, WEB_UNIT, _stop_after_drain, _stop_unhealthy, activation_time, controller_lock_held,
     controller_running, needs_stop, process_start_ticks, systemctl, unit_state, verified,
 )
 from lifecycle_snapshot import SNAPSHOT_RECORD
@@ -55,15 +57,16 @@ from lifecycle_removal import remove, uninstall
 from lifecycle_transition import _recorded, read_action_record, recover
 
 __all__ = [
-    'APPLY_UNIT', 'DEFAULT_DRAIN_TIMEOUT', 'LIFECYCLE_LOCK', 'LOADED_UNIT_STATES', 'LifecycleError', 'LiveGitHub',
+    'APPLY_UNIT', 'DEFAULT_DRAIN_TIMEOUT', 'LIFECYCLE_LOCK', 'LOADED_UNIT_STATES', 'LifecycleError', 'LiveGitHub', 'activation_time',
     'ONBOARDING_LOCK', 'ONBOARDING_UNIT', 'RECOVERY_POLL_SECONDS', 'RECOVERY_WAIT_SECONDS', 'RECOVER_HINT',
     'RESTORE_STATE_CONFIRMATION', 'RUNTIME_UNIT', 'SNAPSHOT_RECORD', 'UPDATE_UNIT', 'V2_FLOOR_TAG', 'WEB_UNIT',
-    '_lifecycle_lock_held', '_open_status_store', '_project_views', '_recorded', '_stop_after_drain', '_stop_unhealthy',
+    '_lifecycle_lock_held', '_open_status_store', '_project_views', '_quota_blocked', '_recorded', '_stop_after_drain', '_stop_unhealthy',
     'canonical_repo', 'confirm', 'controller_lock_held', 'controller_running', 'diagnose', 'engram_diagnostics',
     'engram_doctor_failures', 'engram_expected', 'engram_lines', 'engram_pin_gate', 'guard_liveness',
     'installed_program', 'installed_version', 'legacy_hold', 'legacy_request_pending', 'locked', 'needs_stop',
     'open_current_store', 'operation', 'process_legacy_request', 'process_start_ticks', 'project_diagnostics',
     'project_state', 'read_action_record', 'read_recovery_request', 'read_recovery_result', 'recover', 'recovery_paths',
+    'status_state',
     'refuse_agent', 'refuse_downgrade', 'refuse_while_transition_pending', 'remove', 'resolve_project', 'rollback',
     'status_lines', 'submit_project_recovery', 'systemctl', 'tree_units', 'uninstall', 'unit_state', 'update',
     'verified', 'write_recovery_result', 'write_role',

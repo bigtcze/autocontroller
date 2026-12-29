@@ -228,11 +228,21 @@ class UnitSummaryOut(_Out):
 
 class ControllerOut(_Out):
     running: bool
+    health: Literal['healthy', 'unhealthy', 'unknown']
     unit: UnitSummaryOut
+
+
+class RestartOut(_Out):
+    """The runtime's automatic restart: when its current activation began and how many restarts systemd counted."""
+    at: str
+    age_seconds: int
+    restarts: int
 
 
 class RuntimeUnitOut(_Out):
     live: bool
+    health: Literal['healthy', 'unhealthy', 'unknown']
+    last_restart: RestartOut | None = None
     unit: UnitSummaryOut
 
 

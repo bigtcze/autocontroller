@@ -6,8 +6,8 @@ import { apiError, json, lastQueryClient, mockApi, renderApp } from '../test/ren
 
 const STATUS = {
   version: '1.2.3',
-  controller: { running: true, unit: { state: 'active' } },
-  runtime: { live: true, unit: { state: 'active' } },
+  controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+  runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
   web: { unit: { state: 'active' } },
   drain: { requested: false },
   pending: { config: false, roles: false, providers: false },

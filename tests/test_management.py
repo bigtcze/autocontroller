@@ -4593,7 +4593,7 @@ class GitHubManagementTests(unittest.TestCase):
         store = mock.Mock()
         import lifecycle
         with mock.patch.object(lifecycle, '_open_status_store', return_value=(store, None)), \
-             mock.patch.object(lifecycle, 'project_state', side_effect=RuntimeError('boom')):
+             mock.patch.object(lifecycle, 'status_state', side_effect=RuntimeError('boom')):
             with self.assertRaises(RuntimeError):
                 mgmt.projects(root, now=1.0)
         store.close.assert_called_once()

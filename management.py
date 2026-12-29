@@ -640,6 +640,59 @@ def _runtime_record(install_root: Path) -> dict | None:
         return None
 
 
+CONTROLLER_HEARTBEAT_STALE_SECONDS = 300  # longest legitimate loop block is ~40 s (bounded Engram recovery, quota poll 60 s)
+RESTART_NOTICE_SECONDS = 24 * 3600
+
+
+def _health(value: bool | None) -> str:
+    """healthy / unhealthy / unknown: missing or unreadable evidence is never healthy."""
+    return 'unknown' if value is None else 'healthy' if value else 'unhealthy'
+
+
+def _controller_health(install_root: Path, now: float) -> str:
+    """Healthy only when the controller process is live and its heartbeat (ready.json mtime) is fresh."""
+    import lifecycle
+    if not lifecycle.controller_running(install_root):
+        return 'unknown'  # not running: no live evidence either way; the unit state carries that
+    try:
+        age = now - (install_root / 'state' / 'ready.json').stat().st_mtime
+    except OSError:
+        return 'unknown'
+    return _health(age <= CONTROLLER_HEARTBEAT_STALE_SECONDS) if age >= 0 else 'unknown'
+
+
+def _runtime_health(install_root: Path, record: dict | None) -> str:
+    """Healthy only when the live server record is present AND its /api/info answers within the short probe timeout."""
+    if record is None:
+        return 'unknown'
+    try:
+        runtime_probe(install_root, timeout=RUNTIME_PROBE_TIMEOUT)
+    except ManagementError:
+        return 'unhealthy'
+    return 'healthy'
+
+
+RUNTIME_PROBE_TIMEOUT = 2
+
+
+def _runtime_restart(install_root: Path, restarts, now: float) -> dict | None:
+    """The runtime's automatic restart within RESTART_NOTICE_SECONDS, from its activation time; None on any doubt."""
+    if not isinstance(restarts, int) or isinstance(restarts, bool) or restarts <= 0:
+        return None
+    import lifecycle
+    try:
+        activated = lifecycle.activation_time(UNIT_RUNTIME)
+    except lifecycle.LifecycleError:
+        return None
+    if activated is None:
+        return None
+    age = now - activated
+    if age < 0 or age > RESTART_NOTICE_SECONDS:
+        return None
+    return {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(activated)), 'age_seconds': int(age),
+            'restarts': restarts}
+
+
 def _controller_marker(install_root: Path) -> dict | None:
     """ready.json while lifecycle says the controller it names is live (pid + start ticks), else None."""
     import lifecycle
@@ -668,8 +721,11 @@ def status(install_root: Path, now: float | None = None) -> dict:
     return {
         'version': _text(lifecycle.installed_version(install_root)) or 'unknown',
         'controller': {'running': lifecycle.controller_running(install_root),
+                       'health': _controller_health(install_root, now),
                        'unit': _unit_summary(units['controller'])},
-        'runtime': {'live': runtime is not None, 'unit': _unit_summary(units['runtime'])},
+        'runtime': {'live': runtime is not None, 'health': _runtime_health(install_root, runtime),
+                    'last_restart': _runtime_restart(install_root, (units['runtime'] or {}).get('NRestarts'), now),
+                    'unit': _unit_summary(units['runtime'])},
         'web': {'unit': _unit_summary(unit_state(UNIT_WEB))},
         'drain': {'requested': (install_root / 'state' / 'drain.request').exists()},
         'pending': pending,
@@ -702,6 +758,7 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
         return []
     store, _problem = lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
     scrub = _failure_scrub(install_root)
+    quota_blocked = lifecycle._quota_blocked(store) if store is not None else False
     out = []
     try:
         for entry in entries:
@@ -714,7 +771,8 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
             elif store is None:
                 state = 'unknown'
             else:
-                state = lifecycle.project_state(lifecycle._project_views(store, name), now=now, scrub=scrub)
+                state = lifecycle.status_state(lifecycle._project_views(store, name), install_root,
+                                               quota_blocked=quota_blocked, now=now, scrub=scrub)
             task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
             release = _store_read(store, 'load_release', name) if store is not None else None
             out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,

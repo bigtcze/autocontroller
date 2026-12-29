@@ -8,8 +8,8 @@ import { EventSourceStub } from './test/setup';
 
 const STATUS = {
   version: '1.2.3',
-  controller: { running: true, unit: { state: 'active' } },
-  runtime: { live: true, unit: { state: 'active' } },
+  controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+  runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
   web: { unit: { state: 'active' } },
   drain: { requested: false },
   pending: { config: false, roles: false },
@@ -44,8 +44,8 @@ describe('authentication gate', () => {
       'GET /api/v1/models': () => json({ models: [], source: 'cache' }),
       'GET /api/v1/roles': () => json({ roles: {}, restart_hint: '' }),
       'GET /api/v1/projects': () => json({ projects: [] }),
-      'GET /api/v1/status': () => json({ version: '1.2.3', controller: { running: false, unit: { state: 'inactive' } },
-        runtime: { live: false, unit: { state: 'inactive' } }, web: { unit: { state: 'active' } }, drain: { requested: false },
+      'GET /api/v1/status': () => json({ version: '1.2.3', controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } }, web: { unit: { state: 'active' } }, drain: { requested: false },
         pending: { config: false, roles: false, providers: false }, apply: { record: null, unit: { state: 'inactive' } }, projects: {} }),
       'GET /api/v1/onboarding': () => json({ record: null, unit: { state: 'inactive' } }),
     });
@@ -109,7 +109,8 @@ describe('overview and navigation', () => {
     // controller, runtime and web units are all 'active' in the fixture, so the label appears more than once.
     expect((await screen.findAllByText('Active')).length).toBeGreaterThan(0);
     expect(await screen.findByText('Idle')).toBeTruthy();
-    expect(await screen.findByText('Healthy')).toBeTruthy();
+    // Controller and runtime are both active and healthy, and Engram is healthy: three green Healthy badges.
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
     expect(screen.queryByText('IDLE')).toBeNull();
     expect(screen.queryByText('healthy')).toBeNull();
   });

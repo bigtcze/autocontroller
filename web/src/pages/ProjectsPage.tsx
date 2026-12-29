@@ -6,10 +6,10 @@ import { useQueryClient } from '@tanstack/react-query';
 import type { ProjectSummary } from '../api/client';
 import { failureNotice } from '../api/failureNotice';
 import { githubUrl } from '../api/githubUrl';
-import { useGithub, useProjects, usePatchSettings, useSession, useSettings } from '../api/queries';
+import { POLL_MS, useGithub, useProjects, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
-import { StatusBadge } from '../components/StatusBadge';
+import { ProjectState } from '../components/StatusBadge';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import { OnboardingForm } from '../components/OnboardingForm';
 
@@ -23,7 +23,7 @@ export function ProjectsPage() {
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
   const queryClient = useQueryClient();
-  const projects = useProjects();
+  const projects = useProjects({ refetchInterval: POLL_MS });
   const settings = useSettings();
   const patch = usePatchSettings(csrfToken);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'warn' | 'error'; text: string } | null>(null);
@@ -114,11 +114,7 @@ function ProjectRow({ project, disabled, onToggle }: { project: ProjectSummary; 
         <Text size="xs" c="dimmed">{repo || t('overview.noRepo')}</Text>
       </Table.Td>
       <Table.Td>
-        {/* The state code gets its badge; any detail after it (e.g. "WAITING until …") is shown whole beside it. */}
-        <Stack gap={2}>
-          <StatusBadge kind="project" value={project.state.split(' ')[0]} />
-          {project.state.includes(' ') ? <Text size="xs" c="dimmed">{project.state.slice(project.state.indexOf(' ') + 1)}</Text> : null}
-        </Stack>
+        <ProjectState value={project.state} />
       </Table.Td>
       <Table.Td>
         <Stack gap={2}>

@@ -19,8 +19,8 @@ const SIGNED_IN = {
 function status(overrides: Record<string, unknown> = {}) {
   return {
     version: '1.2.3',
-    controller: { running: true, unit: { state: 'active' } },
-    runtime: { live: true, unit: { state: 'active' } },
+    controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+    runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
     web: { unit: { state: 'active' } },
     drain: { requested: false },
     pending: { config: false, roles: false, providers: false },
@@ -113,7 +113,7 @@ describe('app-wide Apply bar', () => {
     const { calls } = mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(status({
-        controller: { running: false },
+        controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
         pending: { config: true, roles: false, providers: false },
         apply: applied
           ? { record: { status: 'failed', message: 'The runtime health check failed.', at: '2026-12-26T10:00:00Z' }, unit: { state: 'inactive' } }

@@ -8,7 +8,7 @@ import type { Dict } from '../api/readers';
 import { useTroubleshooting } from '../api/queries';
 import { asDict, bool, num, text } from '../api/readers';
 import { recoveryResult, retryAttempt, sectionFailed } from '../api/troubleshootingView';
-import { StatusBadge } from '../components/StatusBadge';
+import { ProjectState, StatusBadge } from '../components/StatusBadge';
 import { Notice } from '../components/Notice';
 import { LoadingState } from '../components/StateViews';
 
@@ -296,7 +296,7 @@ function ProjectsSection({ section, t }: { section: unknown; t: TFunction }) {
                   <Table.Tr key={`${name}-${index}`}>
                     <Table.Td><Text size="sm" fw={500}>{name}</Text></Table.Td>
                     <Table.Td>
-                      {text(row.state) ? <StatusBadge kind="project" value={text(row.state) ?? ''} /> : <Text size="sm">{t('troubleshooting.dataMissing')}</Text>}
+                      {text(row.state) ? <ProjectState value={text(row.state) ?? ''} /> : <Text size="sm">{t('troubleshooting.dataMissing')}</Text>}
                     </Table.Td>
                     <Table.Td><Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{recoveryText}</Text></Table.Td>
                     <Table.Td>
