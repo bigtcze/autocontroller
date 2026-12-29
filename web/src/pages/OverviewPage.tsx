@@ -30,8 +30,9 @@ export function OverviewPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [live, setLive] = useState(false);
-  // Status, projects and the runtime card poll on every view. The live stream also pushes status, but `live` stays true
-  // through a silent stream (open, no events), so polling cannot be switched off on it without freezing the status.
+  // Status and projects poll on every view, as does Engram. The runtime card does not poll: it loads once per view and
+  // Refresh reloads it. The live stream also pushes status, but `live` stays true through a silent stream (open, no
+  // events), so polling cannot be switched off on it without freezing the status.
   const status = useStatus({ refetchInterval: POLL_MS });
   const projects = useProjects({ refetchInterval: POLL_MS });
   const engram = useEngram();
@@ -40,6 +41,9 @@ export function OverviewPage() {
   // TanStack keeps the last successful data after an error. An errored read shows nothing from it.
   const snapshot = status.isError ? undefined : status.data;
   const projectRows = projects.isError ? undefined : projects.data;
+  // Engram and the runtime version are their own queries; an errored one shows its error, never its retained data.
+  const engramData = engram.isError ? undefined : engram.data;
+  const runtimeData = runtime.isError ? undefined : runtime.data;
 
   // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
   // an error snapshot (status_unavailable) marks the stream not live and refetches, so ErrorState shows instead.
@@ -157,10 +161,10 @@ export function OverviewPage() {
           <Title order={4} mb="sm">{t('overview.engram')}</Title>
           {engram.isPending ? <LoadingState /> : null}
           {engram.isError ? <ErrorState error={engram.error} onRetry={() => void engram.refetch()} /> : null}
-          {engram.data ? (
+          {engramData ? (
             <Stack gap="xs">
-              <Group gap="xs"><StatusBadge kind="engram" value={engram.data.state} /></Group>
-              {engram.data.problems.map((problem) => (
+              <Group gap="xs"><StatusBadge kind="engram" value={engramData.state} /></Group>
+              {engramData.problems.map((problem) => (
                 <Text key={problem} size="sm" c="red">{problem}</Text>
               ))}
             </Stack>
@@ -172,7 +176,7 @@ export function OverviewPage() {
         <Title order={4} mb="sm">{t('overview.runtime')}</Title>
         {runtime.isPending ? <LoadingState /> : null}
         {runtime.isError ? <ErrorState error={runtime.error} onRetry={() => void runtime.refetch()} /> : null}
-        {runtime.data ? <Text size="sm" ff="monospace">{runtime.data.version}</Text> : null}
+        {runtimeData ? <Text size="sm" ff="monospace">{runtimeData.version}</Text> : null}
       </Paper>
     </Stack>
   );

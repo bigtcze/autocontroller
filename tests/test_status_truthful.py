@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -57,6 +58,58 @@ def _fake_runtime(routes: dict, delay: float = 0.0):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _raw_runtime(reply: bytes):
+    """A loopback socket that answers its one request with `reply` bytes and closes: a runtime killed mid-answer."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def serve():
+        conn, _ = listener.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(reply)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener, f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+
+# A chunk that promises 5 bytes and gets 2 (IncompleteRead), and a status line that is not HTTP (BadStatusLine).
+# Both are http.client.HTTPException, not OSError, so the runtime's answer must still read as unknown or unhealthy.
+TRUNCATED_ANSWERS = {
+    "incomplete_chunk": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
+    "bad_status_line": b"not http at all\r\n\r\n",
+}
+
+
+class RuntimeKilledMidAnswerTest(unittest.TestCase):
+    """A runtime killed mid-answer must not fail the status read: the probe is None, the health is unhealthy (#330 review)."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def _serve(self, reply):
+        listener, url = _raw_runtime(reply)
+        self.addCleanup(listener.close)
+        patch = mock.patch("managed_runtime.live_endpoint", return_value=(url, "pw"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return url
+
+    def test_truncated_answer_is_not_confirmed_by_the_activity_probe(self):
+        for name, reply in TRUNCATED_ANSWERS.items():
+            with self.subTest(answer=name):
+                self._serve(reply)
+                self.assertIsNone(lifecycle_liveness.session_active({"session_id": "ses_root"}, self.root))
+
+    def test_truncated_answer_makes_the_runtime_unhealthy(self):
+        for name, reply in TRUNCATED_ANSWERS.items():
+            with self.subTest(answer=name):
+                url = self._serve(reply)
+                self.assertEqual(mgmt._runtime_health(self.root, {"url": url}), "unhealthy")
 
 
 class SessionActiveTest(unittest.TestCase):
@@ -246,6 +299,18 @@ class RecoveryEvidenceTest(unittest.TestCase):
             retries={"issue:7": {"deferred": True, "failures": 1, "until": NOW - 60, "reason": "dependency"}},
         )
         self.assertTrue(lc.project_state(views, now=NOW, active=None).startswith("UNVERIFIED"))
+
+    def test_future_deferred_retry_does_not_supply_the_reason_over_a_live_backoff(self):
+        """A deferred retry is not recovery evidence, so its future `until` and reason must not replace the live backoff's."""
+        views = self.view(
+            marker={"title": "t"},
+            retries={"issue:7": {"deferred": True, "failures": 1, "until": NOW + 600, "reason": "dependency wait"}},
+            backoff={"failures": 1, "until": NOW + 300, "reason": "live backoff"},
+        )
+        state = lc.project_state(views, now=NOW, active=None)
+        self.assertTrue(state.startswith("RECOVERING until "), state)
+        self.assertIn("(live backoff)", state)
+        self.assertNotIn("dependency wait", state)
 
     def test_expired_retry_does_not_hide_a_live_backoff_reason(self):
         views = self.view(

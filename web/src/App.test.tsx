@@ -141,17 +141,42 @@ describe('overview and navigation', () => {
     renderApp(<App />);
     expect((await screen.findAllByText('Healthy')).length).toBe(3);
     expect(await screen.findByText('Idle')).toBeTruthy();
-    // The retained data is good; the refetch fails. The Overview must show the error, not the last good badges.
+    // The retained data is good; the refetch fails. The status cards must show the error, not the last good badges.
     failStatus = true;
     await act(async () => {
       await lastQueryClient()?.refetchQueries({ queryKey: ['status'] });
     });
     expect(await screen.findByRole('button', { name: /retry/i })).toBeTruthy();
-    // Only the status-driven cards must go: Engram keeps its own healthy query, so one Healthy badge remains.
-    expect(screen.queryAllByText('Healthy')).toHaveLength(1);
     expect(screen.queryByText('Running')).toBeNull();
     // The project row falls back to /projects (its own, fresh query), not to the retained status snapshot.
     expect(screen.getByText('Idle')).toBeTruthy();
+    // The controller and runtime health badges come from the status snapshot: none remains. Engram is its own query
+    // and still answers, so its one Healthy badge is correct.
+    expect(screen.queryAllByText('Healthy')).toHaveLength(1);
+  });
+
+  it('shows no stale Healthy after a failed Engram or runtime refetch (#330 review)', async () => {
+    let failEngram = false;
+    let failRuntime = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/engram': () => (failEngram ? apiError(500, 'internal') : json(ENGRAM)),
+      'GET /api/v1/runtime': () => (failRuntime ? apiError(500, 'internal') : json(RUNTIME)),
+    });
+    renderApp(<App />);
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+    expect(await screen.findByText('2.5.1')).toBeTruthy();
+    failEngram = true;
+    failRuntime = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['engram'] });
+      await lastQueryClient()?.refetchQueries({ queryKey: ['runtime'] });
+    });
+    // Each card shows its own error. The retained runtime version is gone. The controller and runtime health badges
+    // are still Healthy from the status snapshot, which did not fail; only the Engram badge (its own query) is gone.
+    expect(await screen.findAllByRole('button', { name: /retry/i })).not.toHaveLength(0);
+    expect(screen.queryByText('2.5.1')).toBeNull();
+    expect(screen.queryAllByText('Healthy')).toHaveLength(2);
   });
 
   it('shows an active but unhealthy runtime as Unhealthy, with the restart notice separate from health', async () => {

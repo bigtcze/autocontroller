@@ -103,18 +103,20 @@ export function MemoryPage() {
     pageSize,
   };
   const list = useMemoryList(query);
-  const scopes = list.data?.scopes ?? [];
-  const total = list.data?.total ?? 0;
+  // An errored list shows only its error: TanStack keeps the last page's rows, and their status badges would stay green.
+  const listData = list.isError ? undefined : list.data;
+  const scopes = listData?.scopes ?? [];
+  const total = listData?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const items = list.data?.items ?? [];
+  const items = listData?.items ?? [];
   const filtersActive = scope !== ALL || status !== ALL || appliedSearch !== '';
 
   // A removed record can leave the current page past the end: go to the last page that exists.
   useEffect(() => {
-    if (list.data && page > totalPages) {
+    if (listData && page > totalPages) {
       setPage(totalPages);
     }
-  }, [list.data, page, totalPages]);
+  }, [listData, page, totalPages]);
 
   function submitSearch(event: FormEvent) {
     event.preventDefault();
@@ -161,10 +163,10 @@ export function MemoryPage() {
         </form>
       </Group>
 
-      {list.isPending && !list.data ? <LoadingState /> : null}
+      {list.isPending && !listData ? <LoadingState /> : null}
       {list.isError ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : null}
 
-      {list.data && items.length === 0 ? (
+      {listData && items.length === 0 ? (
         <EmptyState message={filtersActive ? t('memory.noMatches') : t('memory.empty')} />
       ) : null}
 

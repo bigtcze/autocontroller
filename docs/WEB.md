@@ -19,8 +19,9 @@ first, searchable, with a connected-only filter) and connects them with an API k
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
 otherwise. Overview, Projects and Project detail poll the status and project list every 15 seconds, even while the stream
-is open but silent. Engram state polls every 15 seconds. The project list (names and repositories) and the runtime version
-load once per page view; use Refresh to reload them. A failed status read shows an error with Retry, never a healthy badge,
+is open but silent. Engram state polls every 15 seconds. The project list (names and repositories) polls every 15 seconds on Overview, Projects
+and Project detail, and loads once per page view elsewhere. The runtime version loads once per page view and does not
+poll; Overview's Refresh reloads it. A failed status read shows an error with Retry, never a healthy badge,
 and a failed refresh shows the error rather than the last good values.
 Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
 **Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated

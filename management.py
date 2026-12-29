@@ -2356,7 +2356,8 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
         # The submitted key or code is masked before the message is cut, so no part of it can survive at the cut.
         sent = [body[k] for k in ('key', 'code') if isinstance(body, dict) and isinstance(body.get(k), str)]
         raise _runtime_http_error(exc, (password, *sent, *(v for s in sent for v in _pasted_values(s)))) from None
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+        # HTTPException (IncompleteRead, BadStatusLine) is not an OSError: a runtime killed mid-answer raises it.
         raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from None
     if len(raw) > RUNTIME_MAX_BYTES:
         raise RuntimeUnavailable('runtime answer is too large')

@@ -247,7 +247,8 @@ def project_state(views: dict, *, disabled: bool = False, quota_blocked: bool = 
     backoff_until = _stamp(backoff.get('until'))
     # The retry or backoff that the recovery states report: the checkpoint's own retry while its `until` is still in the
     # future, otherwise the live backoff. An expired retry must not hide a live backoff's reason and next retry.
-    if entry is not None and entry_until > now:
+    # A deferred retry is an external dependency, not recovery evidence, so it never supplies the reason either.
+    if entry is not None and entry_until > now and not entry.get('deferred'):
         pending = (entry_until, entry.get('reason'))
     else:
         pending = (backoff_until, backoff.get('reason'))
