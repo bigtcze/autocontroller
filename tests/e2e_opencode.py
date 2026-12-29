@@ -578,7 +578,10 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         # The pending marker's `started` as the admitted run sees it (the wrapper wrote it before this run spawned).
         'marker_started': _marker_started(os.environ.get('AUTONOMY_CONTROLLER_DB'), project),
     })
-    rc = agent.perform_step(folder, agent.marker_project_dir(project), project, step, title, None)
+    # Read before the step prints: a checkpoint newer than this value is this run's (see decision_split in e2e_agent).
+    checkpointed_before = (agent.read_marker_row(project) or {}).get('session_checkpointed_at') if step.get('decision_split') else None
+    rc = agent.perform_step(folder, agent.marker_project_dir(project), project, step, title, None,
+                            checkpointed_before=checkpointed_before)
     _spawn(folder, directory, sid, late)
     if step.get('root_final'):
         _finish_root(folder, sid, step)

@@ -330,11 +330,9 @@ def main():
                     marker["status"] = "running"
                     marker["session_checkpointed_at"] = time.time()
                     guard_marker.save_marker(marker)
-
-                    guard_api.log(
-                        "Checkpointed root session: "
-                        + session_id
-                    )
+                    # No log line here (issue #334): the child writes its output to this same log while it runs, and a
+                    # line written now can land inside the child's unterminated decision line. The checkpoint is recorded
+                    # in the marker above, and the post-exit path below logs it once the child has finished writing.
 
             except Exception as exc:
                 lookup_error = str(exc)
@@ -387,6 +385,9 @@ def main():
                 + detail
             )
 
+        # The child may have exited with an unterminated last line (issue #334): end that line before this status line,
+        # so the controller's decision line is never glued to it. A bare newline, so the status line stays whole.
+        print(flush=True)
         guard_api.log(
             "CLI returned; waiting for all "
             "project V2 sessions to settle"
