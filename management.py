@@ -681,8 +681,7 @@ def _runtime_health(install_root: Path, record: dict | None) -> str:
     return 'healthy'
 
 
-# Per socket read, not a strict overall limit: a runtime that trickles bytes can run longer. The overall bound is the
-# status or troubleshooting deadline.
+# Per socket read, not a strict overall limit: a runtime that trickles bytes can run longer.
 RUNTIME_PROBE_TIMEOUT = 2
 
 
