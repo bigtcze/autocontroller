@@ -599,7 +599,7 @@ def lifecycle_action(action, args):
         raise ValueError('update_repository must be OWNER/REPOSITORY')
     unit_dir,_bin_dir=unit_and_bin_dirs()
     return lifecycle.update(target,repo,gh=lifecycle.LiveGitHub(),tag=tag,yes=args.yes,environ=os.environ,
-                            health_seconds=args.health_seconds,drain_timeout=args.drain_timeout,unit_dir=unit_dir,
+                            health_seconds=args.health_seconds,unit_dir=unit_dir,
                             enforce_v2_floor=args.install_root is not None,  # plain `update` is unchanged
                             retire_legacy_sessions=args.retire_legacy_sessions,record=args.install_root is None)
 
@@ -781,19 +781,19 @@ def _write_apply(state_dir: Path, status: str, message: str, at: float):
     management._write_private(state_dir / APPLY_RECORD, text)
 
 
-def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=time.sleep,
-                 drain_timeout=lifecycle.DEFAULT_DRAIN_TIMEOUT, health_seconds=30):
-    """`apply`: make reload-requiring config and role changes take effect at a session boundary.
+def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=time.sleep, health_seconds=30):
+    """`apply`: make reload-requiring config and role changes take effect now.
 
     Refuses inside an agent session, confirms (--yes skips), then runs under lifecycle.operation (lifecycle.lock waits,
     onboarding.lock fails fast). Controller running (a live ready.json, or state/controller.lock held, including while it
-    starts or stops; undecidable lock state counts as running): the existing drain + stop, then the existing verified
-    start of runtime and controller. Controller not running: only the runtime is restarted (when active, so roles
-    reload) and the config applies at the next start. Every outcome is recorded in state/apply.json
-    (applying -> applied|failed).
+    starts or stops; undecidable lock state counts as running): the controller is stopped at once, with no drain (#338;
+    a running session is interrupted and its checkpoint kept), then the existing verified start of runtime and
+    controller. Controller not running: only the runtime is restarted (when active, so roles reload) and the config
+    applies at the next start. Every outcome is recorded in state/apply.json (applying -> applied|failed).
     """
     lifecycle.refuse_agent(os.environ if environ is None else environ, 'apply')
-    lifecycle.confirm('apply: drain the running controller at a session boundary, restart it and reload the runtime',
+    lifecycle.confirm('apply: stop the running controller now, without a drain (a running session is interrupted and '
+                      'recovered after the restart), restart it and reload the runtime',
                       yes=yes, ask=ask)
     state_dir = ROOT / 'state'
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -808,8 +808,7 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
             lifecycle.refuse_while_transition_pending(ROOT, 'apply')
             _write_apply(state_dir, 'applying', 'applying', clock())
             began = True
-            message = _apply_under_lock(drain_timeout=drain_timeout, health_seconds=health_seconds,
-                                        sleep=sleep, clock=clock)
+            message = _apply_under_lock(health_seconds=health_seconds, sleep=sleep, clock=clock)
             _write_apply(state_dir, 'applied', message, clock())
     except BaseException as exc:
         if began:
@@ -821,7 +820,7 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
     return message
 
 
-def _apply_under_lock(*, drain_timeout, health_seconds, sleep, clock) -> str:
+def _apply_under_lock(*, health_seconds, sleep, clock) -> str:
     running = lifecycle.controller_running(ROOT) or lifecycle.controller_lock_held(ROOT)
     if not running:
         runtime = lifecycle.unit_state(lifecycle.RUNTIME_UNIT)
@@ -831,14 +830,14 @@ def _apply_under_lock(*, drain_timeout, health_seconds, sleep, clock) -> str:
             return 'runtime restarted to reload roles; the controller is not running, so config applies at its next start'
         return 'the controller is not running and the runtime is inactive; config applies at the next start'
     reasons = []
-    lifecycle._stop_after_drain(ROOT, drain_timeout, sleep, clock)
+    lifecycle._stop_after_drain(ROOT, None, sleep, clock)  # #338: no drain, the controller is stopped at once
     if not lifecycle.verified(ROOT, active=True, health_seconds=health_seconds, sleep=sleep, clock=clock,
                               reasons=reasons):
         lifecycle._stop_unhealthy(ROOT)
         raise lifecycle.LifecycleError('apply restarted the services but they are not healthy: '
                                        + ('; '.join(reasons) or 'health check failed')
                                        + '; the services were stopped; inspect before retrying')
-    return 'controller drained, restarted and verified; config and roles applied'
+    return 'controller stopped, restarted and verified; config and roles applied'
 
 
 def project_status_action(project, *, doctor=False):
@@ -942,7 +941,7 @@ def main():
     parser.add_argument('--recover',action='store_true',help='update/rollback: finish or undo an interrupted version transition (updates/transition.json)')
     parser.add_argument('--retire-legacy-sessions',action='store_true',help='update from a release before V2 with pending V1.1 work. Confirms that those personal OpenCode sessions are STOPPED (stop them there first: a session left running could work on the same checkout). V2 retires the markers at its next start; the personal OpenCode history is not migrated and each task restarts in a new managed session from its checkpoint')
     parser.add_argument('--restore-state',action='store_true',help='rollback only: also put the previous release\'s controller state back from its copy (local work and data since the update is lost)')
-    parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='update/rollback/remove/uninstall: seconds to wait for workers to drain before stopping (default 3600; finite, > 0)')
+    parser.add_argument('--drain-timeout',type=_positive_seconds,default=lifecycle.DEFAULT_DRAIN_TIMEOUT,help='rollback/remove/uninstall/update --recover: seconds to wait for workers to drain before stopping (default 3600; finite, > 0). Ignored by plain update and apply, which stop at once without a drain (#338)')
     args=parser.parse_args()
     os.umask(0o077)
     if args.action=='add' and args.yes and args.url is None:

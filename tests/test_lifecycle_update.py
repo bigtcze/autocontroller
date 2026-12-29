@@ -439,7 +439,7 @@ class World:
 
     def update_kw(self, **extra):
         base = {'gh': self.gh, 'environ': {}, 'yes': True, 'ask': lambda prompt: 'y',
-                'drain_timeout': 60, 'health_seconds': 2, 'check': lambda: True,
+                'health_seconds': 2, 'check': lambda: True,
                 'sleep': self.answering_sleep, 'clock': self.clock,
                 # Fail closed: an offline test never reaches the pinned URL. Fallback tests pass their own stub.
                 'runtime_download': no_network_download,
@@ -525,6 +525,40 @@ class UpdateTest(Base):
         self.assertEqual(self.service.verbs, ['stop', 'start'])
         self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
         self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_READY).exists())
+
+    def test_busy_running_controller_is_stopped_at_once_without_a_drain_request(self):
+        # #338 regression: the running controller has a session that never parks, so no drain.ready is ever written.
+        # A plain update must still stop it at once: no drain.request, no wait for drain.ready, and the stop is issued
+        # while the session is still busy.
+        drain_requests_during_stop = []
+        drain_waits = []
+        original_stop = self.service.stop
+        real_drain = lifecycle_service.drain
+
+        def stop(units=None, before_runtime_stop=None):
+            drain_requests_during_stop.append((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
+            return original_stop(units, before_runtime_stop)
+
+        def busy_sleep(seconds):
+            # A wait while a drain request is live is a wait for workers that never park (the bug this test guards).
+            if (self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists():
+                drain_waits.append(seconds)
+            self.world.clock.sleep(seconds)
+
+        def spy_drain(state_dir, **kw):
+            drain_requests_during_stop.append('drain entered')
+            return real_drain(state_dir, **kw)
+        lifecycle_service.stop_service = stop
+        lifecycle_service.drain = spy_drain
+        self.addCleanup(setattr, lifecycle_service, 'drain', real_drain)
+        self.world.service.verbs.clear()
+        self.update(sleep=busy_sleep)
+        self.assertEqual(self.service.verbs, ['stop', 'start'], 'stopped at once, then started')
+        self.assertEqual(drain_requests_during_stop, [False],
+                         'no drain is entered and no drain.request exists when the stop is issued')
+        self.assertEqual(drain_waits, [], 'an update never waits for drain.ready')
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
 
     def test_drain_request_withdrawn_before_new_service_starts(self):
         seen = {}
@@ -733,16 +767,19 @@ class UpdateTest(Base):
 
     def test_drain_timeout_leaves_service_running_and_request_withdrawn(self):
         # The controller keeps running, so its ready.json must survive the refused drain (#328 review).
+        # Rollback still drains (#338 keeps the drain outside plain update), so this runs through rollback.
+        self.update()
+        self.service.verbs.clear()
         self.world.state_dir.mkdir(parents=True, exist_ok=True)
         (self.world.state_dir / lifecycle_service.CONTROLLER_READY).write_text(json.dumps(good_marker(1000)))
         with self.assertRaisesRegex(lc.LifecycleError, 'did not drain'):
-            self.update(drain_timeout=3, sleep=self.world.clock.sleep)
+            self.rollback(drain_timeout=3, sleep=self.world.clock.sleep)
         self.assertTrue(self.service.active)
         self.assertNotIn('stop', self.service.verbs)
         self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
         self.assertTrue((self.world.state_dir / lifecycle_service.CONTROLLER_READY).exists(),
                         'a running controller keeps its readiness marker when the drain times out')
-        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(self.world.tag(), 'v1.1.0', 'the refused rollback leaves the updated release in place')
 
 
 class V2FloorTest(Base):
@@ -1174,7 +1211,7 @@ class HealthAndRollbackTest(Base):
         self.addCleanup(setattr, lifecycle_service, 'drain', real_drain)
         self.service.verbs.clear()
         with self.assertRaisesRegex(lc.LifecycleError, 'NOT healthy|restored|failed its health check|stop'):
-            self.update(drain_timeout=3600)
+            self.update()
         self.assertEqual(drain_requests, [], 'an activating unit must not enter the drain path')
         self.assertIn('stop', self.service.verbs)
         self.assertEqual(self.world.tag(), 'v1.0.0')
@@ -1831,7 +1868,7 @@ class LegacyUpdateTest(Base):
             return real_stop(*args, **kwargs)
         self.world.service.verbs.clear()
         with mock.patch.object(lifecycle_service, 'stop_service', stop):
-            with self.assertRaisesRegex(lc.LifecycleError, 'became pending while the controller drained') as ctx:
+            with self.assertRaisesRegex(lc.LifecycleError, 'became pending while the update was stopping the controller') as ctx:
                 self.update(**kw)
         self.assertEqual(len(seeded), 1)
         self.assertEqual(self.world.tag(), 'v1.0.0')

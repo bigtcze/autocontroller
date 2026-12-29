@@ -86,7 +86,7 @@ def _write_transition(target: Path, doc: dict):
 
 
 def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
-                from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
+                from_tag: str | None, to_tag: str | None, drain_timeout: float | None, health_seconds: int, check,
                 sleep, clock, ready_timeout: float, unit_dir: Path | None = None, state_source: Path | None = None,
                 legacy_retire: list[dict] | None = None):
     """The one version transition used by update and rollback (D4 steps 1-8).
@@ -96,7 +96,9 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     restored transition never leaves a request for the old release's controller state.
 
     Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
-    verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
+    verify. The stop drains the workers first when `drain_timeout` is a number (rollback); None stops at once with no
+    drain (plain update, #338: a running session is interrupted and its checkpoint is kept).
+    Success: record committing, commit_swap (incoming becomes previous), history, remove record.
     Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
 
     #127 V2 (item 3): `unit_dir` is the user unit directory of this install. With it, the units the NEW tree declares

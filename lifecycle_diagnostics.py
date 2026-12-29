@@ -65,7 +65,7 @@ def diagnose(target: Path, *, unit_dir: Path, bin_dir: Path) -> tuple[list[str],
         # S2: a request counts only while its updater holds lifecycle.lock. Without the lock it is
         # stale: the controller ignores it, and a human must remove it.
         if lifecycle_base._lifecycle_lock_held(target / lifecycle_base.LIFECYCLE_LOCK):
-            warnings.append('state/drain.request exists and an update holds lifecycle.lock: workers are draining')
+            warnings.append('state/drain.request exists and an operation holds lifecycle.lock: workers are draining')
         else:
             failures.append(f'stale state/drain.request (no operation holds lifecycle.lock): '
                             f'remove it with: rm {request}')
@@ -231,7 +231,7 @@ NEXT_STEP_BY_PROBLEM = {
     'pending marker: guard liveness unknown': 'check /proc for the guard pid before acting',
     'unsafe process group recorded': 'the controller clears it once the group is gone; no new task starts until then',
     'memory interrupt pending': 'the controller applies the memory interrupt on its next pass',
-    'live drain request': 'wait for the update or rollback to finish; the drain is withdrawn afterwards',
+    'live drain request': 'wait for the rollback, recover, remove or uninstall to finish; the drain is withdrawn afterwards',
     'malformed recovery request': 'the controller rejects and removes it on its next pass; resubmit with autocontroller recover',
 }
 

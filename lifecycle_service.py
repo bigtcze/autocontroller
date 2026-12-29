@@ -421,9 +421,12 @@ class StopRefused(lifecycle_base.LifecycleError):
 
 # Drain covers only the stop: the request is withdrawn before the new service starts,
 # otherwise the new workers would see the request and park at boot.
-def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time.monotonic, units=None,
+def _stop_after_drain(target: Path, timeout: float | None, sleep=time.sleep, clock=time.monotonic, units=None,
                       before_runtime_stop=None):
     """Drain running workers, then stop the unit. Returns whether it was running (so it is restarted).
+
+    `timeout` None means no drain: the unit is stopped at once, with running sessions interrupted, and no drain request
+    is written. Plain update and apply use this (#338). rollback, recover, remove and uninstall pass a timeout.
 
     S4: `stop` is always issued, even when the unit reads as inactive. A unit that is starting or
     reloading can read as not running yet still hold files open, so the stop is never skipped.
@@ -436,7 +439,7 @@ def _stop_after_drain(target: Path, timeout: float, sleep=time.sleep, clock=time
     active = needs_stop(state)
     kwargs = {} if before_runtime_stop is None else {'before_runtime_stop': _refusing(before_runtime_stop)}
     try:
-        if can_drain(state):
+        if timeout is not None and can_drain(state):
             # N1: only a really running controller is drained. activating (auto-restart wait) or a unit
             # with no MainPID has no workers to park, so waiting for them would only stall for the timeout.
             with drain(target / 'state', timeout=timeout, sleep=sleep, clock=clock):

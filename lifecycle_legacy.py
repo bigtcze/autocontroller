@@ -44,9 +44,9 @@ def _legacy_retirement_plan(target: Path, before: str | None, to_tag: str, retir
 
 
 def _refuse_unconfirmed_legacy_markers(target: Path, before: str | None, confirmed: list[dict] | None) -> None:
-    """The check of _legacy_retirement_plan again, after the drain and stop (#127 V2 2d).
+    """The check of _legacy_retirement_plan again, after the controller stop (#127 V2 2d).
 
-    A cycle that started after the plan can leave a pending V1.1 marker behind when the drain stops the controller. V2
+    A cycle that started after the plan can leave a pending V1.1 marker behind when the update stops the controller. V2
     could never observe or finish that session. The operator did not confirm that it is stopped, so it is refused and
     not added to the request. The identity is the one the request records: a marker that changed since counts as new.
     """
@@ -59,7 +59,7 @@ def _refuse_unconfirmed_legacy_markers(target: Path, before: str | None, confirm
         listed = ', '.join(f"{c['name']} (session {c['session_id'] or 'title ' + str(c.get('title') or 'unknown')})"
                            for c in new)
         raise lifecycle_base.LifecycleError(
-            f'update refused after the stop: V1.1 session(s) for {listed} became pending while the controller drained. '
+            f'update refused after the stop: V1.1 session(s) for {listed} became pending while the update was stopping the controller. '
             'The installed release was not changed. Rerun the update when those tasks have finished, or stop those '
             'sessions in your personal OpenCode and rerun with --retire-legacy-sessions.')
 

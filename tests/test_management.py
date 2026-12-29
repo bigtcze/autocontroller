@@ -1226,15 +1226,66 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertIn('not healthy', record['message'])
         self.assertIn(('unhealthy',), self.calls)
 
-    def test_drain_timeout_records_failed_with_the_lifecycle_message(self):
+    def test_stop_refusal_records_failed_with_the_lifecycle_message(self):
+        # #338: apply no longer drains, so it has no drain timeout to fail on. A refusal from the stop itself is still
+        # recorded as failed with its message, and the stop is asked for with no drain (timeout None).
         import json as _json
         import lifecycle
         result = self.run_apply(running=True, runtime_active=True,
-                                drain_raises=lifecycle.LifecycleError('controller did not drain'))
+                                drain_raises=lifecycle.LifecycleError('controller stop refused'))
         self.assertIsInstance(result, lifecycle.LifecycleError)
+        self.assertIn(('stop_after_drain', None), self.calls, 'apply stops with no drain')
         record = _json.loads(self.record.read_text(encoding='utf-8'))
         self.assertEqual(record['status'], 'failed')
-        self.assertIn('did not drain', record['message'])
+        self.assertIn('stop refused', record['message'])
+
+    def test_busy_running_controller_is_stopped_at_once_without_a_drain_request(self):
+        # #338 regression: the controller runs a session that never parks (its workers stay busy, so no drain.ready
+        # would ever appear). Apply must stop it at once: no drain request is written, nothing waits for drain.ready,
+        # and the stop is issued while the session is still busy.
+        from unittest import mock
+        import lifecycle_base
+        import lifecycle_service
+        state = self.root / 'state'
+        (state / 'ready.json').write_text('{}', encoding='utf-8')
+        busy = {'session_busy': True, 'stop_while_busy': False, 'drain_requests': 0, 'waits': 0}
+        calls = []
+
+        def fake_stop(units=None, before_runtime_stop=None):
+            calls.append('stop')
+            # The session never parks: it is busy when the stop is issued, and the stop does not wait for it.
+            busy['stop_while_busy'] = busy['session_busy']
+
+        def fake_drain(state_dir, **kw):  # must never run for a plain apply
+            busy['drain_requests'] += 1
+            raise AssertionError('apply must not request a drain')
+
+        def fake_sleep(seconds):
+            busy['waits'] += 1  # a wait that could only end with drain.ready: the test fails if one is ever taken
+
+        runtime = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 1, 'NRestarts': 0}
+        controller = {'ActiveState': 'active', 'SubState': 'running', 'MainPID': 2, 'NRestarts': 0}
+
+        def unit_state(unit=lifecycle_service.UNIT, timeout=None):
+            return controller if unit == lifecycle_service.UNIT else runtime
+
+        with mock.patch.object(self.onboarding, 'ROOT', self.root), \
+             mock.patch.object(lifecycle_base, 'agent_markers', return_value=[]), \
+             mock.patch.object(self.onboarding.lifecycle, 'controller_running', return_value=True), \
+             mock.patch.object(self.onboarding.lifecycle, 'controller_lock_held', return_value=False), \
+             mock.patch.object(lifecycle_service, 'unit_state', unit_state), \
+             mock.patch.object(lifecycle_service, 'stop_service', fake_stop), \
+             mock.patch.object(lifecycle_service, 'start_service', lambda units=None: True), \
+             mock.patch.object(lifecycle_service, 'drain', fake_drain), \
+             mock.patch.object(self.onboarding.lifecycle, 'verified', lambda *a, **k: True), \
+             mock.patch.object(lifecycle_service, '_forget_readiness', lambda t: None):
+            message = self.onboarding.apply_action(yes=True, environ={}, clock=lambda: 100.0, sleep=fake_sleep)
+        self.assertIn('restarted and verified', message)
+        self.assertEqual(calls, ['stop'], 'the stop is issued once, with no drain in front of it')
+        self.assertTrue(busy['stop_while_busy'], 'the stop starts while the session is still busy')
+        self.assertEqual(busy['drain_requests'], 0)
+        self.assertEqual(busy['waits'], 0, 'apply never waits for drain.ready')
+        self.assertFalse((state / lifecycle_service.DRAIN_REQUEST).exists())
 
     def test_apply_record_is_private_and_schema_versioned(self):
         import stat
