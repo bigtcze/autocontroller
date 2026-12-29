@@ -53,7 +53,8 @@ def _runtime_get(url: str, password: str, path: str, budget: list, deadline: flo
         with opener.open(request, timeout=timeout) as response:
             doc = json.loads(response.read(1024 * 1024).decode('utf-8'))
     # HTTPException (IncompleteRead, BadStatusLine) is not an OSError: a runtime killed mid-answer raises it.
-    except (urllib.error.URLError, OSError, TimeoutError, ValueError, UnicodeDecodeError, http.client.HTTPException) as exc:
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError, UnicodeDecodeError, RecursionError,
+            http.client.HTTPException) as exc:
         raise _ActivityUnknown(exc.__class__.__name__) from None
     data = doc.get('data') if isinstance(doc, dict) else None
     if not isinstance(data, dict):

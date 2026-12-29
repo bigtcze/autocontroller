@@ -17,9 +17,9 @@ or `Unknown`; only Healthy is green) once the unit is active, and the unit state
 restarted automatically in the last 24 hours, as a separate notice. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
-states come from the status snapshot: they update from the live event stream when it is delivering, and every 15 seconds
-otherwise. Overview, Projects and Project detail poll the status and project list every 15 seconds, even while the stream
-is open but silent. Engram state polls every 15 seconds. The project list (names and repositories) polls every 15 seconds on Overview, Projects
+states come from the status snapshot: they update from the live event stream when it is delivering. Overview, Projects and
+Project detail also poll the status and project list every 15 seconds, including while the stream is open but silent.
+Engram state polls every 15 seconds. The project list (names and repositories) polls every 15 seconds on Overview, Projects
 and Project detail, and loads once per page view elsewhere. The runtime version loads once per page view and does not
 poll; Overview's Refresh reloads it. A failed status read shows an error with Retry, never a healthy badge,
 and a failed refresh shows the error rather than the last good values.

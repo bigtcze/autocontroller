@@ -105,6 +105,10 @@ class RuntimeKilledMidAnswerTest(unittest.TestCase):
                 self._serve(reply)
                 self.assertIsNone(lifecycle_liveness.session_active({"session_id": "ses_root"}, self.root))
 
+    def test_too_deeply_nested_answer_is_not_confirmed_by_the_activity_probe(self):
+        self._serve(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + b"[" * 100_000)
+        self.assertIsNone(lifecycle_liveness.session_active({"session_id": "ses_root"}, self.root))
+
     def test_truncated_answer_makes_the_runtime_unhealthy(self):
         for name, reply in TRUNCATED_ANSWERS.items():
             with self.subTest(answer=name):
