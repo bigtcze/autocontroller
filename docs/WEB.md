@@ -239,8 +239,9 @@ did not report is shown as **Unknown**; no value is guessed or defaulted. A sear
 provider filter narrow the list. The last refresh time is shown.
 
 **Refresh catalog** asks the runtime for the current models. A refresh that finds the runtime stopped or not ready (no
-answer, a 5xx, a 404, an oversized answer, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
-the stored catalog is left unchanged. An empty catalog explains that and offers the refresh. While the database is `pending_migration`, an empty catalog says the migration is pending instead and offers no refresh, because the refresh is refused until the migration.
+answer, a 5xx, an oversized answer, or a malformed model list) returns `runtime_unavailable` (503). A reachable runtime whose
+model list is not loaded yet (a 404 or an empty list) returns `runtime_not_ready` (503). The page says the cached catalog is
+still in use for either code, and the stored catalog is left unchanged. An empty catalog explains that and offers the refresh. While the database is `pending_migration`, an empty catalog says the migration is pending instead and offers no refresh, because the refresh is refused until the migration.
 
 **Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
 they come from the runtime. Two modes:
@@ -717,7 +718,7 @@ Environment connections are read-only here. While a version transition is pendin
   removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
   metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
   `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer from a reachable runtime) is `503 runtime_not_ready`,
-  not "not reachable" (#301), and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
+  not "not reachable" (#301), and leaves the catalog untouched. A runtime that does not answer, or a malformed list, is `503 runtime_unavailable`. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
   (else 409 `refused`) and a variant that the model lists (else 422 `invalid_settings` naming the supported ids).
   `PUT providers/{id}/models/{model_id}` adds or changes one model of a custom provider: either full metadata (`name`,
   `limit`, `capabilities`, optional `cost` and `reasoning_efforts`, openai-compatible only) or `alias_of: 'provider/model'`,

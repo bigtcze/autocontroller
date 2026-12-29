@@ -3,7 +3,7 @@ export const en = {
   app: {
     name: 'AutoController',
     // #301: the controller has not migrated controller.db to this release yet (a stopped upgraded install).
-    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it and import your agent roles. Until then, agent role and model catalog changes are refused. Provider and other settings still save.',
+    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it. Until then, agent role and model catalog changes are refused. Provider and other settings still save.',
     migrationFailed: 'The controller failed to start, so the database has not been migrated and agent role and model catalog changes are refused. Check the Logs page or run `journalctl --user -u autocontroller.service` on the host for the error. Fix the cause, then run `autocontroller start` again.',
   },
   nav: {

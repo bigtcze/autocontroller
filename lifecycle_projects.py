@@ -144,8 +144,9 @@ def _project_views(store: storage.Store, name: str) -> dict:
 # (tests/test_lifecycle_status: a schema-4 read never migrates). Status must never migrate; the controller does.
 STATUS_MIN_SCHEMA = 3
 
-PENDING_MIGRATION_LINE = ('controller.db pending migration: the upgrade stopped before the controller migrated the database; '
-                          'run `autocontroller start` to migrate it and import the roles')
+# Only the schema 1 upgrade imports the roles (the Oh My OpenCode Slim config); every older schema just migrates.
+PENDING_MIGRATION_LINE = ('controller.db pending migration: its schema is older than this release, so it is not yet '
+                          'migrated; run `autocontroller start` to migrate it')
 
 
 def database_state(db_path: Path) -> str:
@@ -173,10 +174,10 @@ def database_state(db_path: Path) -> str:
 
 
 def _open_status_store(db_path: Path, *, allow_pending: bool = False):
-    """(Store, None) for a current, readable controller.db, else (None, problem).
+    """(Store, None) for a readable controller.db the readers can query, else (None, problem).
 
-    problem is 'not activated yet', 'pending migration' (a database older than this release: a stopped upgraded
-    install until the controller's locked activation migrates it; readers must not query the old shape) or
+    problem is 'not activated yet', 'pending migration' (a schema below STATUS_MIN_SCHEMA: readers must not query the
+    old shape, so the controller's locked activation migrates it first; a schema 3..7 is read, not refused) or
     'unreadable'. `allow_pending` is for the one reader that must see the old schema: the v1.x update's legacy
     marker check, which runs before anything is stopped.
     """

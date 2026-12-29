@@ -4303,18 +4303,19 @@ def models_list(install_root: Path) -> dict:
 def models_refresh(install_root: Path) -> dict:
     """POST models/refresh: read the live runtime's model list and replace the persisted catalog atomically.
 
-    A cold runtime (no answer, a 404 or an empty list) is RuntimeUnavailable and leaves the catalog untouched. Only
-    model_catalog is written; the managed config and the roles are not changed."""
+    A reachable runtime whose model list is not loaded yet (a 404 or an empty list) is RuntimeNotReady (runtime_not_ready,
+    #301). A runtime that does not answer, or a malformed list, is RuntimeUnavailable. Both leave the catalog untouched.
+    Only model_catalog is written; the managed config and the roles are not changed."""
     import managed_runtime
     try:
         doc = runtime_call(install_root, 'GET', MODEL_LIST_PATH)
     except NotFound as exc:
-        raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry') from exc
+        raise RuntimeNotReady('the runtime model catalog is not ready yet; retry') from exc
     items = doc.get('data') if isinstance(doc, dict) else None
     if not isinstance(items, list):
         raise RuntimeUnavailable('runtime model list is malformed')
     if not items:
-        raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry')
+        raise RuntimeNotReady('the runtime model catalog is not ready yet; retry')
     # The managed config is read and the catalog replaced under the provider write lock, so a provider write cannot
     # change the declared models between the read and the replace. The runtime GET above stays outside the lock.
     with _provider_write_lock():

@@ -9,9 +9,12 @@ import { Notice } from '../components/Notice';
 import { displayValue, formatFlag, formatModalities, lastRefreshedAt, matchesModel, scopedModels } from '../components/modelUtils';
 import { ModelEditor } from '../components/ModelEditor';
 
-/** A refresh that found the runtime down or not ready (503). The stored catalog is unchanged. */
+/**
+ * A refresh that found the runtime down (runtime_unavailable) or reachable but still loading its model list
+ * (runtime_not_ready, #301). Both are 503 and both leave the stored catalog unchanged.
+ */
 function runtimeDown(error: unknown): boolean {
-  return error instanceof ApiError && error.code === 'runtime_unavailable';
+  return error instanceof ApiError && (error.code === 'runtime_unavailable' || error.code === 'runtime_not_ready');
 }
 
 /**

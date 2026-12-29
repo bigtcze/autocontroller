@@ -237,9 +237,11 @@ NEXT_STEP_BY_PROBLEM = {
 
 
 def _unavailable(base: dict, problem: str) -> dict:
-    """Fill the full diagnostics shape when controller.db is missing or unreadable: every key present, evidence unknown.
+    """Fill the full diagnostics shape when controller.db is missing, pending a migration or unreadable: every key
+    present, evidence unknown.
 
-    ``problem`` is 'not activated yet' (no problem: nothing is activated) or 'unreadable' (a doctor problem).
+    ``problem`` is 'not activated yet' (no problem: nothing is activated), 'pending migration' (no problem: a stopped
+    upgrade that is not migrated yet, #301) or 'unreadable' (a doctor problem).
     """
     unknown = f'unknown (controller.db {problem})'
     absent = problem == 'not activated yet'
@@ -257,7 +259,7 @@ def _unavailable(base: dict, problem: str) -> dict:
         recovery=None,
     )
     if pending:  # #301: an upgraded install that has not started yet; not corruption
-        base['next_step'] = 'controller.db is pending migration; run `autocontroller start` to migrate it and import the roles'
+        base['next_step'] = 'controller.db is pending migration; run `autocontroller start` to migrate it'
     else:
         base['next_step'] = ('no controller.db yet; start autocontroller once to activate it' if absent
                              else NEXT_STEP_BY_PROBLEM['controller.db unreadable'])

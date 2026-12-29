@@ -69,14 +69,15 @@ controller first starts. Until then the database is a **pending migration**, not
   too old to read shows them as `unknown`. They never report "unreadable" or "corrupt" for this, and they never return
   an error for it.
 - `autocontroller start` starts the runtime, then the controller. The controller's locked activation performs the
-  schema migration and the one-time role import, and then the views read normal state. The update takes the rollback
-  snapshot before it installs, not at activation. No other command migrates the database.
+  schema migration, and then the views read normal state. Only an upgrade from schema 1 also imports the roles, once.
+  The update takes the rollback snapshot before it installs, not at activation. No other command migrates the database.
 - If the locked activation raises an error during the migration, the controller exits 70 (its fatal path, with no
-  readiness and no workers), systemd retries it, and the database stays unmigrated. A failure before activation starts
+  readiness and no workers), systemd retries it, and the database stays pending: a failure partway through the
+  migration chain leaves an intermediate schema, which is still pending, not fully migrated. A failure before activation starts
   (for example the storage check) exits 2 instead; the web console shows the same failed-start error for either exit,
   because it reflects the unit state, not the exit code. The error says the controller failed to start and the database
-  has not been migrated, with the Logs page and `journalctl --user -u autocontroller.service` as the places to look. Fix the cause,
-  then run `autocontroller start` again.
+  has not been migrated, with the Logs page and `journalctl --user -u autocontroller.service` as the places to look.
+  Fix the cause, then run `autocontroller start` again.
 - While the database is pending, agent role and model catalog changes are refused. Provider and other settings still
   save.
 - A stopped upgraded install stays stopped after the upgrade, and it runs no workers for the web console. Only the

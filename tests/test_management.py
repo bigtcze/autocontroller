@@ -2859,9 +2859,19 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         self.assertEqual(self.refresh(), {'refreshed': 1, 'source': 'runtime'})
         self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'])
         self.catalog_rows = []
+        # A reachable runtime that is still loading its model list (an empty list) is the cold start: runtime_not_ready
+        # (503), not "not reachable" (#301). A 404 from the same reachable runtime is the same cold start.
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
-            with self.assertRaises(mgmt.RuntimeUnavailable):
+            with self.assertRaises(mgmt.RuntimeNotReady):
                 mgmt.models_refresh(self.root)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=mgmt.NotFound('no catalog yet')):
+            with self.assertRaises(mgmt.RuntimeNotReady):
+                mgmt.models_refresh(self.root)
+        # A malformed list is not a cold start: it stays runtime_unavailable.
+        with mock.patch.object(mgmt, 'runtime_call', return_value={'data': 'not-a-list'}):
+            with self.assertRaises(mgmt.RuntimeUnavailable) as malformed:
+                mgmt.models_refresh(self.root)
+        self.assertNotIsInstance(malformed.exception, mgmt.RuntimeNotReady)
         self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'],
                          'a cold empty answer never clears the cache')
         # The declared models of a managed custom provider are kept even when the runtime does not list them (the managed
