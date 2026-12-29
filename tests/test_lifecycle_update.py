@@ -137,10 +137,13 @@ class FakeService:
             return {'ActiveState': 'active', 'SubState': 'running', 'MainPID': self.pid, 'NRestarts': self.restarts}
         return {'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': 0, 'NRestarts': self.restarts}
 
-    def stop(self, units=None):
+    def stop(self, units=None, before_runtime_stop=None):
         # `units` is the unit set of the tree being stopped (#127 2b). The fake models only the controller's state.
+        # The hook (#328) runs after the controller stop, as in lifecycle_service.stop_service.
         self.verbs.append('stop')
         self.active = False
+        if before_runtime_stop is not None:
+            before_runtime_stop()
 
     def start(self, units=None) -> bool:
         self.verbs.append('start')
@@ -729,11 +732,16 @@ class UpdateTest(Base):
         self.assertEqual(link.read_text(), 'someone else\n')
 
     def test_drain_timeout_leaves_service_running_and_request_withdrawn(self):
+        # The controller keeps running, so its ready.json must survive the refused drain (#328 review).
+        self.world.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.world.state_dir / lifecycle_service.CONTROLLER_READY).write_text(json.dumps(good_marker(1000)))
         with self.assertRaisesRegex(lc.LifecycleError, 'did not drain'):
             self.update(drain_timeout=3, sleep=self.world.clock.sleep)
         self.assertTrue(self.service.active)
         self.assertNotIn('stop', self.service.verbs)
         self.assertFalse((self.world.state_dir / lifecycle_service.DRAIN_REQUEST).exists())
+        self.assertTrue((self.world.state_dir / lifecycle_service.CONTROLLER_READY).exists(),
+                        'a running controller keeps its readiness marker when the drain times out')
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
 

@@ -930,7 +930,7 @@ def main():
     parser.add_argument('subject',nargs='?',help='memory: "inspect" (read-only)')
     parser.add_argument('--query',help='memory inspect: one read-only search of the project memory')
     parser.add_argument('--shared',action='store_true',help='memory inspect: search the shared scope instead')
-    parser.add_argument('--force',action='store_true',help='remove: allow removing a project with an in-flight cycle (state files are kept)')
+    parser.add_argument('--force',action='store_true',help='remove: allow removing a project with an in-flight cycle (state files are kept; its owned session is interrupted first, #328)')
     parser.add_argument('--delete-local-data',action='store_true',help='remove: also delete the clean, fully pushed checkout and its state/projects entry')
     parser.add_argument('--yes',action='store_true',help='skip the confirmation prompt (add/update/rollback/uninstall/apply)')
     parser.add_argument('--add-ruleset',action='store_true',help='add: consent to the required-check ruleset when the default branch does not enforce it')

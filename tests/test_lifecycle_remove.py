@@ -53,11 +53,14 @@ class RemoveBase(unittest.TestCase):
         self.checkout = self.repositories / 'demo-1234'
         self.make_checkout()
         self.calls: list[tuple] = []
+        self.order: list[str] = []  # the systemctl stop order, as the real stop_service issues it
         self.service = FakeService(self.world.install)
         # The service-state names are read by lifecycle_service's own functions: patch the owner.
         saved = {n: getattr(lifecycle_service, n) for n in ('systemctl', 'service_active', 'unit_state', 'stop_service',
                                                             'start_service')}
         self.addCleanup(lambda: [setattr(lifecycle_service, n, v) for n, v in saved.items()])
+        self.real_stop_service = saved['stop_service']
+        self.real_start_service = saved['start_service']
         lifecycle_service.service_active = self.service.is_active
         lifecycle_service.unit_state = self.service.unit_state  # N1: no fixture may reach the real systemctl show
         lifecycle_service.stop_service = self.service.stop
@@ -87,10 +90,13 @@ class RemoveBase(unittest.TestCase):
         finally:
             store.close()
 
-    def fake_systemctl(self, *verb, timeout=120):
+    def fake_systemctl(self, *verb, timeout=120, unit=lifecycle_service.UNIT):
         self.calls.append(verb)
         if verb == ('disable', '--now'):
             self.service.active = False
+        if verb in (('stop',), ('start',)):
+            # The real stop_service and start_service issue these for the controller and the runtime unit; record each.
+            self.order.append(f'{verb[0]}-{"controller" if unit == lifecycle_service.UNIT else "runtime"}')
         return 0
 
     def make_checkout(self, *, push=True):
@@ -475,6 +481,132 @@ class MarkBeforeDeleteTest(RemoveBase):
         self.assertIsNotNone(self.project_row()['removed_at'])
 
 
+class ForcedRemovalInterruptTest(RemoveBase):
+    """#328: a forced removal interrupts the owned session (wrapper --interrupt-owned) between the controller stop and
+    the runtime stop. Without a marker nothing is called; an unconfirmed interrupt refuses with nothing changed."""
+
+    def setUp(self):
+        super().setUp()
+        self.wrapper_calls: list[tuple] = []
+        self.wrapper_rc = 0
+        self.wrapper_raise = None
+
+        def fake_run(argv, **kw):
+            self.wrapper_calls.append((argv, kw))
+            self.order.append('interrupt')
+            if self.wrapper_raise is not None:
+                raise self.wrapper_raise
+            return subprocess.CompletedProcess(argv, self.wrapper_rc, stdout='', stderr='interrupt refused')
+        patcher = mock.patch.object(lifecycle_removal.subprocess, 'run', side_effect=fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The product stop and start run for real (#328 review): RemoveBase swapped them for FakeService, whose own copy
+        # of the ordering would keep passing if the hook call were deleted from lifecycle_service.stop_service.
+        # Only the process boundary is faked: systemctl (recorded by fake_systemctl) and unit_state (FakeService).
+        lifecycle_service.stop_service = self.real_stop_service
+        lifecycle_service.start_service = self.real_start_service
+
+    def marker_row(self):
+        store = storage.Store(self.db, readonly=True)
+        try:
+            return store.load_marker('demo-1234')
+        finally:
+            store.close()
+
+    def test_forced_removal_with_a_marker_interrupts_between_the_controller_and_runtime_stop(self):
+        self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        self.remove(force=True)
+        self.assertEqual(self.order, ['stop-controller', 'interrupt', 'stop-runtime'])
+        self.assertEqual(len(self.wrapper_calls), 1)
+        argv, kw = self.wrapper_calls[0]
+        self.assertEqual(argv[1:], [str(self.world.install / 'opencode-project-safe.py'), '--interrupt-owned'])
+        self.assertEqual(kw['cwd'], str(self.checkout))
+        self.assertEqual(kw['timeout'], lifecycle_removal.INTERRUPT_TIMEOUT)
+        self.assertEqual(kw['env']['AUTONOMY_PROJECT_ROOT'], str(self.checkout))
+        self.assertEqual(kw['env']['AUTONOMY_PROJECT_NAME'], 'demo-1234')
+        self.assertEqual(kw['env']['AUTONOMY_OPENCODE'], str(self.world.install / 'managed_runtime.py'))
+        self.assertEqual(kw['env']['AUTONOMY_CONTROLLER_DB'], str(self.db))
+        self.assertEqual(self.config()['projects'], [])
+
+    def test_a_home_relative_directory_is_resolved_as_the_controller_resolves_it(self):
+        # controller_state resolves cfg['directory'] with expanduser().resolve(); the wrapper gets the resolved path.
+        self.write_config([self.project(directory='~/repositories/demo-1234')])
+        self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        with mock.patch.dict(os.environ, {'HOME': str(self.base)}):
+            self.remove(force=True)
+        argv, kw = self.wrapper_calls[0]
+        self.assertEqual(kw['cwd'], str(self.checkout))
+        self.assertEqual(kw['env']['AUTONOMY_PROJECT_ROOT'], str(self.checkout))
+
+    def test_without_a_marker_no_wrapper_call_is_made(self):
+        self.seed_task(checkpoint={'phase': 'ci'})  # an unfinished task with no execution row is not a session
+        self.remove(force=True)
+        self.assertEqual(self.wrapper_calls, [])
+        self.assertEqual(self.config()['projects'], [])
+
+    def test_unconfirmed_interrupt_refuses_with_nothing_changed_and_restores_the_service(self):
+        # rc 2 (refused) and a timeout are the two ways the interrupt is not confirmed; both must refuse the same way.
+        cases = (
+            ('rc', {'wrapper_rc': 2}, 'did not confirm'),
+            ('timeout', {'wrapper_raise': subprocess.TimeoutExpired(['x'], lifecycle_removal.INTERRUPT_TIMEOUT)},
+             'could not be interrupted'),
+        )
+        for label, setup, message in cases:
+            with self.subTest(failure=label):
+                self.wrapper_rc = setup.get('wrapper_rc', 0)
+                self.wrapper_raise = setup.get('wrapper_raise')
+                self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+                config_before = (self.world.install / 'config.json').read_bytes()
+                with self.assertRaisesRegex(lc.LifecycleError, message) as ctx:
+                    self.remove(force=True)
+                self.assertIn('autocontroller start', str(ctx.exception))
+                self.assertEqual((self.world.install / 'config.json').read_bytes(), config_before)
+                self.assertIsNone(self.project_row()['removed_at'], 'the rows are not marked removed')
+                self.assertIsNotNone(self.marker_row(), 'the marker is kept')
+                self.assertNotIn('stop-runtime', self.order, 'the runtime is not stopped')
+                self.assertNotIn(('disable', '--now'), self.calls, 'no unit is disabled')
+                # The real start_service ran after the refused stop: the runtime first, then the controller.
+                self.assertEqual(self.order, ['stop-controller', 'interrupt', 'start-runtime', 'start-controller'])
+                self.assertTrue(self.service.active, 'the previously active service is started again')
+                self.order.clear()
+                self.wrapper_rc, self.wrapper_raise = 0, None
+
+    def test_unreadable_controller_db_under_force_refuses_and_restores_the_service(self):
+        # The marker is read after the controller stop (the drain may have created one), so an unreadable database is
+        # decided there: no wrapper call, the runtime is not stopped, and the service is started again.
+        (self.world.install / 'state' / storage.DB_NAME).write_bytes(b'not a sqlite database')
+        with self.assertRaisesRegex(lc.LifecycleError, 'controller.db is unreadable'):
+            self.remove(force=True)
+        self.assertEqual(self.wrapper_calls, [])
+        self.assertEqual(self.order, ['stop-controller', 'start-runtime', 'start-controller'],
+                         'the runtime is never stopped; the service is started again')
+        self.assertTrue(self.service.active, 'the previously active service is started again')
+        self.assertEqual(len(self.config()['projects']), 1)
+
+    def test_marker_appearing_during_the_drain_is_interrupted_before_the_runtime_stop(self):
+        def marker_appears(seconds):
+            self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        self.world.on_sleep = marker_appears
+        try:
+            self.remove(force=True)
+        finally:
+            self.world.on_sleep = None
+        self.assertEqual(len(self.wrapper_calls), 1)
+        self.assertEqual(self.config()['projects'], [])
+
+    def test_without_force_a_marker_appearing_during_the_drain_is_refused_and_never_interrupted(self):
+        def marker_appears(seconds):
+            self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        self.world.on_sleep = marker_appears
+        try:
+            with self.assertRaisesRegex(lc.LifecycleError, 'started an in-flight cycle while draining'):
+                self.remove()
+        finally:
+            self.world.on_sleep = None
+        self.assertEqual(self.wrapper_calls, [])
+        self.assertTrue(self.service.active)
+
+
 class RecheckAfterDrainTest(RemoveBase):
     """B5: the drain runs between confirmation and the config write; a change during it must refuse."""
 
@@ -527,6 +659,31 @@ class RecheckAfterDrainTest(RemoveBase):
         self.assertTrue(self.checkout.is_dir(), 'the checkout must not be deleted')
         self.assertTrue(self.service.active, 'the service must be restarted when it was active')
         self.assertEqual(self.project_row()['removed_at'], None, 'the rows are not marked removed')
+
+    def test_force_delete_local_data_refuses_a_marker_that_starts_during_the_drain_without_interrupting(self):
+        # #328: the marker is the case the interrupt would act on. Under --delete-local-data the re-check refuses it, and
+        # the hook does not run first, so no wrapper call is made and the checkout is kept. Only the wrapper call is
+        # recorded; git (the checkout check) runs for real.
+        def marker_appears(seconds):
+            self.seed_task(marker={'title': 'demo issue 1', 'status': 'running'})
+        real_run = subprocess.run
+        wrapper_calls: list[list] = []
+
+        def spy(argv, *a, **kw):
+            if '--interrupt-owned' in argv:
+                wrapper_calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+            return real_run(argv, *a, **kw)
+        self.world.on_sleep = marker_appears
+        try:
+            with mock.patch.object(lifecycle_removal.subprocess, 'run', side_effect=spy):
+                with self.assertRaisesRegex(lc.LifecycleError, 'in-flight cycle while draining'):
+                    self.remove(force=True, delete_local_data=True)
+        finally:
+            self.world.on_sleep = None
+        self.assertEqual(wrapper_calls, [], 'a marker is refused, never interrupted, under --delete-local-data')
+        self.assertTrue(self.checkout.is_dir(), 'the checkout is kept')
+        self.assertEqual(len(self.config()['projects']), 1, 'config must not be written')
 
     def test_force_without_local_data_still_removes_under_a_cycle_that_starts_during_the_drain(self):
         # The post-drain refusal is scoped to --delete-local-data; plain --force keeps its documented behaviour.

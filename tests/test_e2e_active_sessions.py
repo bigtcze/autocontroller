@@ -587,6 +587,28 @@ class InterruptOwnedTests(ActiveSessionBase):
         self.assertEqual(set(interrupts), {'ses_owned', 'ses_owned_child', 'ses_owned_grandchild'})
         self.assertNotIn('ses_foreign', interrupts)
 
+    def test_forced_removal_helper_interrupts_the_owned_root_through_the_real_wrapper(self):
+        # #328: lifecycle_removal.interrupt_owned_for_removal builds the env and argv the controller uses. Run it with the
+        # real launcher as the install's wrapper: the owned root is interrupted and the foreign session is not.
+        import lifecycle_removal
+        self.seed_marker('ses_removed')
+        self.seed_root('ses_removed', active_polls=-1)
+        self.world.seed_opencode_session('ses_foreign', title='someone else', directory=self.checkout,
+                                         active_polls=-1)
+        install = self.tmp / 'install'
+        (install / 'state').mkdir(parents=True)
+        # The install's wrapper is the real one (the launcher that loads it by path); the managed launcher is the world's
+        # OpenCode shim. The helper derives both from the install directory, as it does in production.
+        install.joinpath('opencode-project-safe.py').symlink_to(ew.REAL_WRAPPER)
+        install.joinpath('managed_runtime.py').symlink_to(self.world.opencode)
+        (install / 'state' / storage.DB_NAME).symlink_to(self.world.state / storage.DB_NAME)
+        env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'HOME': str(self.tmp)}
+        lifecycle_removal.interrupt_owned_for_removal(install, 'example-owner/alpha',
+                                                      {'directory': self.checkout}, 'alpha', environ=env)
+        interrupts = [r['session_id'] for r in self.log_rows() if r.get('kind') == 'interrupt']
+        self.assertIn('ses_removed', interrupts)
+        self.assertNotIn('ses_foreign', interrupts)
+
     def test_ignored_interrupt_is_not_verified_and_exits_non_zero(self):
         self.seed_marker('ses_stubborn')
         self.seed_root('ses_stubborn', active_polls=-1, ignore_interrupts=True)
