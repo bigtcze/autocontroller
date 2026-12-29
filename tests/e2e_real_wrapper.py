@@ -38,19 +38,6 @@ INTERRUPT_DRAIN_SECONDS_E2E = 2
 SHORT_DRAIN_FLAG = 'AUTONOMY_E2E_SHORT_DRAIN'
 
 
-def clear_until_child_exit_faults() -> None:
-    """Clear the fake OpenCode API fault armed with until_child_exit (test-only, issue #334), under the fake's lock."""
-    import e2e_agent  # the fake's own store lock and e2e folder; imported here, not at launch
-    import e2e_opencode
-    root = e2e_agent.e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB'])
-
-    def change(doc):
-        fault = doc.get('faults', {}).get('api')
-        if fault and fault.get('until_child_exit'):
-            doc['faults'].pop('api', None)
-    e2e_opencode._locked(root, change)
-
-
 def load_wrapper():
     # Match the import path of the installed wrapper when launched by filename.
     sys.path.insert(0, str(WRAPPER.parent))
@@ -112,7 +99,8 @@ def main(argv: list[str]) -> int:
     e2e = e2e_agent.e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB'])
     # Armed only for the offline fake (its e2e folder). Other real-wrapper callers (the real-runtime suite) run unchanged.
     if e2e.is_dir():
-        arm_child_wait_sentinel(module, str(e2e / e2e_agent.CHILD_WAIT_SENTINEL), clear_until_child_exit_faults)
+        arm_child_wait_sentinel(module, str(e2e / e2e_agent.CHILD_WAIT_SENTINEL),
+                                lambda: e2e_agent.clear_api_fault(e2e, only_until_child_exit=True))
     sys.argv = [str(WRAPPER), *argv]
     module.main()
     return 0

@@ -273,8 +273,7 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
         finally:
             store.close()
     if step.get('decision_split') and step.get('output'):
-        split_write_after_checkpoint(str(step['output']), lambda: clear_api_fault(e2e_dir(
-            os.environ['AUTONOMY_CONTROLLER_DB'])))
+        split_write_after_checkpoint(str(step['output']))
     elif step.get('decision_unterminated') and step.get('output'):
         # Test-only (issue #334, part c): the child's last output has no trailing newline before the wrapper's status line.
         sys.stdout.write(str(step['output']))
@@ -284,25 +283,32 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
     return int(step.get('rc', 0))
 
 
-def clear_api_fault(folder: Path) -> None:
-    """Test-only (issue #334): clear the fake OpenCode API fault under the fake's own store lock. Imported lazily: the
-    fake imports this module."""
+def clear_api_fault(folder: Path, *, only_until_child_exit: bool = False) -> None:
+    """Test-only (issue #334): clear the fake OpenCode API fault under the fake's own store lock. With
+    ``only_until_child_exit``, clear it only when it was armed with until_child_exit. Imported lazily: the fake imports
+    this module."""
     import e2e_opencode
-    e2e_opencode._locked(folder, lambda doc: doc.get('faults', {}).pop('api', None))
+
+    def change(doc):
+        fault = doc.get('faults', {}).get('api')
+        if fault and (fault.get('until_child_exit') or not only_until_child_exit):
+            doc['faults'].pop('api', None)
+    e2e_opencode._locked(folder, change)
 
 
-def split_write_after_checkpoint(text: str, clear_gate) -> None:
+def split_write_after_checkpoint(text: str) -> None:
     """Test-only (issue #334): write ``text`` and its newline as two writes, as an unbuffered `print` does
     (PYTHONUNBUFFERED=1). While the root lookup is failing (the test's gate fault), the wrapper cannot checkpoint, so the
-    text is written before any checkpoint. ``clear_gate`` then lets the lookup succeed, and this child waits for the
-    sentinel the wrapper creates on entering wait() on it: the wrapper reaches wait() only after its live lookup has
-    succeeded and saved the checkpoint (and, on the unfixed wrapper, logged its line). The newline is written after
-    that, so the order text -> checkpoint save -> live line -> newline is fixed, whatever the child's start delay.
-    Bounded: a missing sentinel fails loudly."""
+    text is written before any checkpoint. This child then clears that gate and waits for the sentinel the wrapper
+    creates on entering wait() on it: the wrapper reaches wait() only after its live lookup has succeeded and saved the
+    checkpoint (and, on the unfixed wrapper, logged its line). The newline is written after that, so the order text ->
+    checkpoint save -> live line -> newline is fixed, whatever the child's start delay. Bounded: a missing sentinel
+    fails loudly."""
+    controller_db = os.environ['AUTONOMY_CONTROLLER_DB']
     sys.stdout.write(text)
     sys.stdout.flush()
-    clear_gate()
-    sentinel = e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB']) / CHILD_WAIT_SENTINEL
+    clear_api_fault(e2e_dir(controller_db))
+    sentinel = e2e_dir(controller_db) / CHILD_WAIT_SENTINEL
     deadline = time.monotonic() + 60.0
     while not sentinel.exists():
         if time.monotonic() > deadline:
