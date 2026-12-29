@@ -220,23 +220,32 @@ def omo_role_models(path: Path) -> dict:
 
 
 def import_omo_roles(tx) -> int:
-    """Write the imported OMO roles into the caller's transaction. Returns how many roles were imported.
+    """Write the owed OMO roles into the caller's transaction. Returns how many roles were imported.
 
-    An unreadable or unexpected OMO config is logged with its file and imports nothing, so activation
-    continues (the schema upgrade is already committed). Write errors are not OMO defects and propagate,
-    so the caller's transaction rolls back and no partial import is kept.
+    Does nothing unless the database still owes the import (``role_import_pending`` in meta, set by the schema 1 -> 2
+    upgrade or the build of controller.db). Only roles still owed are written: a role the operator set or cleared since
+    then is settled by that write and is kept. The owed marker is removed in the same transaction, so the import is
+    attempted once (issue #333).
+
+    An unreadable or unexpected OMO config is logged with its file and imports nothing; the marker is still removed.
+    Write errors are not OMO defects and propagate, so the caller's transaction rolls back and the import stays owed.
     """
+    owed = tx.role_import_owed()
+    if owed is None:
+        return 0
     path = omo_config_path()
     try:
         rows = omo_role_models(path)
     except Exception as exc:
         controller_base.LOG.warning("OMO Slim config %s not imported: %s", path, exc)
-        return 0
-    for role, row in rows.items():
-        tx.set_role_model(role, row["model"], row["variant"])
-    if rows:
-        controller_base.LOG.info("imported %d native role model(s) from Oh My OpenCode Slim: %s", len(rows), ", ".join(sorted(rows)))
-    return len(rows)
+        rows = {}
+    written = [role for role in rows if role in owed]
+    for role in written:
+        tx.set_role_model(role, rows[role]["model"], rows[role]["variant"])
+    tx.finish_role_import()
+    if written:
+        controller_base.LOG.info("imported %d native role model(s) from Oh My OpenCode Slim: %s", len(written), ", ".join(sorted(written)))
+    return len(written)
 
 
 def load_config(config_path: Path):
