@@ -487,6 +487,29 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn('alternative authorized approach', text)
         self.assertIn('never request human approval', text)
 
+    def test_recovery_nonce_without_a_trailing_newline_keeps_a_valid_deferral(self):
+        # Issue #334 (finding 2): the recovery child's last line (the nonce) has no newline. The relayed output must
+        # end that line, or the wrapper's next status line is glued to it and the valid deferral is missed.
+        import contextlib
+        import io
+        import subprocess as sp
+        import sys
+        wrapper = self.load_wrapper()
+        recovery = wrapper.guards['guard_recovery']
+        nonce = 'PROJECT_RECOVERY_COMPLETE_' + '0' * 24
+        deferral = 'AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=vendor outage'
+        child = [sys.executable, '-c', 'import sys; sys.stdout.write(%r)' % (deferral + '\n' + nonce)]
+        process = sp.Popen(child, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, bufsize=1)
+        relayed = io.StringIO()
+        with contextlib.redirect_stdout(relayed):
+            rc, _ = recovery._capture_process(process)
+            # The wrapper's own next status line, written to the same stream after the relay (as resume_turn does).
+            recovery.guard_api.log('Recovery turn returned; waiting for project sessions to settle')
+        self.assertEqual(rc, 0)
+        # The controller reads the real stdout bytes, so check those, not the captured copy.
+        self.assertEqual(controller_protocol.task_deferral(relayed.getvalue()), (None, 'vendor outage'),
+                         'a wrapper status line must not glue onto the unterminated nonce')
+
 
 if __name__ == '__main__':
     unittest.main()

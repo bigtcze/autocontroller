@@ -555,15 +555,19 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         return int(step.get('rc', 1))
     sid = allocated_sid or 'ses_' + secrets.token_hex(12)
     directory = str(Path.cwd().resolve())
-    if sid not in _locked(folder)['sessions']:
-        _new_session(folder, sid, title, None, directory, int(step.get('root_active_polls', 0)))
-    else:
-        def update(doc):
-            doc['sessions'][sid]['active_polls'] = int(step.get('root_active_polls', 0))
-            doc['sessions'][sid]['title'] = title
-        _locked(folder, update)
-    # _new_session stores agent None; keep the requested agent on the root record as before.
-    _locked(folder, lambda doc: doc['sessions'][sid].__setitem__('agent', opts['agent']))
+
+    def create_root():
+        if sid not in _locked(folder)['sessions']:
+            _new_session(folder, sid, title, None, directory, int(step.get('root_active_polls', 0)))
+        else:
+            def update(doc):
+                doc['sessions'][sid]['active_polls'] = int(step.get('root_active_polls', 0))
+                doc['sessions'][sid]['title'] = title
+            _locked(folder, update)
+        # _new_session stores agent None; keep the requested agent on the root record as before.
+        _locked(folder, lambda doc: doc['sessions'][sid].__setitem__('agent', opts['agent']))
+    if not step.get('decision_split'):
+        create_root()  # a split step makes its root discoverable only after its decision text (issue #334)
     # Descendants that carry a snapshot_tree review the head the step itself creates, so they
     # are spawned after the step's GitHub actions (a real subagent runs after the PR exists).
     if os.environ.get('AUTONOMY_QUOTA_STATE') or step.get('native_terminal'):
@@ -578,10 +582,8 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         # The pending marker's `started` as the admitted run sees it (the wrapper wrote it before this run spawned).
         'marker_started': _marker_started(os.environ.get('AUTONOMY_CONTROLLER_DB'), project),
     })
-    # Read before the step prints: a checkpoint newer than this value is this run's (see decision_split in e2e_agent).
-    checkpointed_before = (agent.read_marker_row(project) or {}).get('session_checkpointed_at') if step.get('decision_split') else None
     rc = agent.perform_step(folder, agent.marker_project_dir(project), project, step, title, None,
-                            checkpointed_before=checkpointed_before)
+                            make_root=create_root if step.get('decision_split') else None)
     _spawn(folder, directory, sid, late)
     if step.get('root_final'):
         _finish_root(folder, sid, step)

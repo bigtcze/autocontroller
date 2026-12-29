@@ -217,7 +217,7 @@ def record_oracle_review(folder: Path, project: str, kind: str, number: str, *, 
 
 
 def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
-                 marker: str | None, checkpointed_before: float | None = None) -> int:
+                 marker: str | None, make_root=None) -> int:
     """The single step engine shared by both modes. Returns the session rc."""
     from e2e_github import FakeGitHub, tree_of  # imported lazily: only needed when a step touches GitHub
     if step.get('actions') or step.get('outage_after') or step.get('oracle_review'):
@@ -270,8 +270,11 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
                 tx.create_marker(marker, {'status': 'starting', 'title': title})
         finally:
             store.close()
-    if step.get('decision_split') and step.get('output'):
-        split_write_after_checkpoint(str(step['output']), project, checkpointed_before)
+    if step.get('decision_split'):
+        if step.get('output'):
+            split_write_after_checkpoint(str(step['output']), project, make_root)
+        else:
+            make_root()  # a split step with no output still gets its root (the harness must never skip it)
     elif step.get('decision_unterminated') and step.get('output'):
         # Test-only (issue #334, part c): the child's last output has no trailing newline before the wrapper's status line.
         sys.stdout.write(str(step['output']))
@@ -281,20 +284,18 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
     return int(step.get('rc', 0))
 
 
-def split_write_after_checkpoint(text: str, project: str, checkpointed_before: float | None) -> None:
+def split_write_after_checkpoint(text: str, project: str, make_root) -> None:
     """Test-only (issue #334): write ``text`` and its newline as two writes, as an unbuffered `print` does
-    (PYTHONUNBUFFERED=1). The newline waits for a checkpoint newer than ``checkpointed_before`` (the value before this
-    run started), so the wrapper's own live status line lands between the two writes exactly as in production. A stale
-    checkpoint from an earlier run does not count. Bounded: fails loudly if no new checkpoint appears."""
+    (PYTHONUNBUFFERED=1). The root session is made discoverable only after the text (``make_root``), so the wrapper
+    cannot checkpoint before the text. The newline waits until the wrapper has checkpointed the root, so its status
+    line lands between the two writes. Order is fixed: text, then checkpoint, then newline. Bounded: fails loudly."""
     sys.stdout.write(text)
     sys.stdout.flush()
+    make_root()
     deadline = time.monotonic() + 60.0
-    while True:
-        current = (read_marker_row(project) or {}).get('session_checkpointed_at')
-        if current and current != checkpointed_before:
-            break
+    while not (read_marker_row(project) or {}).get('session_checkpointed_at'):
         if time.monotonic() > deadline:
-            raise AssertionError('the wrapper never checkpointed this run; decision_split cannot complete')
+            raise AssertionError('the wrapper never checkpointed the root session; decision_split cannot complete')
         time.sleep(0.01)
     sys.stdout.write('\n')
     sys.stdout.flush()
@@ -348,9 +349,6 @@ def run_session(argv: list[str]) -> int:
     if step is None:
         print(f'UNSCRIPTED AI SESSION for project {project} phase {phase}', file=sys.stderr)
         return 97
-    if step.get('decision_split'):
-        # Scripted-wrapper mode runs no real wrapper, so no live checkpoint can ever be written: fail loudly, never hang.
-        raise AssertionError('decision_split needs the real wrapper (real_wrapper=True); scripted mode has no checkpoint')
     return perform_step(folder, marker_project_dir(project), project, step, title, project)
 
 

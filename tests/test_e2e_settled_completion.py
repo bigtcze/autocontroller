@@ -461,7 +461,11 @@ class SelectionDecisionLogTests(SettledBase):
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
                                      'decision_unterminated': True}])
+        # The root is not in the live lookup during the run, so the wrapper's checkpoint happens after the child exits
+        # (the post-exit path). That path's status line must not glue onto the unterminated decision line either.
+        self.world.set_fault(path_contains='parentID=null', fail=1)
         self.drive('alpha', 1)
+        self.world.set_fault()
         self.assertNotIn('selection:0', self.world.worker('alpha').state.retry_map(),
                          'an unterminated decision line must not be read as a missing decision')
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
