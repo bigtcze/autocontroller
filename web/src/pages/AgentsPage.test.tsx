@@ -90,6 +90,17 @@ describe('AI Agents roles', () => {
     expect(screen.getByText('Current: retired/old-model')).toBeTruthy();
   });
 
+  it('keeps stored roles visible on a pending database that the readers can read (schema 3..7, #301)', async () => {
+    renderAgents({
+      'GET /api/v1/status': () => json({ ...STATUS, database: { state: 'pending_migration' } }),
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+    });
+    expect(await screen.findByRole('region', { name: 'Orchestrator' })).toBeTruthy();
+    expect(screen.queryByText(/Agent roles are not available until/)).toBeNull();
+  });
+
   it('offers only models of configured or connected providers', async () => {
     renderAgents({
       'GET /api/v1/roles': () => json(ROLES),

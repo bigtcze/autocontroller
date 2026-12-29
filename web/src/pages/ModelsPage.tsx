@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Badge, Button, Drawer, Group, Paper, Select, Stack, Table, Text, TextInput, Title, UnstyledButton } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { useModels, useProviders, useRefreshModels, useSession } from '../api/queries';
+import { useModels, useProviders, useRefreshModels, useSession, useStatus } from '../api/queries';
 import { ApiError, type CatalogModel } from '../api/client';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
@@ -25,6 +25,9 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useTranslation();
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
+  const status = useStatus();
+  // #301: a stopped upgrade. The empty catalog is not "connect a provider"; refresh is refused until the migration.
+  const pendingMigration = status.data?.database?.state === 'pending_migration';
   const models = useModels();
   const providers = useProviders();
   const refresh = useRefreshModels(csrfToken);
@@ -83,7 +86,7 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
       {providers.isError ? <ErrorState error={providers.error} onRetry={() => void providers.refetch()} /> : null}
 
       {models.data && providers.data && models.data.models.length === 0 ? (
-        <EmptyState message={t('models.catalogEmpty')} />
+        <EmptyState message={pendingMigration ? t('models.catalogPending') : t('models.catalogEmpty')} />
       ) : null}
 
       {models.data && providers.data && models.data.models.length > 0 ? (

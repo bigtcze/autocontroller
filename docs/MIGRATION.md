@@ -71,8 +71,9 @@ controller first starts. Until then the database is a **pending migration**, not
 - `autocontroller start` starts the runtime, then the controller. The controller's locked activation performs the
   schema migration and the one-time role import, and then the views read normal state. The update takes the rollback
   snapshot before it installs, not at activation. No other command migrates the database.
-- If the controller fails to start during the migration (exit 70), systemd retries it, and the database stays
-  unmigrated. The web console then shows an error that the controller failed to start and the database has not been
+- If the locked activation raises an error during the migration, the controller exits 70 (its fatal path, with no
+  readiness and no workers), systemd retries it, and the database stays unmigrated. A failure before activation starts
+  (for example the storage check) exits 2 instead. The web console then shows an error that the controller failed to start and the database has not been
   migrated, with the Logs page and `journalctl --user -u autocontroller.service` as the places to look. Fix the cause,
   then run `autocontroller start` again.
 - While the database is pending, agent role and model catalog changes are refused. Provider and other settings still

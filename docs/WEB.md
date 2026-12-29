@@ -30,7 +30,11 @@ activated), or `unreadable`. `pending_migration` is reported for every older sch
 read; the views show the data that schema allows. While it is `pending_migration`, every signed-in page shows one notice
 (`app.pendingMigration`) that names `autocontroller start`. The notice says which writes are refused: agent role and
 model catalog changes, which need the migrated database. Provider and other settings writes still save, because they do
-not use controller.db. When the controller unit has failed to start (`controller.unit` is `failed`, or `activating` with
+not use controller.db. On the AI Agents page, a pending database with no stored role shows the pending text in place of
+the five roles, so the roles are not shown as unassigned and cannot be edited. The page never says to connect a provider
+or refresh the catalog for that case. On the Models page, an empty catalog on a pending database shows the pending text
+and never offers the refresh. A pending database that the readers can still read (schema 3 to 7) keeps its stored roles
+and catalog visible. When the controller unit has failed to start (`controller.unit` is `failed`, or `activating` with
 `sub` `auto-restart`), the page shows an error notice instead (`app.migrationFailed`). That notice says the controller
 failed to start and the database has not been migrated. It does not claim the migration itself failed, because the unit
 state alone does not show that. It names the Logs page and `journalctl --user -u autocontroller.service` as where to look.
@@ -236,7 +240,7 @@ provider filter narrow the list. The last refresh time is shown.
 
 **Refresh catalog** asks the runtime for the current models. A refresh that finds the runtime stopped or not ready (no
 answer, a 5xx, a 404, an oversized answer, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
-the stored catalog is left unchanged. An empty catalog explains that and offers the refresh.
+the stored catalog is left unchanged. An empty catalog explains that and offers the refresh. While the database is `pending_migration`, an empty catalog says the migration is pending instead and offers no refresh, because the refresh is refused until the migration.
 
 **Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
 they come from the runtime. Two modes:
@@ -255,7 +259,8 @@ Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI 
 ### AI Agents page
 
 The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
-explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
+explorer. While the database is `pending_migration` and no role is stored, the page shows the pending text instead of the
+roles (see "Pending database" above). Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
 of offered providers (the same rule as the Models page), grouped by provider and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
 without variants offers only Default and says so. Like the Models page, it needs the offered-provider list, so with the
 runtime stopped it shows the providers error instead of the roles.

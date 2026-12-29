@@ -194,6 +194,18 @@ describe('custom models', () => {
     expect(body.limit).not.toHaveProperty('input');
   });
 
+  it('an empty catalog on a pending database says the migration is pending, not to refresh (#301)', async () => {
+    const pending = { ...STATUS, database: { state: 'pending_migration' } };
+    const { calls } = renderModels({
+      'GET /api/v1/status': () => json(pending),
+      'GET /api/v1/providers': () => json({ providers: [OPENAI] }),
+      'GET /api/v1/models': () => json({ models: [], source: 'cache' }),
+    });
+    expect(await screen.findByText(/Model catalog is not available until the controller migrates the database/)).toBeTruthy();
+    expect(screen.queryByText(/refresh it after the AI runtime has started/)).toBeNull();
+    expect(calls.some((c) => c.key === 'POST /api/v1/models/refresh')).toBe(false);
+  });
+
   it('removes a custom model after confirmation, and shows the 409 refusal naming what still uses it', async () => {
     const refused = 'my-local/local-1 is still used by the orchestrator role; change those first';
     const { calls } = renderModels({

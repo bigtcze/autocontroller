@@ -9,6 +9,17 @@ import { AppLayout } from './AppLayout';
 // #301: a stopped upgraded install (schema 1) shows one app-wide notice on every view, not 500s or "unreadable".
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
 const ROLES = { restart_hint: '', roles: { fixer: { model: 'example-provider/fix' } } };
+// One offered provider with one catalog model, for the AI Agents page after activation (#301).
+const AGENT_PROVIDER = {
+  id: 'example-provider', name: 'Example', custom: false, configured: true, compatibility: 'openai', base_url: null,
+  models: [], methods: [], connections: [],
+};
+const AGENT_MODEL = {
+  provider: 'example-provider', id: 'fix', model_id: 'fix', name: 'Fix', family: null,
+  limit: { context: 8192, input: null, output: 1024 },
+  capabilities: { tools: true, temperature: true, input: ['text'], output: ['text'], structured_output: null, reasoning: false },
+  variants: [], cost: null, status: 'active', refreshed_at: 1_800_000_000,
+};
 type Unit = { state: string; sub?: string; restarts?: number };
 const STATUS = (state: string, unit: Unit = { state: 'inactive' }) => ({
   version: '2.0.0',
@@ -57,13 +68,23 @@ describe('AppLayout pending migration notice', () => {
         'GET /api/v1/projects': () => json({ projects: [] }),
         'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
         'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
-        // Before activation the roles read is empty: the AI Agents page is mounted, so it has an active roles query.
+        // Before activation the roles read is empty and the catalog is empty: the AI Agents page is mounted, so it has
+        // active roles, models and providers queries (#301). After activation the stored roles and catalog are read.
         'GET /api/v1/roles': () => json(migrated ? ROLES : { restart_hint: '', roles: {} }),
+        'GET /api/v1/models': () => json({ models: migrated ? [AGENT_MODEL] : [], source: 'cache' }),
+        'GET /api/v1/providers': () => json({ providers: migrated ? [AGENT_PROVIDER] : [] }),
       });
       renderApp(<App />, '/ai-agents');
       expect(await screen.findByText(/database upgrade is pending/i)).toBeTruthy();
-      expect(screen.getByText(/autocontroller start/)).toBeTruthy();
+      expect(screen.getAllByText(/autocontroller start/).length).toBeGreaterThan(0);
       const rolesBefore = calls.filter((call) => call.key === 'GET /api/v1/roles').length;
+      // Before activation the AI Agents page says the roles are not available yet. It does not show the five roles as
+      // unassigned and editable, and it does not tell the operator to connect a provider or refresh the catalog: both
+      // are refused until the migration (#301).
+      expect(await screen.findByText(/Agent roles are not available until the controller migrates the database/)).toBeTruthy();
+      expect(screen.queryByText(/Connect or configure a provider/)).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Fixer' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Save role' })).toBeNull();
 
       // The controller activates: the next status poll reads normal. The layout must refetch the mounted views too.
       migrated = true;
@@ -71,6 +92,10 @@ describe('AppLayout pending migration notice', () => {
       await waitFor(() => expect(screen.queryByText(/database upgrade is pending/i)).toBeNull());
       await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/roles').length)
         .toBeGreaterThan(rolesBefore));
+      // After activation the stored roles are shown and editable; the pending text is gone.
+      expect(await screen.findByRole('region', { name: 'Fixer' })).toBeTruthy();
+      expect(screen.queryByText(/Agent roles are not available until/)).toBeNull();
+      expect((await screen.findAllByRole('button', { name: 'Save role' })).length).toBeGreaterThan(0);
     } finally {
       vi.useRealTimers();
     }
