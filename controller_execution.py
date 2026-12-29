@@ -24,11 +24,6 @@ import controller_activation
 # --retire-timed-out-root exit code (issue #260): the wrapper verified the recovery root stopped but kept its marker
 # because the checkout is detached or mid-operation. Must match RETIRE_CHECKOUT_REFUSED in guard_pending.py.
 RETIRE_CHECKOUT_REFUSED = 3
-# #338: how long a wrapper exit by SIGTERM waits for the controller's own stop (signal delivery ordering under systemd's
-# control-group stop). A real stop sets the event at once and the wait returns early, so this bounds only a failure.
-STOP_SIGNAL_GRACE_SECONDS = 2
-
-
 class Execution:
     """Runs, observes, interrupts and retires the one owned agent execution of a project."""
     RECOVERY_PHASES = ("code", "repair")
@@ -486,7 +481,7 @@ class Execution:
                     # #338: `systemctl stop` signals the wrapper and the controller together (KillMode=control-group). The
                     # wrapper has no handler, so it can exit -SIGTERM a moment before the controller's handler sets stop.
                     # Wait briefly for that stop; a SIGTERM exit with no stop after the wait is still a run failure.
-                    self.state.stop.wait(STOP_SIGNAL_GRACE_SECONDS)
+                    self.state.stop.wait(controller_base.STOP_SIGNAL_GRACE_SECONDS)
                 self.drain_group(process.pid)
             finally:
                 self.current=None

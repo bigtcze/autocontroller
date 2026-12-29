@@ -106,7 +106,7 @@ class TransitionGateTest(Base):
             return real_stop(*args, **kwargs)
         return unittest.mock.patch.object(lifecycle_service, 'stop_service', stop)
 
-    def test_database_created_during_the_drain_refuses_after_stop_and_restarts_service(self):
+    def test_database_created_during_the_stop_refuses_after_stop_and_restarts_service(self):
         # Fix 1 defence: a controller.db that appears while the controller is stopping is re-checked after the stop.
         # Start at v1.0.0 with no database; the JSON-only v1.1.0 target passes the pre-stop gate.
         self.publish_next(drop_storage=True)
@@ -118,7 +118,7 @@ class TransitionGateTest(Base):
         self.assertFalse(self.record_path().exists(), 'the record must be removed on refusal')
         self.assertEqual(self.world.tag(), 'v1.0.0', 'the refused update leaves the installed release unchanged')
 
-    def test_post_drain_refusal_reports_a_failed_restart(self):
+    def test_post_stop_refusal_reports_a_failed_restart(self):
         self.publish_next(drop_storage=True)
         self.service.fail_start_for.add('v1.0.0')  # the restart after the refusal does not come back
         try:
@@ -224,7 +224,7 @@ class StopFailureTest(Base):
         super().setUp()
         self.record_path = self.world.install / storage.TRANSITION_RECORD
 
-    def test_keyboard_interrupt_during_the_drain_leaves_no_record_and_starts_nothing(self):
+    def test_keyboard_interrupt_during_the_stop_leaves_no_record_and_starts_nothing(self):
         with unittest.mock.patch.object(lifecycle_service, '_stop_after_drain', side_effect=KeyboardInterrupt()):
             with self.assertRaises(KeyboardInterrupt):
                 self.update()

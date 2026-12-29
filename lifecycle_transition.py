@@ -57,7 +57,7 @@ def ensure_transition_allowed(target: Path, tree: Path, verb: str, *, state_repl
 def ensure_database_compatible(target: Path, tree: Path, verb: str, *, state_replaced: bool = False):
     """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
 
-    Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    Run before the stop and again after it (a drain can take minutes, and activation can publish a database).
     With `state_replaced` (rollback --restore-state) the previous copy replaces controller.db, so the live schema is not
     read; the JSON-only refusal still applies.
     """
@@ -155,7 +155,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         lifecycle_base._remove(record)
         raise
     try:
-        # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
+        # The stop can take minutes (a rollback drains first): a controller.db or a JSON-only/schema change that appeared meanwhile must
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
         ensure_database_compatible(target, source_tree, action, state_replaced=state_source is not None)
         if action == 'update':
@@ -169,7 +169,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     created_links: list[str] = []
     state_touched = False  # set once a previous state copy starts to replace the live state (rollback --restore-state)
     try:
-        # Taken after the drain and stop, so the databases are quiescent. A plan that fails now (a
+        # Taken after the stop, so the databases are quiescent. A plan that fails now (a
         # special file, an unknown link) refuses before install, and the service is restored by the except below.
         try:
             post_stop = sc.plan(target)

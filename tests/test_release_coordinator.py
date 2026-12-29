@@ -23,6 +23,7 @@ from unittest import mock
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import e2e_github as eg
 import ai_quota
+import github_api
 import storage
 from controller_db import read_quota
 import managed_runtime  # noqa: E402
@@ -756,6 +757,116 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
             self._run(mode='sleep', timeout=1)
         child = int((self.record.parent / 'record.json.child').read_text(encoding='utf-8'))
         self.assertTrue(self._await_dead(child), 'the child of the decision call is killed with its process group')
+
+    # --- #338: a release AI call killed by the controller's stop is not a failure ------------------------------
+
+    def _run_with_killed_child(self, *, stop_during_wait: bool):
+        """Run the real ai_text with a child that exits -SIGTERM (as a control-group stop kills it).
+
+        With stop_during_wait, the controller's stop is set while the call waits for the child, as
+        systemd's SIGTERM does; otherwise the child dies on its own with no stop. The Popen is a fake, so no
+        real signal or timing is involved.
+        """
+        stop = self.worker.state.stop
+
+        class KilledChild:
+            pid = 4300
+            returncode = -signal.SIGTERM
+
+            def communicate(self, timeout=None):
+                if stop_during_wait:
+                    stop.set()
+                return '', ''
+
+        self.worker.state.global_cfg = self.glob
+        self.glob['release_decision_timeout_seconds'] = 30
+        with mock.patch.object(controller_release_decision.subprocess, 'Popen', return_value=KilledChild()), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'ensure_decision_agent_preflight'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'decision_model_ref',
+                               return_value='acme/model-x'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, '_decision_native_quota', return_value=None):
+            return self.worker.decision.ai_text('decide', 'release decision')
+
+    def test_a_release_ai_call_killed_by_the_stop_raises_stopped_not_a_failure(self):
+        # Before the fix the child's exit became a ControllerError, which the callers record as release:0.
+        with self.assertRaises(github_api.Stopped):
+            self._run_with_killed_child(stop_during_wait=True)
+
+    def test_a_release_ai_child_failure_without_a_stop_is_still_a_controller_error(self):
+        with self.assertRaises(ctl.ControllerError):
+            self._run_with_killed_child(stop_during_wait=False)
+
+    def test_a_child_sigterm_just_before_the_stop_is_still_a_stop(self):
+        # Signal ordering: the child exits -SIGTERM first; the controller's stop is set during the bounded grace wait.
+        # The wait is replaced by an Event whose wait() sets the stop, so the ordering is deterministic (no timing).
+        original_stop = self.worker.state.stop
+
+        class LateStop(threading.Event):
+            def wait(self_, timeout=None):
+                self_.set()  # the controller's handler sets the stop while the grace wait runs
+                return True
+
+        class KilledChild:
+            pid = 4302
+            returncode = -signal.SIGTERM
+
+            def communicate(self, timeout=None):
+                return '', ''
+
+        self.glob['release_decision_timeout_seconds'] = 30
+        self.worker.state.global_cfg = self.glob
+        late = LateStop()
+        self.worker.state.stop = late
+        self.addCleanup(setattr, self.worker.state, 'stop', original_stop)
+        with mock.patch.object(controller_release_decision.subprocess, 'Popen', return_value=KilledChild()), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'ensure_decision_agent_preflight'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'decision_model_ref',
+                               return_value='acme/model-x'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, '_decision_native_quota', return_value=None):
+            with self.assertRaises(github_api.Stopped):
+                self.worker.decision.ai_text('decide', 'release decision')
+        self.assertTrue(late.is_set(), 'the stop arrived during the grace wait')
+
+    def _release_decision_with_killed_child(self, *, stop_during_wait: bool):
+        """The real caller (release_decision_for) over the real ai_text, with a -SIGTERM child (see above)."""
+        stop = self.worker.state.stop
+
+        class KilledChild:
+            pid = 4301
+            returncode = -signal.SIGTERM
+
+            def communicate(self, timeout=None):
+                if stop_during_wait:
+                    stop.set()
+                return '', ''
+
+        facts = {'baseline': 'v1.2.3', 'unreleased': [], 'commits_ahead': 1}
+        self.worker.state.global_cfg = self.glob
+        self.glob['release_decision_timeout_seconds'] = 30
+        with mock.patch.object(controller_release_decision.subprocess, 'Popen', return_value=KilledChild()), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'ensure_decision_agent_preflight'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'decision_model_ref',
+                               return_value='acme/model-x'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'release_ai_pause', return_value=False), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, '_decision_native_quota', return_value=None):
+            return self.worker.release.release_decision_for({}, facts, True)
+
+    def test_release_decision_killed_by_the_stop_records_no_retry_and_no_ai_failure_state(self):
+        # #338: the stop kills the decision child. The caller must not record release:0 (a >=10 min backoff that grows
+        # with each repeat) nor any AI failure state, and the stop must propagate out of the worker.
+        with self.assertRaises(github_api.Stopped):
+            self._release_decision_with_killed_child(stop_during_wait=True)
+        self.assertEqual(self.worker.state.retry_map().get('release:0'), None,
+                         'a stop-killed release call records no retry')
+        quota = read_quota(self.state / storage.DB_NAME, {})
+        self.assertEqual((quota.get('models'), quota.get('sources')), ({}, {}),
+                         'a stop-killed release call records no AI failure state')
+
+    def test_release_decision_failure_without_a_stop_still_records_the_release_retry(self):
+        # A genuine failure (no stop) keeps today's behaviour: one release:0 backoff, no replay.
+        self.assertIsNone(self._release_decision_with_killed_child(stop_during_wait=False))
+        self.assertIsNotNone(self.worker.state.retry_map().get('release:0'),
+                             'a non-stop failure still records the release:0 retry')
 
     @staticmethod
     def _alive(pid: int) -> bool:

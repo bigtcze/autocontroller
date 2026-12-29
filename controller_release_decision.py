@@ -12,6 +12,7 @@ import tempfile
 import urllib.parse
 
 import ai_quota
+import github_api
 import release_policy as releases
 import storage
 import controller_base
@@ -93,6 +94,15 @@ class ReleaseDecision:
                 raise controller_base.ControllerError(f"release decision call timed out after {timeout}s") from None
             records=self._decision_jsonl(out or "")
             if proc.returncode!=0:
+                if proc.returncode==-signal.SIGTERM and not self.state.stop.is_set():
+                    # #338: `systemctl stop` signals the controller and the child together (KillMode=control-group), so
+                    # the child can exit -SIGTERM just before the controller's stop is set. Wait briefly for it.
+                    self.state.stop.wait(controller_base.STOP_SIGNAL_GRACE_SECONDS)
+                if self.state.stop.is_set() and proc.returncode==-signal.SIGTERM:
+                    # #338: the controller is stopping and killed this call. That is an operator stop, not a release
+                    # failure: raise Stopped (a BaseException), so no caller records release:0 or AI failure state.
+                    # A successful reply is never reached here; a child failure without a stop keeps its handling below.
+                    raise github_api.Stopped("controller stopping; release AI call killed by the stop")
                 quota_error=self._decision_quota_error(records)
                 if quota_error:
                     session_id=quota_error["session_id"]
