@@ -58,8 +58,8 @@ kept and what is not migrated.
   `oh-my-opencode-slim.json` from `$XDG_CONFIG_HOME/opencode/` (or `~/.config/opencode/` when that variable is unset)
   and imports the model and variant of each native role into `state/controller.db`. This happens once, and only when
   that file is readable. A role whose model is not a valid `provider/model` is skipped. A missing or unreadable file
-  imports nothing, and the start continues. If the start fails after the upgrade and before the import, the import is
-  retried on the next start. A role you set or clear before that retry keeps your choice.
+  imports nothing, and the start continues. The import is part of the schema upgrade from 1: if the start fails before
+  the upgrade commits, nothing is imported and the database stays at schema 1, so the next start imports the roles.
 
 **Startup order (#301).** The upgrade installs the V2 files and leaves `controller.db` at its old schema until the
 controller first starts. Until then the database is a **pending migration**, not a corrupt one:
@@ -71,11 +71,11 @@ controller first starts. Until then the database is a **pending migration**, not
   an error for it.
 - `autocontroller start` starts the runtime, then the controller. The controller's locked activation performs the
   schema migration, and then the views read normal state. Only an upgrade from schema 1 also imports the roles, once,
-  and the import is retried until it has run.
+  in the same transaction as that upgrade.
   The update takes the rollback snapshot before it installs, not at activation. No other command migrates the database.
 - If the locked activation raises an error during the migration, the controller exits 70 (its fatal path, with no
   readiness and no workers), systemd retries it, and the database stays pending: a failure partway through the
-  migration chain leaves an intermediate schema, which is still pending, not fully migrated. A failure before activation starts
+  migration chain rolls back, so the database stays at its previous schema and is still pending, not fully migrated. A failure before activation starts
   (for example the storage check) exits 2 instead; the web console shows the same failed-start error for either exit,
   because it reflects the unit state, not the exit code. The error says the controller failed to start and the database
   has not been migrated, with the Logs page and `journalctl --user -u autocontroller.service` as the places to look.

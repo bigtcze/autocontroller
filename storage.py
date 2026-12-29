@@ -34,7 +34,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -52,8 +52,7 @@ from storage_import import (
     REVIEW_MIGRATION_NOTE, TASK_KINDS, import_globals, import_legacy, import_projects, retire_legacy, _legacy_present,
 )
 from storage_models import (
-    ROLES, ROLE_MODEL_RE, ROLE_VARIANT_RE, mark_role_import_owed, read_model_catalog, read_role_models,
-    read_role_models_checked,
+    ROLES, ROLE_MODEL_RE, ROLE_VARIANT_RE, read_model_catalog, read_role_models, read_role_models_checked,
 )
 from storage_projects import Backoff, ProjectEntry, ProjectReads, sync_projects
 from storage_quota import QuotaReads
@@ -194,26 +193,18 @@ class Store(ProjectReads, TaskReads, ExecutionReads, ReleaseReads, QuotaReads):
         self._tls = threading.local()
 
 
-def migrate_existing(path: str | os.PathLike[str]) -> int:
+def migrate_existing(path: str | os.PathLike[str], import_roles: Callable[[Tx], None] | None = None) -> int:
     """Apply pending migrations to an existing writable database (the controller's activation path only).
 
     Returns the schema version the database had before this call (equal to SCHEMA_VERSION when it was already current).
-    The controller's activation ignores it; the tests read it. Refuses a missing file, a newer schema, or one this release cannot read.
-    Other data is left untouched. Below schema 2 the one-time role import is marked owed first, in its own transaction,
-    so a failure in any later migration step or in the import itself leaves it owed for the next activation (issue #333).
+    Refuses a missing file, a newer schema, or one this release cannot read. Other data is left untouched.
+    ``import_roles`` runs only for an upgrade from schema 1, inside the same transaction as that whole upgrade, so the
+    one-time role import commits with the upgrade or not at all (issue #333). It is never run for a later upgrade.
     """
     conn = connect(path)  # version gate first: an unreadable or newer database is refused, never modified
     try:
         before = user_version(conn)
-        if before < 2:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                mark_role_import_owed(conn)
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-        migrate(conn)
+        migrate(conn, schema_one_work=None if import_roles is None else (lambda c: import_roles(Tx(c))))
         return before
     finally:
         conn.close()
@@ -257,15 +248,15 @@ def _fsync_dir(path: Path) -> None:
 
 
 def activate(state_dir: str | os.PathLike[str], config: dict[str, Any], *, install_root: str | os.PathLike[str],
-             lock_held_by_caller: bool = False, owe_role_import: bool = False) -> dict[str, Any] | None:
+             lock_held_by_caller: bool = False, import_roles: Callable[[Tx], None] | None = None) -> dict[str, Any] | None:
     """Build and atomically publish ``controller.db`` from the legacy JSON (design D6 item 7).
 
     Returns None when ``controller.db`` already exists (no re-import). Raises StorageError while
     ``transition_pending(install_root)`` reports a transition, and refuses WAL/SHM files without a database.
     ``lock_held_by_caller``: the controller holds lifecycle.lock itself (see transition_pending).
-    ``owe_role_import``: the controller's activation asks for the one-time OMO role import; it is recorded in the
-    same transaction that publishes the file, so it survives a failure after publish (issue #333). Other callers
-    (a fresh install built by ``lifecycle``) leave it unset: the import is skipped there.
+    ``import_roles`` (the controller's one-time OMO role import, issue #333) runs in the build transaction, before the
+    publish, so a failed build publishes nothing and the import is retried by the next start. A fresh install built by
+    ``lifecycle`` does not pass it: its roles are set explicitly and the import is skipped.
     The build runs in a DELETE-journal temp file and is published only after integrity and FK checks pass.
     """
     state_dir = Path(state_dir)
@@ -293,8 +284,8 @@ def activate(state_dir: str | os.PathLike[str], config: dict[str, Any], *, insta
             conn.execute("INSERT INTO meta(id, schema_version, created_at, origin, import_summary) "
                          "VALUES (1, ?, ?, ?, ?)", (SCHEMA_VERSION, time.time(), origin,
                                                     json.dumps(summary, sort_keys=True, default=str)))
-            if owe_role_import:
-                mark_role_import_owed(conn)
+            if import_roles is not None:
+                import_roles(Tx(conn))
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")

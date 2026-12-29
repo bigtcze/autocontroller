@@ -13,81 +13,30 @@ import time
 from pathlib import Path
 from typing import Any
 
-from storage_connection import BUSY_TIMEOUT_MS, StorageError, Writes
+from storage_connection import BUSY_TIMEOUT_MS, Writes
 
 ROLES = ("orchestrator", "fixer", "oracle", "designer", "explorer")
 ROLE_MODEL_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+")
 ROLE_VARIANT_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
-# meta.import_summary key: the roles the one-time Oh My OpenCode Slim import still owes (issue #333). Absent when no import
-# is owed. Set in the transaction that makes the import owed; removed by the import's own transaction.
-ROLE_IMPORT_KEY = "role_import_pending"
-
-
-def _load_summary(conn: sqlite3.Connection) -> dict[str, Any]:
-    row = conn.execute("SELECT import_summary FROM meta WHERE id = 1").fetchone()
-    return {} if row is None else json.loads(row[0])
-
-
-def _store_summary(conn: sqlite3.Connection, summary: dict[str, Any]) -> None:
-    updated = conn.execute("UPDATE meta SET import_summary = ? WHERE id = 1",
-                           (json.dumps(summary, sort_keys=True, default=str),)).rowcount
-    if updated != 1:  # a marker that cannot be recorded must not let the import be silently lost
-        raise StorageError("controller.db has no meta row; the role import cannot be recorded")
-
-
-def mark_role_import_owed(conn: sqlite3.Connection) -> None:
-    """Mark the one-time role import as owed, in the caller's open transaction. An existing marker is kept as it is."""
-    summary = _load_summary(conn)
-    if ROLE_IMPORT_KEY not in summary:
-        summary[ROLE_IMPORT_KEY] = list(ROLES)
-        _store_summary(conn, summary)
 
 
 class ModelWrites(Writes):
-    """Operations of ``storage.Tx`` on role models, the owed role import and the model catalog."""
+    """Operations of ``storage.Tx`` on role models and the model catalog."""
 
     def set_role_model(self, role: str, model: str | None, variant: str | None = None) -> None:
-        """Set (or, with ``model`` None, clear) the model and reasoning variant of one native agent role.
-
-        Any write settles the role's owed import, so an operator's choice (or clear) is never overwritten or restored later.
-        """
+        """Set (or, with ``model`` None, clear) the model and reasoning variant of one native agent role."""
         if role not in ROLES:
             raise ValueError(f"unknown role {role!r}")
         if model is None:
             self.conn.execute("DELETE FROM role_models WHERE role = ?", (role,))
-        else:
-            if not ROLE_MODEL_RE.fullmatch(model):
-                raise ValueError(f"model must be provider/model: {model!r}")
-            if variant is not None and not ROLE_VARIANT_RE.fullmatch(variant):
-                raise ValueError(f"invalid variant {variant!r}")
-            self.conn.execute("INSERT INTO role_models(role, model, variant, updated_at) VALUES (?, ?, ?, ?) "
-                              "ON CONFLICT(role) DO UPDATE SET model = excluded.model, variant = excluded.variant, "
-                              "updated_at = excluded.updated_at", (role, model, variant, time.time()))
-        self._settle_owed_role(role)
-
-    def role_import_owed(self) -> list[str] | None:
-        """The roles the one-time import still owes, or None when no import is owed."""
-        owed = _load_summary(self.conn).get(ROLE_IMPORT_KEY)
-        return None if owed is None else list(owed)
-
-    def finish_role_import(self) -> None:
-        """Drop the marker: the import has run (or had nothing to read), so it is never owed again."""
-        summary = _load_summary(self.conn)
-        if summary.pop(ROLE_IMPORT_KEY, None) is not None:
-            _store_summary(self.conn, summary)
-
-    def _settle_owed_role(self, role: str) -> None:
-        """Take one role out of the owed list: an operator's write of it wins over the import."""
-        summary = _load_summary(self.conn)
-        owed = summary.get(ROLE_IMPORT_KEY)
-        if owed is None or role not in owed:
             return
-        remaining = [name for name in owed if name != role]
-        if remaining:
-            summary[ROLE_IMPORT_KEY] = remaining
-        else:
-            del summary[ROLE_IMPORT_KEY]
-        _store_summary(self.conn, summary)
+        if not ROLE_MODEL_RE.fullmatch(model):
+            raise ValueError(f"model must be provider/model: {model!r}")
+        if variant is not None and not ROLE_VARIANT_RE.fullmatch(variant):
+            raise ValueError(f"invalid variant {variant!r}")
+        self.conn.execute("INSERT INTO role_models(role, model, variant, updated_at) VALUES (?, ?, ?, ?) "
+                          "ON CONFLICT(role) DO UPDATE SET model = excluded.model, variant = excluded.variant, "
+                          "updated_at = excluded.updated_at", (role, model, variant, time.time()))
 
     def model_entry(self, provider: str, model: str) -> dict | None:
         """The persisted normalized metadata of one catalog model (None when the catalog has no such row)."""
