@@ -3805,9 +3805,11 @@ if args[:2] == ['api', 'user/repos?affiliation=owner,collaborator,organization_m
                        'permissions': {'push': False, 'admin': False}}]))
     sys.exit(0)
 if args[:2] == ['project', 'list']:
-    print(json.dumps({'projects': [{'number': 3, 'title': 'Board', 'url': 'https://github.com/orgs/example-owner/projects/3', 'closed': False},
-                                   {'number': 4, 'title': 'Old', 'url': 'x', 'closed': True}],
-                      'totalCount': 500 if mode == 'truncated' else 2}))
+    # Like gh: closed Projects are listed only with --closed, but totalCount counts them either way.
+    rows = [{'number': 3, 'title': 'Board', 'url': 'https://github.com/orgs/example-owner/projects/3', 'closed': False},
+            {'number': 4, 'title': 'Old', 'url': 'x', 'closed': True}]
+    print(json.dumps({'projects': [p for p in rows if '--closed' in args or not p['closed']],
+                      'totalCount': 500 if mode == 'truncated' else len(rows)}))
     sys.exit(0)
 if args[:2] == ['release', 'list']:
     print(json.dumps([{'tagName': 'v1.2.0', 'name': 'v1.2.0', 'publishedAt': '2026-01-02T00:00:00Z',
@@ -4406,7 +4408,11 @@ class GitHubManagementTests(unittest.TestCase):
         self.assertFalse(rows[0]['configured'])
 
     def test_owner_projects_skip_closed_and_validate_the_owner(self):
-        out = mgmt.github_projects('example-owner')
+        # Issue #326: the list is read with --closed, so totalCount (which counts closed Projects) matches the rows.
+        from unittest import mock
+        with mock.patch.object(mgmt, '_gh_json', wraps=mgmt._gh_json) as gh_json:
+            out = mgmt.github_projects('example-owner')
+        self.assertIn('--closed', gh_json.call_args.args[0])
         self.assertEqual([p['number'] for p in out['projects']], [3])
         with self.assertRaises(mgmt.ManagementError):
             mgmt.github_projects('bad owner;rm')
@@ -4421,7 +4427,7 @@ class GitHubManagementTests(unittest.TestCase):
         self.assertEqual(mgmt.PROJECT_LIST_LIMIT, 1000)
         with mock.patch.object(mgmt, '_gh_json', return_value={'projects': [], 'totalCount': 0}) as gh_json:
             mgmt.github_projects('example-owner')
-        self.assertEqual(gh_json.call_args.args[0][-2:], ['--limit', '1000'])
+        self.assertEqual(gh_json.call_args.args[0][-3:], ['--limit', '1000', '--closed'])
         # A list reported longer than the limit is refused as truncated, with the same limit on the call.
         with mock.patch.object(onboarding, 'gh', return_value={'projects': [], 'totalCount': 1001}) as gh:
             with self.assertRaisesRegex(ValueError, 'truncated'):

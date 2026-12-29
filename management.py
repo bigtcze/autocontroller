@@ -4943,7 +4943,8 @@ def github_projects(owner: str) -> dict:
     """GET github/projects?owner=: the owner's open Projects (number, title, url). Read-only."""
     if not isinstance(owner, str) or not _GH_OWNER.fullmatch(owner):
         raise ManagementError('owner must be a GitHub login')
-    data = _gh_json(['project', 'list', '--owner', owner, '--format', 'json', '--limit', str(PROJECT_LIST_LIMIT)])
+    # --closed: gh's totalCount counts closed Projects, so without it a complete list looks truncated (issue #326).
+    data = _gh_json(['project', 'list', '--owner', owner, '--format', 'json', '--limit', str(PROJECT_LIST_LIMIT), '--closed'])
     rows = data.get('projects') if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise GitHubError('gh returned an unexpected Project list')
