@@ -566,7 +566,8 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
             _locked(folder, update)
         # _new_session stores agent None; keep the requested agent on the root record as before.
         _locked(folder, lambda doc: doc['sessions'][sid].__setitem__('agent', opts['agent']))
-    if not step.get('decision_split'):
+    split = bool(step.get('decision_split') and step.get('output'))
+    if not split:
         create_root()  # a split step makes its root discoverable only after its decision text (issue #334)
     # Descendants that carry a snapshot_tree review the head the step itself creates, so they
     # are spawned after the step's GitHub actions (a real subagent runs after the PR exists).
@@ -583,7 +584,7 @@ def run_new(folder: Path, opts: dict, prompt: str, allocated_sid: str | None = N
         'marker_started': _marker_started(os.environ.get('AUTONOMY_CONTROLLER_DB'), project),
     })
     rc = agent.perform_step(folder, agent.marker_project_dir(project), project, step, title, None,
-                            make_root=create_root if step.get('decision_split') else None)
+                            make_root=create_root if split else None)
     _spawn(folder, directory, sid, late)
     if step.get('root_final'):
         _finish_root(folder, sid, step)

@@ -34,6 +34,8 @@ sys.path.insert(0, str(HERE.parent))  # autonomy-controller imports release_poli
 
 MEMORY_LAUNCHER = HERE / 'e2e_memory_cli.py'
 MEMORY_TIMEOUT = 60
+# Created by the real wrapper (tests/e2e_real_wrapper.py) when it enters wait() on its child; in the e2e folder.
+CHILD_WAIT_SENTINEL = 'child-wait-entered'
 ENV_KEYS = ('AUTONOMY_PHASE', 'AUTONOMY_PROJECT_NAME', 'AUTONOMY_PROJECT_ROOT')
 QUOTA_RC = 78
 UNMODELLED_RC = 97
@@ -270,11 +272,8 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
                 tx.create_marker(marker, {'status': 'starting', 'title': title})
         finally:
             store.close()
-    if step.get('decision_split'):
-        if step.get('output'):
-            split_write_after_checkpoint(str(step['output']), project, make_root)
-        else:
-            make_root()  # a split step with no output still gets its root (the harness must never skip it)
+    if step.get('decision_split') and step.get('output'):
+        split_write_after_checkpoint(str(step['output']), make_root)
     elif step.get('decision_unterminated') and step.get('output'):
         # Test-only (issue #334, part c): the child's last output has no trailing newline before the wrapper's status line.
         sys.stdout.write(str(step['output']))
@@ -284,18 +283,24 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
     return int(step.get('rc', 0))
 
 
-def split_write_after_checkpoint(text: str, project: str, make_root) -> None:
+def split_write_after_checkpoint(text: str, make_root) -> None:
     """Test-only (issue #334): write ``text`` and its newline as two writes, as an unbuffered `print` does
-    (PYTHONUNBUFFERED=1). The root session is made discoverable only after the text (``make_root``), so the wrapper
-    cannot checkpoint before the text. The newline waits until the wrapper has checkpointed the root, so its status
-    line lands between the two writes. Order is fixed: text, then checkpoint, then newline. Bounded: fails loudly."""
+    (PYTHONUNBUFFERED=1). The root is made discoverable after the text, and then this child waits for the sentinel that
+    the wrapper creates on entering wait() on it (tests/e2e_real_wrapper.arm_child_wait_sentinel). This child cannot
+    exit before the newline, so the wrapper cannot reach wait() before this point. The wrapper reaches wait() while the
+    child is alive only once its loop has ended, and the loop ends while the child runs only when its live lookup has
+    succeeded (opencode-project-safe.py:320-343). So the sentinel is strictly after the checkpoint save and after any
+    live checkpoint line, on both the fixed and the unfixed wrapper. Bounded: a missing sentinel fails loudly."""
+    sentinel = e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB']) / CHILD_WAIT_SENTINEL
+    # A sentinel left by an earlier run must not satisfy this wait: remove it before this run writes anything.
+    sentinel.unlink(missing_ok=True)
     sys.stdout.write(text)
     sys.stdout.flush()
     make_root()
     deadline = time.monotonic() + 60.0
-    while not (read_marker_row(project) or {}).get('session_checkpointed_at'):
+    while not sentinel.exists():
         if time.monotonic() > deadline:
-            raise AssertionError('the wrapper never checkpointed the root session; decision_split cannot complete')
+            raise AssertionError('the wrapper never entered wait() on this child; decision_split cannot complete')
         time.sleep(0.01)
     sys.stdout.write('\n')
     sys.stdout.flush()
