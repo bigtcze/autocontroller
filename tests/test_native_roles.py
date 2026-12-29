@@ -337,7 +337,7 @@ class RolesSetRefusesSchemaOne(unittest.TestCase):
         import lifecycle_base
         import onboarding
         import storage
-        from test_omo_import import schema_one_database
+        from controller_db import schema_one_database
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'state').mkdir()

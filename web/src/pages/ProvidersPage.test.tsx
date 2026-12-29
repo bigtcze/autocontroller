@@ -90,6 +90,19 @@ describe('AI providers list', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('group', { name: 'Providers' })).toBeTruthy();
   });
+
+  it('shows a cold catalog (503 runtime_not_ready) as loading, not as unreachable, and recovers on Retry (#301)', async () => {
+    let online = false;
+    renderProviders({
+      'GET /api/v1/providers': () => (online ? json({ providers: [GROQ] }) : apiError(503, 'runtime_not_ready')),
+    });
+    expect(await screen.findByText(/still loading its provider catalog/)).toBeTruthy();
+    expect(screen.queryByText(/AI runtime is not reachable/)).toBeNull();
+    expect(screen.queryByRole('group', { name: 'Providers' })).toBeNull();
+    online = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('group', { name: 'Providers' })).toBeTruthy();
+  });
 });
 
 describe('connecting and disconnecting', () => {

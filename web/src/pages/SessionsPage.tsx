@@ -31,7 +31,8 @@ export function SessionsPage() {
 
   const pages = list.data?.pages ?? [];
   const items = pages.flatMap((page) => page.items);
-  const runtimeDown = list.error instanceof ApiError && list.error.code === 'runtime_unavailable';
+  const runtimeDown = list.error instanceof ApiError
+    && (list.error.code === 'runtime_unavailable' || list.error.code === 'runtime_not_ready');
 
   return (
     <Stack gap="lg">

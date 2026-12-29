@@ -149,12 +149,27 @@ PENDING_MIGRATION_LINE = ('controller.db pending migration: the upgrade stopped 
 
 
 def database_state(db_path: Path) -> str:
-    """One word for the controller.db state every status view shows: normal | pending_migration | absent | unreadable."""
-    store, problem = _open_status_store(db_path)
-    if store is not None:
+    """One word for the controller.db state every status view shows: normal | pending_migration | absent | unreadable.
+
+    pending_migration means the controller has not migrated the database to this release (`user_version` below
+    storage.SCHEMA_VERSION). That includes a schema the readers can still read (STATUS_MIN_SCHEMA..current-1): writes are
+    refused until the controller migrates it, so reporting it as normal would hide that (#301). The readers still read the
+    data where the schema allows it; only the reported state differs.
+    """
+    if not db_path.is_file():
+        return 'absent'
+    try:
+        store = storage.Store(db_path, readonly=True)
+    except (storage.StorageError, sqlite3.Error, OSError):
+        return 'unreadable'
+    try:
+        if storage.user_version(store.read()) < storage.SCHEMA_VERSION:
+            return 'pending_migration'
+        return 'normal' if _store_view(store, 'load_projects') is not None else 'unreadable'
+    except sqlite3.Error:
+        return 'unreadable'
+    finally:
         store.close()
-        return 'normal'
-    return {'not activated yet': 'absent', 'pending migration': 'pending_migration'}.get(problem, 'unreadable')
 
 
 def database_pending_migration(store: storage.Store) -> bool:
@@ -200,12 +215,18 @@ def status_state(views: dict, target: Path, *, disabled: bool = False, quota_blo
 
 
 def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
-    """Project and GitHub budget lines from ONE read-only Store. Legacy JSON is never read here."""
-    store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    """Project and GitHub budget lines from ONE read-only Store. Legacy JSON is never read here.
+
+    A database below this release's schema is reported as a pending migration (the first line), and its readable views
+    are still shown below it, so an older schema's data stays visible without claiming the database is current (#301).
+    """
+    db_path = target / 'state' / storage.DB_NAME
+    store, problem = _open_status_store(db_path)
     if store is None and problem == 'pending migration':
         return [PENDING_MIGRATION_LINE, *budget_lines(None)]
     if store is None:
         return [f'project state: controller.db {problem}', *budget_lines(None)]
+    prefix = [PENDING_MIGRATION_LINE] if database_state(db_path) == 'pending_migration' else []
     try:
         names = [p['name'] for p in _store_view(store, 'load_projects') if p['removed_at'] is None]
         quota_blocked = _quota_blocked(store)
@@ -223,7 +244,7 @@ def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
         if not names:
             lines.append('projects: none with state')
         lines.extend(budget_lines(_store_view(store, 'load_budget')))
-        return lines
+        return [*prefix, *lines]
     except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
         return ['project state: controller.db unreadable', *budget_lines(None)]
     finally:

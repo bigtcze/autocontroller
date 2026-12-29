@@ -220,6 +220,18 @@ class IntegrityTest(unittest.TestCase):
         _, warnings = self.diagnose()
         self.assertIn('controller.db not activated yet', warnings)
 
+    def test_doctor_warns_pending_for_a_readable_older_schema_not_a_failure(self):
+        # #301 item 3: a stopped v2.0.0 (schema 7) is pending, a warning, and never a failure or corruption.
+        (self.target / 'state').mkdir(exist_ok=True)
+        cdb.schema_one_database(self.target / 'state' / storage.DB_NAME)
+        conn = sqlite3.connect(self.target / 'state' / storage.DB_NAME)
+        conn.execute('PRAGMA user_version = 7')
+        conn.commit()
+        conn.close()
+        failures, warnings = self.diagnose()
+        self.assertEqual([f for f in failures if 'controller.db' in f], [], failures)
+        self.assertTrue(any('controller.db pending migration (schema 7' in w for w in warnings), warnings)
+
     def test_doctor_fails_on_a_corrupt_controller_db(self):
         (self.target / 'state').mkdir(exist_ok=True)
         (self.target / 'state' / storage.DB_NAME).write_bytes(b'this is not a sqlite database' * 200)
@@ -621,27 +633,30 @@ class PendingMigrationStatusTest(unittest.TestCase):
         self.db = self.state / storage.DB_NAME
         (self.target / 'config.json').write_text(json.dumps({'projects': [
             {'name': self.NAME, 'repo': 'example-owner/demo', 'enabled': True}]}))
-        cdb.ensure_db(self.db)
-        cdb.register_project(self.state, self.NAME, 'example-owner/demo', self.target / self.NAME)
-        self._downgrade_to_schema_one()
+        cdb.schema_one_database(self.db)  # the schema-1 shape of a stopped upgraded install (#301)
+        self.assertEqual(storage.user_version(sqlite3.connect(self.db)), 1)
 
-    def _downgrade_to_schema_one(self):
-        # The schema-1 shape of a v1.1.x install: the same drops as tests/test_omo_import.py schema_one_database.
+    def test_an_older_schema_still_readable_is_reported_as_pending_not_normal(self):
+        # #301 item 3: schema 3..current-1 (for example a stopped v2.0.0, schema 7) is readable, but writes are refused until
+        # the controller migrates it. Reporting it as normal would hide that, so every view says pending and reads the data.
+        # A real schema-7 database: the current shape without the schema-8 retirement columns, at user_version 7.
+        self.db.unlink()
+        cdb.ensure_db(self.db)
         conn = sqlite3.connect(self.db)
-        conn.execute('DROP TABLE model_catalog')
-        conn.execute('DROP TABLE model_aliases')
-        conn.execute('DROP TABLE role_models')
-        conn.execute('ALTER TABLE retries DROP COLUMN deferred')
-        conn.execute('ALTER TABLE quota_probe DROP COLUMN failures')
-        conn.execute('ALTER TABLE tasks DROP COLUMN selection_snapshot')
-        conn.execute('DROP TABLE issue_blockers')
-        conn.execute('ALTER TABLE project_runtime DROP COLUMN standard_issue')
-        conn.execute('ALTER TABLE project_runtime DROP COLUMN standard_target')
         for column in ('retired_generation', 'retired_reason', 'retired_at'):
             conn.execute(f'ALTER TABLE quota_models DROP COLUMN {column}')
-        conn.execute('PRAGMA user_version = 1')
+        conn.execute('PRAGMA user_version = 7')
         conn.commit()
         conn.close()
+        self.assertEqual(storage.SCHEMA_VERSION, 8)
+        self.assertEqual(lifecycle_projects.database_state(self.db), 'pending_migration')
+        import management
+        snapshot = management.status(self.target, now=1_000_000.0)
+        self.assertEqual(snapshot['database']['state'], 'pending_migration')
+        self.assertIn('controller.db pending migration', '\n'.join(lc.status_lines(self.target, active=False)))
+        # The data is still read where the schema allows it: the project lists with its state, not unknown.
+        self.assertEqual([(r['name'], r['state']) for r in management.projects(self.target, now=1_000_000.0)],
+                         [(self.NAME, 'IDLE')])
 
     def test_the_shared_status_gate_reports_pending_migration_and_does_not_write(self):
         before = self.db.read_bytes()
@@ -660,17 +675,6 @@ class PendingMigrationStatusTest(unittest.TestCase):
         self.assertIn('controller.db pending migration', text)
         self.assertIn('autocontroller start', text)
         self.assertNotIn('unreadable', text)
-
-    def test_projects_view_lists_configured_projects_as_unknown_not_500_and_not_empty(self):
-        from management import projects
-        rows = projects(self.target, now=1_000_000.0)
-        self.assertEqual([(r['name'], r['state']) for r in rows], [(self.NAME, 'unknown')])
-
-    def test_status_reports_the_database_state_as_pending_migration(self):
-        import management
-        snapshot = management.status(self.target, now=1_000_000.0)
-        self.assertEqual(snapshot['database']['state'], 'pending_migration')
-        self.assertEqual(snapshot['projects'], {self.NAME: 'unknown'})
 
 
 class ProjectDiagnosticsTest(unittest.TestCase):

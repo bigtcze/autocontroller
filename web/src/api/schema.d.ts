@@ -2341,7 +2341,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2446,7 +2446,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2511,7 +2511,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2676,7 +2676,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2714,7 +2714,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2794,7 +2794,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -2935,7 +2935,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3256,7 +3256,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3314,7 +3314,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3718,7 +3718,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3825,7 +3825,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3932,7 +3932,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3970,7 +3970,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4028,7 +4028,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4146,7 +4146,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4486,7 +4486,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4524,7 +4524,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4582,7 +4582,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4671,7 +4671,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4756,7 +4756,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4842,7 +4842,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4913,7 +4913,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -4984,7 +4984,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5051,7 +5051,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5141,7 +5141,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5227,7 +5227,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5298,7 +5298,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5348,7 +5348,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5416,7 +5416,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5488,7 +5488,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5722,7 +5722,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5811,7 +5811,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5898,7 +5898,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -5956,7 +5956,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -6017,7 +6017,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -6282,7 +6282,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -6320,7 +6320,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -6456,7 +6456,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -6563,7 +6563,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorOut"];
                 };
             };
-            /** @description `runtime_unavailable` or `auth_unavailable`. */
+            /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
                 headers: {
                     [name: string]: unknown;

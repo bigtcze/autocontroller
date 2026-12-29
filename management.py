@@ -763,7 +763,10 @@ def _unit_summary(values: dict | None) -> dict:
 
 
 def projects(install_root: Path, now: float | None = None, deadline: float | None = None) -> list[dict]:
-    """Configured projects with the derived lifecycle state (lifecycle.project_state). Unreadable DB => unknown.
+    """Configured projects with the derived lifecycle state (lifecycle.project_state).
+
+    An unreadable database, or a schema older than the reader gate (#301: pending migration), lists each project as
+    unknown rather than failing or returning an empty list. A readable older schema shows its real states.
 
     `deadline` is one monotonic instant for every project's activity probe in this read (see lifecycle.status_state).
     Without one, this call gets its own single budget, still shared by all its projects.
@@ -1153,6 +1156,14 @@ class RuntimeUnavailable(ManagementError):
     """The OpenCode runtime cannot be reached: the adapter answers 503 runtime_unavailable."""
 
 
+class RuntimeNotReady(RuntimeUnavailable):
+    """The runtime answers, but its catalog is not loaded yet (a cold start). The adapter answers 503 runtime_not_ready.
+
+    A subclass of RuntimeUnavailable, so every existing `except RuntimeUnavailable` still refuses; only the public code
+    and the web text differ. Reporting this as "not reachable" would be a false runtime diagnosis (#301).
+    """
+
+
 class ProviderError(ManagementError):
     """A provider request was refused (runtime 4xx or model discovery failed). The adapter answers 422 provider_error."""
 
@@ -1227,16 +1238,17 @@ def _provider_view(integration: dict, entry: dict | None) -> dict:
 
 def _catalog_items(install_root: Path) -> list:
     """The runtime integration catalog's items. A 404 or an empty list is the cold start, never "no providers": the
-    catalog is cold for a moment after the runtime starts, so both raise RuntimeUnavailable."""
+    catalog is cold for a moment after the runtime starts. The runtime answered, so both raise RuntimeNotReady (#301),
+    not "not reachable". A runtime that does not answer still raises RuntimeUnavailable from runtime_call."""
     try:
         catalog = runtime_call(install_root, 'GET', '/api/integration')
     except NotFound as exc:
-        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry') from exc
+        raise RuntimeNotReady('the runtime provider catalog is not ready yet; retry') from exc
     items = catalog.get('data') if isinstance(catalog, dict) else None
     if not isinstance(items, list):
         raise RuntimeUnavailable('runtime integration list is malformed')
     if not items:
-        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry')
+        raise RuntimeNotReady('the runtime provider catalog is not ready yet; retry')
     return items
 
 
@@ -5165,6 +5177,7 @@ _PUBLIC_ERRORS = (
     (MemoryConflict, 409, 'conflict'),
     (SettingsConflict, 409, 'conflict'),
     (SettingsBusy, 409, 'busy'),
+    (RuntimeNotReady, 503, 'runtime_not_ready'),  # before RuntimeUnavailable: the first isinstance match wins
     (RuntimeUnavailable, 503, 'runtime_unavailable'),
     (ProviderError, 422, 'provider_error'),
     (CredentialsWouldMove, 409, 'credentials_would_move'),

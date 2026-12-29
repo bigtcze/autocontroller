@@ -713,6 +713,7 @@ class PublicErrorContractTests(unittest.TestCase):
             (mgmt.SettingsBusy, 409, 'busy'),
             (mgmt.ApplyBusy, 409, 'busy'),
             (mgmt.RuntimeUnavailable, 503, 'runtime_unavailable'),
+            (mgmt.RuntimeNotReady, 503, 'runtime_not_ready'),
             (mgmt.ProviderError, 422, 'provider_error'),
             (mgmt.CredentialsWouldMove, 409, 'credentials_would_move'),
             (mgmt.ProviderRefusal, 409, 'refused'),
@@ -2643,8 +2644,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.catalog_cold = True
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
             # A new custom id is checked against the warm catalog. Cold means 503, never "not a known provider".
-            with self.assertRaises(mgmt.RuntimeUnavailable):
+            # #301: the runtime is reachable here, so the refusal is the not-ready kind, still a RuntimeUnavailable.
+            with self.assertRaises(mgmt.RuntimeNotReady) as cold:
                 mgmt.provider_put(self.root, 'groq', {'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
+            self.assertIsInstance(cold.exception, mgmt.RuntimeUnavailable)
             # A known id matched in a warm catalog is refused as a known provider.
             self.catalog_cold = False
             with self.assertRaises(mgmt.ProviderRefusal):

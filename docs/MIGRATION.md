@@ -63,12 +63,17 @@ kept and what is not migrated.
 **Startup order (#301).** The upgrade installs the V2 files and leaves `controller.db` at its old schema until the
 controller first starts. Until then the database is a **pending migration**, not a corrupt one:
 
-- `autocontroller status`, `autocontroller doctor` and the web console read it without migrating it. They show the state as
-  pending, list your projects as `unknown`, and print `autocontroller start` as the next step. They never report
-  "unreadable" or "corrupt" for this, and they never return an error for it.
+- `autocontroller status`, `autocontroller doctor` and the web console read it without migrating it. They report the
+  state as `pending_migration` for every schema older than this release, and print `autocontroller start` as the next
+  step. A schema the readers can still read shows its data, so your projects list with their real states; a schema
+  too old to read shows them as `unknown`. They never report "unreadable" or "corrupt" for this, and they never return
+  an error for it.
 - `autocontroller start` starts the runtime, then the controller. The controller's locked activation performs the
-  schema migration, the one-time role import, and the rollback snapshot, and then the views read normal state. No
-  other command migrates the database.
+  schema migration and the one-time role import, and then the views read normal state. The update takes the rollback
+  snapshot before it installs, not at activation. No other command migrates the database.
+- If the migration fails, the controller does not start (exit 70) and systemd retries it. The web console then shows
+  an error with the Logs page and `journalctl --user -u autocontroller.service` as the places to look. Fix the cause,
+  then run `autocontroller start` again.
 - A stopped upgraded install stays stopped after the upgrade, and it runs no workers for the web console. Only the
   start migrates it.
 

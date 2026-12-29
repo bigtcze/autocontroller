@@ -24,11 +24,18 @@ and Project detail, and loads once per page view elsewhere. The runtime version 
 poll; Overview's Refresh reloads it. A failed status read shows an error with Retry, never a healthy badge,
 and a failed refresh shows the error rather than the last good values.
 
-**Pending database (#301).** `GET status` carries `database.state`: `normal`, `pending_migration` (controller.db is at an
-older schema, after an upgrade that has not started yet), `absent` (not activated), or `unreadable`. While it is
-`pending_migration`, every signed-in page shows one notice (`app.pendingMigration`) that names `autocontroller start`,
-and the notice clears on its own on the next status poll after the controller migrates the database. The project list
-still lists the configured projects, with state `unknown`; it is never a 500 and never silently empty.
+**Pending database (#301).** `GET status` carries `database.state`: `normal`, `pending_migration` (controller.db's
+`user_version` is below this release's schema, after an upgrade that has not been started yet), `absent` (not
+activated), or `unreadable`. `pending_migration` is reported for every older schema, including one the readers can still
+read; the views show the data that schema allows. While it is `pending_migration`, every signed-in page shows one notice
+(`app.pendingMigration`) that names `autocontroller start`. When the controller unit has failed to migrate the database
+(`controller.unit` is `failed`, or `activating` with `sub` `auto-restart`), the page shows an error notice instead
+(`app.migrationFailed`) that names the Logs page and `journalctl --user -u autocontroller.service`.
+
+When the database leaves `pending_migration` (the controller's activation migrated it), the console refetches every
+loaded view once, so no page stays empty or unknown until a reload. The project list lists the configured projects:
+with their real states on a readable older schema, and with state `unknown` on a schema the readers cannot read. It is
+never a 500 and never silently empty.
 Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
 **Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
@@ -701,8 +708,8 @@ Environment connections are read-only here. While a version transition is pendin
   first, then refresh the catalog") and writes nothing. Alias records are independent of refresh: a refresh never
   removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
   metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
-  `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
-  and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
+  `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer from a reachable runtime) is `503 runtime_not_ready`,
+  not "not reachable" (#301), and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
   (else 409 `refused`) and a variant that the model lists (else 422 `invalid_settings` naming the supported ids).
   `PUT providers/{id}/models/{model_id}` adds or changes one model of a custom provider: either full metadata (`name`,
   `limit`, `capabilities`, optional `cost` and `reasoning_efforts`, openai-compatible only) or `alias_of: 'provider/model'`,
@@ -745,8 +752,9 @@ Environment connections are read-only here. While a version transition is pendin
   the file. The advanced JSON can hold `{env:NAME}` and `{file:PATH}` references, which the runtime resolves on the host;
   the editor is for the signed-in administrator only. A `PUT` needs the running runtime, because only it can
   check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
-- **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
-  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through scrubbed. A runtime that is still loading its catalog answers 503 for a moment.
+- **Errors.** `runtime_unavailable` (503) when the runtime is not running or does not answer; `runtime_not_ready` (503) when
+  it answers but its provider catalog is still loading (retry; the UI says so, not "not reachable"); `provider_error` (422)
+  when the runtime or the endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through scrubbed.
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held or a version transition is pending), `conflict` (409,
 revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
@@ -756,7 +764,8 @@ in `web/openapi.json` (the `responses` of each operation); see "API contract and
 
 **Error contract (issue #278).** Every refusal maps to one status and code (`management.public_error`), most specific
 class first: `auth_unavailable` 503, `invalid_setup_token` 403, `already_configured` 409, `bad_forwarded_headers` 400,
-`not_found` 404, `memory_unavailable` 503, `conflict` 409 (memory or settings), `busy` 409, `runtime_unavailable` 503,
+`not_found` 404, `memory_unavailable` 503, `conflict` 409 (memory or settings), `busy` 409, `runtime_not_ready` 503 (a reachable
+runtime still loading its catalog; before `runtime_unavailable`), `runtime_unavailable` 503,
 `provider_error` 422, `credentials_would_move` 409, `refused` 409, `invalid_settings` 422, `github_unavailable` 503,
 `invalid_request` 422 for any other refusal. The `detail` is always authored, actionable text, never the raw text of an
 internal exception (no OS, sqlite, JSON, gh or Engram output, no absolute install paths). A failure with no mapping answers `500

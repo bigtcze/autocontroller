@@ -105,8 +105,9 @@ def _db_problems(target: Path) -> tuple[list[str], list[str]]:
         failures.append(f'controller.db schema {version} is not in this release\'s readable set '
                         f'{list(storage.SCHEMA_READ_WRITE)}')
     warnings = []
-    if version < lifecycle_projects.STATUS_MIN_SCHEMA:
-        # A stopped upgraded install: not a failure, the controller's next start migrates it (#301).
+    if version < storage.SCHEMA_VERSION:
+        # A stopped upgraded install, at any older schema the readers can or cannot read: a warning, never a failure (#301).
+        # The controller's next start migrates it.
         warnings.append(f'controller.db pending migration (schema {version}, release schema {storage.SCHEMA_VERSION}): '
                         'run `autocontroller start` to migrate it')
     return failures, warnings

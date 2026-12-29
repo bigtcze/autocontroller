@@ -3,7 +3,8 @@ export const en = {
   app: {
     name: 'AutoController',
     // #301: the controller has not migrated controller.db to this release yet (a stopped upgraded install).
-    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it and import your agent roles. Until then, project and database views show unknown.',
+    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it and import your agent roles. Until then, changes are refused.',
+    migrationFailed: 'The database migration failed, so the controller did not start. Check the Logs page (controller source) or run `journalctl --user -u autocontroller.service` on the host for the error. Fix the cause, then run `autocontroller start` again.',
   },
   nav: {
     overview: 'Overview',
@@ -139,6 +140,7 @@ export const en = {
     title: 'Something went wrong',
     network: 'Cannot reach the controller. Check the connection and retry.',
     runtimeUnavailable: 'The AI runtime is not reachable. Start the runtime service, then retry.',
+    runtimeNotReady: 'The AI runtime is running but still loading its provider catalog. Retry in a few seconds.',
     authUnavailable: 'Sign-in is temporarily unavailable. Check the web service logs on the host.',
     rateLimited: 'Too many failed attempts. Wait {{seconds}} seconds before trying again.',
     invalidCredentials: 'The password is incorrect.',

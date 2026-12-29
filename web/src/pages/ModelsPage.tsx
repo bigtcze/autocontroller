@@ -11,7 +11,7 @@ import { ModelEditor } from '../components/ModelEditor';
 
 /** A refresh that found the runtime down or not ready (503). The stored catalog is unchanged. */
 function runtimeDown(error: unknown): boolean {
-  return error instanceof ApiError && error.code === 'runtime_unavailable';
+  return error instanceof ApiError && (error.code === 'runtime_unavailable' || error.code === 'runtime_not_ready');
 }
 
 /**
