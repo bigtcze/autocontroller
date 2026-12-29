@@ -760,8 +760,11 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
 
     # --- #338: a release AI call killed by the controller's stop is not a failure ------------------------------
 
-    def _run_with_killed_child(self, *, stop_during_wait: bool):
-        """Run the real ai_text with a child that exits -SIGTERM (as a control-group stop kills it).
+    # Both codes a SIGTERM'd child can report: Popen's -15, and the OpenCode CLI's shell-visible 143 (128 + 15).
+    SIGTERM_EXITS = (-signal.SIGTERM, 128 + signal.SIGTERM)
+
+    def _run_with_killed_child(self, *, returncode: int, stop_during_wait: bool):
+        """Run the real ai_text with a child that exits with `returncode` (a SIGTERM kill, as a control-group stop does).
 
         With stop_during_wait, the controller's stop is set while the call waits for the child, as
         systemd's SIGTERM does; otherwise the child dies on its own with no stop. The Popen is a fake, so no
@@ -771,13 +774,13 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
 
         class KilledChild:
             pid = 4300
-            returncode = -signal.SIGTERM
 
             def communicate(self, timeout=None):
                 if stop_during_wait:
                     stop.set()
                 return '', ''
 
+        KilledChild.returncode = returncode
         self.worker.state.global_cfg = self.glob
         self.glob['release_decision_timeout_seconds'] = 30
         with mock.patch.object(controller_release_decision.subprocess, 'Popen', return_value=KilledChild()), \
@@ -789,12 +792,85 @@ sys.stdout.write(json.dumps({"type":"text", "sessionID":"ses_1",
 
     def test_a_release_ai_call_killed_by_the_stop_raises_stopped_not_a_failure(self):
         # Before the fix the child's exit became a ControllerError, which the callers record as release:0.
-        with self.assertRaises(github_api.Stopped):
-            self._run_with_killed_child(stop_during_wait=True)
+        for code in self.SIGTERM_EXITS:
+            with self.subTest(returncode=code), self.assertRaises(github_api.Stopped):
+                self._run_with_killed_child(returncode=code, stop_during_wait=True)
 
     def test_a_release_ai_child_failure_without_a_stop_is_still_a_controller_error(self):
+        for code in self.SIGTERM_EXITS:
+            with self.subTest(returncode=code), self.assertRaises(ctl.ControllerError):
+                self._run_with_killed_child(returncode=code, stop_during_wait=False)
+
+    def test_a_non_sigterm_child_failure_with_the_stop_set_is_still_a_controller_error(self):
+        # A genuine failure (rc 1) is not a stop-kill, even when the stop is set during the call.
         with self.assertRaises(ctl.ControllerError):
-            self._run_with_killed_child(stop_during_wait=False)
+            self._run_with_killed_child(returncode=1, stop_during_wait=True)
+
+    def _preflight(self):
+        """Run the real preflight inside a real decision scratch directory (gh-config lives there)."""
+        with self.worker.decision.decision_scratch() as scratch:
+            self.worker.decision.ensure_decision_agent_preflight(scratch)
+
+    def test_a_stop_killed_preflight_raises_stopped_and_writes_no_refusal_notice(self):
+        # #338: `debug agents` killed by the stop (143 from the CLI) must not write the "release decisions refused"
+        # notice or back off release:0. Before the fix it did both.
+        stop = self.worker.state.stop
+
+        class KilledListing:
+            pid = 4310
+
+            def communicate(self, timeout=None):
+                stop.set()
+                return '', ''
+
+        for code in self.SIGTERM_EXITS:
+            KilledListing.returncode = code
+            with self.subTest(returncode=code), \
+                 mock.patch.object(controller_release_decision.subprocess, 'Popen', return_value=KilledListing()), \
+                 mock.patch.object(self.worker.state, 'notice') as notice:
+                with self.assertRaises(github_api.Stopped):
+                    self._preflight()
+                notice.assert_not_called()
+            stop.clear()
+
+    def test_a_preflight_failure_without_a_stop_still_writes_the_refusal_notice(self):
+        # A genuine listing failure (rc 1, no stop) keeps today's notice and refusal.
+        class FailedListing:
+            pid = 4311
+            returncode = 1
+
+            def communicate(self, timeout=None):
+                return '', ''
+
+        with mock.patch.object(controller_release_decision.subprocess, 'Popen', return_value=FailedListing()), \
+             mock.patch.object(self.worker.state, 'notice') as notice:
+            with self.assertRaises(ctl.ControllerError):
+                self._preflight()
+        notice.assert_called_once()
+        self.assertEqual(notice.call_args.args[0], 'release-decision-preflight')
+
+    def test_a_stop_during_admission_raises_stopped_and_starts_no_child(self):
+        # #338: the stop is already set when admission runs. Refused because of the stop: Stopped, not a refusal failure.
+        self.worker.state.stop.set()
+        with mock.patch.object(controller_release_decision.subprocess, 'Popen') as popen, \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'ensure_decision_agent_preflight'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'decision_model_ref',
+                               return_value='acme/model-x'):
+            with self.assertRaises(github_api.Stopped):
+                self.worker.decision.ai_text('decide', 'release decision')
+        popen.assert_not_called()
+
+    def test_a_quota_refusal_at_admission_stays_a_controller_error(self):
+        # Quota refusal (no stop): unchanged, still a ControllerError that backs off release:0.
+        with mock.patch.object(controller_release_decision.subprocess, 'Popen') as popen, \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'ensure_decision_agent_preflight'), \
+             mock.patch.object(controller_release_decision.ReleaseDecision, 'decision_model_ref',
+                               return_value='acme/model-x'), \
+             mock.patch.object(controller_release_decision.ai_quota, 'paid_admission') as admission:
+            admission.return_value.__enter__.return_value = False
+            with self.assertRaises(ctl.ControllerError):
+                self.worker.decision.ai_text('decide', 'release decision')
+        popen.assert_not_called()
 
     def test_a_child_sigterm_just_before_the_stop_is_still_a_stop(self):
         # Signal ordering: the child exits -SIGTERM first; the controller's stop is set during the bounded grace wait.

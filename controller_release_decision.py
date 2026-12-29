@@ -26,6 +26,14 @@ _MALFORMED_RELEASE_VARIANT = object()
 PREFLIGHT_TIMEOUT_SECONDS = 120
 
 
+def _sigterm_exit(returncode: int | None) -> bool:
+    """True when a child ended by SIGTERM. Popen reports -15; the OpenCode CLI (a shell-visible exit) reports 143 (#338).
+
+    Matches the convention in managed_runtime.py (`returncode in (0, 128 + signum, -signum)`).
+    """
+    return returncode in (-signal.SIGTERM, 128 + signal.SIGTERM)
+
+
 class ReleaseDecision:
     """Asks the release model, without tools, for a release decision or text."""
 
@@ -80,7 +88,10 @@ class ReleaseDecision:
             self.ensure_decision_agent_preflight(scratch)
             # Hold the shared lock only across admission and process creation. Never wait for the CLI under it.
             with ai_quota.paid_admission(self.state.state_home/storage.DB_NAME) as admitted:
-                if not admitted or self.state.stop.is_set() or controller_activation.drain_requested(self.state.state_home,self.state.lock_path):
+                if self.state.stop.is_set():
+                    # #338: refused because the controller is stopping. An operator stop, not a failure: no release:0.
+                    raise github_api.Stopped("controller stopping; release AI call not started")
+                if not admitted or controller_activation.drain_requested(self.state.state_home,self.state.lock_path):
                     raise controller_base.ControllerError("release decision call refused by shared quota or shutdown drain")
                 try:
                     proc=subprocess.Popen(argv,cwd=str(scratch),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -94,11 +105,11 @@ class ReleaseDecision:
                 raise controller_base.ControllerError(f"release decision call timed out after {timeout}s") from None
             records=self._decision_jsonl(out or "")
             if proc.returncode!=0:
-                if proc.returncode==-signal.SIGTERM and not self.state.stop.is_set():
+                if _sigterm_exit(proc.returncode) and not self.state.stop.is_set():
                     # #338: `systemctl stop` signals the controller and the child together (KillMode=control-group), so
                     # the child can exit -SIGTERM just before the controller's stop is set. Wait briefly for it.
                     self.state.stop.wait(controller_base.STOP_SIGNAL_GRACE_SECONDS)
-                if self.state.stop.is_set() and proc.returncode==-signal.SIGTERM:
+                if self.state.stop.is_set() and _sigterm_exit(proc.returncode):
                     # #338: the controller is stopping and killed this call. That is an operator stop, not a release
                     # failure: raise Stopped (a BaseException), so no caller records release:0 or AI failure state.
                     # A successful reply is never reached here; a child failure without a stop keeps its handling below.
@@ -286,6 +297,14 @@ class ReleaseDecision:
                 self._kill_decision_group(proc)
                 reason=f"agent listing timed out after {PREFLIGHT_TIMEOUT_SECONDS}s"
             else:
+                if proc.returncode!=0 and _sigterm_exit(proc.returncode):
+                    if not self.state.stop.is_set():
+                        # #338: the listing can exit -SIGTERM just before the controller's stop is set (signal ordering).
+                        self.state.stop.wait(controller_base.STOP_SIGNAL_GRACE_SECONDS)
+                    if self.state.stop.is_set():
+                        # #338: the controller is stopping and killed the listing. An operator stop, not a refusal: no
+                        # notice and no release:0.
+                        raise github_api.Stopped("controller stopping; agent listing killed by the stop")
                 reason=None if proc.returncode==0 else f"agent listing rc={proc.returncode}"
                 if reason is None:
                     reason=releases.decision_agent_preflight(out or "")
