@@ -1,0 +1,39 @@
+import { describe, expect, it } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { MantineProvider } from '@mantine/core';
+import { I18nextProvider } from 'react-i18next';
+import i18next from '../i18n';
+import { ProjectState, StatusBadge } from './StatusBadge';
+
+function renderWith(node: React.ReactNode) {
+  return render(
+    <MantineProvider>
+      <I18nextProvider i18n={i18next}>{node}</I18nextProvider>
+    </MantineProvider>,
+  );
+}
+
+describe('health and project state badges (issue #322)', () => {
+  it('shows only healthy as green; unhealthy and unknown never read as healthy', () => {
+    const { unmount } = renderWith(<StatusBadge kind="health" value="unhealthy" />);
+    expect(screen.getByText('Unhealthy')).toBeTruthy();
+    expect(screen.queryByText('Healthy')).toBeNull();
+    unmount();
+    renderWith(<StatusBadge kind="health" value="unknown" />);
+    expect(screen.getByText('Unknown')).toBeTruthy();
+    expect(screen.queryByText('Healthy')).toBeNull();
+  });
+
+  it('labels UNVERIFIED and RECOVERY_FAILED distinctly from RUNNING', () => {
+    renderWith(<><StatusBadge kind="project" value="UNVERIFIED" /><StatusBadge kind="project" value="RECOVERY_FAILED" /></>);
+    expect(screen.getByText('Unverified')).toBeTruthy();
+    expect(screen.getByText('Recovery failed')).toBeTruthy();
+    expect(screen.queryByText('Running')).toBeNull();
+  });
+
+  it('keeps the state code as a badge and shows the detail whole beside it', () => {
+    renderWith(<ProjectState value="RECOVERY_FAILED until 2026-05-14T09:00:00Z (infra down)" />);
+    expect(screen.getByText('Recovery failed')).toBeTruthy();
+    expect(screen.getByText('until 2026-05-14T09:00:00Z (infra down)')).toBeTruthy();
+  });
+});

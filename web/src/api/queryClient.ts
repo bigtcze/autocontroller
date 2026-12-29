@@ -15,7 +15,10 @@ export function createQueryClient(): QueryClient {
         }
       },
     }),
-    defaultOptions: { queries: { refetchOnWindowFocus: false } },
+    // Queries run even when the browser reports offline. The default ('online') pauses a query without an error, so a
+    // retained healthy badge would stay on screen. 'always' makes the request fail, and its error view replaces the
+    // retained data. Reconnect refetches stay on (they default to off with 'always').
+    defaultOptions: { queries: { refetchOnWindowFocus: false, networkMode: 'always', refetchOnReconnect: true } },
   });
   return queryClient;
 }

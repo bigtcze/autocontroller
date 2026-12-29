@@ -1,4 +1,4 @@
-import { Badge } from '@mantine/core';
+import { Badge, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { Translations } from '../i18n/en';
 
@@ -26,6 +26,9 @@ const PROJECT: Record<string, StatusEntry> = {
   DISABLED: { tone: 'gray', key: 'status.projectDisabled' },
   VERIFYING: { tone: 'yellow', key: 'status.projectVerifying' },
   RECOVERING: { tone: 'yellow', key: 'status.projectRecovering' },
+  RECOVERY_FAILED: { tone: 'red', key: 'status.projectRecoveryFailed' },
+  UNVERIFIED: { tone: 'yellow', key: 'status.projectUnverified' },
+  WAITING: { tone: 'yellow', key: 'status.projectWaiting' },
   DUE: { tone: 'yellow', key: 'status.projectDue' },
   unknown: { tone: 'gray', key: 'status.unknown' },
 };
@@ -49,13 +52,35 @@ const MCP: Record<string, StatusEntry> = {
   needs_auth: { tone: 'yellow', key: 'status.mcpNeedsAuth' },
 };
 
-const TABLES = { unit: UNIT, project: PROJECT, engram: ENGRAM, mcp: MCP } as const;
+// Controller and runtime health (status.health): green only for evidence of a live, responsive process.
+const HEALTH: Record<string, StatusEntry> = {
+  healthy: { tone: 'green', key: 'status.healthHealthy' },
+  unhealthy: { tone: 'red', key: 'status.healthUnhealthy' },
+  unknown: { tone: 'gray', key: 'status.healthUnknown' },
+};
+
+const TABLES = { unit: UNIT, project: PROJECT, engram: ENGRAM, mcp: MCP, health: HEALTH } as const;
 
 export type StatusKind = keyof typeof TABLES;
 
 /** True when StatusBadge shows a translated label for `value` (not the raw backend text). */
 export function isKnownStatus(kind: StatusKind, value: string): boolean {
   return Object.hasOwn(TABLES[kind], value);
+}
+
+/**
+ * A project state as code badge plus its detail (e.g. "WAITING until …", "(reason)"). The code is split off the
+ * backend text; the detail is shown whole beside it, so every project view reads the state the same way.
+ */
+export function ProjectState({ value }: { value: string }) {
+  const code = value.split(' ')[0];
+  const detail = value.includes(' ') ? value.slice(value.indexOf(' ') + 1) : null;
+  return (
+    <Stack gap={2} align="flex-start">
+      <StatusBadge kind="project" value={code} />
+      {detail ? <Text size="xs" c="dimmed">{detail}</Text> : null}
+    </Stack>
+  );
 }
 
 /** A translated status label with a restrained colour. Unknown codes show the backend value verbatim. */

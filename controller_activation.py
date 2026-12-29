@@ -82,6 +82,14 @@ def process_start_ticks(pid: int) -> int | None:
         return None
 
 
+def touch_ready(state_home: Path) -> None:
+    """Refresh ready.json's mtime: the controller's heartbeat. Best effort; a missing or unwritable file is not an error."""
+    try:
+        os.utime(state_home / CONTROLLER_READY)
+    except OSError:
+        pass
+
+
 def sync_controller_ready(state_home: Path, workers: list, config_sha256: str | None = None) -> bool:
     """Publish ready.json once every enabled worker is initialized. Returns True when it was written.
 

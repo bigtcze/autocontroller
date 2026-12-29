@@ -640,13 +640,75 @@ def _runtime_record(install_root: Path) -> dict | None:
         return None
 
 
+# A heartbeat older than this means the controller loop is not progressing. The loop's waits are constants, not measured
+# bounds: Engram recovery waits RECOVERY_DELAY_SECONDS between RECOVERY_ATTEMPTS checks, and each request waits up to
+# REQUEST_TIMEOUT_SECONDS (memory.py); the shared quota tick is throttled to QUOTA_POLL_SECONDS (controller_base.py).
+# The threshold is a judgement with margin above those waits, not a proven bound.
+CONTROLLER_HEARTBEAT_STALE_SECONDS = 300
+RESTART_NOTICE_SECONDS = 24 * 3600
+
+
+def _health(value: bool | None) -> str:
+    """healthy / unhealthy / unknown: missing or unreadable evidence is never healthy."""
+    return 'unknown' if value is None else 'healthy' if value else 'unhealthy'
+
+
+def _controller_health(install_root: Path) -> str:
+    """Healthy only when the controller process is live and its heartbeat (ready.json mtime) is fresh.
+
+    The clock is read after the stat: the controller may touch the heartbeat during these reads, and a clock read before
+    them would make a fresh heartbeat look like the future (a negative age, which is unknown, not healthy).
+    """
+    import lifecycle
+    if not lifecycle.controller_running(install_root):
+        return 'unknown'  # not running: no live evidence either way; the unit state carries that
+    try:
+        mtime = (install_root / 'state' / 'ready.json').stat().st_mtime
+    except OSError:
+        return 'unknown'
+    age = time.time() - mtime
+    return _health(age <= CONTROLLER_HEARTBEAT_STALE_SECONDS) if age >= 0 else 'unknown'
+
+
+def _runtime_health(install_root: Path, record: dict | None) -> str:
+    """Healthy only when the live server record is present AND its /api/info answers within the short probe timeout."""
+    if record is None:
+        return 'unknown'
+    try:
+        runtime_probe(install_root, timeout=RUNTIME_PROBE_TIMEOUT)
+    except ManagementError:
+        return 'unhealthy'
+    return 'healthy'
+
+
+# Per socket read, not a strict overall limit: a runtime that trickles bytes can run longer.
+RUNTIME_PROBE_TIMEOUT = 2
+
+
+def _runtime_restart(install_root: Path, restarts, now: float) -> dict | None:
+    """The runtime's automatic restart within RESTART_NOTICE_SECONDS, from its activation time; None on any doubt."""
+    if not isinstance(restarts, int) or isinstance(restarts, bool) or restarts <= 0:
+        return None
+    import lifecycle
+    try:
+        activated = lifecycle.activation_time(UNIT_RUNTIME)
+    except lifecycle.LifecycleError:
+        return None
+    if activated is None:
+        return None
+    age = now - activated
+    if age < 0 or age > RESTART_NOTICE_SECONDS:
+        return None
+    return {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(activated)), 'restarts': restarts}
+
+
 def _controller_marker(install_root: Path) -> dict | None:
     """ready.json while lifecycle says the controller it names is live (pid + start ticks), else None."""
     import lifecycle
     return _json_file(install_root / 'state' / 'ready.json') if lifecycle.controller_running(install_root) else None
 
 
-def status(install_root: Path, now: float | None = None) -> dict:
+def status(install_root: Path, now: float | None = None, probe_deadline: float | None = None) -> dict:
     """GET status: install version, controller/runtime/web unit state, pending changes, project summary.
 
     Reads only; a missing or unreadable piece is reported as unknown or null. Reuses lifecycle's project and drain
@@ -663,13 +725,19 @@ def status(install_root: Path, now: float | None = None) -> dict:
                               controller, runtime, _providers_now(install_root),
                               _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
     summary = {}
-    for project in projects(install_root, now):
+    # One overall time budget for every project's activity probe in this read; it is not multiplied per project.
+    # The troubleshooting document passes its own deadline so its sections share one budget.
+    deadline = probe_deadline if probe_deadline is not None else time.monotonic() + lifecycle.STATUS_PROBE_SECONDS
+    for project in projects(install_root, now, deadline):
         summary[project['name']] = project['state']
     return {
         'version': _text(lifecycle.installed_version(install_root)) or 'unknown',
         'controller': {'running': lifecycle.controller_running(install_root),
+                       'health': _controller_health(install_root),
                        'unit': _unit_summary(units['controller'])},
-        'runtime': {'live': runtime is not None, 'unit': _unit_summary(units['runtime'])},
+        'runtime': {'live': runtime is not None, 'health': _runtime_health(install_root, runtime),
+                    'last_restart': _runtime_restart(install_root, (units['runtime'] or {}).get('NRestarts'), now),
+                    'unit': _unit_summary(units['runtime'])},
         'web': {'unit': _unit_summary(unit_state(UNIT_WEB))},
         'drain': {'requested': (install_root / 'state' / 'drain.request').exists()},
         'pending': pending,
@@ -691,17 +759,24 @@ def _unit_summary(values: dict | None) -> dict:
     return {'state': values['ActiveState'], 'sub': values['SubState'], 'restarts': values['NRestarts']}
 
 
-def projects(install_root: Path, now: float | None = None) -> list[dict]:
-    """Configured projects with the derived lifecycle state (lifecycle.project_state). Unreadable DB => unknown."""
+def projects(install_root: Path, now: float | None = None, deadline: float | None = None) -> list[dict]:
+    """Configured projects with the derived lifecycle state (lifecycle.project_state). Unreadable DB => unknown.
+
+    `deadline` is one monotonic instant for every project's activity probe in this read (see lifecycle.status_state).
+    Without one, this call gets its own single budget, still shared by all its projects.
+    """
     import lifecycle
     import storage
     now = time.time() if now is None else now
+    if deadline is None:
+        deadline = time.monotonic() + lifecycle.STATUS_PROBE_SECONDS
     doc = _json_file(install_root / 'config.json')
     entries = doc.get('projects') if isinstance(doc, dict) else None
     if not isinstance(entries, list):
         return []
     store, _problem = lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
     scrub = _failure_scrub(install_root)
+    quota_blocked = lifecycle._quota_blocked(store) if store is not None else False
     out = []
     try:
         for entry in entries:
@@ -714,7 +789,8 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
             elif store is None:
                 state = 'unknown'
             else:
-                state = lifecycle.project_state(lifecycle._project_views(store, name), now=now, scrub=scrub)
+                state = lifecycle.status_state(lifecycle._project_views(store, name), install_root,
+                                               quota_blocked=quota_blocked, now=now, scrub=scrub, deadline=deadline)
             task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
             release = _store_read(store, 'load_release', name) if store is not None else None
             out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,
@@ -735,12 +811,12 @@ def _resolved_name(install_root: Path, name: str) -> str:
         raise NotFound(str(exc), detail=public_text(exc, 'no such project')) from exc
 
 
-def project_diagnostics(install_root: Path, name: str, now: float | None = None) -> dict:
-    """lifecycle.project_diagnostics (read-only). Unknown project => NotFound (404)."""
+def project_diagnostics(install_root: Path, name: str, now: float | None = None, deadline: float | None = None) -> dict:
+    """lifecycle.project_diagnostics (read-only). Unknown project => NotFound (404). `deadline`: see lifecycle.status_state."""
     import lifecycle
     _resolved_name(install_root, name)
     try:
-        return lifecycle.project_diagnostics(install_root, name, now, scrub=_failure_scrub(install_root))
+        return lifecycle.project_diagnostics(install_root, name, now, scrub=_failure_scrub(install_root), deadline=deadline)
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
 
@@ -2282,7 +2358,8 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
         # The submitted key or code is masked before the message is cut, so no part of it can survive at the cut.
         sent = [body[k] for k in ('key', 'code') if isinstance(body, dict) and isinstance(body.get(k), str)]
         raise _runtime_http_error(exc, (password, *sent, *(v for s in sent for v in _pasted_values(s)))) from None
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+        # HTTPException (IncompleteRead, BadStatusLine) is not an OSError: a runtime killed mid-answer raises it.
         raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from None
     if len(raw) > RUNTIME_MAX_BYTES:
         raise RuntimeUnavailable('runtime answer is too large')
@@ -3107,7 +3184,12 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
         except Exception as exc:
             out[name] = {'state': 'unknown', 'reason': exc.__class__.__name__}
 
-    section('status', lambda: status(install_root, now))
+    # One activity-probe deadline for the whole document: status, projects and every project's diagnostics share it, and
+    # it never runs past the page's own remaining budget (the web client aborts the request at 15 s).
+    import lifecycle
+    # The probes compare against time.monotonic(), so the page's remaining budget is converted to that clock here.
+    probe_deadline = time.monotonic() + min(lifecycle.STATUS_PROBE_SECONDS, _budget_left(deadline, clock))
+    section('status', lambda: status(install_root, now, probe_deadline))
     section('engram', lambda: engram(install_root))
 
     def versions():
@@ -3128,11 +3210,11 @@ def troubleshooting(install_root: Path, now: float | None = None, *, clock=time.
 
     def project_rows():
         rows = []
-        for entry in projects(install_root, now):
+        for entry in projects(install_root, now, probe_deadline):
             name = entry['name']
             row = {'name': name, 'state': entry['state']}
             try:
-                diag = project_diagnostics(install_root, name, now)
+                diag = project_diagnostics(install_root, name, now, probe_deadline)
                 row['recovery'] = {'pending': diag.get('recovery_request', {}).get('pending'),
                                    'latest_result': diag.get('recovery_request', {}).get('latest_result')}
             except ManagementError as exc:

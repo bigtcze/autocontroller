@@ -8,7 +8,7 @@ import type { Dict } from '../api/readers';
 import { useTroubleshooting } from '../api/queries';
 import { asDict, bool, num, text } from '../api/readers';
 import { recoveryResult, retryAttempt, sectionFailed } from '../api/troubleshootingView';
-import { StatusBadge } from '../components/StatusBadge';
+import { ProjectState, StatusBadge } from '../components/StatusBadge';
 import { Notice } from '../components/Notice';
 import { LoadingState } from '../components/StateViews';
 
@@ -20,6 +20,8 @@ import { LoadingState } from '../components/StateViews';
 export function TroubleshootingPage() {
   const { t } = useTranslation();
   const query = useTroubleshooting();
+  // A failed refresh shows only the error, never the last good document's states (TanStack keeps its data on error).
+  const doc = query.isError ? undefined : query.data;
 
   return (
     <Stack gap="lg">
@@ -28,9 +30,9 @@ export function TroubleshootingPage() {
           <Title order={2}>{t('troubleshooting.title')}</Title>
           <Text size="sm" c="dimmed">{t('troubleshooting.intro')}</Text>
         </Stack>
-        {query.data ? (
+        {doc ? (
           <Text size="xs" c="dimmed">
-            {t('troubleshooting.generatedAt', { time: new Date(query.data.generated_at * 1000).toLocaleTimeString() })}
+            {t('troubleshooting.generatedAt', { time: new Date(doc.generated_at * 1000).toLocaleTimeString() })}
           </Text>
         ) : null}
       </Group>
@@ -38,7 +40,7 @@ export function TroubleshootingPage() {
       {query.isPending ? <LoadingState /> : null}
       {query.isError ? <Notice tone="error">{t('troubleshooting.sectionFailed')}</Notice> : null}
 
-      {query.data ? <Sections doc={query.data} t={t} /> : null}
+      {doc ? <Sections doc={doc} t={t} /> : null}
     </Stack>
   );
 }
@@ -296,7 +298,7 @@ function ProjectsSection({ section, t }: { section: unknown; t: TFunction }) {
                   <Table.Tr key={`${name}-${index}`}>
                     <Table.Td><Text size="sm" fw={500}>{name}</Text></Table.Td>
                     <Table.Td>
-                      {text(row.state) ? <StatusBadge kind="project" value={text(row.state) ?? ''} /> : <Text size="sm">{t('troubleshooting.dataMissing')}</Text>}
+                      {text(row.state) ? <ProjectState value={text(row.state) ?? ''} /> : <Text size="sm">{t('troubleshooting.dataMissing')}</Text>}
                     </Table.Td>
                     <Table.Td><Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{recoveryText}</Text></Table.Td>
                     <Table.Td>

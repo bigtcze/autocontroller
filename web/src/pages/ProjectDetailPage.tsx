@@ -4,11 +4,11 @@ import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router';
 import { errorText } from '../api/errors';
 import { githubUrl } from '../api/githubUrl';
-import { useBacklog, useDiagnostics, useProjects, useRecovery, useRequestRecovery, useSession, useStatus } from '../api/queries';
+import { POLL_MS, useBacklog, useDiagnostics, useProjects, useRecovery, useRequestRecovery, useSession, useStatus } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { ConfirmButton } from '../components/ConfirmButton';
-import { StatusBadge } from '../components/StatusBadge';
+import { ProjectState } from '../components/StatusBadge';
 
 type BacklogItem = { number: number; title: string; url: string; status: string; task: unknown };
 
@@ -24,19 +24,24 @@ export function ProjectDetailPage() {
   const csrfToken = session.data?.csrf_token ?? null;
   const [diagnose, setDiagnose] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
-  const status = useStatus();
-  const projects = useProjects();
+  const status = useStatus({ refetchInterval: POLL_MS });
+  const projects = useProjects({ refetchInterval: POLL_MS });
   const recovery = useRecovery(name);
   const listed = projects.data?.projects.find((project) => project.name === name);
   const requestRecovery = useRequestRecovery(name, csrfToken);
   const diagnostics = useDiagnostics(name, diagnose);
   const backlog = useBacklog(name);
-  const projectState = status.data?.projects[name];
+  // An errored status read shows no state from its retained data (TanStack keeps the last successful one).
+  const snapshot = status.isError ? undefined : status.data;
+  const projectState = snapshot?.projects[name];
   const enabled = listed?.enabled ?? false;
-  const controllerRunning = status.data?.controller.running === true;
+  const controllerRunning = snapshot?.controller.running === true;
 
   if (status.isPending || projects.isPending) {
     return <LoadingState />;
+  }
+  if (status.isError) {
+    return <ErrorState error={status.error} onRetry={() => void status.refetch()} />;
   }
   if (projects.isError) {
     return <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />;
@@ -78,7 +83,7 @@ export function ProjectDetailPage() {
       <Group justify="space-between" align="flex-start">
         <Stack gap={4}>
           <Title order={2}>{name}</Title>
-          {projectState !== undefined ? <StatusBadge kind="project" value={projectState} /> : null}
+          {projectState !== undefined ? <ProjectState value={projectState} /> : null}
         </Stack>
         <Group gap="xs">
           <Button size="xs" variant="default" onClick={() => setDiagnose(true)} loading={diagnostics.isFetching}>

@@ -169,6 +169,15 @@
       "ControllerOut": {
         "additionalProperties": true,
         "properties": {
+          "health": {
+            "enum": [
+              "healthy",
+              "unhealthy",
+              "unknown"
+            ],
+            "title": "Health",
+            "type": "string"
+          },
           "running": {
             "title": "Running",
             "type": "boolean"
@@ -179,6 +188,7 @@
         },
         "required": [
           "running",
+          "health",
           "unit"
         ],
         "title": "ControllerOut",
@@ -2320,6 +2330,26 @@
         "title": "ReleasesOut",
         "type": "object"
       },
+      "RestartOut": {
+        "additionalProperties": true,
+        "description": "The runtime's automatic restart: when its current activation began and how many restarts systemd counted.\n\nNo age is sent: it would change on every poll and make every snapshot differ. The UI shows the time, not an age.",
+        "properties": {
+          "at": {
+            "title": "At",
+            "type": "string"
+          },
+          "restarts": {
+            "title": "Restarts",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at",
+          "restarts"
+        ],
+        "title": "RestartOut",
+        "type": "object"
+      },
       "RoleIn": {
         "properties": {
           "model": {
@@ -2436,6 +2466,25 @@
       "RuntimeUnitOut": {
         "additionalProperties": true,
         "properties": {
+          "health": {
+            "enum": [
+              "healthy",
+              "unhealthy",
+              "unknown"
+            ],
+            "title": "Health",
+            "type": "string"
+          },
+          "last_restart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RestartOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "live": {
             "title": "Live",
             "type": "boolean"
@@ -2446,6 +2495,7 @@
         },
         "required": [
           "live",
+          "health",
           "unit"
         ],
         "title": "RuntimeUnitOut",

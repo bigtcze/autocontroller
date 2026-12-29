@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryPage } from './MemoryPage';
-import { apiError, json, mockApi, pickOption, renderApp, type RecordedCall } from '../test/render';
+import { apiError, json, lastQueryClient, mockApi, pickOption, renderApp, type RecordedCall } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
 const REPO = `autocontroller-repo-${'0'.repeat(32)}`;
@@ -164,6 +164,25 @@ describe('Memory page', () => {
     await waitFor(() => expect(requests(calls, `DELETE /api/v1/memory/${REPO}/1`)).toHaveLength(1));
     expect(JSON.parse(requests(calls, `DELETE /api/v1/memory/${REPO}/1`)[0].body)).toEqual({ revision: 2 });
     expect(await screen.findByText('Learning deleted. Agents no longer receive it.')).toBeTruthy();
+  });
+
+  it('shows no green Confirmed row after a failed list refetch (#330 review)', async () => {
+    let failList = false;
+    mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/memory': () => (failList ? apiError(500, 'internal') : json(listPage(1, 25, 3))),
+      [`GET /api/v1/memory/${REPO}/1`]: () => json(detail()),
+    });
+    renderApp(<MemoryPage />, '/memory');
+    expect((await screen.findAllByText('Confirmed')).length).toBeGreaterThan(0);
+    failList = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['memory'] });
+    });
+    expect(await screen.findByRole('button', { name: /retry/i })).toBeTruthy();
+    // The retained rows must not stay on screen. "Confirmed" still appears once as the status filter's own option, so
+    // the row title is the check for the rows, not the word.
+    expect(screen.queryByText('Record 1')).toBeNull();
   });
 
   it('shows the unavailable state with retry while the filters and heading stay on screen', async () => {

@@ -1732,7 +1732,7 @@ class TroubleshootingBudgetTests(unittest.TestCase):
         now = [0.0]  # the fake monotonic clock: only the sections below move it
         seen = {}
 
-        def status(root, when):
+        def status(root, when, probe_deadline=None):
             now[0] = 11.9  # 0.1 s of the 12 s budget left for the sections that follow
             return {'state': 'ok'}
 
@@ -1763,7 +1763,7 @@ class TroubleshootingBudgetTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, install, True)
         now = [0.0]
 
-        def status(root, when):
+        def status(root, when, probe_deadline=None):
             now[0] = 5.0  # 7 s of the 12 s budget left when the logs section starts
             return {'state': 'ok'}
 
@@ -1780,6 +1780,79 @@ class TroubleshootingBudgetTests(unittest.TestCase):
         self.assertEqual(logs.call_count, 1)
         self.assertAlmostEqual(logs.call_args.kwargs['budget'], 7.0, places=2,
                                msg='the logs walk is given the 7 s left, not its own 12 s')
+
+
+class TroubleshootingProbeDeadlineTests(unittest.TestCase):
+    """#330 review: status, projects and every project's diagnostics share ONE probe deadline, capped by the page's
+    remaining budget. A hung runtime cannot make each project take its own probe budget past the page's 15 s abort."""
+
+    def test_one_probe_deadline_is_shared_and_capped_by_the_page_budget(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-trouble-probe-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        now = [0.0]
+        seen = {'status': None, 'projects': None, 'diagnostics': []}
+
+        def status(root, when, probe_deadline=None):
+            seen['status'] = probe_deadline
+            return {'state': 'ok'}
+
+        def projects(root, when, deadline=None):
+            seen['projects'] = deadline
+            return [{'name': 'alpha', 'state': 'UNVERIFIED'}, {'name': 'beta', 'state': 'UNVERIFIED'}]
+
+        def diagnostics(root, name, when, deadline=None):
+            seen['diagnostics'].append(deadline)
+            return {'recovery_request': {'pending': False, 'latest_result': None}}
+
+        def clock():
+            return now[0]
+
+        with mock.patch.object(mgmt, 'status', side_effect=status), \
+                mock.patch.object(mgmt, 'engram', return_value={'state': 'ok'}), \
+                mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, 'runtime_probe', return_value={'version': 'x', 'live': True}), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': True, 'reason': None, 'items': [],
+                                                                  'truncated': False}), \
+                mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(mgmt, 'projects', side_effect=projects), \
+                mock.patch.object(mgmt, 'project_diagnostics', side_effect=diagnostics):
+            before = time.monotonic()
+            mgmt.troubleshooting(install, now=0.0, clock=clock)
+        # One deadline: the same instant reaches status, projects and every project's diagnostics.
+        self.assertIsNotNone(seen['status'])
+        self.assertEqual(seen['status'], seen['projects'])
+        self.assertEqual(seen['diagnostics'], [seen['status'], seen['status']])
+        # Capped by the page budget (12 s at the start), and no more than the 8 s probe budget from the start.
+        self.assertLessEqual(seen['status'] - before, 8.5)
+
+    def test_the_shared_deadline_never_runs_past_the_page_budget(self):
+        install = Path(tempfile.mkdtemp(prefix='ac-trouble-cap-'))
+        self.addCleanup(shutil.rmtree, install, True)
+        now = [0.0]
+        seen = {}
+
+        def status(root, when, probe_deadline=None):
+            seen['status'] = probe_deadline
+            now[0] = 11.0  # the page has 1 s left when the rest of the document starts
+            return {'state': 'ok'}
+
+        def clock():
+            return now[0]
+
+        with mock.patch.object(mgmt, 'status', side_effect=status), \
+                mock.patch.object(mgmt, 'engram', return_value={'state': 'ok'}), \
+                mock.patch('managed_runtime.load_lock', return_value={'components': {}}), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=[]), \
+                mock.patch.object(mgmt, 'runtime_probe', return_value={'version': 'x', 'live': True}), \
+                mock.patch.object(mgmt, 'logs_read', return_value={'available': True, 'reason': None, 'items': [],
+                                                                  'truncated': False}), \
+                mock.patch.object(mgmt, 'unit_state', return_value={'ActiveState': 'inactive'}), \
+                mock.patch.object(mgmt, 'projects', return_value=[]):
+            before = time.monotonic()
+            mgmt.troubleshooting(install, now=0.0, clock=clock)
+        # The probe deadline is at most the remaining 12 s page budget from the start, never the full 8 s plus more.
+        self.assertLessEqual(seen['status'] - before, 12.5)
 
 
 class SessionAssociationTests(unittest.TestCase):
@@ -4593,7 +4666,7 @@ class GitHubManagementTests(unittest.TestCase):
         store = mock.Mock()
         import lifecycle
         with mock.patch.object(lifecycle, '_open_status_store', return_value=(store, None)), \
-             mock.patch.object(lifecycle, 'project_state', side_effect=RuntimeError('boom')):
+             mock.patch.object(lifecycle, 'status_state', side_effect=RuntimeError('boom')):
             with self.assertRaises(RuntimeError):
                 mgmt.projects(root, now=1.0)
         store.close.assert_called_once()

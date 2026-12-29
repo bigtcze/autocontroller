@@ -127,10 +127,10 @@ export function usePasswordChange(csrfToken: string | null) {
   });
 }
 
-/** Polling interval for Overview data that the live event stream does not carry (and status while the stream is off). */
+/** Polling interval for status, projects and Engram, including while the live event stream is open. */
 export const POLL_MS = 15_000;
 
-/** Overview data: the real management API. Refetch interval is the fallback when the live event stream is off. */
+/** Overview data: the real management API. Each page chooses the refetch interval. */
 export function useStatus(options: {
   refetchInterval?: number | false | ((status: StatusResponse | undefined) => number | false);
 } = {}) {
@@ -151,10 +151,11 @@ export function useStatus(options: {
   });
 }
 
-export function useProjects() {
+export function useProjects(options: { refetchInterval?: number | false } = {}) {
   return useQuery({
     queryKey: queryKeys.projects,
     queryFn: ({ signal }) => unwrap<ProjectsResponse>(api.GET('/api/v1/projects', { signal })),
+    refetchInterval: options.refetchInterval ?? false,
     retry: 1,
   });
 }

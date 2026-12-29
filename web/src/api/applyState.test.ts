@@ -12,8 +12,8 @@ const LAUNCHED: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launc
 function status(overrides: Record<string, unknown> = {}): StatusResponse {
   return {
     version: '1.2.3',
-    controller: { running: true, unit: { state: 'active' } },
-    runtime: { live: true, unit: { state: 'active' } },
+    controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+    runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
     web: { unit: { state: 'active' } },
     drain: { requested: false },
     pending: { config: false, roles: false, providers: false },
@@ -175,7 +175,7 @@ describe('applyView', () => {
 
   it('shows a fresh failure with its message while the controller is not settled, as after a reload', () => {
     const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
-    const stopped = status({ controller: { running: false }, apply: { record: FAILED, unit: { state: 'inactive' } } });
+    const stopped = status({ controller: { running: false, health: 'unknown', unit: { state: 'inactive' } }, apply: { record: FAILED, unit: { state: 'inactive' } } });
     expect(applyView(stopped, launched)).toEqual({ kind: 'failed', message: 'systemd refused the unit.' });
   });
 
@@ -186,7 +186,7 @@ describe('applyView', () => {
   });
 
   it('keeps an old failure visible after a reload until the controller is settled', () => {
-    const stopped = status({ controller: { running: false }, apply: { record: FAILED, unit: { state: 'inactive' } } });
+    const stopped = status({ controller: { running: false, health: 'unknown', unit: { state: 'inactive' } }, apply: { record: FAILED, unit: { state: 'inactive' } } });
     expect(applyView(stopped, IDLE).kind).toBe('failed');
     const settled = status({ apply: { record: FAILED, unit: { state: 'inactive' } } });
     expect(applyView(settled, IDLE).kind).toBe('idle');

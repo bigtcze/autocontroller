@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { onlineManager } from '@tanstack/react-query';
 // Testing-library's findBy* / getBy* throw when nothing matches, so plain truthy checks are sufficient here.
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from './App';
-import { apiError, json, mockApi, renderApp } from './test/render';
+import { apiError, json, lastQueryClient, mockApi, renderApp } from './test/render';
 import { EventSourceStub } from './test/setup';
 
 const STATUS = {
   version: '1.2.3',
-  controller: { running: true, unit: { state: 'active' } },
-  runtime: { live: true, unit: { state: 'active' } },
+  controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+  runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
   web: { unit: { state: 'active' } },
   drain: { requested: false },
   pending: { config: false, roles: false },
@@ -44,8 +45,8 @@ describe('authentication gate', () => {
       'GET /api/v1/models': () => json({ models: [], source: 'cache' }),
       'GET /api/v1/roles': () => json({ roles: {}, restart_hint: '' }),
       'GET /api/v1/projects': () => json({ projects: [] }),
-      'GET /api/v1/status': () => json({ version: '1.2.3', controller: { running: false, unit: { state: 'inactive' } },
-        runtime: { live: false, unit: { state: 'inactive' } }, web: { unit: { state: 'active' } }, drain: { requested: false },
+      'GET /api/v1/status': () => json({ version: '1.2.3', controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } }, web: { unit: { state: 'active' } }, drain: { requested: false },
         pending: { config: false, roles: false, providers: false }, apply: { record: null, unit: { state: 'inactive' } }, projects: {} }),
       'GET /api/v1/onboarding': () => json({ record: null, unit: { state: 'inactive' } }),
     });
@@ -109,7 +110,8 @@ describe('overview and navigation', () => {
     // controller, runtime and web units are all 'active' in the fixture, so the label appears more than once.
     expect((await screen.findAllByText('Active')).length).toBeGreaterThan(0);
     expect(await screen.findByText('Idle')).toBeTruthy();
-    expect(await screen.findByText('Healthy')).toBeTruthy();
+    // Controller and runtime are both active and healthy, and Engram is healthy: three green Healthy badges.
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
     expect(screen.queryByText('IDLE')).toBeNull();
     expect(screen.queryByText('healthy')).toBeNull();
   });
@@ -129,6 +131,97 @@ describe('overview and navigation', () => {
     act(() => EventSourceStub.emit('status', { ...STATUS, projects: { 'example-project': 'RUNNING' } }));
     expect(await screen.findByText('Running')).toBeTruthy();
     expect(screen.queryByText('Idle')).toBeNull();
+  });
+
+  it('shows no stale Healthy or Running after a failed status refetch (#330 review)', async () => {
+    let failStatus = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => (failStatus ? apiError(500, 'internal') : json(STATUS)),
+    });
+    renderApp(<App />);
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+    expect(await screen.findByText('Idle')).toBeTruthy();
+    // The retained data is good; the refetch fails. The status cards must show the error, not the last good badges.
+    failStatus = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['status'] });
+    });
+    expect(await screen.findByRole('button', { name: /retry/i })).toBeTruthy();
+    expect(screen.queryByText('Running')).toBeNull();
+    // The project row falls back to /projects (its own, fresh query), not to the retained status snapshot.
+    expect(screen.getByText('Idle')).toBeTruthy();
+    // The controller and runtime health badges come from the status snapshot: none remains. Engram is its own query
+    // and still answers, so its one Healthy badge is correct.
+    expect(screen.queryAllByText('Healthy')).toHaveLength(1);
+  });
+
+  it('shows no stale Healthy when the browser goes offline, and recovers on reconnect (#330 review)', async () => {
+    let offline = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(STATUS)),
+      'GET /api/v1/projects': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(PROJECTS)),
+      'GET /api/v1/engram': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(ENGRAM)),
+      'GET /api/v1/runtime': () => (offline ? Promise.reject(new TypeError('Failed to fetch')) : json(RUNTIME)),
+    });
+    renderApp(<App />);
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+    offline = true;
+    await act(async () => {
+      onlineManager.setOnline(false);
+      for (const key of ['status', 'projects', 'engram', 'runtime']) {
+        await lastQueryClient()?.refetchQueries({ queryKey: [key] });
+      }
+    });
+    // Offline, the queries fail rather than pausing: the cards show the error, and no retained Healthy or Running stays.
+    expect(await screen.findAllByRole('button', { name: /retry/i })).not.toHaveLength(0);
+    expect(screen.queryByText('Healthy')).toBeNull();
+    expect(screen.queryByText('Running')).toBeNull();
+    // Reconnect: the browser is back and the server answers, so the queries refetch and the badges return.
+    offline = false;
+    await act(async () => {
+      onlineManager.setOnline(true);
+    });
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+  });
+
+  it('shows no stale Healthy after a failed Engram or runtime refetch (#330 review)', async () => {
+    let failEngram = false;
+    let failRuntime = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/engram': () => (failEngram ? apiError(500, 'internal') : json(ENGRAM)),
+      'GET /api/v1/runtime': () => (failRuntime ? apiError(500, 'internal') : json(RUNTIME)),
+    });
+    renderApp(<App />);
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+    expect(await screen.findByText('2.5.1')).toBeTruthy();
+    failEngram = true;
+    failRuntime = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['engram'] });
+      await lastQueryClient()?.refetchQueries({ queryKey: ['runtime'] });
+    });
+    // Each card shows its own error. The retained runtime version is gone. The controller and runtime health badges
+    // are still Healthy from the status snapshot, which did not fail; only the Engram badge (its own query) is gone.
+    expect(await screen.findAllByRole('button', { name: /retry/i })).not.toHaveLength(0);
+    expect(screen.queryByText('2.5.1')).toBeNull();
+    expect(screen.queryAllByText('Healthy')).toHaveLength(2);
+  });
+
+  it('shows an active but unhealthy runtime as Unhealthy, with the restart notice separate from health', async () => {
+    const restarted = {
+      ...STATUS,
+      runtime: { live: true, health: 'unhealthy', unit: { state: 'active' },
+        last_restart: { at: '2026-12-29T01:00:00Z', restarts: 2 } },
+    };
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarted) });
+    renderApp(<App />);
+    expect(await screen.findByText('Unhealthy')).toBeTruthy();
+    expect(screen.queryByText('Active')).toBeTruthy(); // the controller and web units are active; the runtime shows health
+    expect(await screen.findByText(/The runtime restarted automatically at 2026-12-29T01:00:00Z \(2 restart\(s\) recorded\)/))
+      .toBeTruthy();
   });
 
   it('offers Finish setup on Overview only while no project is configured', async () => {

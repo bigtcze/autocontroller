@@ -17,8 +17,8 @@ function logsRoutes(logs: Record<string, unknown>) {
     'GET /api/v1/setup': () => json({ required: false }),
     'GET /api/v1/session': () => json(SESSION),
     'GET /api/v1/status': () => json({
-      version: '1.2.3', controller: { running: true, unit: { state: 'active' } },
-      runtime: { live: true, unit: { state: 'active' } }, web: { unit: { state: 'active' } },
+      version: '1.2.3', controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+      runtime: { live: true, health: 'healthy', unit: { state: 'active' } }, web: { unit: { state: 'active' } },
       drain: { requested: false }, pending: { config: false, roles: false, providers: false },
       apply: { record: null, unit: { state: 'unknown' } }, projects: {},
     }),
