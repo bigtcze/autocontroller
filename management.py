@@ -5039,16 +5039,17 @@ def releases_list(install_root: Path) -> dict:
     doc = _json_file(install_root / 'config.json')
     entries = doc.get('projects') if isinstance(doc, dict) and isinstance(doc.get('projects'), list) else []
     configs = [e for e in entries if isinstance(e, dict) and isinstance(e.get('name'), str)]
-    store, _problem = _open_store(install_root)
+    store, problem = _open_store(install_root)
     if store is None:
-        # No readable controller.db (not activated yet, or unreadable): every project is listed with no release state.
-        return {'releases': [_release_row(e, None, None) for e in configs], 'available': False}
+        # No readable controller.db: every project is listed with no release state. `database` says why, so the page
+        # does not claim "cannot be read" for a stopped upgrade that is only pending a migration (#301).
+        return {'releases': [_release_row(e, None, None) for e in configs], 'available': False, 'database': problem}
     try:
         rows = [_release_row(e, _store_read(store, 'load_release', e['name']),
                              _store_read(store, 'load_decision', e['name'])) for e in configs]
     finally:
         store.close()
-    return {'releases': rows, 'available': True}
+    return {'releases': rows, 'available': True, 'database': 'normal'}
 
 
 def _store_result(store, loader: str, *args) -> tuple:

@@ -28,9 +28,12 @@ and a failed refresh shows the error rather than the last good values.
 `user_version` is below this release's schema, after an upgrade that has not been started yet), `absent` (not
 activated), or `unreadable`. `pending_migration` is reported for every older schema, including one the readers can still
 read; the views show the data that schema allows. While it is `pending_migration`, every signed-in page shows one notice
-(`app.pendingMigration`) that names `autocontroller start`. When the controller unit has failed to migrate the database
-(`controller.unit` is `failed`, or `activating` with `sub` `auto-restart`), the page shows an error notice instead
-(`app.migrationFailed`) that names the Logs page and `journalctl --user -u autocontroller.service`.
+(`app.pendingMigration`) that names `autocontroller start`. The notice says which writes are refused: agent role and
+model catalog changes, which need the migrated database. Provider and other settings writes still save, because they do
+not use controller.db. When the controller unit has failed to start (`controller.unit` is `failed`, or `activating` with
+`sub` `auto-restart`), the page shows an error notice instead (`app.migrationFailed`). That notice says the controller
+failed to start and the database has not been migrated. It does not claim the migration itself failed, because the unit
+state alone does not show that. It names the Logs page and `journalctl --user -u autocontroller.service` as where to look.
 
 When the database leaves `pending_migration` (the controller's activation migrated it), the console refetches every
 loaded view once, so no page stays empty or unknown until a reload. The project list lists the configured projects:
@@ -584,7 +587,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
 | GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected, a lock is held, or an agent role has no model), `GET onboarding` (last `state/onboarding.json` record and unit state) |
-| Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
+| Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`; `available` and `database`, where `database` is `normal`, `pending migration`, `not activated yet` or `unreadable`, so a pending database is not reported as unreadable), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
 
 Session routes return 404 for any session whose directory is outside every configured project, the same as an
 unknown id. Session reads return 503 `runtime_unavailable` while the runtime is down. Every text field is redacted and

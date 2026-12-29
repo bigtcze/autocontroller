@@ -4737,14 +4737,23 @@ class GitHubManagementTests(unittest.TestCase):
         store.close.assert_called_once()
 
     def test_releases_are_empty_without_a_readable_database(self):
+        # Absent: not activated. Schema 1 (a stopped upgrade, #301): pending migration, not "cannot be read".
+        import controller_db as cdb
         root = self.root / 'install-empty'
         root.mkdir()
         (root / 'config.json').write_text(json.dumps({'projects': [{'name': 'example-project', 'repo': 'example-owner/one'}]}),
                                           encoding='utf-8')
         out = mgmt.releases_list(root)
         self.assertFalse(out['available'])
+        self.assertEqual(out['database'], 'not activated yet')
         self.assertIsNone(out['releases'][0]['release'])
         self.assertIsNone(out['releases'][0]['decision'])
+        (root / 'state').mkdir()
+        cdb.schema_one_database(root / 'state' / 'controller.db')
+        out = mgmt.releases_list(root)
+        self.assertFalse(out['available'])
+        self.assertEqual(out['database'], 'pending migration')
+        self.assertEqual([r['project'] for r in out['releases']], ['example-project'])
 
     def test_projects_report_the_task_and_release_fields(self):
         root = self.root / 'install'

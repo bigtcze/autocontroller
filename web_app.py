@@ -559,6 +559,9 @@ class BacklogOut(_Out):
 class ReleasesOut(_Out):
     releases: list[dict[str, Any]]
     available: bool
+    # Why release state is unavailable (or 'normal' when it is read): 'pending migration' for a stopped upgrade (#301),
+    # 'not activated yet', or 'unreadable'. The page words each differently.
+    database: Literal['normal', 'pending migration', 'not activated yet', 'unreadable']
 
 
 class GithubReleasesOut(_Out):

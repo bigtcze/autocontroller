@@ -2335,6 +2335,16 @@
             "title": "Available",
             "type": "boolean"
           },
+          "database": {
+            "enum": [
+              "normal",
+              "pending migration",
+              "not activated yet",
+              "unreadable"
+            ],
+            "title": "Database",
+            "type": "string"
+          },
           "releases": {
             "items": {
               "additionalProperties": true,
@@ -2346,7 +2356,8 @@
         },
         "required": [
           "releases",
-          "available"
+          "available",
+          "database"
         ],
         "title": "ReleasesOut",
         "type": "object"

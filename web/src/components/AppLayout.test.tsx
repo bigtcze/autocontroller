@@ -83,7 +83,7 @@ describe('AppLayout pending migration notice', () => {
       'GET /api/v1/status': () => json(STATUS('pending_migration', { state: 'activating', sub: 'auto-restart', restarts: 1 })),
     });
     renderApp(shell(), '/');
-    const text = await screen.findByText(/database migration failed/i);
+    const text = await screen.findByText(/controller failed to start, so the database has not been migrated/i);
     const alert = text.closest('[role="alert"]') as HTMLElement;
     expect(alert).toBeTruthy();
     expect(within(alert).getByText(/Logs page/)).toBeTruthy();

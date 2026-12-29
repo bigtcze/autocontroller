@@ -172,14 +172,6 @@ def database_state(db_path: Path) -> str:
         store.close()
 
 
-def database_pending_migration(store: storage.Store) -> bool:
-    """True when the open read-only store is at an older schema than this release (never migrates or writes)."""
-    try:
-        return storage.user_version(store.read()) < STATUS_MIN_SCHEMA
-    except sqlite3.Error:
-        return False  # not decidable here: the reads below report unreadable, as before
-
-
 def _open_status_store(db_path: Path, *, allow_pending: bool = False):
     """(Store, None) for a current, readable controller.db, else (None, problem).
 
@@ -194,7 +186,13 @@ def _open_status_store(db_path: Path, *, allow_pending: bool = False):
         store = storage.Store(db_path, readonly=True)
     except (storage.StorageError, sqlite3.Error, OSError):
         return None, 'unreadable'
-    if not allow_pending and database_pending_migration(store):
+    # The reader gate (STATUS_MIN_SCHEMA), not the reported state (database_state reports any schema below
+    # storage.SCHEMA_VERSION as pending). A schema the readers cannot read yet is refused here, before any query.
+    try:
+        schema_too_old_to_read = not allow_pending and storage.user_version(store.read()) < STATUS_MIN_SCHEMA
+    except sqlite3.Error:
+        schema_too_old_to_read = False  # not decidable here: the reads below report unreadable, as before
+    if schema_too_old_to_read:
         store.close()
         return None, 'pending migration'
     if _store_view(store, 'load_projects') is None:

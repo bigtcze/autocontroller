@@ -25,6 +25,13 @@ type Release = {
 type ReleaseRow = { project: string; repo: string | null; release_enabled: boolean; decision: string | null; release: Release | null };
 type HistoryItem = { tag?: string; published_at?: string; draft?: boolean; prerelease?: boolean };
 
+/** Why release state is unavailable. A stopped upgrade is pending a migration, not a database that cannot be read (#301). */
+function releaseUnavailableKey(database: string): 'releases.pendingMigration' | 'releases.notActivated' | 'releases.unavailable' {
+  if (database === 'pending migration') return 'releases.pendingMigration';
+  if (database === 'not activated yet') return 'releases.notActivated';
+  return 'releases.unavailable';
+}
+
 const TYPE_LABEL = {
   MAINTENANCE: 'releases.typeMaintenance',
   HOTFIX: 'releases.typeHotfix',
@@ -66,7 +73,7 @@ function ProjectReleases() {
   return (
     <Stack gap="md">
       <Text size="sm" c="dimmed">{t('releases.intro')}</Text>
-      {!releases.data.available ? <Notice tone="warn">{t('releases.unavailable')}</Notice> : null}
+      {!releases.data.available ? <Notice tone="warn">{t(releaseUnavailableKey(releases.data.database))}</Notice> : null}
       {pending.length === 0 ? <Text c="dimmed" size="sm">{t('releases.empty')}</Text> : null}
       {pending.map((row) => (
         <Stack key={row.project} gap="sm" p="md" style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 8 }}>

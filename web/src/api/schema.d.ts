@@ -1879,6 +1879,11 @@ export interface components {
         ReleasesOut: {
             /** Available */
             available: boolean;
+            /**
+             * Database
+             * @enum {string}
+             */
+            database: "normal" | "pending migration" | "not activated yet" | "unreadable";
             /** Releases */
             releases: {
                 [key: string]: unknown;

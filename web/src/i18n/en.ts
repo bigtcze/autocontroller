@@ -3,8 +3,8 @@ export const en = {
   app: {
     name: 'AutoController',
     // #301: the controller has not migrated controller.db to this release yet (a stopped upgraded install).
-    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it and import your agent roles. Until then, changes are refused.',
-    migrationFailed: 'The database migration failed, so the controller did not start. Check the Logs page (controller source) or run `journalctl --user -u autocontroller.service` on the host for the error. Fix the cause, then run `autocontroller start` again.',
+    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it and import your agent roles. Until then, agent role and model catalog changes are refused. Provider and other settings still save.',
+    migrationFailed: 'The controller failed to start, so the database has not been migrated and agent role and model catalog changes are refused. Check the Logs page or run `journalctl --user -u autocontroller.service` on the host for the error. Fix the cause, then run `autocontroller start` again.',
   },
   nav: {
     overview: 'Overview',
@@ -548,6 +548,8 @@ export const en = {
     intro: 'Release proposals the coordinator prepares. Approval happens on GitHub, by the owner, never in this console.',
     empty: 'No project has a pending release.',
     unavailable: 'Release state is not available yet, because the controller database cannot be read.',
+    pendingMigration: 'Release state is not available until the controller migrates the database. Run `autocontroller start` on the host; the release list fills in after that.',
+    notActivated: 'Release state is not available yet: the controller has not been activated.',
     enabled: 'Release automation on',
     releaseOff: 'Release automation off',
     decision: 'Decision: {{decision}}',
