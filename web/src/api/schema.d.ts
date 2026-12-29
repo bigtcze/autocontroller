@@ -1876,10 +1876,10 @@ export interface components {
         /**
          * RestartOut
          * @description The runtime's automatic restart: when its current activation began and how many restarts systemd counted.
+         *
+         *     No age is sent: it would change on every poll and make every snapshot differ. The UI shows the time, not an age.
          */
         RestartOut: {
-            /** Age Seconds */
-            age_seconds: number;
             /** At */
             at: string;
             /** Restarts */

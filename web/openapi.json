@@ -2332,12 +2332,8 @@
       },
       "RestartOut": {
         "additionalProperties": true,
-        "description": "The runtime's automatic restart: when its current activation began and how many restarts systemd counted.",
+        "description": "The runtime's automatic restart: when its current activation began and how many restarts systemd counted.\n\nNo age is sent: it would change on every poll and make every snapshot differ. The UI shows the time, not an age.",
         "properties": {
-          "age_seconds": {
-            "title": "Age Seconds",
-            "type": "integer"
-          },
           "at": {
             "title": "At",
             "type": "string"
@@ -2349,7 +2345,6 @@
         },
         "required": [
           "at",
-          "age_seconds",
           "restarts"
         ],
         "title": "RestartOut",

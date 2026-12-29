@@ -31,12 +31,17 @@ export function ProjectDetailPage() {
   const requestRecovery = useRequestRecovery(name, csrfToken);
   const diagnostics = useDiagnostics(name, diagnose);
   const backlog = useBacklog(name);
-  const projectState = status.data?.projects[name];
+  // An errored status read shows no state from its retained data (TanStack keeps the last successful one).
+  const snapshot = status.isError ? undefined : status.data;
+  const projectState = snapshot?.projects[name];
   const enabled = listed?.enabled ?? false;
-  const controllerRunning = status.data?.controller.running === true;
+  const controllerRunning = snapshot?.controller.running === true;
 
   if (status.isPending || projects.isPending) {
     return <LoadingState />;
+  }
+  if (status.isError) {
+    return <ErrorState error={status.error} onRetry={() => void status.refetch()} />;
   }
   if (projects.isError) {
     return <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />;

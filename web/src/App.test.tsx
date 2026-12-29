@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { App } from './App';
-import { apiError, json, mockApi, renderApp } from './test/render';
+import { apiError, json, lastQueryClient, mockApi, renderApp } from './test/render';
 import { EventSourceStub } from './test/setup';
 
 const STATUS = {
@@ -130,6 +130,42 @@ describe('overview and navigation', () => {
     act(() => EventSourceStub.emit('status', { ...STATUS, projects: { 'example-project': 'RUNNING' } }));
     expect(await screen.findByText('Running')).toBeTruthy();
     expect(screen.queryByText('Idle')).toBeNull();
+  });
+
+  it('shows no stale Healthy or Running after a failed status refetch (#330 review)', async () => {
+    let failStatus = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => (failStatus ? apiError(500, 'internal') : json(STATUS)),
+    });
+    renderApp(<App />);
+    expect((await screen.findAllByText('Healthy')).length).toBe(3);
+    expect(await screen.findByText('Idle')).toBeTruthy();
+    // The retained data is good; the refetch fails. The Overview must show the error, not the last good badges.
+    failStatus = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['status'] });
+    });
+    expect(await screen.findByRole('button', { name: /retry/i })).toBeTruthy();
+    // Only the status-driven cards must go: Engram keeps its own healthy query, so one Healthy badge remains.
+    expect(screen.queryAllByText('Healthy')).toHaveLength(1);
+    expect(screen.queryByText('Running')).toBeNull();
+    // The project row falls back to /projects (its own, fresh query), not to the retained status snapshot.
+    expect(screen.getByText('Idle')).toBeTruthy();
+  });
+
+  it('shows an active but unhealthy runtime as Unhealthy, with the restart notice separate from health', async () => {
+    const restarted = {
+      ...STATUS,
+      runtime: { live: true, health: 'unhealthy', unit: { state: 'active' },
+        last_restart: { at: '2026-12-29T01:00:00Z', restarts: 2 } },
+    };
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarted) });
+    renderApp(<App />);
+    expect(await screen.findByText('Unhealthy')).toBeTruthy();
+    expect(screen.queryByText('Active')).toBeTruthy(); // the controller and web units are active; the runtime shows health
+    expect(await screen.findByText(/The runtime restarted automatically at 2026-12-29T01:00:00Z \(2 restart\(s\) recorded\)/))
+      .toBeTruthy();
   });
 
   it('offers Finish setup on Overview only while no project is configured', async () => {

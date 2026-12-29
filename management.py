@@ -640,7 +640,11 @@ def _runtime_record(install_root: Path) -> dict | None:
         return None
 
 
-CONTROLLER_HEARTBEAT_STALE_SECONDS = 300  # longest legitimate loop block is ~40 s (bounded Engram recovery, quota poll 60 s)
+# A heartbeat older than this means the controller loop is not progressing. The loop's waits are constants, not measured
+# bounds: Engram recovery waits RECOVERY_DELAY_SECONDS between RECOVERY_ATTEMPTS checks, and each request waits up to
+# REQUEST_TIMEOUT_SECONDS (memory.py); the shared quota tick is throttled to QUOTA_POLL_SECONDS (controller_base.py).
+# The threshold is a judgement with margin above those waits, not a proven bound.
+CONTROLLER_HEARTBEAT_STALE_SECONDS = 300
 RESTART_NOTICE_SECONDS = 24 * 3600
 
 
@@ -649,15 +653,20 @@ def _health(value: bool | None) -> str:
     return 'unknown' if value is None else 'healthy' if value else 'unhealthy'
 
 
-def _controller_health(install_root: Path, now: float) -> str:
-    """Healthy only when the controller process is live and its heartbeat (ready.json mtime) is fresh."""
+def _controller_health(install_root: Path) -> str:
+    """Healthy only when the controller process is live and its heartbeat (ready.json mtime) is fresh.
+
+    The clock is read after the stat: the controller may touch the heartbeat during these reads, and a clock read before
+    them would make a fresh heartbeat look like the future (a negative age, which is unknown, not healthy).
+    """
     import lifecycle
     if not lifecycle.controller_running(install_root):
         return 'unknown'  # not running: no live evidence either way; the unit state carries that
     try:
-        age = now - (install_root / 'state' / 'ready.json').stat().st_mtime
+        mtime = (install_root / 'state' / 'ready.json').stat().st_mtime
     except OSError:
         return 'unknown'
+    age = time.time() - mtime
     return _health(age <= CONTROLLER_HEARTBEAT_STALE_SECONDS) if age >= 0 else 'unknown'
 
 
@@ -689,8 +698,7 @@ def _runtime_restart(install_root: Path, restarts, now: float) -> dict | None:
     age = now - activated
     if age < 0 or age > RESTART_NOTICE_SECONDS:
         return None
-    return {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(activated)), 'age_seconds': int(age),
-            'restarts': restarts}
+    return {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(activated)), 'restarts': restarts}
 
 
 def _controller_marker(install_root: Path) -> dict | None:
@@ -716,12 +724,14 @@ def status(install_root: Path, now: float | None = None) -> dict:
                               controller, runtime, _providers_now(install_root),
                               _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
     summary = {}
-    for project in projects(install_root, now):
+    # One overall time budget for every project's activity probe in this read; it is not multiplied per project.
+    deadline = time.monotonic() + lifecycle.STATUS_PROBE_SECONDS
+    for project in projects(install_root, now, deadline):
         summary[project['name']] = project['state']
     return {
         'version': _text(lifecycle.installed_version(install_root)) or 'unknown',
         'controller': {'running': lifecycle.controller_running(install_root),
-                       'health': _controller_health(install_root, now),
+                       'health': _controller_health(install_root),
                        'unit': _unit_summary(units['controller'])},
         'runtime': {'live': runtime is not None, 'health': _runtime_health(install_root, runtime),
                     'last_restart': _runtime_restart(install_root, (units['runtime'] or {}).get('NRestarts'), now),
@@ -747,11 +757,17 @@ def _unit_summary(values: dict | None) -> dict:
     return {'state': values['ActiveState'], 'sub': values['SubState'], 'restarts': values['NRestarts']}
 
 
-def projects(install_root: Path, now: float | None = None) -> list[dict]:
-    """Configured projects with the derived lifecycle state (lifecycle.project_state). Unreadable DB => unknown."""
+def projects(install_root: Path, now: float | None = None, deadline: float | None = None) -> list[dict]:
+    """Configured projects with the derived lifecycle state (lifecycle.project_state). Unreadable DB => unknown.
+
+    `deadline` is one monotonic instant for every project's activity probe in this read (see lifecycle.status_state).
+    Without one, this call gets its own single budget, still shared by all its projects.
+    """
     import lifecycle
     import storage
     now = time.time() if now is None else now
+    if deadline is None:
+        deadline = time.monotonic() + lifecycle.STATUS_PROBE_SECONDS
     doc = _json_file(install_root / 'config.json')
     entries = doc.get('projects') if isinstance(doc, dict) else None
     if not isinstance(entries, list):
@@ -772,7 +788,7 @@ def projects(install_root: Path, now: float | None = None) -> list[dict]:
                 state = 'unknown'
             else:
                 state = lifecycle.status_state(lifecycle._project_views(store, name), install_root,
-                                               quota_blocked=quota_blocked, now=now, scrub=scrub)
+                                               quota_blocked=quota_blocked, now=now, scrub=scrub, deadline=deadline)
             task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
             release = _store_read(store, 'load_release', name) if store is not None else None
             out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,

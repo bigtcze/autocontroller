@@ -233,9 +233,11 @@ class ControllerOut(_Out):
 
 
 class RestartOut(_Out):
-    """The runtime's automatic restart: when its current activation began and how many restarts systemd counted."""
+    """The runtime's automatic restart: when its current activation began and how many restarts systemd counted.
+
+    No age is sent: it would change on every poll and make every snapshot differ. The UI shows the time, not an age.
+    """
     at: str
-    age_seconds: int
     restarts: int
 
 

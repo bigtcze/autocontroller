@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import isolation  # noqa: F401  (test isolation, issue #303)
+import controller_activation
 import lifecycle as lc
 import lifecycle_liveness
 import management as mgmt
@@ -127,6 +128,42 @@ class SessionActiveTest(unittest.TestCase):
         with mock.patch("managed_runtime.live_endpoint", return_value=(url, "pw")):
             self.assertIsNone(lifecycle_liveness.session_active(self.marker, self.root))
 
+    def test_foreign_children_of_one_root_share_one_walk(self):
+        """Regression (#330 review): each listed session's chain used to re-fetch the shared parent. Three foreign children
+        of one parent then spent more than the budget, and a readable tree became None. One visited set keeps the walk to
+        five requests: the list, three children and their shared parent once."""
+        routes = {"/api/session/active": {f"ses_child_{i}": {"status": "busy"} for i in range(3)}}
+        for i in range(3):
+            routes[f"/api/session/ses_child_{i}"] = {"id": f"ses_child_{i}", "parentID": "ses_shared"}
+        routes["/api/session/ses_shared"] = {"id": "ses_shared", "parentID": None}
+        with mock.patch.object(lifecycle_liveness, "ACTIVITY_REQUESTS", 5):
+            self.assertIs(self._check(routes), False)
+
+    def test_failed_unrelated_lookup_does_not_hide_the_projects_own_session(self):
+        """Regression (#330 review): a lookup that fails on an unrelated session must not hide a confirmed match on another
+        chain. ses_unrelated has no route here, so its lookup answers 404."""
+        routes = {
+            "/api/session/active": {"ses_unrelated": {}, "ses_child": {"status": "busy"}},
+            "/api/session/ses_child": {"id": "ses_child", "parentID": "ses_root"},
+        }
+        self.assertIs(self._check(routes), True)
+
+    def test_unresolved_lookup_with_no_match_stays_none_not_false(self):
+        """A lookup that could not be resolved is never proof of absence: no match plus a failure is None."""
+        routes = {
+            "/api/session/active": {"ses_unrelated": {}, "ses_other": {}},
+            "/api/session/ses_other": {"id": "ses_other", "parentID": None},
+        }
+        self.assertIsNone(self._check(routes))
+
+    def test_passed_status_read_deadline_is_none_even_when_the_session_is_listed(self):
+        """The status read's shared deadline, already passed: no probe runs, so the listed session is not confirmed."""
+        server, url = _fake_runtime({"/api/session/active": {"ses_root": {"status": "busy"}}})
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with mock.patch("managed_runtime.live_endpoint", return_value=(url, "pw")):
+            self.assertIsNone(lifecycle_liveness.session_active(self.marker, self.root, deadline=time.monotonic() - 1))
+
 
 class ProjectStateIncidentTest(unittest.TestCase):
     """The incident sequence (#322): a runtime OOM restart leaves the marker behind and recovery keeps failing."""
@@ -182,61 +219,121 @@ class ProjectStateIncidentTest(unittest.TestCase):
         self.assertNotEqual(lc.project_state(views, now=NOW), "RUNNING")
 
 
-class IncidentSequenceEndToEndTest(unittest.TestCase):
-    """The incident (#322) through the entry point every view uses: the marker survives a runtime OOM restart.
+class RecoveryEvidenceTest(unittest.TestCase):
+    """A deferred retry is an external dependency, not recovery evidence, and an expired retry never hides a live backoff
+    (#330 review, findings 3-5)."""
 
-    A loopback fake runtime answers /api/session/active. Before the restart the marker's session is listed (RUNNING);
-    after the restart the runtime lists nothing, so the same marker must not read RUNNING.
+    def view(self, **extra):
+        base = {
+            "checkpoint": {"phase": "code", "kind": "issue", "number": 7},
+            "marker": None,
+            "retries": {},
+            "recovery": None,
+            "backoff": {"failures": 0, "until": 0.0, "reason": ""},
+        }
+        base.update(extra)
+        return base
+
+    def test_expired_deferred_retry_without_marker_is_due_not_recovering(self):
+        views = self.view(
+            retries={"issue:7": {"deferred": True, "failures": 1, "until": NOW - 60, "reason": "dependency"}}
+        )
+        self.assertEqual(lc.project_state(views, now=NOW), "DUE")
+
+    def test_deferred_retry_with_unconfirmed_marker_is_unverified_not_recovering(self):
+        views = self.view(
+            marker={"title": "t"},
+            retries={"issue:7": {"deferred": True, "failures": 1, "until": NOW - 60, "reason": "dependency"}},
+        )
+        self.assertTrue(lc.project_state(views, now=NOW, active=None).startswith("UNVERIFIED"))
+
+    def test_expired_retry_does_not_hide_a_live_backoff_reason(self):
+        views = self.view(
+            marker={"title": "t"},
+            retries={"issue:7": {"failures": 1, "until": NOW - 60, "reason": "old retry"}},
+            backoff={"failures": 1, "until": NOW + 300, "reason": "live backoff"},
+        )
+        state = lc.project_state(views, now=NOW, active=None)
+        self.assertTrue(state.startswith("RECOVERING until "), state)
+        self.assertTrue(state.endswith("(live backoff)"), state)
+
+    def test_expired_backoff_without_confirmation_is_recovering_not_recovery_failed(self):
+        views = self.view(marker={"title": "t"}, backoff={"failures": 2, "until": NOW - 10, "reason": "old"})
+        state = lc.project_state(views, now=NOW, active=None)
+        self.assertTrue(state.startswith("RECOVERING"), state)
+        self.assertNotIn("RECOVERY_FAILED", state)
+        self.assertNotIn("RUNNING", state)
+
+
+class TouchReadyTest(unittest.TestCase):
+    """The controller's heartbeat is ready.json's mtime; touching it is best effort. The loop's call site is not run here:
+    it sits inside the controller's main loop, which has no cheap fake."""
+
+    def test_touch_refreshes_the_heartbeat_mtime(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        ready = root / controller_activation.CONTROLLER_READY
+        ready.write_text("{}")
+        os.utime(ready, (1000, 1000))
+        controller_activation.touch_ready(root)
+        self.assertGreater(ready.stat().st_mtime, 1000)
+
+    def test_missing_heartbeat_file_is_not_an_error(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        controller_activation.touch_ready(root)  # must not raise
+
+
+class IncidentSequenceEndToEndTest(unittest.TestCase):
+    """The incident (#322) through the entry point every view uses, against one loopback runtime whose answers change.
+
+    The runtime OOM-restarts and the marker is left behind. Each step is what a view shows: RUNNING while the runtime
+    confirms the session, UNVERIFIED once it does not, RECOVERING and RECOVERY_FAILED while recovery keeps failing, and
+    RUNNING again once the retry passes and the session is confirmed.
     """
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-        self.marker = {"session_id": "ses_root", "title": "demo issue 7"}
+        self.routes = {"/api/session/active": {"ses_root": {"status": "busy"}}}
+        server, url = _fake_runtime(self.routes)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        patch = mock.patch("managed_runtime.live_endpoint", return_value=(url, "pw"))
+        patch.start()
+        self.addCleanup(patch.stop)
         self.views = {
             "checkpoint": {"phase": "code", "kind": "issue", "number": 7},
-            "marker": self.marker,
+            "marker": {"session_id": "ses_root", "title": "demo issue 7"},
             "retries": {},
             "recovery": None,
             "backoff": {"failures": 0, "until": 0.0, "reason": ""},
         }
-        self.active = {}
 
-        active = self.active
+    def state(self, now):
+        return lc.status_state(self.views, self.root, now=now)
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802
-                body = active.get(self.path)
-                payload = json.dumps({"data": body}).encode("utf-8")
-                self.send_response(200 if body is not None else 404)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def log_message(self, *args):
-                pass
-
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_address[1]}"
-        patch = mock.patch("managed_runtime.live_endpoint", return_value=(url, "pw"))
-        patch.start()
-        self.addCleanup(patch.stop)
-
-    def test_before_restart_the_confirmed_marker_is_running(self):
-        self.active["/api/session/active"] = {"ses_root": {"status": "busy"}}
-        self.assertEqual(lc.status_state(self.views, self.root, now=NOW), "RUNNING")
-
-    def test_after_restart_the_same_marker_is_not_running(self):
-        # The runtime came back with no session: the marker is left behind and nothing confirms it.
-        self.active["/api/session/active"] = {}
-        state = lc.status_state(self.views, self.root, now=NOW)
+    def test_incident_sequence_through_recovery_back_to_running(self):
+        # Before the restart: the runtime confirms the marker's session.
+        self.assertEqual(self.state(NOW), "RUNNING")
+        # The restart: the session is no longer listed, and no failure is recorded yet. The marker alone is not running.
+        self.routes["/api/session/active"] = {}
+        state = self.state(NOW)
         self.assertNotEqual(state, "RUNNING", state)
         self.assertTrue(state.startswith("UNVERIFIED"), state)
+        # First recovery failure: RECOVERING, with its reason and next retry.
+        self.views["backoff"] = {"failures": 1, "until": NOW + 300, "reason": "runtime restarted"}
+        state = self.state(NOW)
+        self.assertTrue(state.startswith("RECOVERING until "), state)
+        self.assertTrue(state.endswith("(runtime restarted)"), state)
+        # Second failure: RECOVERY_FAILED while the next retry is still in the future.
+        self.views["backoff"] = {"failures": 2, "until": NOW + 600, "reason": "OpenCode did not stop"}
+        state = self.state(NOW + 60)
+        self.assertTrue(state.startswith("RECOVERY_FAILED until "), state)
+        self.assertTrue(state.endswith("(OpenCode did not stop)"), state)
+        # The retry passes and the runtime confirms the session again: RUNNING, not RECOVERY_FAILED.
+        self.routes["/api/session/active"] = {"ses_root": {"status": "busy"}}
+        self.assertEqual(self.state(NOW + 700), "RUNNING")
 
 
 class HealthyRunTest(unittest.TestCase):
@@ -263,28 +360,62 @@ class ControllerHealthTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         (self.root / "state").mkdir()
 
-    def test_running_with_fresh_heartbeat_is_healthy(self):
+    def _heartbeat(self, mtime: float):
         ready = self.root / "state" / "ready.json"
         ready.write_text("{}")
-        with mock.patch("lifecycle.controller_running", return_value=True):
-            self.assertEqual(mgmt._controller_health(self.root, time.time()), "healthy")
+        os.utime(ready, (mtime, mtime))
+
+    def test_running_with_fresh_heartbeat_is_healthy(self):
+        now = 1_000_000.0
+        self._heartbeat(now - 10)
+        with (
+            mock.patch("lifecycle.controller_running", return_value=True),
+            mock.patch.object(mgmt.time, "time", return_value=now),
+        ):
+            self.assertEqual(mgmt._controller_health(self.root), "healthy")
 
     def test_running_with_stale_heartbeat_is_unhealthy(self):
-        ready = self.root / "state" / "ready.json"
-        ready.write_text("{}")
-        # The heartbeat was last refreshed well over the threshold ago: the loop is not making progress.
-        then = time.time()
-        os.utime(ready, (then - mgmt.CONTROLLER_HEARTBEAT_STALE_SECONDS - 60,) * 2)
-        with mock.patch("lifecycle.controller_running", return_value=True):
-            self.assertEqual(mgmt._controller_health(self.root, then), "unhealthy")
+        # Last refreshed well over the threshold ago: the loop is not making progress.
+        now = 1_000_000.0
+        self._heartbeat(now - mgmt.CONTROLLER_HEARTBEAT_STALE_SECONDS - 60)
+        with (
+            mock.patch("lifecycle.controller_running", return_value=True),
+            mock.patch.object(mgmt.time, "time", return_value=now),
+        ):
+            self.assertEqual(mgmt._controller_health(self.root), "unhealthy")
+
+    def test_clock_is_read_after_the_heartbeat_stat(self):
+        """Regression (#330 review): a clock read before the stat would be older than a heartbeat the controller touches
+        meanwhile, giving a negative age (unknown on a healthy system). The clock must be read after the stat."""
+        now = 1_000_000.0
+        self._heartbeat(now + 5)  # touched after an earlier clock reading `now`
+        order = []
+        real_stat = Path.stat
+
+        def recording_stat(path, *a, **k):
+            if path.name == "ready.json":
+                order.append("stat")
+            return real_stat(path, *a, **k)
+
+        def clock():
+            order.append("clock")
+            return now + 5
+
+        with (
+            mock.patch("lifecycle.controller_running", return_value=True),
+            mock.patch.object(mgmt.time, "time", side_effect=clock),
+            mock.patch.object(Path, "stat", recording_stat),
+        ):
+            self.assertEqual(mgmt._controller_health(self.root), "healthy")
+        self.assertEqual(order, ["stat", "clock"])
 
     def test_not_running_is_unknown_never_healthy(self):
         with mock.patch("lifecycle.controller_running", return_value=False):
-            self.assertEqual(mgmt._controller_health(self.root, time.time()), "unknown")
+            self.assertEqual(mgmt._controller_health(self.root), "unknown")
 
     def test_missing_heartbeat_is_unknown_never_healthy(self):
         with mock.patch("lifecycle.controller_running", return_value=True):
-            self.assertEqual(mgmt._controller_health(self.root, time.time()), "unknown")
+            self.assertEqual(mgmt._controller_health(self.root), "unknown")
 
 
 class RuntimeHealthTest(unittest.TestCase):
@@ -364,7 +495,7 @@ class StatusViewTest(unittest.TestCase):
             )
         self.assertEqual(
             doc["runtime"]["last_restart"],
-            {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 60)), "age_seconds": 60, "restarts": 2},
+            {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 60)), "restarts": 2},
         )
         self.assertEqual(doc["runtime"]["health"], "healthy")
 
@@ -386,7 +517,7 @@ class RestartNoticeTest(unittest.TestCase):
         with mock.patch("lifecycle.activation_time", return_value=NOW - 120):
             notice = mgmt._runtime_restart(Path("/x"), 2, NOW)
         self.assertEqual(notice["restarts"], 2)
-        self.assertEqual(notice["age_seconds"], 120)
+        self.assertNotIn("age_seconds", notice)  # no age: it changes every poll and would differ on every snapshot
 
     def test_no_restart_is_no_notice(self):
         self.assertIsNone(mgmt._runtime_restart(Path("/x"), 0, NOW))

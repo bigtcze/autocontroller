@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { act, screen, within } from '@testing-library/react';
 import { TroubleshootingPage } from './TroubleshootingPage';
-import { apiError, json, mockApi, renderApp } from '../test/render';
+import { apiError, json, lastQueryClient, mockApi, renderApp } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
 
@@ -142,6 +142,24 @@ describe('Troubleshooting page', () => {
     ] } })));
     renderApp(<TroubleshootingPage />, '/troubleshooting');
     expect(await screen.findByText(/More error entries may exist beyond this bounded search/)).toBeTruthy();
+  });
+
+  it('shows only the error after a failed refresh, never the last good document\'s states', async () => {
+    // Good data first, then the same mounted page's refetch fails. TanStack keeps the good data on error; the page
+    // must show the error, not the retained sections.
+    let fail = false;
+    mockApi({
+      ...routes(doc()),
+      'GET /api/v1/troubleshooting': () => (fail ? apiError(500, 'internal') : json(doc())),
+    });
+    renderApp(<TroubleshootingPage />, '/troubleshooting');
+    expect(await screen.findByText('Controller')).toBeTruthy();
+    fail = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['troubleshooting'] });
+    });
+    expect(await screen.findByText('This section could not be read.')).toBeTruthy();
+    expect(screen.queryByText('Controller')).toBeNull();
   });
 
   it('shows a 500 response as a failed section, not as a healthy page', async () => {

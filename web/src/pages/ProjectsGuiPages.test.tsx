@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router';
 import { App } from '../App';
@@ -9,7 +9,7 @@ import { ReleasesPage } from './ReleasesPage';
 import { SettingsPage } from './SettingsPage';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import { OnboardingForm } from '../components/OnboardingForm';
-import { apiError, json, mockApi, pickOption, renderApp } from '../test/render';
+import { apiError, json, lastQueryClient, mockApi, pickOption, renderApp } from '../test/render';
 
 const SESSION = { authenticated: true, csrf_token: 'csrf-1' };
 const GITHUB_NOT_CONNECTED = { logged_in: false, token_env: false, scopes: [], required_scopes: ['repo'], missing_scopes: ['repo'], ok: false };
@@ -64,6 +64,23 @@ function renderDetail() {
     '/projects/example-project',
   );
 }
+
+describe('project detail: a failed status refetch shows no retained state (#330 review)', () => {
+  it('shows the error, and no RUNNING from the last good snapshot, after the status refetch fails', async () => {
+    let failStatus = false;
+    mockApi(detailRoutes({
+      'GET /api/v1/status': () => (failStatus ? apiError(500, 'internal') : json(status())),
+    }));
+    renderDetail();
+    expect(await screen.findByText('Running')).toBeTruthy();
+    failStatus = true;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['status'] });
+    });
+    expect(await screen.findByRole('button', { name: /retry/i })).toBeTruthy();
+    expect(screen.queryByText('Running')).toBeNull();
+  });
+});
 
 describe('project detail: recovery and diagnosis', () => {
   it('keeps recovery enabled while RUNNING with an unfinished task, and confirms before posting', async () => {

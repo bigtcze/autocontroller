@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -21,23 +22,32 @@ BOOT_ID_FILE = Path('/proc/sys/kernel/random/boot_id')
 ACTIVITY_REQUESTS = 16
 ACTIVITY_TIMEOUT = 2
 ACTIVITY_DEPTH = 8
+# One time budget for all activity probes of one status read, shared by every project (not per project). The web
+# client aborts a status request after 15 s (web/src/api/client.ts TIMEOUT_MS), and the rest of the read also takes time.
+STATUS_PROBE_SECONDS = 8
 
 
 class _ActivityUnknown(Exception):
     """The runtime could not answer within the probe's bounds."""
 
 
-def _runtime_get(url: str, password: str, path: str, budget: list) -> dict:
+def _runtime_get(url: str, password: str, path: str, budget: list, deadline: float | None = None) -> dict:
     """One read-only GET to the loopback runtime. Shares the request budget; any failure raises _ActivityUnknown."""
     if budget[0] <= 0:
         raise _ActivityUnknown('request budget exhausted')
+    timeout = ACTIVITY_TIMEOUT
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ActivityUnknown('status read deadline reached')
+        timeout = min(timeout, remaining)
     budget[0] -= 1
     request = urllib.request.Request(url + path, method='GET', headers={
         'Authorization': 'Basic ' + base64.b64encode(f'opencode:{password}'.encode('utf-8')).decode('ascii')})
     # An empty ProxyHandler: loopback must never be routed through an HTTP proxy from the environment.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=ACTIVITY_TIMEOUT) as response:
+        with opener.open(request, timeout=timeout) as response:
             doc = json.loads(response.read(1024 * 1024).decode('utf-8'))
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, UnicodeDecodeError) as exc:
         raise _ActivityUnknown(exc.__class__.__name__) from None
@@ -47,12 +57,14 @@ def _runtime_get(url: str, password: str, path: str, budget: list) -> dict:
     return data
 
 
-def session_active(marker: dict, root: Path) -> bool | None:
+def session_active(marker: dict, root: Path, deadline: float | None = None) -> bool | None:
     """Whether the runtime confirms the marker's session is active: True, False, or None (not confirmed).
 
     Read-only. True when `/api/session/active` lists the marker's session or one of its descendants (followed through
-    `parentID`). False when the runtime answers and no listed session belongs to that tree. None for everything else: no
-    session id, no live managed server, an unreadable answer, or a probe that exceeds its bounds. Never signals a process.
+    `parentID`). False only when every listed session's ancestry was read and none belongs to the marker's tree. None for
+    everything else: no session id, no live managed server, or a lookup that failed or ran out of budget or time before
+    the marker's session was confirmed. A failed lookup on an unrelated chain does not hide a confirmed match on another.
+    `deadline` is an absolute `time.monotonic()` instant shared by every probe of one status read. Never signals a process.
     """
     import managed_runtime
     session_id = marker.get('session_id')
@@ -64,26 +76,34 @@ def session_active(marker: dict, root: Path) -> bool | None:
         return None
     budget = [ACTIVITY_REQUESTS]
     try:
-        active = _runtime_get(url, password, '/api/session/active', budget)
-        if session_id in active:
-            return True
-        for start in active:
-            current, seen = start, set()
-            for _ in range(ACTIVITY_DEPTH):
-                if current == session_id:
-                    return True
-                if current in seen:
-                    break
-                seen.add(current)
-                parent = _runtime_get(url, password, f'/api/session/{quote(current, safe="")}', budget).get('parentID')
-                if not isinstance(parent, str) or not parent:
-                    break
-                current = parent
-            else:
-                raise _ActivityUnknown('parent chain is deeper than the probe walks')
-        return False
+        active = _runtime_get(url, password, '/api/session/active', budget, deadline)
     except _ActivityUnknown:
         return None
+    if session_id in active:
+        return True
+    # One visited set for the whole walk: sessions shared by several listed roots (or foreign children of one root)
+    # are fetched once, so they do not spend the request budget again.
+    visited: set[str] = set()
+    failed = False
+    for start in active:
+        current = start
+        for _ in range(ACTIVITY_DEPTH):
+            if current == session_id:
+                return True
+            if current in visited:
+                break
+            visited.add(current)
+            try:
+                parent = _runtime_get(url, password, f'/api/session/{quote(current, safe="")}', budget, deadline).get('parentID')
+            except _ActivityUnknown:
+                failed = True  # this chain cannot be read further; other chains may still confirm the marker
+                break
+            if not isinstance(parent, str) or not parent:
+                break
+            current = parent
+        else:
+            failed = True  # deeper than the walk goes: unknown for this chain, not a proof of absence
+    return None if failed else False
 
 
 def guard_liveness(marker: dict) -> str:

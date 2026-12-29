@@ -33,7 +33,7 @@ from lifecycle_base import (
     LIFECYCLE_LOCK, LifecycleError, ONBOARDING_LOCK, RECOVER_HINT, _lifecycle_lock_held, confirm, locked, operation,
     refuse_agent, refuse_while_transition_pending,
 )
-from lifecycle_liveness import guard_liveness
+from lifecycle_liveness import STATUS_PROBE_SECONDS, guard_liveness
 from lifecycle_database import open_current_store, write_role
 from lifecycle_program import installed_program, installed_version
 from lifecycle_projects import (
@@ -62,7 +62,7 @@ __all__ = [
     'RESTORE_STATE_CONFIRMATION', 'RUNTIME_UNIT', 'SNAPSHOT_RECORD', 'UPDATE_UNIT', 'V2_FLOOR_TAG', 'WEB_UNIT',
     '_lifecycle_lock_held', '_open_status_store', '_project_views', '_quota_blocked', '_recorded', '_stop_after_drain', '_stop_unhealthy',
     'canonical_repo', 'confirm', 'controller_lock_held', 'controller_running', 'diagnose', 'engram_diagnostics',
-    'engram_doctor_failures', 'engram_expected', 'engram_lines', 'engram_pin_gate', 'guard_liveness',
+    'STATUS_PROBE_SECONDS', 'engram_doctor_failures', 'engram_expected', 'engram_lines', 'engram_pin_gate', 'guard_liveness',
     'installed_program', 'installed_version', 'legacy_hold', 'legacy_request_pending', 'locked', 'needs_stop',
     'open_current_store', 'operation', 'process_legacy_request', 'process_start_ticks', 'project_diagnostics',
     'project_state', 'read_action_record', 'read_recovery_request', 'read_recovery_result', 'recover', 'recovery_paths',
