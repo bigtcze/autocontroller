@@ -605,6 +605,74 @@ class StatusTest(unittest.TestCase):
                       '`onboarding.py update --recover --install-root', joined)
 
 
+class PendingMigrationStatusTest(unittest.TestCase):
+    """#301: a schema-1 controller.db of a stopped upgraded install is a pending migration, not an unreadable one.
+
+    The status readers open it read-only and never migrate it. Only the controller's locked activation migrates, so every
+    view that needs a current schema reports pending and no reader runs a query the old schema lacks (`r.deferred`).
+    """
+    NAME = 'demo-1234'
+
+    def setUp(self):
+        self.world = World()
+        self.addCleanup(self.world.cleanup)
+        self.target = self.world.install
+        self.state = self.target / 'state'
+        self.db = self.state / storage.DB_NAME
+        (self.target / 'config.json').write_text(json.dumps({'projects': [
+            {'name': self.NAME, 'repo': 'example-owner/demo', 'enabled': True}]}))
+        cdb.ensure_db(self.db)
+        cdb.register_project(self.state, self.NAME, 'example-owner/demo', self.target / self.NAME)
+        self._downgrade_to_schema_one()
+
+    def _downgrade_to_schema_one(self):
+        # The schema-1 shape of a v1.1.x install: the same drops as tests/test_omo_import.py schema_one_database.
+        conn = sqlite3.connect(self.db)
+        conn.execute('DROP TABLE model_catalog')
+        conn.execute('DROP TABLE model_aliases')
+        conn.execute('DROP TABLE role_models')
+        conn.execute('ALTER TABLE retries DROP COLUMN deferred')
+        conn.execute('ALTER TABLE quota_probe DROP COLUMN failures')
+        conn.execute('ALTER TABLE tasks DROP COLUMN selection_snapshot')
+        conn.execute('DROP TABLE issue_blockers')
+        conn.execute('ALTER TABLE project_runtime DROP COLUMN standard_issue')
+        conn.execute('ALTER TABLE project_runtime DROP COLUMN standard_target')
+        for column in ('retired_generation', 'retired_reason', 'retired_at'):
+            conn.execute(f'ALTER TABLE quota_models DROP COLUMN {column}')
+        conn.execute('PRAGMA user_version = 1')
+        conn.commit()
+        conn.close()
+
+    def test_the_shared_status_gate_reports_pending_migration_and_does_not_write(self):
+        before = self.db.read_bytes()
+        store, problem = lifecycle_projects._open_status_store(self.db)
+        self.assertIsNone(store)
+        self.assertEqual(problem, 'pending migration')
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_the_legacy_marker_reader_still_reads_schema_one_during_an_update(self):
+        # The v1.x update reads pending V1.1 markers from the old schema before anything is stopped (#127 V2 2d).
+        import lifecycle_legacy
+        self.assertEqual(lifecycle_legacy.legacy_marker_candidates(self.target), [])
+
+    def test_status_lines_name_the_pending_migration_and_the_next_step(self):
+        text = '\n'.join(lc.status_lines(self.target, active=False))
+        self.assertIn('controller.db pending migration', text)
+        self.assertIn('autocontroller start', text)
+        self.assertNotIn('unreadable', text)
+
+    def test_projects_view_lists_configured_projects_as_unknown_not_500_and_not_empty(self):
+        from management import projects
+        rows = projects(self.target, now=1_000_000.0)
+        self.assertEqual([(r['name'], r['state']) for r in rows], [(self.NAME, 'unknown')])
+
+    def test_status_reports_the_database_state_as_pending_migration(self):
+        import management
+        snapshot = management.status(self.target, now=1_000_000.0)
+        self.assertEqual(snapshot['database']['state'], 'pending_migration')
+        self.assertEqual(snapshot['projects'], {self.NAME: 'unknown'})
+
+
 class ProjectDiagnosticsTest(unittest.TestCase):
     """project_diagnostics: known/unresolved/unknown guard evidence, unavailable state, waits, and read-only access."""
     NOW = 1_000_000.0

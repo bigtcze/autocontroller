@@ -8,8 +8,9 @@ import {
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
 import { errorText } from '../api/errors';
-import { useLogout, useSession } from '../api/queries';
+import { POLL_MS, useLogout, useSession, useStatus } from '../api/queries';
 import { ApplyBarHost } from './ApplyBar';
+import { Notice } from './Notice';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.setup' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
   'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.memory' | 'nav.troubleshooting' |
@@ -39,6 +40,9 @@ export function AppLayout() {
   const [desktopOpened, desktopHandlers] = useDisclosure(true);
   const session = useSession();
   const logout = useLogout(session.data?.csrf_token ?? null);
+  // #301: the status poll runs on every view, so the notice clears on its own once the controller has migrated.
+  const status = useStatus({ refetchInterval: POLL_MS });
+  const pendingMigration = status.data?.database?.state === 'pending_migration';
 
   return (
     <AppShell
@@ -79,6 +83,7 @@ export function AppLayout() {
         {logout.isError ? (
           <Alert color="red" variant="light" role="alert" mb="md">{errorText(logout.error, t)}</Alert>
         ) : null}
+        {pendingMigration ? <Box mb="md"><Notice tone="warn">{t('app.pendingMigration')}</Notice></Box> : null}
         <ApplyBarHost>
           <Outlet />
         </ApplyBarHost>

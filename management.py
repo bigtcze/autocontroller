@@ -716,6 +716,7 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
     """
     import managed_runtime
     import lifecycle
+    import storage
     now = time.time() if now is None else now
     controller = _controller_marker(install_root)
     runtime = _runtime_record(install_root)
@@ -745,6 +746,8 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
         'apply': {'record': _scrub_value(_json_file(install_root / 'state' / 'apply.json'), _runtime_secrets(install_root)),
                   'unit': _unit_summary(units['apply'])},
         'projects': summary,
+        # One explicit database state (#301): a pending migration is not a corrupt database, and says what to do.
+        'database': {'state': lifecycle.database_state(install_root / 'state' / storage.DB_NAME)},
     }
 
 

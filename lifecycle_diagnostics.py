@@ -104,7 +104,12 @@ def _db_problems(target: Path) -> tuple[list[str], list[str]]:
     if version not in storage.SCHEMA_READ_WRITE:
         failures.append(f'controller.db schema {version} is not in this release\'s readable set '
                         f'{list(storage.SCHEMA_READ_WRITE)}')
-    return failures, []
+    warnings = []
+    if version < lifecycle_projects.STATUS_MIN_SCHEMA:
+        # A stopped upgraded install: not a failure, the controller's next start migrates it (#301).
+        warnings.append(f'controller.db pending migration (schema {version}, release schema {storage.SCHEMA_VERSION}): '
+                        'run `autocontroller start` to migrate it')
+    return failures, warnings
 
 
 def _agents_status_line(target: Path) -> str:
@@ -118,6 +123,8 @@ def _agents_status_line(target: Path) -> str:
         import native_agents  # lazy: a tree without native_agents.py must still load lifecycle (update recovery)
         rows = storage.read_role_models_checked(target / 'state' / storage.DB_NAME)
         _raw, doc = management._read_managed(target)
+        if rows is None and lifecycle_projects.database_state(target / 'state' / storage.DB_NAME) == 'pending_migration':
+            return 'native agents: unknown (controller.db pending migration; autocontroller start imports the roles)'
         if rows is None:
             return 'native agents: unknown (controller.db is missing, unreadable or not yet upgraded)'
         missing = native_agents.unassigned_roles(rows, doc)
@@ -235,8 +242,10 @@ def _unavailable(base: dict, problem: str) -> dict:
     """
     unknown = f'unknown (controller.db {problem})'
     absent = problem == 'not activated yet'
+    pending = problem == 'pending migration'
     base.update(
-        state='unknown', controller_db=problem, problems=[] if absent else ['controller.db unreadable'],
+        state='unknown', controller_db=problem,
+        problems=[] if absent or pending else ['controller.db unreadable'],
         task=None, execution={'pending': None, 'reason': unknown},
         waiting={'task_retry': None, 'worker_backoff': None, 'shared_ai_quota_blocked': None, 'reason': unknown},
         unsafe_process_group=None, memory_interrupt_pending=None,
@@ -246,8 +255,11 @@ def _unavailable(base: dict, problem: str) -> dict:
                   'newest_notice': None, 'reason': unknown},
         recovery=None,
     )
-    base['next_step'] = ('no controller.db yet; start autocontroller once to activate it' if absent
-                         else NEXT_STEP_BY_PROBLEM['controller.db unreadable'])
+    if pending:  # #301: an upgraded install that has not started yet; not corruption
+        base['next_step'] = 'controller.db is pending migration; run `autocontroller start` to migrate it and import the roles'
+    else:
+        base['next_step'] = ('no controller.db yet; start autocontroller once to activate it' if absent
+                             else NEXT_STEP_BY_PROBLEM['controller.db unreadable'])
     return base
 
 

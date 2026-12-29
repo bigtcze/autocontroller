@@ -139,14 +139,49 @@ def _project_views(store: storage.Store, name: str) -> dict:
             'backoff': store.load_backoff(name)}
 
 
-def _open_status_store(db_path: Path):
-    """(Store, None) for a readable controller.db, else (None, 'not activated yet' | 'unreadable')."""
+# The oldest schema the status readers can read. Schema 3 added retries.deferred, which load_retries selects, so
+# schemas 1 and 2 raise on every status read (#301). Newer schemas are additive and stay readable without an upgrade
+# (tests/test_lifecycle_status: a schema-4 read never migrates). Status must never migrate; the controller does.
+STATUS_MIN_SCHEMA = 3
+
+PENDING_MIGRATION_LINE = ('controller.db pending migration: the upgrade stopped before the controller migrated the database; '
+                          'run `autocontroller start` to migrate it and import the roles')
+
+
+def database_state(db_path: Path) -> str:
+    """One word for the controller.db state every status view shows: normal | pending_migration | absent | unreadable."""
+    store, problem = _open_status_store(db_path)
+    if store is not None:
+        store.close()
+        return 'normal'
+    return {'not activated yet': 'absent', 'pending migration': 'pending_migration'}.get(problem, 'unreadable')
+
+
+def database_pending_migration(store: storage.Store) -> bool:
+    """True when the open read-only store is at an older schema than this release (never migrates or writes)."""
+    try:
+        return storage.user_version(store.read()) < STATUS_MIN_SCHEMA
+    except sqlite3.Error:
+        return False  # not decidable here: the reads below report unreadable, as before
+
+
+def _open_status_store(db_path: Path, *, allow_pending: bool = False):
+    """(Store, None) for a current, readable controller.db, else (None, problem).
+
+    problem is 'not activated yet', 'pending migration' (a database older than this release: a stopped upgraded
+    install until the controller's locked activation migrates it; readers must not query the old shape) or
+    'unreadable'. `allow_pending` is for the one reader that must see the old schema: the v1.x update's legacy
+    marker check, which runs before anything is stopped.
+    """
     if not db_path.is_file():
         return None, 'not activated yet'
     try:
         store = storage.Store(db_path, readonly=True)
     except (storage.StorageError, sqlite3.Error, OSError):
         return None, 'unreadable'
+    if not allow_pending and database_pending_migration(store):
+        store.close()
+        return None, 'pending migration'
     if _store_view(store, 'load_projects') is None:
         store.close()
         return None, 'unreadable'
@@ -167,6 +202,8 @@ def status_state(views: dict, target: Path, *, disabled: bool = False, quota_blo
 def _db_status_lines(target: Path, disabled: set[str]) -> list[str]:
     """Project and GitHub budget lines from ONE read-only Store. Legacy JSON is never read here."""
     store, problem = _open_status_store(target / 'state' / storage.DB_NAME)
+    if store is None and problem == 'pending migration':
+        return [PENDING_MIGRATION_LINE, *budget_lines(None)]
     if store is None:
         return [f'project state: controller.db {problem}', *budget_lines(None)]
     try:

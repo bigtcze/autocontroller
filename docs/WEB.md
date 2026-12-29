@@ -23,6 +23,12 @@ Engram state polls every 15 seconds. The project list (names and repositories) p
 and Project detail, and loads once per page view elsewhere. The runtime version loads once per page view and does not
 poll; Overview's Refresh reloads it. A failed status read shows an error with Retry, never a healthy badge,
 and a failed refresh shows the error rather than the last good values.
+
+**Pending database (#301).** `GET status` carries `database.state`: `normal`, `pending_migration` (controller.db is at an
+older schema, after an upgrade that has not started yet), `absent` (not activated), or `unreadable`. While it is
+`pending_migration`, every signed-in page shows one notice (`app.pendingMigration`) that names `autocontroller start`,
+and the notice clears on its own on the next status poll after the controller migrates the database. The project list
+still lists the configured projects, with state `unknown`; it is never a 500 and never silently empty.
 Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
 **Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.

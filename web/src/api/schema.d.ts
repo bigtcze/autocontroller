@@ -1119,6 +1119,19 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * DatabaseOut
+         * @description controller.db as status reads it. pending_migration: an older schema the controller has not migrated yet (#301).
+         */
+        DatabaseOut: {
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "normal" | "pending_migration" | "absent" | "unreadable";
+        } & {
+            [key: string]: unknown;
+        };
         /** EngramOut */
         EngramOut: {
             /** Cause */
@@ -2095,6 +2108,7 @@ export interface components {
                 [key: string]: unknown;
             };
             controller: components["schemas"]["ControllerOut"];
+            database: components["schemas"]["DatabaseOut"];
             /** Drain */
             drain: {
                 [key: string]: boolean;

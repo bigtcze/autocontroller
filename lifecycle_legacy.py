@@ -125,7 +125,8 @@ def legacy_marker_candidates(target: Path) -> list[dict]:
     db = target / 'state' / storage.DB_NAME
     if not db.is_file():
         return []
-    store, problem = lifecycle_projects._open_status_store(db)
+    # allow_pending: the V1.1 markers live in the schema-1 shape, and this runs before anything is stopped.
+    store, problem = lifecycle_projects._open_status_store(db, allow_pending=True)
     if store is None:
         raise lifecycle_base.LifecycleError('controller.db unreadable (its project state cannot be read); cannot tell whether a V1.1 '
                              'session is pending; refusing before any stop')

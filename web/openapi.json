@@ -208,6 +208,27 @@
         "title": "CsrfOut",
         "type": "object"
       },
+      "DatabaseOut": {
+        "additionalProperties": true,
+        "description": "controller.db as status reads it. pending_migration: an older schema the controller has not migrated yet (#301).",
+        "properties": {
+          "state": {
+            "enum": [
+              "normal",
+              "pending_migration",
+              "absent",
+              "unreadable"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "DatabaseOut",
+        "type": "object"
+      },
       "EngramOut": {
         "additionalProperties": true,
         "properties": {
@@ -2908,6 +2929,9 @@
           "controller": {
             "$ref": "#/components/schemas/ControllerOut"
           },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseOut"
+          },
           "drain": {
             "additionalProperties": {
               "type": "boolean"
@@ -2956,6 +2980,7 @@
           "drain",
           "pending",
           "apply",
+          "database",
           "projects"
         ],
         "title": "StatusOut",

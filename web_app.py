@@ -252,6 +252,11 @@ class WebUnitOut(_Out):
     unit: UnitSummaryOut
 
 
+class DatabaseOut(_Out):
+    """controller.db as status reads it. pending_migration: an older schema the controller has not migrated yet (#301)."""
+    state: Literal['normal', 'pending_migration', 'absent', 'unreadable']
+
+
 class StatusOut(_Out):
     version: str
     controller: ControllerOut
@@ -260,6 +265,7 @@ class StatusOut(_Out):
     drain: dict[str, bool]
     pending: dict[str, bool | Literal['unknown']]
     apply: dict[str, Any]
+    database: DatabaseOut
     projects: dict[str, str]
 
 

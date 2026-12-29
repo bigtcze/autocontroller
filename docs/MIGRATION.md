@@ -60,6 +60,18 @@ kept and what is not migrated.
   that file is readable. A role whose model is not a valid `provider/model` is skipped. A missing or unreadable file
   imports nothing, and the start continues.
 
+**Startup order (#301).** The upgrade installs the V2 files and leaves `controller.db` at its old schema until the
+controller first starts. Until then the database is a **pending migration**, not a corrupt one:
+
+- `autocontroller status`, `autocontroller doctor` and the web console read it without migrating it. They show the state as
+  pending, list your projects as `unknown`, and print `autocontroller start` as the next step. They never report
+  "unreadable" or "corrupt" for this, and they never return an error for it.
+- `autocontroller start` starts the runtime, then the controller. The controller's locked activation performs the
+  schema migration, the one-time role import, and the rollback snapshot, and then the views read normal state. No
+  other command migrates the database.
+- A stopped upgraded install stays stopped after the upgrade, and it runs no workers for the web console. Only the
+  start migrates it.
+
 ## What you must do by hand
 
 1. **Assign a model to every native role that has none.** The five roles are `orchestrator`, `fixer`, `oracle`,

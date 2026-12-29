@@ -2,6 +2,8 @@
 export const en = {
   app: {
     name: 'AutoController',
+    // #301: the controller has not migrated controller.db to this release yet (a stopped upgraded install).
+    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it and import your agent roles. Until then, project and database views show unknown.',
   },
   nav: {
     overview: 'Overview',

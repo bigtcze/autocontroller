@@ -307,5 +307,52 @@ class OmoImportTests(unittest.TestCase):
             self.assertEqual(self.activate_upgrade()["fixer"]["model"], "example-provider/alt")
 
 
+class StoppedUpgradeEndToEndTest(unittest.TestCase):
+    """#301: a populated schema-1 install upgraded while stopped. Status and projects must read it without a 500,
+    without claiming corruption, and after the controller's activation they must show normal state with the project
+    and the imported roles intact. The running-upgrade path (the controller activating in place) runs the same code.
+
+    The fixture is OmoImportTests' own (not a subclass, so its tests do not run twice).
+    """
+
+    setUp = OmoImportTests.setUp
+    real_restart = OmoImportTests.real_restart
+    write_omo = OmoImportTests.write_omo
+
+    NAME = "demo-1234"
+
+    def populate_schema_one(self):
+        """A populated v1.1.x-shaped install: one configured project, one registered project row, one imported role."""
+        import management
+        (self.root / "config.json").write_text(json.dumps({"projects": [
+            {"name": self.NAME, "repo": "example-owner/demo", "enabled": True}]}))
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/omo-fixer"}}))
+        db = self.state / storage.DB_NAME
+        for stale in (db, *(Path(f"{db}{suffix}") for suffix in ("-wal", "-shm"))):
+            stale.unlink(missing_ok=True)
+        schema_one_database(db)
+        self.db = db
+        self.management = management
+
+    def test_stopped_upgrade_reads_as_pending_then_activates_with_project_and_roles_intact(self):
+        self.populate_schema_one()
+        import lifecycle_projects
+        # Inactive, schema 1: the read views answer pending, with no 500 and no empty project list.
+        self.assertEqual(lifecycle_projects.database_state(self.db), "pending_migration")
+        rows = self.management.projects(self.root, now=1_000_000.0)
+        self.assertEqual([(r["name"], r["state"]) for r in rows], [(self.NAME, "unknown")])
+        self.assertEqual(self.management.status(self.root, now=1_000_000.0)["database"]["state"], "pending_migration")
+        # The controller's locked activation migrates the schema and imports the preset role.
+        self.real_restart()
+        with mock.patch.object(ctl.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            store = ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        store.close()
+        # Active: the views are normal, the project still lists, and the imported role survived the upgrade.
+        self.assertEqual(lifecycle_projects.database_state(self.db), "normal")
+        self.assertEqual(storage.read_role_models(self.db)["fixer"]["model"], "example-provider/omo-fixer")
+        self.assertEqual(self.management.status(self.root, now=1_000_000.0)["database"]["state"], "normal")
+        self.assertEqual([r["name"] for r in self.management.projects(self.root, now=1_000_000.0)], [self.NAME])
+
+
 if __name__ == "__main__":
     unittest.main()
