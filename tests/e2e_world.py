@@ -324,14 +324,17 @@ class World:
         """Apply `change(doc)` to the fake OpenCode store under its lock (the fake's own `_locked`)."""
         return e2e_opencode._locked(self.e2e, change)
 
-    def set_fault(self, *, path: str | None = None, path_contains: str | None = None, skip: int = 0, fail: int = 0):
-        """Fail the next `fail` API calls to `path` (or any path containing `path_contains`); -1 = until cleared."""
+    def set_fault(self, *, path: str | None = None, path_contains: str | None = None, skip: int = 0, fail: int = 0,
+                  until_child_exit: bool = False):
+        """Fail the next `fail` API calls to `path` (or any path containing `path_contains`); -1 = until cleared.
+        `until_child_exit`: the real wrapper clears the fault once it has collected its child (tests/e2e_real_wrapper)."""
         def change(doc):
             if fail == 0 and skip == 0:
                 doc.get('faults', {}).pop('api', None)
             else:
                 doc.setdefault('faults', {})['api'] = {'path': path, 'path_contains': path_contains,
-                                                       'skip': skip, 'fail': fail}
+                                                       'skip': skip, 'fail': fail,
+                                                       'until_child_exit': until_child_exit}
         self.opencode_store(change)
 
     def seed_opencode_session(self, sid: str, *, title: str, directory: str, parent: str | None = None,

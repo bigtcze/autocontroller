@@ -47,6 +47,41 @@ def load_wrapper():
     return module
 
 
+def arm_child_wait_sentinel(module, sentinel: str, fault_clear) -> None:
+    """Test-only (issue #334): create ``sentinel`` when the wrapper enters wait() on its child, then clear any fault
+    armed to end with the child. Scoped to this loaded wrapper module: only its ``subprocess`` name is replaced, so
+    the global ``subprocess`` and every guard module keep the real Popen. Used only with a child that blocks until the
+    sentinel exists (tests/e2e_agent.split_write_after_checkpoint), so that child cannot exit before wait() is entered."""
+    real_subprocess = module.subprocess
+
+    class _Proc:
+        def __init__(self, process):
+            self._process = process
+
+        def wait(self, *args, **kwargs):
+            # Create the sentinel on entry, before blocking on the child as before.
+            if not os.path.exists(sentinel):
+                Path(sentinel).write_text('wait-entered\n', encoding='utf-8')
+            try:
+                return self._process.wait(*args, **kwargs)
+            finally:
+                fault_clear()
+
+        def __getattr__(self, name):
+            return getattr(self._process, name)
+
+    class _Subprocess:
+        def __getattr__(self, name):
+            return getattr(real_subprocess, name)
+
+        def Popen(self, *args, **kwargs):
+            # A sentinel from an earlier run must not satisfy this run's child wait: remove it before spawning the child.
+            Path(sentinel).unlink(missing_ok=True)
+            return _Proc(real_subprocess.Popen(*args, **kwargs))
+
+    module.subprocess = _Subprocess()
+
+
 def main(argv: list[str]) -> int:
     for name in ('AUTONOMY_PROJECT_ROOT', 'AUTONOMY_PROJECT_NAME', 'AUTONOMY_CONTROLLER_DB',
                  'AUTONOMY_OPENCODE'):
@@ -60,6 +95,12 @@ def main(argv: list[str]) -> int:
     sys.modules['guard_settlement'].QUIET_SECONDS = 0
     if os.environ.get(SHORT_DRAIN_FLAG):
         sys.modules['guard_pending'].INTERRUPT_DRAIN_SECONDS = INTERRUPT_DRAIN_SECONDS_E2E
+    import e2e_agent  # test-only: the e2e folder and the sentinel name the child waits for
+    e2e = e2e_agent.e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB'])
+    # Armed only for the offline fake (its e2e folder). Other real-wrapper callers (the real-runtime suite) run unchanged.
+    if e2e.is_dir():
+        arm_child_wait_sentinel(module, str(e2e / e2e_agent.CHILD_WAIT_SENTINEL),
+                                lambda: e2e_agent.clear_api_fault(e2e, only_until_child_exit=True))
     sys.argv = [str(WRAPPER), *argv]
     module.main()
     return 0

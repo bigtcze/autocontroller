@@ -34,6 +34,8 @@ sys.path.insert(0, str(HERE.parent))  # autonomy-controller imports release_poli
 
 MEMORY_LAUNCHER = HERE / 'e2e_memory_cli.py'
 MEMORY_TIMEOUT = 60
+# Created by the real wrapper (tests/e2e_real_wrapper.py) when it enters wait() on its child; in the e2e folder.
+CHILD_WAIT_SENTINEL = 'child-wait-entered'
 ENV_KEYS = ('AUTONOMY_PHASE', 'AUTONOMY_PROJECT_NAME', 'AUTONOMY_PROJECT_ROOT')
 QUOTA_RC = 78
 UNMODELLED_RC = 97
@@ -270,9 +272,50 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
                 tx.create_marker(marker, {'status': 'starting', 'title': title})
         finally:
             store.close()
-    if step.get('output'):
+    if step.get('decision_split') and step.get('output'):
+        split_write_after_checkpoint(str(step['output']))
+    elif step.get('decision_unterminated') and step.get('output'):
+        # Test-only (issue #334, part c): the child's last output has no trailing newline before the wrapper's status line.
+        sys.stdout.write(str(step['output']))
+        sys.stdout.flush()
+    elif step.get('output'):
         print(step['output'])
     return int(step.get('rc', 0))
+
+
+def clear_api_fault(folder: Path, *, only_until_child_exit: bool = False) -> None:
+    """Test-only (issue #334): clear the fake OpenCode API fault under the fake's own store lock. With
+    ``only_until_child_exit``, clear it only when it was armed with until_child_exit. Imported lazily: the fake imports
+    this module."""
+    import e2e_opencode
+
+    def change(doc):
+        fault = doc.get('faults', {}).get('api')
+        if fault and (fault.get('until_child_exit') or not only_until_child_exit):
+            doc['faults'].pop('api', None)
+    e2e_opencode._locked(folder, change)
+
+
+def split_write_after_checkpoint(text: str) -> None:
+    """Test-only (issue #334): write ``text`` and its newline as two writes, as an unbuffered `print` does
+    (PYTHONUNBUFFERED=1). While the root lookup is failing (the test's gate fault), the wrapper cannot checkpoint, so the
+    text is written before any checkpoint. This child then clears that gate and waits for the sentinel the wrapper
+    creates on entering wait() on it: the wrapper reaches wait() only after its live lookup has succeeded and saved the
+    checkpoint (and, on the unfixed wrapper, logged its line). The newline is written after that, so the order text ->
+    checkpoint save -> live line -> newline is fixed, whatever the child's start delay. Bounded: a missing sentinel
+    fails loudly."""
+    controller_db = os.environ['AUTONOMY_CONTROLLER_DB']
+    sys.stdout.write(text)
+    sys.stdout.flush()
+    clear_api_fault(e2e_dir(controller_db))
+    sentinel = e2e_dir(controller_db) / CHILD_WAIT_SENTINEL
+    deadline = time.monotonic() + 60.0
+    while not sentinel.exists():
+        if time.monotonic() > deadline:
+            raise AssertionError('the wrapper never entered wait() on this child; decision_split cannot complete')
+        time.sleep(0.01)
+    sys.stdout.write('\n')
+    sys.stdout.flush()
 
 
 def run_session(argv: list[str]) -> int:

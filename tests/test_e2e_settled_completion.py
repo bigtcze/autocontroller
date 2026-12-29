@@ -439,6 +439,46 @@ class SelectionChangesTests(SettledBase):
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
 
 
+class SelectionDecisionLogTests(SettledBase):
+    """Issue #334: the wrapper's live checkpoint line must not split the selector's decision line in the shared log."""
+
+    def test_decision_split_by_the_live_checkpoint_line_still_applies_once(self):
+        issue = self.add_backlog('Feature DS1')
+        # First run of the selection: the child writes straight to the shared log, so the wrapper's live checkpoint
+        # line can land between the decision text and its newline (opencode-project-safe.py, the polling loop).
+        self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
+                                     'decision_split': True}])
+        # Every live root lookup fails until the child has written its decision text (the child clears this gate).
+        self.world.set_fault(path_contains='parentID=null', fail=-1)
+        self.drive('alpha', 1)
+        self.world.set_fault()
+        # The child's own wait is bounded and its failure goes to the run log, not this test. Name that cause here, so
+        # a missing wait() entry is not reported only as a decision that did not apply.
+        self.assertTrue((self.world.e2e / 'child-wait-entered').exists(),
+                        'the wrapper never entered wait() on the decision child (the child wait timed out)')
+        self.assertNotIn('selection:0', self.world.worker('alpha').state.retry_map(),
+                         'the split decision line must not be read as a missing decision')
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+        self.assertEqual(len(self.sessions('selection')), 1)
+
+    def test_decision_with_no_trailing_newline_before_the_wrapper_status_line_still_applies(self):
+        issue = self.add_backlog('Feature DS2')
+        # The child's last output ends without a newline; the wrapper's post-exit status line must not glue onto it.
+        self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
+                                     'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
+                                     'decision_unterminated': True}])
+        # Every live root lookup fails until the child exits, so the root is checkpointed only on the post-exit path
+        # (opencode-project-safe.py, after process.wait()). That path's status line must not glue onto the unterminated
+        # decision line. Deterministic: the fault is cleared by the wrapper when wait() returns (until_child_exit).
+        self.world.set_fault(path_contains='parentID=null', fail=-1, until_child_exit=True)
+        self.drive('alpha', 1)
+        self.world.set_fault()
+        self.assertNotIn('selection:0', self.world.worker('alpha').state.retry_map(),
+                         'an unterminated decision line must not be read as a missing decision')
+        self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')
+
+
 class DirtyCheckoutTests(SettledBase):
     def test_dirty_checkout_with_complete_evidence_is_not_released(self):
         issue = self.add_backlog('Feature DC1')

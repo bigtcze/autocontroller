@@ -35,8 +35,14 @@ def _capture_process(process):
         while output_length > 256_000 and len(output) > 1:
             output_length -= len(output.pop(0))
 
+    rc = process.wait()
+    if output and not output[-1].endswith("\n"):
+        # The child's last line has no newline (issue #334): end it before the wrapper's next status line, so that
+        # line is not glued onto the child's text (controller_protocol.task_deferral reads whole lines).
+        print(flush=True)
+        output[-1] += "\n"
     return (
-        process.wait(),
+        rc,
         "".join(output),
     )
 

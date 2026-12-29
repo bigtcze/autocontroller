@@ -3,10 +3,13 @@
 Offline: a temporary state directory, GitHub reads patched, no OpenCode, no network. Each test fails without the
 change it covers (the parked/blocked machinery and the AUTOCONTROLLER_BLOCKED suspension it replaced).
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -486,6 +489,28 @@ class PromptContractTests(unittest.TestCase):
         self.assertNotIn('AUTOCONTROLLER_BLOCKED', text)
         self.assertIn('alternative authorized approach', text)
         self.assertIn('never request human approval', text)
+
+    def test_recovery_nonce_without_a_trailing_newline_keeps_a_valid_deferral(self):
+        # Issue #334 (finding 2): the recovery child's last line (the nonce) has no newline. The relayed output must
+        # end that line, or the wrapper's next status line is glued to it and the valid deferral is missed.
+        wrapper = self.load_wrapper()
+        recovery = wrapper.guards['guard_recovery']
+        nonce = 'PROJECT_RECOVERY_COMPLETE_' + '0' * 24
+        deferral = 'AUTOCONTROLLER_TASK_DEFERRED: until=unknown reason=vendor outage'
+        child = [sys.executable, '-c', 'import sys; sys.stdout.write(%r)' % (deferral + '\n' + nonce)]
+        process = subprocess.Popen(child, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        relayed = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(relayed):
+                rc, _ = recovery._capture_process(process)
+                # The wrapper's own next status line, written to the same stream after the relay (as resume_turn does).
+                recovery.guard_api.log('Recovery turn returned; waiting for project sessions to settle')
+        finally:
+            process.stdout.close()
+        self.assertEqual(rc, 0)
+        # The controller reads the real stdout bytes, so check those, not the captured copy.
+        self.assertEqual(controller_protocol.task_deferral(relayed.getvalue()), (None, 'vendor outage'),
+                         'a wrapper status line must not glue onto the unterminated nonce')
 
 
 if __name__ == '__main__':
