@@ -222,9 +222,9 @@ def omo_role_models(path: Path) -> dict:
 def import_omo_roles(tx) -> int:
     """Write the imported OMO roles into the caller's transaction. Returns how many roles were imported.
 
-    An unreadable or unexpected OMO config is logged with its file and imports nothing, so activation
-    continues (the schema upgrade is already committed). Write errors are not OMO defects and propagate,
-    so the caller's transaction rolls back and no partial import is kept.
+    Runs inside the schema 1 -> 2 upgrade or the controller.db build transaction (issue #333), so a write error
+    rolls back the upgrade or build with it. An unreadable or unexpected OMO config is logged with its file and
+    imports nothing, and activation continues.
     """
     path = omo_config_path()
     try:

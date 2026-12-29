@@ -92,7 +92,7 @@ class ActivationLockTest(unittest.TestCase):
         import fcntl
         seen = {}
 
-        def probe(state_dir, config, *, install_root, lock_held_by_caller=False):
+        def probe(state_dir, config, *, install_root, lock_held_by_caller=False, import_roles=None):
             # While activation runs, the lock is held by this process: a second non-blocking taker must fail.
             fd = os.open(self.lock, os.O_RDONLY)
             try:

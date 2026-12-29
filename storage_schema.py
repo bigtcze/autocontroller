@@ -1,12 +1,14 @@
 """The controller.db schema: closed value sets, the DDL of every schema version, and the migration runner.
 
 Migrations are ordered ``(version, sql)`` pairs in ``MIGRATIONS``. Each runs in one transaction together with its
-``user_version`` bump. There is no migration framework. A released migration is never edited; a schema change appends one
-and updates ``SCHEMA_VERSION`` here and the ``SCHEMA_READ_WRITE`` literal in ``storage.py``.
+``user_version`` bump, except the upgrade from schema 1 (see ``migrate``). There is no migration framework. A released
+migration is never edited; a schema change appends one and updates ``SCHEMA_VERSION`` here and the ``SCHEMA_READ_WRITE``
+literal in ``storage.py``.
 """
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 
 from storage_connection import StorageError
 
@@ -489,17 +491,26 @@ def run_migration(conn: sqlite3.Connection, number: int, sql: str) -> None:
     conn.execute(f"PRAGMA user_version = {int(number)}")
 
 
-def migrate(conn: sqlite3.Connection) -> None:
-    """Apply pending migrations, each in its own BEGIN IMMEDIATE transaction."""
+def migrate(conn: sqlite3.Connection, *, schema_one_work: Callable[[sqlite3.Connection], None] | None = None) -> None:
+    """Apply pending migrations, each in its own BEGIN IMMEDIATE transaction.
+
+    The exception is an upgrade from schema 1 given ``schema_one_work``: every pending migration and that callback run in
+    one transaction, so the callback's writes (the one-time OMO role import, issue #333) commit with the upgrade or not at
+    all. A failure anywhere leaves the database at schema 1, exactly as it was before the start.
+    """
     version = user_version(conn)
     if version > max(number for number, _ in MIGRATIONS):
         raise StorageError(f"database schema {version} is newer than this release")
-    for number, sql in MIGRATIONS:
-        if number <= version:
-            continue
+    pending = [(number, sql) for number, sql in MIGRATIONS if number > version]
+    one_batch = schema_one_work is not None and version < 2
+    batches = [pending] if one_batch and pending else [[step] for step in pending]
+    for batch in batches:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            run_migration(conn, number, sql)
+            for number, sql in batch:
+                run_migration(conn, number, sql)
+            if schema_one_work is not None and one_batch:
+                schema_one_work(conn)
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")

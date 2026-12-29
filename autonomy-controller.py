@@ -124,15 +124,20 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
 
     Holds lifecycle.lock for the whole activation (raises ActivationBusy instead of racing a transition).
     Raises StorageError or ImportRefused; the caller treats that as the fatal path (readiness withdrawn, exit 70).
-    The OMO role import runs once, in its own write transaction after the schema is current: the schema 1 -> 2
-    upgrade (``migrate_existing`` commits by itself and reports the version it started from), or the build of
-    controller.db from legacy JSON or a fresh install. Later upgrades (2 -> 3 and on) never re-import.
-    When that import writes at least one role, the managed runtime is asked to restart once, under the same lock,
-    because it derives its agents from the database only when it starts.
+    The one-time OMO role import belongs to the schema 1 -> 2 upgrade and to the build of controller.db from legacy
+    state, and runs inside that same transaction (issue #333): a failure before it commits leaves the database as it was,
+    so the next start retries the whole step. Later upgrades (2 -> 3 and on) never re-import, and a fresh install built by
+    lifecycle does not import. When the import commits at least one role, the managed runtime is asked to restart once,
+    under the same lock, before the project sync, because it derives its agents from the database only when it starts.
     """
     with controller_activation.lifecycle_lock_exclusive(lock_path or controller_activation.INSTALL_ROOT_LOCK):
-        built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True)
-        import_roles = built is not None
+        written: list[int] = []
+
+        def import_roles(tx) -> None:
+            written.append(controller_config.import_omo_roles(tx))
+
+        built = storage.activate(state_dir, config, install_root=INSTALL_ROOT, lock_held_by_caller=True,
+                                 import_roles=import_roles)
         if built is not None:
             controller_base.LOG.info("controller.db built from legacy state: %s project(s) imported", built.get("projects", 0))
             # #127: an import drop is reported, not silent (e.g. a legacy release checkpoint dropped).
@@ -140,20 +145,15 @@ def activate_in_process(state_dir: Path, config: dict, lock_path: Path | None = 
                 controller_base.LOG.warning("controller.db import: %s", note)
         else:
             # An existing database from an earlier release: upgrade its schema in place, under the same lock.
-            # The one-time OMO import belongs to the schema 1 -> 2 upgrade only; later upgrades keep operator role choices.
-            previous = storage.migrate_existing(state_dir / storage.DB_NAME)
-            import_roles = previous < 2
+            storage.migrate_existing(state_dir / storage.DB_NAME, import_roles=import_roles)
+        # The import, if any, is committed. Queue the restart before the project sync and retire_legacy, which can fail,
+        # so a later failure cannot leave the runtime serving without the roles.
+        if sum(written):
+            restart_managed_runtime()
         store = storage.Store(state_dir / storage.DB_NAME)
         try:
-            imported = 0
             with store.write() as tx:
                 storage.sync_projects(tx, config)
-                if import_roles:
-                    imported = controller_config.import_omo_roles(tx)
-            # The import is committed. Queue the restart before anything else that can fail (retire_legacy), so a later
-            # failure cannot leave the runtime serving without the roles while the next start skips the import.
-            if imported:
-                restart_managed_runtime()
             retired = storage.retire_legacy(state_dir)
             controller_base.LOG.info("retired %d legacy state file(s)", len(retired))
             # #127 V2 2d: release the V1.1 markers an update named, under the same lock, before any worker starts.

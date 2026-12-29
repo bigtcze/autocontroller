@@ -5,6 +5,7 @@ read: every test writes its own fixture under the temporary HOME, and the tests 
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import test_controller_readiness as readiness  # noqa: F401  (puts the repository on sys.path)
 from controller_db import schema_one_database  # noqa: E402
 import storage
+import storage_schema  # noqa: E402
 import controller_base  # noqa: E402
 import controller_config  # noqa: E402
 
@@ -29,6 +31,11 @@ def preset_doc(preset: str, agents: dict, top: dict | None = None) -> dict:
     if top is not None:
         doc["agents"] = top
     return doc
+
+
+def schema_version(path: Path) -> int:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return storage.user_version(conn)
 
 
 class OmoImportTests(unittest.TestCase):
@@ -75,9 +82,13 @@ class OmoImportTests(unittest.TestCase):
         for stale in (db, *(Path(f"{db}{suffix}") for suffix in ("-wal", "-shm"))):
             stale.unlink(missing_ok=True)
         schema_one_database(db)
+        return self.activate_again()
+
+    def activate_again(self):
+        """One more real activation (a later start or a retry) and the role rows it leaves."""
         store = ctl.activate_in_process(self.state, {"projects": []}, self.lock)
         store.close()
-        return storage.read_role_models(db)
+        return storage.read_role_models(self.state / storage.DB_NAME)
 
     def test_upgrade_imports_the_active_preset_roles_and_ignores_other_roles(self):
         self.write_omo(preset_doc("main", {
@@ -119,6 +130,54 @@ class OmoImportTests(unittest.TestCase):
         store.close()
         self.assertEqual(storage.read_role_models(db), {"fixer": {"model": "example-provider/operator-fixer", "variant": None}})
         restart.assert_not_called()
+
+    def test_a_later_migration_failure_rolls_the_upgrade_and_the_import_back_and_the_retry_imports_once(self):
+        # Issue #333: the schema 1 upgrade and the import are one transaction. A failure in a later migration step
+        # leaves schema 1 with nothing imported, so the next start (of any release) runs the whole upgrade again.
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix"}}))
+        db = self.state / storage.DB_NAME
+        schema_one_database(db)  # built first: the fault must hit the activation, not the fixture's own migration
+        real_step = storage_schema.run_migration
+
+        def fail_schema_three(conn, number, sql):
+            if number == 3:
+                raise sqlite3.OperationalError("injected failure in schema 3")
+            return real_step(conn, number, sql)
+
+        with mock.patch.object(storage_schema, "run_migration", fail_schema_three):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.activate_again()
+        self.assertEqual(schema_version(db), 1, "the upgrade rolled back to schema 1, not to an intermediate schema")
+        self.assertEqual(storage.read_role_models(db), {}, "the import rolled back with the upgrade")
+        self.assertEqual(self.activate_again(), {"fixer": {"model": "example-provider/fix", "variant": None}})
+        store = storage.Store(db)
+        with store.write() as tx:
+            tx.set_role_model("fixer", None, None)
+        store.close()
+        self.assertEqual(self.activate_again(), {}, "the imported role is not restored after the operator clears it")
+
+    def test_a_failed_build_of_controller_db_publishes_nothing_and_the_retry_imports_the_roles(self):
+        # Issue #333, build path: the import is part of the build transaction, so a failed build publishes no
+        # controller.db, and the retry builds it again with the roles.
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/fix"},
+                                           "oracle": {"model": "example-provider/oracle"}}))
+        db = self.state / storage.DB_NAME
+        real = storage.Tx.set_role_model
+        calls = []
+
+        def fail_second(tx, role, model, variant=None):
+            calls.append(role)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(tx, role, model, variant)
+
+        with mock.patch.object(storage.Tx, "set_role_model", fail_second):
+            with self.assertRaises(sqlite3.OperationalError):
+                ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        self.assertEqual(len(calls), 2, "the second write was reached")
+        self.assertFalse(db.exists(), "no controller.db was published by the failed build")
+        self.assertEqual(self.activate_again(), {"fixer": {"model": "example-provider/fix", "variant": None},
+                                                 "oracle": {"model": "example-provider/oracle", "variant": None}})
 
     def test_top_level_agent_override_wins_over_the_preset_per_field(self):
         self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/preset", "variant": "low"}},
@@ -212,8 +271,13 @@ class OmoImportTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 self.activate_upgrade()
         self.assertEqual(len(calls), 2, "the second write was reached")
+        self.assertEqual(schema_version(self.state / storage.DB_NAME), 1,
+                         "the upgrade rolled back with the import: the database is still schema 1")
         self.assertEqual(storage.read_role_models(self.state / storage.DB_NAME), {},
                          "the first row written before the failure was rolled back")
+        self.assertEqual(self.activate_again(), {"fixer": {"model": "example-provider/fix", "variant": None},
+                                                 "oracle": {"model": "example-provider/oracle", "variant": None}},
+                         "the retry runs the whole upgrade again and imports both roles")
 
     def test_an_import_queues_one_runtime_restart_and_the_db_then_derives_the_imported_agent(self):
         self.real_restart()
@@ -249,8 +313,16 @@ class OmoImportTests(unittest.TestCase):
             with mock.patch.object(storage, "retire_legacy", side_effect=OSError("disk gone")):
                 with self.assertRaises(OSError):
                     self.activate_upgrade()
-        self.assertEqual(storage.read_role_models(self.state / storage.DB_NAME)["oracle"]["model"], "example-provider/big")
-        self.assertEqual(calls, [["systemctl", "--user", "restart", "--no-block", "autocontroller-runtime.service"]])
+            self.assertEqual(storage.read_role_models(self.state / storage.DB_NAME)["oracle"]["model"], "example-provider/big")
+            self.assertEqual(calls, [["systemctl", "--user", "restart", "--no-block", "autocontroller-runtime.service"]])
+            # Issue #333: the import committed with the upgrade, so the next start does not import again. The operator's
+            # later clear is kept, and no second restart is requested.
+            store = storage.Store(self.state / storage.DB_NAME)
+            with store.write() as tx:
+                tx.set_role_model("oracle", None, None)
+            store.close()
+            self.assertEqual(self.activate_again(), {})
+        self.assertEqual(len(calls), 1, "the later start requests no second restart")
 
     def test_a_failed_restart_request_is_logged_and_does_not_fail_activation(self):
         self.real_restart()
