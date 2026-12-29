@@ -39,6 +39,7 @@ from lifecycle_program import installed_program, installed_version
 from lifecycle_projects import (
     _open_status_store, _project_views, _quota_blocked, canonical_repo, project_state, resolve_project, status_state,
 )
+from lifecycle_projects import database_state  # noqa: F401 (re-exported: management.status reads the database state through it)
 from lifecycle_release import LiveGitHub
 from lifecycle_service import (
     DEFAULT_DRAIN_TIMEOUT, RUNTIME_UNIT, WEB_UNIT, _stop_after_drain, _stop_unhealthy, activation_time, controller_lock_held,

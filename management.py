@@ -716,6 +716,7 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
     """
     import managed_runtime
     import lifecycle
+    import storage
     now = time.time() if now is None else now
     controller = _controller_marker(install_root)
     runtime = _runtime_record(install_root)
@@ -745,6 +746,8 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
         'apply': {'record': _scrub_value(_json_file(install_root / 'state' / 'apply.json'), _runtime_secrets(install_root)),
                   'unit': _unit_summary(units['apply'])},
         'projects': summary,
+        # One explicit database state (#301): a pending migration is not a corrupt database, and says what to do.
+        'database': {'state': lifecycle.database_state(install_root / 'state' / storage.DB_NAME)},
     }
 
 
@@ -760,7 +763,10 @@ def _unit_summary(values: dict | None) -> dict:
 
 
 def projects(install_root: Path, now: float | None = None, deadline: float | None = None) -> list[dict]:
-    """Configured projects with the derived lifecycle state (lifecycle.project_state). Unreadable DB => unknown.
+    """Configured projects with the derived lifecycle state (lifecycle.project_state).
+
+    An unreadable database, or a schema older than the reader gate (#301: pending migration), lists each project as
+    unknown rather than failing or returning an empty list. A readable older schema shows its real states.
 
     `deadline` is one monotonic instant for every project's activity probe in this read (see lifecycle.status_state).
     Without one, this call gets its own single budget, still shared by all its projects.
@@ -1150,6 +1156,14 @@ class RuntimeUnavailable(ManagementError):
     """The OpenCode runtime cannot be reached: the adapter answers 503 runtime_unavailable."""
 
 
+class RuntimeNotReady(RuntimeUnavailable):
+    """The runtime answers, but its catalog is not loaded yet (a cold start). The adapter answers 503 runtime_not_ready.
+
+    A subclass of RuntimeUnavailable, so every existing `except RuntimeUnavailable` still refuses; only the public code
+    and the web text differ. Reporting this as "not reachable" would be a false runtime diagnosis (#301).
+    """
+
+
 class ProviderError(ManagementError):
     """A provider request was refused (runtime 4xx or model discovery failed). The adapter answers 422 provider_error."""
 
@@ -1224,16 +1238,17 @@ def _provider_view(integration: dict, entry: dict | None) -> dict:
 
 def _catalog_items(install_root: Path) -> list:
     """The runtime integration catalog's items. A 404 or an empty list is the cold start, never "no providers": the
-    catalog is cold for a moment after the runtime starts, so both raise RuntimeUnavailable."""
+    catalog is cold for a moment after the runtime starts. The runtime answered, so both raise RuntimeNotReady (#301),
+    not "not reachable". A runtime that does not answer still raises RuntimeUnavailable from runtime_call."""
     try:
         catalog = runtime_call(install_root, 'GET', '/api/integration')
     except NotFound as exc:
-        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry') from exc
+        raise RuntimeNotReady('the runtime provider catalog is not ready yet; retry') from exc
     items = catalog.get('data') if isinstance(catalog, dict) else None
     if not isinstance(items, list):
         raise RuntimeUnavailable('runtime integration list is malformed')
     if not items:
-        raise RuntimeUnavailable('the runtime provider catalog is not ready yet; retry')
+        raise RuntimeNotReady('the runtime provider catalog is not ready yet; retry')
     return items
 
 
@@ -4288,18 +4303,19 @@ def models_list(install_root: Path) -> dict:
 def models_refresh(install_root: Path) -> dict:
     """POST models/refresh: read the live runtime's model list and replace the persisted catalog atomically.
 
-    A cold runtime (no answer, a 404 or an empty list) is RuntimeUnavailable and leaves the catalog untouched. Only
-    model_catalog is written; the managed config and the roles are not changed."""
+    A reachable runtime whose model list is not loaded yet (a 404 or an empty list) is RuntimeNotReady (runtime_not_ready,
+    #301). A runtime that does not answer, or a malformed list, is RuntimeUnavailable. Both leave the catalog untouched.
+    Only model_catalog is written; the managed config and the roles are not changed."""
     import managed_runtime
     try:
         doc = runtime_call(install_root, 'GET', MODEL_LIST_PATH)
     except NotFound as exc:
-        raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry') from exc
+        raise RuntimeNotReady('the runtime model catalog is not ready yet; retry') from exc
     items = doc.get('data') if isinstance(doc, dict) else None
     if not isinstance(items, list):
         raise RuntimeUnavailable('runtime model list is malformed')
     if not items:
-        raise RuntimeUnavailable('the runtime model catalog is not ready yet; retry')
+        raise RuntimeNotReady('the runtime model catalog is not ready yet; retry')
     # The managed config is read and the catalog replaced under the provider write lock, so a provider write cannot
     # change the declared models between the read and the replace. The runtime GET above stays outside the lock.
     with _provider_write_lock():
@@ -5024,16 +5040,17 @@ def releases_list(install_root: Path) -> dict:
     doc = _json_file(install_root / 'config.json')
     entries = doc.get('projects') if isinstance(doc, dict) and isinstance(doc.get('projects'), list) else []
     configs = [e for e in entries if isinstance(e, dict) and isinstance(e.get('name'), str)]
-    store, _problem = _open_store(install_root)
+    store, problem = _open_store(install_root)
     if store is None:
-        # No readable controller.db (not activated yet, or unreadable): every project is listed with no release state.
-        return {'releases': [_release_row(e, None, None) for e in configs], 'available': False}
+        # No readable controller.db: every project is listed with no release state. `database` says why, so the page
+        # does not claim "cannot be read" for a stopped upgrade that is only pending a migration (#301).
+        return {'releases': [_release_row(e, None, None) for e in configs], 'available': False, 'database': problem}
     try:
         rows = [_release_row(e, _store_read(store, 'load_release', e['name']),
                              _store_read(store, 'load_decision', e['name'])) for e in configs]
     finally:
         store.close()
-    return {'releases': rows, 'available': True}
+    return {'releases': rows, 'available': True, 'database': 'normal'}
 
 
 def _store_result(store, loader: str, *args) -> tuple:
@@ -5162,6 +5179,7 @@ _PUBLIC_ERRORS = (
     (MemoryConflict, 409, 'conflict'),
     (SettingsConflict, 409, 'conflict'),
     (SettingsBusy, 409, 'busy'),
+    (RuntimeNotReady, 503, 'runtime_not_ready'),  # before RuntimeUnavailable: the first isinstance match wins
     (RuntimeUnavailable, 503, 'runtime_unavailable'),
     (ProviderError, 422, 'provider_error'),
     (CredentialsWouldMove, 409, 'credentials_would_move'),

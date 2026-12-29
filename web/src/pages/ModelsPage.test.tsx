@@ -100,19 +100,22 @@ describe('models list', () => {
     expect(within(table).queryByText('anthropic/claude-sonnet')).toBeNull();
   });
 
-  it('a refresh that finds the runtime cold (providers answer, model list not ready) says the cached catalog is still in use', async () => {
-    // The providers list and the model list are separate runtime calls: a runtime that is up but still loading its
-    // model list answers providers 200 and the refresh 503 (cold). With the runtime stopped, providers is 503 too.
-    renderModels({
-      'GET /api/v1/providers': () => json({ providers: [OPENAI] }),
-      'GET /api/v1/models': () => json({ models: [GPT], source: 'cache' }),
-      'POST /api/v1/models/refresh': () => apiError(503, 'runtime_unavailable'),
+  // The providers list and the model list are separate runtime calls: a runtime that is up but still loading its model
+  // list answers providers 200 and the refresh 503 (cold). With the runtime stopped, providers is 503 too. The cold
+  // case is runtime_not_ready (#301); a down runtime is runtime_unavailable. Both keep the cached catalog.
+  for (const code of ['runtime_not_ready', 'runtime_unavailable']) {
+    it(`a refresh answered ${code} says the cached catalog is still in use (#301)`, async () => {
+      renderModels({
+        'GET /api/v1/providers': () => json({ providers: [OPENAI] }),
+        'GET /api/v1/models': () => json({ models: [GPT], source: 'cache' }),
+        'POST /api/v1/models/refresh': () => apiError(503, code),
+      });
+      await screen.findByRole('table');
+      await userEvent.click(screen.getByRole('button', { name: 'Refresh catalog' }));
+      expect(await screen.findByText(/The cached catalog is still in use/)).toBeTruthy();
+      expect(screen.getByRole('table')).toBeTruthy();
     });
-    await screen.findByRole('table');
-    await userEvent.click(screen.getByRole('button', { name: 'Refresh catalog' }));
-    expect(await screen.findByText(/The cached catalog is still in use/)).toBeTruthy();
-    expect(screen.getByRole('table')).toBeTruthy();
-  });
+  }
 });
 
 describe('custom models', () => {
@@ -192,6 +195,19 @@ describe('custom models', () => {
     });
     expect(body).not.toHaveProperty('alias_of');
     expect(body.limit).not.toHaveProperty('input');
+  });
+
+  it('an empty catalog on a pending database says the migration is pending, not to refresh (#301)', async () => {
+    const pending = { ...STATUS, database: { state: 'pending_migration' } };
+    const { calls } = renderModels({
+      'GET /api/v1/status': () => json(pending),
+      'GET /api/v1/providers': () => json({ providers: [OPENAI] }),
+      'GET /api/v1/models': () => json({ models: [], source: 'cache' }),
+    });
+    expect(await screen.findByText(/Model catalog is not available until the controller migrates the database/)).toBeTruthy();
+    expect(screen.queryByText(/refresh it after the AI runtime has started/)).toBeNull();
+    expect(calls.some((c) => c.key === 'POST /api/v1/models/refresh')).toBe(false);
+    expect((screen.getByRole('button', { name: 'Refresh catalog' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('removes a custom model after confirmation, and shows the 409 refusal naming what still uses it', async () => {

@@ -60,6 +60,33 @@ kept and what is not migrated.
   that file is readable. A role whose model is not a valid `provider/model` is skipped. A missing or unreadable file
   imports nothing, and the start continues.
 
+**Startup order (#301).** The upgrade installs the V2 files and leaves `controller.db` at its old schema until the
+controller first starts. Until then the database is a **pending migration**, not a corrupt one:
+
+- `autocontroller status`, `autocontroller doctor` and the web console read it without migrating it. They report the
+  state as `pending_migration` for every schema older than this release, and print `autocontroller start` as the next
+  step. A schema the readers can still read shows its data, so your projects list with their real states; a schema
+  too old to read shows them as `unknown`. They never report "unreadable" or "corrupt" for this, and they never return
+  an error for it.
+- `autocontroller start` starts the runtime, then the controller. The controller's locked activation performs the
+  schema migration, and then the views read normal state. Only an upgrade from schema 1 also imports the roles, once.
+  The update takes the rollback snapshot before it installs, not at activation. No other command migrates the database.
+- If the locked activation raises an error during the migration, the controller exits 70 (its fatal path, with no
+  readiness and no workers), systemd retries it, and the database stays pending: a failure partway through the
+  migration chain leaves an intermediate schema, which is still pending, not fully migrated. A failure before activation starts
+  (for example the storage check) exits 2 instead; the web console shows the same failed-start error for either exit,
+  because it reflects the unit state, not the exit code. The error says the controller failed to start and the database
+  has not been migrated, with the Logs page and `journalctl --user -u autocontroller.service` as the places to look.
+  Fix the cause, then run `autocontroller start` again.
+- While the database is pending, agent role and model catalog changes are refused. Provider and other settings still
+  save.
+- The migration does not fill the model catalog. After `autocontroller start` migrates the database, refresh the catalog
+  once on the Models page (or with the models refresh route), because only a refresh reads the runtime's models. From
+  schema 1 to 3 there is no stored catalog, so the Models and AI Agents pages show it as empty until that refresh. From
+  schema 4 to 7 the stored catalog stays readable, and a refresh updates it.
+- A stopped upgraded install stays stopped after the upgrade, and it runs no workers for the web console. Only the
+  start migrates it.
+
 ## What you must do by hand
 
 1. **Assign a model to every native role that has none.** The five roles are `orchestrator`, `fixer`, `oracle`,

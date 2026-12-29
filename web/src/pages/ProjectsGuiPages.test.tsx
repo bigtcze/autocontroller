@@ -258,6 +258,20 @@ describe('releases', () => {
     expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
   });
 
+  it('says a stopped upgrade is pending a migration, and reserves "cannot be read" for a real read failure (#301)', async () => {
+    const row = { ...RELEASE_ROW, release: null, release_enabled: true };
+    mockApi({ 'GET /api/v1/releases': () => json({ releases: [row], available: false, database: 'pending migration' }) });
+    renderApp(<ReleasesPage />, '/releases');
+    expect(await screen.findByText(/until the controller migrates the database/)).toBeTruthy();
+    expect(screen.queryByText(/cannot be read/)).toBeNull();
+  });
+
+  it('keeps the "cannot be read" notice for a database that really cannot be read', async () => {
+    mockApi({ 'GET /api/v1/releases': () => json({ releases: [], available: false, database: 'unreadable' }) });
+    renderApp(<ReleasesPage />, '/releases');
+    expect(await screen.findByText(/cannot be read/)).toBeTruthy();
+  });
+
   it('shows the first non-draft, non-prerelease release as the latest once history loads', async () => {
     mockApi({
       'GET /api/v1/releases': () => json({ releases: [RELEASE_ROW], available: true }),

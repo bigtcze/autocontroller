@@ -252,6 +252,11 @@ class WebUnitOut(_Out):
     unit: UnitSummaryOut
 
 
+class DatabaseOut(_Out):
+    """controller.db as status reads it. pending_migration: an older schema the controller has not migrated yet (#301)."""
+    state: Literal['normal', 'pending_migration', 'absent', 'unreadable']
+
+
 class StatusOut(_Out):
     version: str
     controller: ControllerOut
@@ -260,6 +265,7 @@ class StatusOut(_Out):
     drain: dict[str, bool]
     pending: dict[str, bool | Literal['unknown']]
     apply: dict[str, Any]
+    database: DatabaseOut
     projects: dict[str, str]
 
 
@@ -553,6 +559,9 @@ class BacklogOut(_Out):
 class ReleasesOut(_Out):
     releases: list[dict[str, Any]]
     available: bool
+    # Why release state is unavailable (or 'normal' when it is read): 'pending migration' for a stopped upgrade (#301),
+    # 'not activated yet', or 'unreadable'. The page words each differently.
+    database: Literal['normal', 'pending migration', 'not activated yet', 'unreadable']
 
 
 class GithubReleasesOut(_Out):
@@ -742,7 +751,9 @@ ERR_CSRF: ResponseSpec = {403: {**_E, 'description': '`csrf_failed` (missing or 
 ERR_MUTATION: ResponseSpec = {415: {**_E, 'description': '`json_required`: mutations need application/json.'}, **ERR_CSRF}
 ERR_BUSY: ResponseSpec = {409: {**_E, 'description': '`conflict`, `busy` or `refused`: the management layer refused the change.'}}
 ERR_NOT_FOUND: ResponseSpec = {404: {**_E, 'description': '`not_found`: unknown project, role or log.'}}
-ERR_RUNTIME: ResponseSpec = {503: {**_E, 'description': '`runtime_unavailable` or `auth_unavailable`.'}}
+ERR_RUNTIME: ResponseSpec = {503: {**_E, 'description': '`runtime_unavailable` (the runtime is not reachable), '
+                                                       '`runtime_not_ready` (it answers but its catalog is still loading; '
+                                                       'retry) or `auth_unavailable`.'}}
 ERR_MEMORY: ResponseSpec = {503: {**_E, 'description': '`memory_unavailable`: the memory store is missing or unreadable, Engram is '
                                                        'unreachable, or a mutation is refused while the adapter failure marker exists.'}}
 ERR_SETTINGS: ResponseSpec = {422: {**_E, 'description': '`invalid_settings` or `invalid_request`.'}}

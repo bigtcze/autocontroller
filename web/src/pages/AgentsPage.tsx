@@ -1,6 +1,6 @@
 import { Paper, Stack, Text, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import { useModels, useProviders, useRoles, useSession } from '../api/queries';
+import { useModels, useProviders, useRoles, useSession, useStatus } from '../api/queries';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { RoleSelector, type RoleName } from '../components/RoleSelector';
 import { scopedModels } from '../components/modelUtils';
@@ -19,8 +19,11 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
   const roles = useRoles();
   const models = useModels();
   const providers = useProviders();
+  const status = useStatus();
+  // #301: a stopped upgrade. Pending with no stored role means the roles were not read, not that they are unassigned.
+  const pendingMigration = status.data?.database?.state === 'pending_migration';
 
-  if (roles.isPending || models.isPending || providers.isPending) {
+  if (roles.isPending || models.isPending || providers.isPending || status.isPending) {
     return <LoadingState />;
   }
   if (roles.isError) {
@@ -35,6 +38,10 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
 
   // Only models of offered providers can be chosen; a stored value outside this list gets the warning in RoleSelector.
   const catalog = scopedModels(models.data.models, providers.data.providers);
+  // Pending with no stored role: the roles were not read, so they are not shown as unassigned or editable (#301).
+  // A schema the readers can read keeps its stored roles visible, whatever the state says.
+  const storedRoles = ROLES.filter((role) => roles.data.roles[role] != null);
+  const rolesPending = pendingMigration && storedRoles.length === 0;
 
   return (
     <Stack gap="lg">
@@ -43,9 +50,12 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
         <Text size="sm" c="dimmed">{t('agents.intro')}</Text>
       </Stack>
 
-      {catalog.length === 0 ? <EmptyState message={t('agents.catalogEmpty')} /> : null}
+      {rolesPending ? <EmptyState message={t('agents.rolesPending')} /> : null}
+      {!rolesPending && catalog.length === 0 ? (
+        <EmptyState message={pendingMigration ? t('agents.catalogPending') : t('agents.catalogEmpty')} />
+      ) : null}
 
-      {ROLES.map((role) => (
+      {rolesPending ? null : ROLES.map((role) => (
         <Paper key={role} withBorder p="md" radius="md">
           <RoleSelector role={role} label={t(`agents.roleName.${role}`)} description={t(`agents.roles.${role}`)}
             stored={roles.data.roles[role] ?? null} catalog={catalog} csrfToken={csrfToken} />

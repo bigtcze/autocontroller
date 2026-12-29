@@ -1319,6 +1319,53 @@ class SlicePlusWebTests(WebTestBase):
         self.assertNotIn('Qwen/Qwen2.5-7B', json.loads(config.read_text(encoding='utf-8'))['providers']
                          ['example-provider'].get('models', {}))
 
+    def test_stopped_upgrade_serves_pending_then_normal_over_http_without_a_500(self):
+        """#301 acceptance over real HTTP: a populated schema-1 install that was upgraded but not started.
+
+        Before activation GET status and GET projects answer 200 with pending_migration and the project as unknown (no 500,
+        no silent empty list, no corruption claim). Then the controller's own locked activation migrates the same file
+        in a separate process, and the same running server answers normal with the project and the role intact.
+        """
+        import controller_db
+        import storage
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        db = root / 'state' / storage.DB_NAME
+        controller_db.schema_one_database(db)
+        config = json.loads((root / 'config.json').read_text(encoding='utf-8'))
+        self.assertEqual([p['name'] for p in config['projects']], ['example-project'])
+
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['database']['state'], 'pending_migration')
+        status, _, raw = server.request('GET', '/api/v1/projects', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([(p['name'], p['state']) for p in json.loads(raw)['projects']],
+                         [('example-project', 'unknown')])
+
+        # The controller's own locked activation, in a separate process on the same install (as the unit runs it).
+        code = ('import importlib.util, json, sys, pathlib\n'
+                'from unittest import mock\n'
+                'spec = importlib.util.spec_from_file_location("ctl", sys.argv[1])\n'
+                'ctl = importlib.util.module_from_spec(spec); spec.loader.exec_module(ctl)\n'
+                'root = pathlib.Path(sys.argv[2])\n'
+                'config = json.loads((root / "config.json").read_text(encoding="utf-8"))\n'
+                'with mock.patch.object(ctl, "restart_managed_runtime"):\n'
+                '    ctl.activate_in_process(root / "state", config, root / "lifecycle.lock").close()\n')
+        result = subprocess.run([sys.executable, '-c', code,
+                                 str(ROOT / 'autonomy-controller.py'), str(root)],
+                                cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        self.assertEqual(sqlite3.connect(db).execute('PRAGMA user_version').fetchone()[0], storage.SCHEMA_VERSION)
+
+        status, _, raw = server.request('GET', '/api/v1/status', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['database']['state'], 'normal')
+        status, _, raw = server.request('GET', '/api/v1/projects', headers=headers)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual([p['name'] for p in json.loads(raw)['projects']], ['example-project'])
+        self.assertNotIn('unknown', [p['state'] for p in json.loads(raw)['projects']])
+
     def test_roles_write_is_refused_for_a_schema_one_database_and_nothing_changes(self):
         root, server = self.fixture_install()
         headers, csrf = self.admin(root, server)

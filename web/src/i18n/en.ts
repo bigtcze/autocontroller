@@ -2,6 +2,9 @@
 export const en = {
   app: {
     name: 'AutoController',
+    // #301: the controller has not migrated controller.db to this release yet (a stopped upgraded install).
+    pendingMigration: 'The database upgrade is pending. Run `autocontroller start` on the host to migrate it. Until then, agent role and model catalog changes are refused. Provider and other settings still save.',
+    migrationFailed: 'The controller failed to start, so the database has not been migrated and agent role and model catalog changes are refused. Check the Logs page or run `journalctl --user -u autocontroller.service` on the host for the error. Fix the cause, then run `autocontroller start` again.',
   },
   nav: {
     overview: 'Overview',
@@ -122,6 +125,8 @@ export const en = {
     },
     done: 'Done',
     toDo: 'To do',
+    // #301: a required step that reads empty on a stopped upgrade. Its data is not read until the migration.
+    pendingMigration: 'Pending migration',
     optional: 'Optional',
     mcpIntro: 'New installs come with Exa, Context7 and Grep.app; none needs a key. Skip this step if you do not need more tools.',
     projectBlocked: 'Finish the required steps first: {{steps}}.',
@@ -137,6 +142,7 @@ export const en = {
     title: 'Something went wrong',
     network: 'Cannot reach the controller. Check the connection and retry.',
     runtimeUnavailable: 'The AI runtime is not reachable. Start the runtime service, then retry.',
+    runtimeNotReady: 'The AI runtime is running but still loading its provider catalog. Retry in a few seconds.',
     authUnavailable: 'Sign-in is temporarily unavailable. Check the web service logs on the host.',
     rateLimited: 'Too many failed attempts. Wait {{seconds}} seconds before trying again.',
     invalidCredentials: 'The password is incorrect.',
@@ -252,6 +258,8 @@ export const en = {
     allProviders: 'All providers',
     empty: 'No models match.',
     catalogEmpty: 'The model catalog is empty. Refresh it after the AI runtime has started.',
+    // #301: a stopped upgrade. The catalog is not read yet and refresh is refused until the controller migrates the database.
+    catalogPending: 'Model catalog is not available until the controller migrates the database. Run `autocontroller start` on the host, then refresh the catalog here.',
     refresh: 'Refresh catalog',
     refreshed: 'Catalog refreshed.',
     refreshUnavailable: 'The AI runtime is not running or not ready yet, so the catalog could not be refreshed. The cached catalog is still in use.',
@@ -334,6 +342,9 @@ export const en = {
     noVariants: 'This model has no reasoning variants, so only the default applies.',
     storedMissing: 'The stored model is no longer in the model catalog. It is kept as it is; choose another model or refresh the catalog.',
     catalogEmpty: 'No model is offered yet. Connect or configure a provider on AI Providers, then refresh the catalog on the Models page.',
+    // #301: a stopped upgrade. Roles are not read yet and role writes are refused until the controller migrates the database.
+    rolesPending: 'Agent roles are not available until the controller migrates the database. Run `autocontroller start` on the host, then the roles load.',
+    catalogPending: 'Model choices are not available until the controller migrates the database. Run `autocontroller start` on the host, then refresh the catalog on the Models page.',
     save: 'Save role',
     useDefault: 'Use runtime default',
     saved: 'Saved. It takes effect after Apply, or when the runtime restarts.',
@@ -544,6 +555,8 @@ export const en = {
     intro: 'Release proposals the coordinator prepares. Approval happens on GitHub, by the owner, never in this console.',
     empty: 'No project has a pending release.',
     unavailable: 'Release state is not available yet, because the controller database cannot be read.',
+    pendingMigration: 'Release state is not available until the controller migrates the database. Run `autocontroller start` on the host; the release list fills in after that.',
+    notActivated: 'Release state is not available yet: the controller has not been activated.',
     enabled: 'Release automation on',
     releaseOff: 'Release automation off',
     decision: 'Decision: {{decision}}',

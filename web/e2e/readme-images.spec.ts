@@ -55,6 +55,7 @@ const status: Schemas['StatusOut'] = {
   drain: { requested: false },
   pending: {},
   apply: { record: null, unit: unit('inactive') },
+  database: { state: 'normal' },
   projects: Object.fromEntries(projects.map((project) => [project.name, project.state])),
 };
 

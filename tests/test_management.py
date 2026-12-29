@@ -713,6 +713,7 @@ class PublicErrorContractTests(unittest.TestCase):
             (mgmt.SettingsBusy, 409, 'busy'),
             (mgmt.ApplyBusy, 409, 'busy'),
             (mgmt.RuntimeUnavailable, 503, 'runtime_unavailable'),
+            (mgmt.RuntimeNotReady, 503, 'runtime_not_ready'),
             (mgmt.ProviderError, 422, 'provider_error'),
             (mgmt.CredentialsWouldMove, 409, 'credentials_would_move'),
             (mgmt.ProviderRefusal, 409, 'refused'),
@@ -2643,8 +2644,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.catalog_cold = True
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_runtime):
             # A new custom id is checked against the warm catalog. Cold means 503, never "not a known provider".
-            with self.assertRaises(mgmt.RuntimeUnavailable):
+            # #301: the runtime is reachable here, so the refusal is the not-ready kind, still a RuntimeUnavailable.
+            with self.assertRaises(mgmt.RuntimeNotReady) as cold:
                 mgmt.provider_put(self.root, 'groq', {'compatibility': 'openai', 'base_url': 'https://a.example/v1'})
+            self.assertIsInstance(cold.exception, mgmt.RuntimeUnavailable)
             # A known id matched in a warm catalog is refused as a known provider.
             self.catalog_cold = False
             with self.assertRaises(mgmt.ProviderRefusal):
@@ -2856,9 +2859,19 @@ class ModelCatalogTests(ProviderRuntimeFixture):
         self.assertEqual(self.refresh(), {'refreshed': 1, 'source': 'runtime'})
         self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'])
         self.catalog_rows = []
+        # A reachable runtime that is still loading its model list (an empty list) is the cold start: runtime_not_ready
+        # (503), not "not reachable" (#301). A 404 from the same reachable runtime is the same cold start.
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub_models):
-            with self.assertRaises(mgmt.RuntimeUnavailable):
+            with self.assertRaises(mgmt.RuntimeNotReady):
                 mgmt.models_refresh(self.root)
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=mgmt.NotFound('no catalog yet')):
+            with self.assertRaises(mgmt.RuntimeNotReady):
+                mgmt.models_refresh(self.root)
+        # A malformed list is not a cold start: it stays runtime_unavailable.
+        with mock.patch.object(mgmt, 'runtime_call', return_value={'data': 'not-a-list'}):
+            with self.assertRaises(mgmt.RuntimeUnavailable) as malformed:
+                mgmt.models_refresh(self.root)
+        self.assertNotIsInstance(malformed.exception, mgmt.RuntimeNotReady)
         self.assertEqual([m['id'] for m in mgmt.models_list(self.root)['models']], ['llama'],
                          'a cold empty answer never clears the cache')
         # The declared models of a managed custom provider are kept even when the runtime does not list them (the managed
@@ -4734,14 +4747,23 @@ class GitHubManagementTests(unittest.TestCase):
         store.close.assert_called_once()
 
     def test_releases_are_empty_without_a_readable_database(self):
+        # Absent: not activated. Schema 1 (a stopped upgrade, #301): pending migration, not "cannot be read".
+        import controller_db as cdb
         root = self.root / 'install-empty'
         root.mkdir()
         (root / 'config.json').write_text(json.dumps({'projects': [{'name': 'example-project', 'repo': 'example-owner/one'}]}),
                                           encoding='utf-8')
         out = mgmt.releases_list(root)
         self.assertFalse(out['available'])
+        self.assertEqual(out['database'], 'not activated yet')
         self.assertIsNone(out['releases'][0]['release'])
         self.assertIsNone(out['releases'][0]['decision'])
+        (root / 'state').mkdir()
+        cdb.schema_one_database(root / 'state' / 'controller.db')
+        out = mgmt.releases_list(root)
+        self.assertFalse(out['available'])
+        self.assertEqual(out['database'], 'pending migration')
+        self.assertEqual([r['project'] for r in out['releases']], ['example-project'])
 
     def test_projects_report_the_task_and_release_fields(self):
         root = self.root / 'install'

@@ -1,6 +1,8 @@
 import { ActionIcon, Alert, AppShell, Box, Burger, Group, Menu, NavLink, ScrollArea, SegmentedControl, Text,
   useMantineColorScheme } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
+import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useRef } from 'react';
 import {
   Activity, Bot, Boxes, Brain, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
   Rocket, ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
@@ -8,8 +10,9 @@ import {
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
 import { errorText } from '../api/errors';
-import { useLogout, useSession } from '../api/queries';
+import { POLL_MS, useLogout, useSession, useStatus } from '../api/queries';
 import { ApplyBarHost } from './ApplyBar';
+import { Notice } from './Notice';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.setup' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
   'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.memory' | 'nav.troubleshooting' |
@@ -39,6 +42,27 @@ export function AppLayout() {
   const [desktopOpened, desktopHandlers] = useDisclosure(true);
   const session = useSession();
   const logout = useLogout(session.data?.csrf_token ?? null);
+  // #301: the status poll runs on every view, so the notice clears on its own once the controller has migrated.
+  const status = useStatus({ refetchInterval: POLL_MS });
+  const dbState = status.data?.database?.state;
+  const pendingMigration = dbState === 'pending_migration';
+  // The views that were empty or unknown while pending (roles, models, releases, settings, catalog...) do not poll, so when
+  // the database leaves pending they are refetched once, here, not left stale until a reload (#301).
+  const queryClient = useQueryClient();
+  const wasPending = useRef(false);
+  useEffect(() => {
+    if (pendingMigration) {
+      wasPending.current = true;
+    } else if (wasPending.current && dbState !== undefined) {
+      wasPending.current = false;
+      void queryClient.invalidateQueries({ predicate: (query) => !['session', 'setup'].includes(String(query.queryKey[0])) });
+    }
+  }, [pendingMigration, dbState, queryClient]);
+  // A failed activation exits 70 and systemd restarts the controller unit after a delay, so it is not running and not
+  // simply starting (#301). The unit fields are the ones StatusOut reports; the failure is shown only while pending.
+  const unit = status.data?.controller?.unit;
+  const migrationFailed = pendingMigration && unit !== undefined
+    && (unit.state === 'failed' || (unit.state === 'activating' && unit.sub === 'auto-restart'));
 
   return (
     <AppShell
@@ -79,6 +103,8 @@ export function AppLayout() {
         {logout.isError ? (
           <Alert color="red" variant="light" role="alert" mb="md">{errorText(logout.error, t)}</Alert>
         ) : null}
+        {migrationFailed ? <Box mb="md"><Notice tone="error">{t('app.migrationFailed')}</Notice></Box> : null}
+        {pendingMigration && !migrationFailed ? <Box mb="md"><Notice tone="warn">{t('app.pendingMigration')}</Notice></Box> : null}
         <ApplyBarHost>
           <Outlet />
         </ApplyBarHost>

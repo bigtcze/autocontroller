@@ -62,11 +62,20 @@ export function SetupWizardPage() {
     project: t('setupWizard.steps.project'),
     finish: t('setupWizard.steps.finish'),
   };
+  // #301: on a stopped upgrade the models and agents reads are empty, so "To do" would contradict the pending notice.
+  // A step with data (schema 3..7) that is done stays "Done"; a step that is not done reads "Pending migration".
+  const pendingMigration = status.data?.database?.state === 'pending_migration';
   const stepStatus = (step: SetupStep) => {
     if (step === 'mcp') {
       return t('setupWizard.optional');
     }
-    return isStepDone(step, facts) ? t('setupWizard.done') : t('setupWizard.toDo');
+    if (isStepDone(step, facts)) {
+      return t('setupWizard.done');
+    }
+    if (pendingMigration && (step === 'models' || step === 'agents')) {
+      return t('setupWizard.pendingMigration');
+    }
+    return t('setupWizard.toDo');
   };
 
   return (

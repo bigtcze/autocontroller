@@ -16,31 +16,12 @@ from unittest import mock
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import test_controller_readiness as readiness  # noqa: F401  (puts the repository on sys.path)
+from controller_db import schema_one_database  # noqa: E402
 import storage
 import controller_base  # noqa: E402
 import controller_config  # noqa: E402
 
 ctl = readiness.ctl
-
-
-def schema_one_database(path: Path) -> None:
-    """A real schema-1 database: create the current one, then drop the table the upgrade adds."""
-    storage.create_database(path, origin="v1-json", now=1.0)
-    conn = sqlite3.connect(path)
-    conn.execute("DROP TABLE model_catalog")  # schema 4 tables: absent before schema 2
-    conn.execute("DROP TABLE model_aliases")
-    conn.execute("DROP TABLE role_models")
-    conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
-    conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
-    conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
-    conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
-    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_issue")  # a database created before schema 7
-    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
-    for column in ("retired_generation", "retired_reason", "retired_at"):  # a database created before schema 8
-        conn.execute(f"ALTER TABLE quota_models DROP COLUMN {column}")
-    conn.execute("PRAGMA user_version = 1")
-    conn.commit()
-    conn.close()
 
 
 def preset_doc(preset: str, agents: dict, top: dict | None = None) -> dict:
@@ -305,6 +286,37 @@ class OmoImportTests(unittest.TestCase):
         self.write_omo(doc)
         with mock.patch.dict(os.environ, {controller_config.OMO_PRESET_ENV: "alt"}):
             self.assertEqual(self.activate_upgrade()["fixer"]["model"], "example-provider/alt")
+
+
+    def test_stopped_upgrade_reads_as_pending_then_activates_with_project_and_roles_intact(self):
+        """#301: a populated schema-1 install upgraded while stopped. The read views show pending without a 500, with the
+        project listed as unknown and no corruption claim. The controller's locked activation then migrates it: state is
+        normal, the project still lists and the imported role survives. The running-upgrade path runs the same activation."""
+        import management
+        import lifecycle_projects
+        name = "demo-1234"
+        (self.root / "config.json").write_text(json.dumps({"projects": [
+            {"name": name, "repo": "example-owner/demo", "enabled": True}]}))
+        self.write_omo(preset_doc("main", {"fixer": {"model": "example-provider/omo-fixer"}}))
+        db = self.state / storage.DB_NAME
+        for stale in (db, *(Path(f"{db}{suffix}") for suffix in ("-wal", "-shm"))):
+            stale.unlink(missing_ok=True)
+        schema_one_database(db)
+        # Inactive, schema 1: the read views answer pending, with no 500 and no empty project list.
+        self.assertEqual(lifecycle_projects.database_state(db), "pending_migration")
+        rows = management.projects(self.root, now=1_000_000.0)
+        self.assertEqual([(r["name"], r["state"]) for r in rows], [(name, "unknown")])
+        self.assertEqual(management.status(self.root, now=1_000_000.0)["database"]["state"], "pending_migration")
+        # The controller's locked activation migrates the schema and imports the preset role.
+        self.real_restart()
+        with mock.patch.object(ctl.subprocess, "run", return_value=mock.Mock(returncode=0)):
+            store = ctl.activate_in_process(self.state, {"projects": []}, self.lock)
+        store.close()
+        # Active: the views are normal, the project still lists, and the imported role survived the upgrade.
+        self.assertEqual(lifecycle_projects.database_state(db), "normal")
+        self.assertEqual(storage.read_role_models(db)["fixer"]["model"], "example-provider/omo-fixer")
+        self.assertEqual(management.status(self.root, now=1_000_000.0)["database"]["state"], "normal")
+        self.assertEqual([r["name"] for r in management.projects(self.root, now=1_000_000.0)], [name])
 
 
 if __name__ == "__main__":

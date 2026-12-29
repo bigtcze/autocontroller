@@ -1164,7 +1164,8 @@ class WebRuntimeTests(unittest.TestCase):
         write = {**headers, 'X-CSRF-Token': csrf}
         secret = 'gsk-e2e-never-returned-000000'
 
-        # The provider catalog is cold for a moment after start (503 runtime_unavailable until it is loaded).
+        # The provider catalog is cold for a moment after start: 503 runtime_not_ready while the runtime loads it, or
+        # runtime_unavailable while the runtime is still starting (#301). Both are retried until the answer is 200.
         deadline = time.monotonic() + 30
         while True:
             status, _, raw = server.request('GET', '/api/v1/providers', headers=headers)

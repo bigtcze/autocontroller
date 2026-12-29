@@ -4,6 +4,7 @@ Every helper opens and closes its own connection, so tests never leak a database
 """
 from __future__ import annotations
 
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -12,6 +13,32 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import storage  # noqa: E402
+
+
+def schema_one_database(path) -> Path:
+    """A real schema-1 database (a populated v1.1.x-shaped install): create the current one, then drop what later schemas add.
+
+    Each later schema's column or table is removed, and user_version is set to 1, so the file is the schema a stopped
+    upgraded install keeps until the controller migrates it (#301).
+    """
+    path = Path(path)
+    storage.create_database(path, origin="v1-json", now=1.0)
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE model_catalog")  # schema 4 tables: absent before schema 2
+    conn.execute("DROP TABLE model_aliases")
+    conn.execute("DROP TABLE role_models")
+    conn.execute("ALTER TABLE retries DROP COLUMN deferred")  # a database created before schema 3
+    conn.execute("ALTER TABLE quota_probe DROP COLUMN failures")  # a database created before schema 5
+    conn.execute("ALTER TABLE tasks DROP COLUMN selection_snapshot")  # a database created before schema 6
+    conn.execute("DROP TABLE issue_blockers")  # a database created before schema 6
+    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_issue")  # a database created before schema 7
+    conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
+    for column in ("retired_generation", "retired_reason", "retired_at"):  # a database created before schema 8
+        conn.execute(f"ALTER TABLE quota_models DROP COLUMN {column}")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+    return path
 
 
 def ensure_db(path) -> Path:

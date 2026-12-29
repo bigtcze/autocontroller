@@ -2,16 +2,19 @@ import { useMemo, useState } from 'react';
 import { Badge, Button, Drawer, Group, Paper, Select, Stack, Table, Text, TextInput, Title, UnstyledButton } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
-import { useModels, useProviders, useRefreshModels, useSession } from '../api/queries';
+import { useModels, useProviders, useRefreshModels, useSession, useStatus } from '../api/queries';
 import { ApiError, type CatalogModel } from '../api/client';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { displayValue, formatFlag, formatModalities, lastRefreshedAt, matchesModel, scopedModels } from '../components/modelUtils';
 import { ModelEditor } from '../components/ModelEditor';
 
-/** A refresh that found the runtime down or not ready (503). The stored catalog is unchanged. */
+/**
+ * A refresh that found the runtime down (runtime_unavailable) or reachable but still loading its model list
+ * (runtime_not_ready, #301). Both are 503 and both leave the stored catalog unchanged.
+ */
 function runtimeDown(error: unknown): boolean {
-  return error instanceof ApiError && error.code === 'runtime_unavailable';
+  return error instanceof ApiError && (error.code === 'runtime_unavailable' || error.code === 'runtime_not_ready');
 }
 
 /**
@@ -25,6 +28,9 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useTranslation();
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
+  const status = useStatus();
+  // #301: a stopped upgrade. The empty catalog is not "connect a provider"; refresh is refused until the migration.
+  const pendingMigration = status.data?.database?.state === 'pending_migration';
   const models = useModels();
   const providers = useProviders();
   const refresh = useRefreshModels(csrfToken);
@@ -64,7 +70,9 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
                 data={customProviders.map((p) => ({ value: p.id, label: p.name ?? p.id }))}
                 onChange={(value) => value && setEditing({ provider: value, model: null })} />
             ) : null}
-            <Button size="xs" variant="default" onClick={() => refresh.mutate(undefined)} loading={refresh.isPending}>
+            {/* Refused by the server while the database is pending (docs/WEB.md), so it is not offered (#301). */}
+            <Button size="xs" variant="default" onClick={() => refresh.mutate(undefined)} loading={refresh.isPending}
+              disabled={pendingMigration}>
               {t('models.refresh')}
             </Button>
           </Group>
@@ -83,7 +91,7 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
       {providers.isError ? <ErrorState error={providers.error} onRetry={() => void providers.refetch()} /> : null}
 
       {models.data && providers.data && models.data.models.length === 0 ? (
-        <EmptyState message={t('models.catalogEmpty')} />
+        <EmptyState message={pendingMigration ? t('models.catalogPending') : t('models.catalogEmpty')} />
       ) : null}
 
       {models.data && providers.data && models.data.models.length > 0 ? (

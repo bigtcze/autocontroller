@@ -23,6 +23,8 @@ export function errorText(error: unknown, t: TFunction): string {
         return t('error.rateLimited', { seconds: error.retryAfter ?? 60 });
       case 'runtime_unavailable':
         return t('error.runtimeUnavailable');
+      case 'runtime_not_ready':
+        return t('error.runtimeNotReady');
       case 'auth_unavailable':
         return t('error.authUnavailable');
       case 'invalid_request':

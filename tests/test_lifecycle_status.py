@@ -220,6 +220,18 @@ class IntegrityTest(unittest.TestCase):
         _, warnings = self.diagnose()
         self.assertIn('controller.db not activated yet', warnings)
 
+    def test_doctor_warns_pending_for_a_readable_older_schema_not_a_failure(self):
+        # #301 item 3: a stopped v2.0.0 (schema 7) is pending, a warning, and never a failure or corruption.
+        (self.target / 'state').mkdir(exist_ok=True)
+        cdb.schema_one_database(self.target / 'state' / storage.DB_NAME)
+        conn = sqlite3.connect(self.target / 'state' / storage.DB_NAME)
+        conn.execute('PRAGMA user_version = 7')
+        conn.commit()
+        conn.close()
+        failures, warnings = self.diagnose()
+        self.assertEqual([f for f in failures if 'controller.db' in f], [], failures)
+        self.assertTrue(any('controller.db pending migration (schema 7' in w for w in warnings), warnings)
+
     def test_doctor_fails_on_a_corrupt_controller_db(self):
         (self.target / 'state').mkdir(exist_ok=True)
         (self.target / 'state' / storage.DB_NAME).write_bytes(b'this is not a sqlite database' * 200)
@@ -603,6 +615,66 @@ class StatusTest(unittest.TestCase):
         joined = ' '.join(lines)
         self.assertIn('rollback/incoming: present (an earlier transition did not finish; recover it with '
                       '`onboarding.py update --recover --install-root', joined)
+
+
+class PendingMigrationStatusTest(unittest.TestCase):
+    """#301: a schema-1 controller.db of a stopped upgraded install is a pending migration, not an unreadable one.
+
+    The status readers open it read-only and never migrate it. Only the controller's locked activation migrates, so every
+    view that needs a current schema reports pending and no reader runs a query the old schema lacks (`r.deferred`).
+    """
+    NAME = 'demo-1234'
+
+    def setUp(self):
+        self.world = World()
+        self.addCleanup(self.world.cleanup)
+        self.target = self.world.install
+        self.state = self.target / 'state'
+        self.db = self.state / storage.DB_NAME
+        (self.target / 'config.json').write_text(json.dumps({'projects': [
+            {'name': self.NAME, 'repo': 'example-owner/demo', 'enabled': True}]}))
+        cdb.schema_one_database(self.db)  # the schema-1 shape of a stopped upgraded install (#301)
+        self.assertEqual(storage.user_version(sqlite3.connect(self.db)), 1)
+
+    def test_an_older_schema_still_readable_is_reported_as_pending_not_normal(self):
+        # #301 item 3: schema 3..current-1 (for example a stopped v2.0.0, schema 7) is readable, but writes are refused until
+        # the controller migrates it. Reporting it as normal would hide that, so every view says pending and reads the data.
+        # A real schema-7 database: the current shape without the schema-8 retirement columns, at user_version 7.
+        self.db.unlink()
+        cdb.ensure_db(self.db)
+        conn = sqlite3.connect(self.db)
+        for column in ('retired_generation', 'retired_reason', 'retired_at'):
+            conn.execute(f'ALTER TABLE quota_models DROP COLUMN {column}')
+        conn.execute('PRAGMA user_version = 7')
+        conn.commit()
+        conn.close()
+        self.assertEqual(storage.SCHEMA_VERSION, 8)
+        self.assertEqual(lifecycle_projects.database_state(self.db), 'pending_migration')
+        import management
+        snapshot = management.status(self.target, now=1_000_000.0)
+        self.assertEqual(snapshot['database']['state'], 'pending_migration')
+        self.assertIn('controller.db pending migration', '\n'.join(lc.status_lines(self.target, active=False)))
+        # The data is still read where the schema allows it: the project lists with its state, not unknown.
+        self.assertEqual([(r['name'], r['state']) for r in management.projects(self.target, now=1_000_000.0)],
+                         [(self.NAME, 'IDLE')])
+
+    def test_the_shared_status_gate_reports_pending_migration_and_does_not_write(self):
+        before = self.db.read_bytes()
+        store, problem = lifecycle_projects._open_status_store(self.db)
+        self.assertIsNone(store)
+        self.assertEqual(problem, 'pending migration')
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_the_legacy_marker_reader_still_reads_schema_one_during_an_update(self):
+        # The v1.x update reads pending V1.1 markers from the old schema before anything is stopped (#127 V2 2d).
+        import lifecycle_legacy
+        self.assertEqual(lifecycle_legacy.legacy_marker_candidates(self.target), [])
+
+    def test_status_lines_name_the_pending_migration_and_the_next_step(self):
+        text = '\n'.join(lc.status_lines(self.target, active=False))
+        self.assertIn('controller.db pending migration', text)
+        self.assertIn('autocontroller start', text)
+        self.assertNotIn('unreadable', text)
 
 
 class ProjectDiagnosticsTest(unittest.TestCase):

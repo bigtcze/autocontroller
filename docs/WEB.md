@@ -23,6 +23,28 @@ Engram state polls every 15 seconds. The project list (names and repositories) p
 and Project detail, and loads once per page view elsewhere. The runtime version loads once per page view and does not
 poll; Overview's Refresh reloads it. A failed status read shows an error with Retry, never a healthy badge,
 and a failed refresh shows the error rather than the last good values.
+
+**Pending database (#301).** `GET status` carries `database.state`: `normal`, `pending_migration` (controller.db's
+`user_version` is below this release's schema, after an upgrade that has not been started yet), `absent` (not
+activated), or `unreadable`. `pending_migration` is reported for every older schema, including one the readers can still
+read; the views show the data that schema allows. While it is `pending_migration`, every signed-in page shows one notice
+(`app.pendingMigration`) that names `autocontroller start`. The notice says which writes are refused: agent role and
+model catalog changes, which need the migrated database. Provider and other settings writes still save, because they do
+not use controller.db. On the AI Agents page, a pending database with no stored role shows the pending text in place of
+the five roles, so the roles are not shown as unassigned and cannot be edited. The page never says to connect a provider
+or refresh the catalog for that case. On the Models page, an empty catalog on a pending database shows the pending text
+and never offers the refresh. A pending database that the readers can still read (schema 3 to 7) keeps its stored roles
+and catalog visible. When the controller unit has failed to start (`controller.unit` is `failed`, or `activating` with
+`sub` `auto-restart`), the page shows an error notice instead (`app.migrationFailed`). That notice says the controller
+failed to start and the database has not been migrated. It does not claim the migration itself failed, because the unit
+state alone does not show that. It names the Logs page and `journalctl --user -u autocontroller.service` as where to look.
+
+When the database leaves `pending_migration` (the controller's activation migrated it), the console refetches every
+loaded view once, so no page stays empty or unknown until a reload. The activation restarts the runtime, so the
+runtime-backed reads that can answer 503 while it starts (the provider list and the Overview runtime card) poll every
+15 seconds while they answer `runtime_unavailable` or `runtime_not_ready`, and stop on the first success. The project list lists the configured projects:
+with their real states on a readable older schema, and with state `unknown` on a schema the readers cannot read. It is
+never a 500 and never silently empty.
 Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
 **Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
@@ -219,8 +241,9 @@ did not report is shown as **Unknown**; no value is guessed or defaulted. A sear
 provider filter narrow the list. The last refresh time is shown.
 
 **Refresh catalog** asks the runtime for the current models. A refresh that finds the runtime stopped or not ready (no
-answer, a 5xx, a 404, an oversized answer, or an empty or malformed model list) returns `runtime_unavailable` (503), the page says so, and
-the stored catalog is left unchanged. An empty catalog explains that and offers the refresh.
+answer, a 5xx, an oversized answer, or a malformed model list) returns `runtime_unavailable` (503). A reachable runtime whose
+model list is not loaded yet (a 404 or an empty list) returns `runtime_not_ready` (503). The page says the cached catalog is
+still in use for either code, and the stored catalog is left unchanged. An empty catalog explains that and offers the refresh. While the database is `pending_migration`, an empty catalog says the migration is pending instead and offers no refresh, because the refresh is refused until the migration.
 
 **Custom models** of custom providers can be added, edited and removed. Catalog (known-provider) models are read-only;
 they come from the runtime. Two modes:
@@ -239,7 +262,8 @@ Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI 
 ### AI Agents page
 
 The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
-explorer. Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
+explorer. While the database is `pending_migration` and no role is stored, the page shows the pending text instead of the
+roles (see "Pending database" above). Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
 of offered providers (the same rule as the Models page), grouped by provider and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
 without variants offers only Default and says so. Like the Models page, it needs the offered-provider list, so with the
 runtime stopped it shows the providers error instead of the roles.
@@ -571,7 +595,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
 | Apply | `POST apply` |
 | GitHub onboarding | `GET github` (gh login and scopes, never a token), `POST github/connect` (202: a device sign-in `{status: 'pending', attempt_id, code, url, expires}`, which is `gh auth login` when signed out or `gh auth refresh` when signed in with some scopes; or `{status: 'connected'}` when every scope is present), `GET`/`DELETE github/connect/{attempt}` (`{status, message}`), `GET github/repositories` (`{repositories: [{repo, default_branch, private, admin, configured}]}`), `GET github/projects?owner=`, `POST onboarding` (`{url, add_ruleset, project_number}`, 202, 409 when GitHub is not connected, a lock is held, or an agent role has no model), `GET onboarding` (last `state/onboarding.json` record and unit state) |
-| Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
+| Work | `GET releases` (per project: `enabled`, `release_enabled`, `decision`, and the unfinished `release` with qualification, request, version scope, notes and display-only `approval`; `available` and `database`, where `database` is `normal`, `pending migration`, `not activated yet` or `unreadable`, so a pending database is not reported as unreadable), `GET projects/{name}/backlog` (active items with the owned `task`), `GET projects/{name}/github-releases` |
 
 Session routes return 404 for any session whose directory is outside every configured project, the same as an
 unknown id. Session reads return 503 `runtime_unavailable` while the runtime is down. Every text field is redacted and
@@ -695,8 +719,8 @@ Environment connections are read-only here. While a version transition is pendin
   first, then refresh the catalog") and writes nothing. Alias records are independent of refresh: a refresh never
   removes them. Each `GET models` row carries `alias_of` (`'provider/model'` or null). The catalog stores only
   metadata: name, family, limits, capability flags, reasoning variant ids and input/output prices, with unknown values
-  `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer) is `503 runtime_unavailable`
-  and leaves the catalog untouched. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
+  `null`. It never stores settings, headers or secrets. A cold runtime (empty or 404 answer from a reachable runtime) is `503 runtime_not_ready`,
+  not "not reachable" (#301), and leaves the catalog untouched. A runtime that does not answer, or a malformed list, is `503 runtime_unavailable`. `GET models` reads the cache. `PUT roles/{role}` accepts only a model in the catalog
   (else 409 `refused`) and a variant that the model lists (else 422 `invalid_settings` naming the supported ids).
   `PUT providers/{id}/models/{model_id}` adds or changes one model of a custom provider: either full metadata (`name`,
   `limit`, `capabilities`, optional `cost` and `reasoning_efforts`, openai-compatible only) or `alias_of: 'provider/model'`,
@@ -739,8 +763,9 @@ Environment connections are read-only here. While a version transition is pendin
   the file. The advanced JSON can hold `{env:NAME}` and `{file:PATH}` references, which the runtime resolves on the host;
   the editor is for the signed-in administrator only. A `PUT` needs the running runtime, because only it can
   check stored credentials: offline it is 503 and the file is unchanged, while `GET` keeps working.
-- **Errors.** `runtime_unavailable` (503) when the runtime is not running; `provider_error` (422) when the runtime or the
-  endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through scrubbed. A runtime that is still loading its catalog answers 503 for a moment.
+- **Errors.** `runtime_unavailable` (503) when the runtime is not running or does not answer; `runtime_not_ready` (503) when
+  it answers but its provider catalog is still loading (retry; the UI says so, not "not reachable"); `provider_error` (422)
+  when the runtime or the endpoint refuses, with its message in `detail`. That `detail` is the runtime's own message, passed through scrubbed.
 
 Errors use `{"error": <code>, "detail": <text>}`. Common codes: `busy` (409, a lock is held or a version transition is pending), `conflict` (409,
 revision changed), `refused` (409, a role or the default model still uses the provider), `credentials_would_move` (409,
@@ -750,7 +775,8 @@ in `web/openapi.json` (the `responses` of each operation); see "API contract and
 
 **Error contract (issue #278).** Every refusal maps to one status and code (`management.public_error`), most specific
 class first: `auth_unavailable` 503, `invalid_setup_token` 403, `already_configured` 409, `bad_forwarded_headers` 400,
-`not_found` 404, `memory_unavailable` 503, `conflict` 409 (memory or settings), `busy` 409, `runtime_unavailable` 503,
+`not_found` 404, `memory_unavailable` 503, `conflict` 409 (memory or settings), `busy` 409, `runtime_not_ready` 503 (a reachable
+runtime still loading its catalog; before `runtime_unavailable`), `runtime_unavailable` 503,
 `provider_error` 422, `credentials_would_move` 409, `refused` 409, `invalid_settings` 422, `github_unavailable` 503,
 `invalid_request` 422 for any other refusal. The `detail` is always authored, actionable text, never the raw text of an
 internal exception (no OS, sqlite, JSON, gh or Engram output, no absolute install paths). A failure with no mapping answers `500

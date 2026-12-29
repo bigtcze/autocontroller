@@ -208,6 +208,27 @@
         "title": "CsrfOut",
         "type": "object"
       },
+      "DatabaseOut": {
+        "additionalProperties": true,
+        "description": "controller.db as status reads it. pending_migration: an older schema the controller has not migrated yet (#301).",
+        "properties": {
+          "state": {
+            "enum": [
+              "normal",
+              "pending_migration",
+              "absent",
+              "unreadable"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "DatabaseOut",
+        "type": "object"
+      },
       "EngramOut": {
         "additionalProperties": true,
         "properties": {
@@ -2314,6 +2335,16 @@
             "title": "Available",
             "type": "boolean"
           },
+          "database": {
+            "enum": [
+              "normal",
+              "pending migration",
+              "not activated yet",
+              "unreadable"
+            ],
+            "title": "Database",
+            "type": "string"
+          },
           "releases": {
             "items": {
               "additionalProperties": true,
@@ -2325,7 +2356,8 @@
         },
         "required": [
           "releases",
-          "available"
+          "available",
+          "database"
         ],
         "title": "ReleasesOut",
         "type": "object"
@@ -2908,6 +2940,9 @@
           "controller": {
             "$ref": "#/components/schemas/ControllerOut"
           },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseOut"
+          },
           "drain": {
             "additionalProperties": {
               "type": "boolean"
@@ -2956,6 +2991,7 @@
           "drain",
           "pending",
           "apply",
+          "database",
           "projects"
         ],
         "title": "StatusOut",
@@ -3414,7 +3450,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Apply Post"
@@ -3514,7 +3550,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Github Get"
@@ -3582,7 +3618,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Github Connect Post"
@@ -3777,7 +3813,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Github Projects Get"
@@ -3815,7 +3851,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Github Repositories Get"
@@ -3901,7 +3937,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Login"
@@ -4161,7 +4197,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Mcp List Route"
@@ -4530,7 +4566,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Mcp Test Route"
@@ -4599,7 +4635,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Mcp Tools Route"
@@ -5159,7 +5195,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Models Refresh Route"
@@ -5273,7 +5309,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Onboarding Post"
@@ -5387,7 +5423,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Password"
@@ -5425,7 +5461,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Projects Route"
@@ -5494,7 +5530,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Backlog Get"
@@ -5634,7 +5670,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Github Releases Get"
@@ -6026,7 +6062,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Config Put"
@@ -6064,7 +6100,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Providers Get"
@@ -6163,7 +6199,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Delete Route"
@@ -6230,7 +6266,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Get Route"
@@ -6337,7 +6373,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Put Route"
@@ -6445,7 +6481,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Disconnect Route"
@@ -6534,7 +6570,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider External Route"
@@ -6623,7 +6659,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Key Route"
@@ -6702,7 +6738,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Models Route"
@@ -6810,7 +6846,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Model Delete Route"
@@ -6926,7 +6962,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Model Put Route"
@@ -7015,7 +7051,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Oauth Route"
@@ -7103,7 +7139,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Oauth Cancel Route"
@@ -7169,7 +7205,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Oauth Status Route"
@@ -7267,7 +7303,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Provider Oauth Complete Route"
@@ -7527,7 +7563,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Runtime Route"
@@ -7659,7 +7695,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Sessions List"
@@ -7752,7 +7788,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Session Detail"
@@ -7821,7 +7857,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Session Diff"
@@ -7918,7 +7954,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Session Messages"
@@ -8202,7 +8238,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Setup"
@@ -8240,7 +8276,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Status Route"
@@ -8384,7 +8420,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Updates Rollback Post"
@@ -8500,7 +8536,7 @@
                 }
               }
             },
-            "description": "`runtime_unavailable` or `auth_unavailable`."
+            "description": "`runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`."
           }
         },
         "summary": "Updates Update Post"
