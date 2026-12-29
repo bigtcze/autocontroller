@@ -449,7 +449,14 @@ class SelectionDecisionLogTests(SettledBase):
         self.world.script('alpha', [{'root_final': {'outcome': 'succeeded', 'finish': 'stop'},
                                      'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue,
                                      'decision_split': True}])
+        # Every live root lookup fails until the child has written its decision text (the child clears this gate).
+        self.world.set_fault(path_contains='parentID=null', fail=-1)
         self.drive('alpha', 1)
+        self.world.set_fault()
+        # The child's own wait is bounded and its failure goes to the run log, not this test. Name that cause here, so
+        # a missing wait() entry is not reported only as a decision that did not apply.
+        self.assertTrue((self.world.e2e / 'child-wait-entered').exists(),
+                        'the wrapper never entered wait() on the decision child (the child wait timed out)')
         self.assertNotIn('selection:0', self.world.worker('alpha').state.retry_map(),
                          'the split decision line must not be read as a missing decision')
         self.assertEqual(self.gh.project_status('example-owner/1', issue), 'In Progress')

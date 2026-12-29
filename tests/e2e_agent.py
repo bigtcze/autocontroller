@@ -219,7 +219,7 @@ def record_oracle_review(folder: Path, project: str, kind: str, number: str, *, 
 
 
 def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
-                 marker: str | None, make_root=None) -> int:
+                 marker: str | None) -> int:
     """The single step engine shared by both modes. Returns the session rc."""
     from e2e_github import FakeGitHub, tree_of  # imported lazily: only needed when a step touches GitHub
     if step.get('actions') or step.get('outage_after') or step.get('oracle_review'):
@@ -273,7 +273,8 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
         finally:
             store.close()
     if step.get('decision_split') and step.get('output'):
-        split_write_after_checkpoint(str(step['output']), make_root)
+        split_write_after_checkpoint(str(step['output']), lambda: clear_api_fault(e2e_dir(
+            os.environ['AUTONOMY_CONTROLLER_DB'])))
     elif step.get('decision_unterminated') and step.get('output'):
         # Test-only (issue #334, part c): the child's last output has no trailing newline before the wrapper's status line.
         sys.stdout.write(str(step['output']))
@@ -283,20 +284,25 @@ def perform_step(folder: Path, pdir: Path, project: str, step: dict, title: str,
     return int(step.get('rc', 0))
 
 
-def split_write_after_checkpoint(text: str, make_root) -> None:
+def clear_api_fault(folder: Path) -> None:
+    """Test-only (issue #334): clear the fake OpenCode API fault under the fake's own store lock. Imported lazily: the
+    fake imports this module."""
+    import e2e_opencode
+    e2e_opencode._locked(folder, lambda doc: doc.get('faults', {}).pop('api', None))
+
+
+def split_write_after_checkpoint(text: str, clear_gate) -> None:
     """Test-only (issue #334): write ``text`` and its newline as two writes, as an unbuffered `print` does
-    (PYTHONUNBUFFERED=1). The root is made discoverable after the text, and then this child waits for the sentinel that
-    the wrapper creates on entering wait() on it (tests/e2e_real_wrapper.arm_child_wait_sentinel). This child cannot
-    exit before the newline, so the wrapper cannot reach wait() before this point. The wrapper reaches wait() while the
-    child is alive only once its loop has ended, and the loop ends while the child runs only when its live lookup has
-    succeeded (opencode-project-safe.py:320-343). So the sentinel is strictly after the checkpoint save and after any
-    live checkpoint line, on both the fixed and the unfixed wrapper. Bounded: a missing sentinel fails loudly."""
-    sentinel = e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB']) / CHILD_WAIT_SENTINEL
-    # A sentinel left by an earlier run must not satisfy this wait: remove it before this run writes anything.
-    sentinel.unlink(missing_ok=True)
+    (PYTHONUNBUFFERED=1). While the root lookup is failing (the test's gate fault), the wrapper cannot checkpoint, so the
+    text is written before any checkpoint. ``clear_gate`` then lets the lookup succeed, and this child waits for the
+    sentinel the wrapper creates on entering wait() on it: the wrapper reaches wait() only after its live lookup has
+    succeeded and saved the checkpoint (and, on the unfixed wrapper, logged its line). The newline is written after
+    that, so the order text -> checkpoint save -> live line -> newline is fixed, whatever the child's start delay.
+    Bounded: a missing sentinel fails loudly."""
     sys.stdout.write(text)
     sys.stdout.flush()
-    make_root()
+    clear_gate()
+    sentinel = e2e_dir(os.environ['AUTONOMY_CONTROLLER_DB']) / CHILD_WAIT_SENTINEL
     deadline = time.monotonic() + 60.0
     while not sentinel.exists():
         if time.monotonic() > deadline:

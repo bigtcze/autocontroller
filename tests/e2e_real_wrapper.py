@@ -88,6 +88,8 @@ def arm_child_wait_sentinel(module, sentinel: str, fault_clear) -> None:
             return getattr(real_subprocess, name)
 
         def Popen(self, *args, **kwargs):
+            # A sentinel from an earlier run must not satisfy this run's child wait: remove it before spawning the child.
+            Path(sentinel).unlink(missing_ok=True)
             return _Proc(real_subprocess.Popen(*args, **kwargs))
 
     module.subprocess = _Subprocess()
