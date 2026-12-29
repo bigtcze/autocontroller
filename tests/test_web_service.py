@@ -197,7 +197,12 @@ if args[:2] == ['api', 'user/repos?affiliation=owner,collaborator,organization_m
                        'permissions': {'push': True, 'admin': False}}]))
     sys.exit(0)
 if args[:2] == ['project', 'list']:
-    print(json.dumps({'projects': [{'number': 3, 'title': 'Board', 'url': 'https://example.invalid/p/3', 'closed': False}]}))
+    # Like gh: closed Projects are listed only with --closed, but totalCount counts them either way.
+    rows = [{'number': 3, 'title': 'Board', 'url': 'https://example.invalid/p/3', 'closed': False},
+            {'number': 4, 'title': 'Old', 'url': 'https://example.invalid/p/4', 'closed': True},
+            {'number': 5, 'title': 'Board 5', 'url': 'https://example.invalid/p/5', 'closed': False},
+            {'number': 6, 'title': 'Board 6', 'url': 'https://example.invalid/p/6', 'closed': False}]
+    print(json.dumps({'projects': [p for p in rows if '--closed' in args or not p['closed']], 'totalCount': len(rows)}))
     sys.exit(0)
 if args[:2] == ['release', 'list']:
     print(json.dumps([{'tagName': 'v1.2.0', 'name': 'v1.2.0', 'publishedAt': '2026-01-02T00:00:00Z',
@@ -2508,7 +2513,8 @@ class GitHubRouteTests(WebTestBase):
         self.assertEqual(json.loads(raw)['repositories'][0]['repo'], 'example-owner/one')
         status, _, raw = server.request('GET', '/api/v1/github/projects?owner=example-owner', headers=headers)
         self.assertEqual(status, 200, raw)
-        self.assertEqual(json.loads(raw)['projects'][0]['number'], 3)
+        # Issue #326: gh counts the closed Project (4) in totalCount, so the list must be read with --closed to be complete.
+        self.assertEqual([p['number'] for p in json.loads(raw)['projects']], [3, 5, 6])
         status, _, raw = server.request('GET', '/api/v1/github/projects?owner=bad%20owner', headers=headers)
         self.assertEqual(status, 422, raw)
 
