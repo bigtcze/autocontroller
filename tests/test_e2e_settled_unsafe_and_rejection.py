@@ -92,7 +92,9 @@ class RejectionReasonTests(SettledBase):
 
     def test_missing_verification_on_a_draft_pr_is_named(self):
         prompt = self.rejected_once(draft=True)
-        self.assertIn("is still a draft; complete the required local verification", prompt)
+        self.assertIn(
+            "is still a draft; complete the independent `oracle` review, then the required local verification", prompt
+        )
 
     def named(self, prompt: str) -> str:
         return prompt.split(self.REJECTED)[1].splitlines()[0]

@@ -63,8 +63,8 @@ class Gates:
         if not pr or pr.get("state")!="open":
             problems.append("no open linked PR exists for this phase")
         elif pr.get("draft"):
-            problems.append(f"PR #{pr.get('number')} is still a draft; complete the required local verification and the "
-                            "independent `oracle` review, then mark it ready")
+            problems.append(f"PR #{pr.get('number')} is still a draft; complete the independent `oracle` review, then the "
+                            "required local verification, then mark it ready")
         if not problems:
             head=str((pr.get("head") or {}).get("sha") or "")
             evidence,reason,_clarify=self.review_evidence(kind,number,head)
@@ -157,9 +157,10 @@ class Gates:
             f"PR #{number} is {reason}; GitHub refuses to merge head {head[:12]} "
             f"into {base}. Reconcile the EXISTING PR branch with current origin/{base} "
             f"using ordinary Git and GitHub CLI: `git fetch origin`, then merge "
-            f"origin/{base} into the PR branch locally, resolve conflicts preserving legitimate work, run the tests "
-            "and push normally. Never force-push, admin-merge, disable protection or create a "
-            f"duplicate PR. {note} The new head needs a NEW independent `oracle` review. If a "
+            f"origin/{base} into the PR branch locally, resolve conflicts preserving legitimate work, run the targeted "
+            "tests, commit, get a NEW independent `oracle` review of the merged tree, then run the complete required "
+            "local verification and push normally. Never force-push, admin-merge, disable protection or create a "
+            f"duplicate PR. {note} If a "
             "conflict cannot be resolved safely, keep or mark the PR draft and report the "
             "conflicting files as an explicit blocker."))
         checkpoint.pop("ready_sha",None)

@@ -393,8 +393,8 @@ class ProjectWorker:
                 controller_tasks.clear_agent_completion(checkpoint)
                 checkpoint.pop("ci_assessing",None)
                 checkpoint["review_feedback"]=(
-                    "The PR remains draft: continue the same task. Finish implementation and complete required local "
-                    "verification, then independent `oracle` review before marking it ready for merge. If an approach failed or an "
+                    "The PR remains draft: continue the same task. Finish implementation, then independent `oracle` review, "
+                    "then complete required local verification before marking it ready for merge. If an approach failed or an "
                     "obstacle was reported, investigate an alternative authorized approach.")
                 self.state.save_checkpoint(checkpoint)
                 self.state.retry(key,"PR is draft / review not complete",min_seconds=600)
@@ -432,8 +432,8 @@ class ProjectWorker:
         if phase == "ci":
             if pr.get("draft"):
                 checkpoint.update(phase="code",review_feedback=(
-                    "PR is draft. Finish blockers, complete required local verification and then the native `oracle` "
-                    "review before marking it ready for merge."))
+                    "PR is draft. Finish blockers, then the native `oracle` review, then complete required local verification "
+                    "before marking it ready for merge."))
                 self.state.save_checkpoint(checkpoint)
                 self.state.retry(key,"PR is draft / review not complete",min_seconds=600)
                 return

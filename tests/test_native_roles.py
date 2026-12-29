@@ -90,11 +90,25 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertNotIn('AUTOCONTROLLER_TASK_DEFERRED', repair)
         self.assertIn('never request human action', repair)
 
-    def test_first_oracle_review_is_ordered_after_complete_local_verification(self):
+    def test_final_review_precedes_push_and_full_local_verification(self):
+        # #313: the final review judges the committed, unpushed candidate. Complete local verification and the push come
+        # after the approve, on initial work, on corrections and after a code change that failed verification.
         p = self.prompt()
-        self.assertNotIn('Full required local verification after review fixes', p)
-        self.assertLess(p.index('passed on the clean candidate'), p.index('Oracle handoff:'))
-        self.assertLess(p.index('BEFORE the first final oracle review'), p.index('passed on the clean candidate'))
+        initial, handoff, correction, approve = (p.index(s) for s in (
+            'BEFORE the first final oracle review', 'Oracle handoff:', 'Correction loop:', 'After approve:'))
+        self.assertLess(initial, handoff)
+        self.assertLess(handoff, correction)
+        self.assertLess(correction, approve)
+        self.assertIn('committed on a clean checkout, NOT pushed', p[initial:handoff])
+        self.assertIn('runs after approval by design', p[handoff:correction])
+        self.assertIn('Commit (do not push), then start a NEW oracle session', p[correction:approve])
+        after = p[approve:p.index('Consulting oracle on hard decisions', approve)]
+        self.assertLess(after.index('complete required local verification'), after.index('open or update the draft PR'))
+        self.assertLess(after.index('If it fails'), after.index('fresh oracle review of the new tree'))
+        self.assertLess(after.index('fresh oracle review of the new tree'), after.index('before verification runs again'))
+        ci_failed = controller_protocol.CI_FAILED_FEEDBACK
+        self.assertLess(ci_failed.index('a NEW `oracle` review of the new tree'), ci_failed.index('complete local verification'))
+        self.assertLess(ci_failed.index('complete local verification'), ci_failed.index('it passes, push'))
 
     def test_oracle_brief_carries_the_review_principles(self):
         p = self.prompt()
