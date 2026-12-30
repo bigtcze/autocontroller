@@ -21,8 +21,13 @@ LOCK_ASSETS = {
     'opencode': ('opencode-linux-x64.tar.gz', 'opencode', 'licenses/opencode.txt'),
     'engram': ('engram_3.9.0_linux_amd64.tar.gz', 'engram', 'licenses/engram.txt'),
     'ast-grep': ('app-x86_64-unknown-linux-gnu.zip', 'ast-grep', 'licenses/ast-grep.txt'),
+    'jsonc-parser': ('jsonc-parser-3.3.1.tgz', 'package', 'licenses/jsonc-parser.txt'),
+    'oh-my-opencode-slim': ('oh-my-opencode-slim-3.0.9.tgz', 'package', 'licenses/oh-my-opencode-slim.txt'),
 }
-VERSIONS = {'opencode': '2.5.1', 'engram': '3.9.0', 'ast-grep': '0.51.4'}
+VERSIONS = {'opencode': '2.5.1', 'engram': '3.9.0', 'ast-grep': '0.51.4', 'jsonc-parser': '3.3.1',
+            'oh-my-opencode-slim': '3.0.9'}
+# npm package trees: their archives hold files under package/, and the lock pins the installed tree (see tree_pin).
+TREE_COMPONENTS = ('jsonc-parser', 'oh-my-opencode-slim')
 COMMIT = 'a' * 40
 
 
@@ -71,22 +76,88 @@ def _zip(member: str, body: bytes) -> bytes:
     return buf.getvalue()
 
 
+def license_bytes(name: str) -> bytes:
+    """The bytes a tree's installed LICENSE holds: the checkout's own licenses/<name>.txt, copied byte for byte.
+
+    The lifecycle worlds copy the real licenses/ directory into each release, and managed_runtime installs whatever
+    licenses/<name>.txt the tree carries. So a tree pin must use the checkout's exact bytes (some are CRLF).
+    """
+    return (Path(__file__).resolve().parents[1] / 'licenses' / f'{name}.txt').read_bytes()
+
+
+def _tgz_files(files: dict[str, bytes]) -> bytes:
+    """A tar.gz of regular files under the npm `package/` prefix (the layout of an npm tarball)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        for rel, body in sorted(files.items()):
+            info = tarfile.TarInfo(f'package/{rel}')
+            info.size = len(body)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(body))
+    return buf.getvalue()
+
+
+def tree_parts(name: str, text: str = '') -> tuple[dict[str, bytes], dict[str, bytes]]:
+    """(archive files, installed files) of an npm tree component, as managed_runtime installs it.
+
+    The archive carries a README that install must skip. The installed tree is what install keeps plus LICENSE;
+    oh-my-opencode-slim also carries its jsonc-parser dependency under node_modules/jsonc-parser.
+    """
+    if name == 'jsonc-parser':
+        kept = {'package.json': b'{"name": "jsonc-parser"}\n', 'lib/umd/main.js': f'// jsonc {text}\n'.encode()}
+        installed = {**kept, 'LICENSE': license_bytes(name)}
+    elif name == 'oh-my-opencode-slim':
+        kept = {'package.json': b'{"name": "oh-my-opencode-slim"}\n', 'dist/index.js': f'// omo {text}\n'.encode(),
+                'src/skills/demo/SKILL.md': b'# demo\n'}
+        _, dependency = tree_parts('jsonc-parser', text)
+        installed = {**kept, 'LICENSE': license_bytes(name),
+                     **{f'node_modules/jsonc-parser/{rel}': body for rel, body in dependency.items()}}
+    else:
+        raise ValueError(f'not an npm tree component: {name}')
+    return {**kept, 'README.md': b'not part of the run-time tree\n'}, installed
+
+
+def tree_pin(installed: dict[str, bytes]) -> tuple[str, int]:
+    """(binary_sha256, binary_size) of an installed npm tree, as the lock pins it.
+
+    The digest is the SHA256 of one sorted line per entry under the tree root: `dir <rel>` for each directory and
+    `file <sha256> <size> <rel>` for each file. The size is the total bytes of the files. An independent restatement
+    of managed_runtime's manifest, so a change to that format fails the fixture tests.
+    """
+    lines = [f'file {_sha(body)} {len(body)} {rel}\n' for rel, body in installed.items()]
+    dirs = {'/'.join(rel.split('/')[:i]) for rel in installed for i in range(1, len(rel.split('/')))}
+    lines += [f'dir {d}\n' for d in sorted(dirs)]
+    return _sha(''.join(sorted(lines)).encode()), sum(len(body) for body in installed.values())
+
+
 def runtime_packages(text: str = '') -> tuple[dict[str, bytes], dict]:
-    """(component -> fake archive bytes, lock document pinning them). `text` changes every binary's bytes."""
+    """(component -> fake archive bytes, lock document pinning them). `text` changes every component's bytes.
+
+    A binary component is one executable under its member name. An npm tree component is a package tarball whose
+    lock pins the installed tree (tree_pin), not one file.
+    """
     archives: dict[str, bytes] = {}
     components = {}
     for name, (asset, member, license_file) in LOCK_ASSETS.items():
         version = VERSIONS[name]
-        body = f'{name} {version} fake binary {text}\n'.encode()
-        data = _zip(member, body) if asset.endswith('.zip') else _tar_gz(member, body)
+        if name in TREE_COMPONENTS:
+            archive_files, installed = tree_parts(name, text)
+            data = _tgz_files(archive_files)
+            binary_sha, binary_size = tree_pin(installed)
+            url = f'https://registry.npmjs.org/{name}/-/{asset}'
+            tag = f'v{version}'
+        else:
+            body = f'{name} {version} fake binary {text}\n'.encode()
+            data = _zip(member, body) if asset.endswith('.zip') else _tar_gz(member, body)
+            binary_sha, binary_size = _sha(body), len(body)
+            tag = version if name == 'ast-grep' else f'v{version}'
+            url = f'https://github.com/example-owner/{name}/releases/download/{tag}/{asset}'
         archives[name] = data
-        tag = version if name == 'ast-grep' else f'v{version}'
         components[name] = {
             'version': version, 'tag': tag, 'source': f'https://github.com/example-owner/{name}',
-            'commit': 'b' * 40, 'asset': asset,
-            'url': f'https://github.com/example-owner/{name}/releases/download/{tag}/{asset}',
+            'commit': 'b' * 40, 'asset': asset, 'url': url,
             'archive_sha256': _sha(data), 'archive_size': len(data),
-            'member': member, 'binary_sha256': _sha(body), 'binary_size': len(body),
+            'member': member, 'binary_sha256': binary_sha, 'binary_size': binary_size,
             'license': 'MIT', 'license_file': license_file,
         }
     return archives, {'schema': 1, 'platform': 'linux-amd64', 'components': components}

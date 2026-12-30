@@ -46,6 +46,36 @@
       "binary_size": 58187544,
       "license": "MIT",
       "license_file": "licenses/ast-grep.txt"
+    },
+    "jsonc-parser": {
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "source": "https://github.com/microsoft/node-jsonc-parser",
+      "commit": "3c9b4203d663061d87d4d34dd0004690aef94db5",
+      "asset": "jsonc-parser-3.3.1.tgz",
+      "url": "https://registry.npmjs.org/jsonc-parser/-/jsonc-parser-3.3.1.tgz",
+      "archive_sha256": "4a0315b8671e7463bae7af7c142cdf19e9aa7ba39eb36dc2df383b8648e3cbc9",
+      "archive_size": 27354,
+      "member": "package",
+      "binary_sha256": "ef1a7c12fc82954726339efdce7ee1ca43849a7d75ba19f9f3f82ae1736551fd",
+      "binary_size": 192865,
+      "license": "MIT",
+      "license_file": "licenses/jsonc-parser.txt"
+    },
+    "oh-my-opencode-slim": {
+      "version": "3.0.9",
+      "tag": "v3.0.9",
+      "source": "https://github.com/alvinunreal/oh-my-opencode-slim",
+      "commit": "6123b1c7819ad70e629a1a9926b23c65a8e7f846",
+      "asset": "oh-my-opencode-slim-3.0.9.tgz",
+      "url": "https://registry.npmjs.org/oh-my-opencode-slim/-/oh-my-opencode-slim-3.0.9.tgz",
+      "archive_sha256": "c142a4ce80fbb1e361648bd4f8cff50581685a9fd33c801e82f0779c4b19c297",
+      "archive_size": 1493682,
+      "member": "package",
+      "binary_sha256": "4d4c1cff63d0c56664db60cc3a68ec841f7cf9964bb07c1eff1a8bc18eef684e",
+      "binary_size": 6650129,
+      "license": "MIT",
+      "license_file": "licenses/oh-my-opencode-slim.txt"
     }
   }
 }

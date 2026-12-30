@@ -20,6 +20,7 @@ from unittest import mock
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import managed_runtime as mr
+import release_fixture as rf
 import storage
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,10 +76,24 @@ def _entry(name, version, asset, member, archive, binary, license_file):
     }
 
 
+def _tree_entry(name, version, archive, installed):
+    """A lock entry for an npm tree: its tarball from the registry, pinned to the installed tree (release_fixture)."""
+    digest, size = rf.tree_pin(installed)
+    asset = f'{name}-{version}.tgz'
+    return {
+        'version': version, 'tag': f'v{version}', 'source': f'https://github.com/example-owner/{name}',
+        'commit': 'a' * 40, 'asset': asset, 'url': f'https://registry.npmjs.org/{name}/-/{asset}',
+        'archive_sha256': hashlib.sha256(archive).hexdigest(), 'archive_size': len(archive),
+        'member': 'package', 'binary_sha256': digest, 'binary_size': size,
+        'license': 'MIT', 'license_file': f'licenses/{name}.txt',
+    }
+
+
 def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, written=None, lock_edit=None):
     """A checkout-like root with a test lock whose digests match the fake archives.
 
-    Returns (root, archives). `written` overrides the bytes stored under archives/<asset>.
+    Returns (root, archives). `written` overrides the bytes stored under archives/<asset>. The two npm trees are
+    built from release_fixture, so their pins are the installed-tree digest the real install computes.
     """
     base = Path(base)
     root = base / 'checkout'
@@ -87,19 +102,28 @@ def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, writte
     (root / 'licenses' / 'opencode.txt').write_text('MIT opencode\n', encoding='utf-8')
     (root / 'licenses' / 'engram.txt').write_text('MIT engram\n', encoding='utf-8')
     (root / 'licenses' / 'ast-grep.txt').write_text('MIT ast-grep\n', encoding='utf-8')
+    for name in rf.TREE_COMPONENTS:
+        (root / 'licenses' / f'{name}.txt').write_bytes(rf.license_bytes(name))
     oc = oc_archive if oc_archive is not None else _tgz([('tools/extra', b'x'), ('opencode', OC_BIN)])
     eg = eg_archive if eg_archive is not None else _tgz([('tools/extra', b'z'), ('engram', EG_BIN)])
     ag = ag_archive if ag_archive is not None else _zip([('LICENSE', b'x'), ('ast-grep', AG_BIN)])
+    jp_files, jp_installed = rf.tree_parts('jsonc-parser')
+    omo_files, omo_installed = rf.tree_parts('oh-my-opencode-slim')
+    jp = rf._tgz_files(jp_files)
+    omo = rf._tgz_files(omo_files)
     lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
         'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
         'engram': _entry('engram', '3.9.0', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
         'ast-grep': _entry('ast-grep', '0.51.4', AG_ASSET, 'ast-grep', ag, AG_BIN, 'licenses/ast-grep.txt'),
+        'jsonc-parser': _tree_entry('jsonc-parser', '3.3.1', jp, jp_installed),
+        'oh-my-opencode-slim': _tree_entry('oh-my-opencode-slim', '3.0.9', omo, omo_installed),
     }}
     if lock_edit is not None:
         lock_edit(lock)
     (root / 'runtime.lock.json').write_text(json.dumps(lock), encoding='utf-8')
     archives.mkdir()
-    files = {OC_ASSET: oc, EG_ASSET: eg, AG_ASSET: ag}
+    files = {OC_ASSET: oc, EG_ASSET: eg, AG_ASSET: ag, 'jsonc-parser-3.3.1.tgz': jp,
+             'oh-my-opencode-slim-3.0.9.tgz': omo}
     files.update(written or {})
     for asset, data in files.items():
         (archives / asset).write_bytes(data)
@@ -201,17 +225,32 @@ class InstallTests(unittest.TestCase):
 
     def test_installs_only_the_pinned_member_from_archives_dir(self):
         root, archives = make_root(self.base)
-        self.assertEqual(mr.install(root, archives, download=_no_download), ['opencode', 'engram', 'ast-grep'])
+        self.assertEqual(mr.install(root, archives, download=_no_download), list(mr.COMPONENTS))
         for name, data in (('opencode', OC_BIN), ('engram', EG_BIN), ('ast-grep', AG_BIN)):
             path = mr.binary(name, root, verify=True)
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             self.assertEqual((path.parent / 'LICENSE').read_text(encoding='utf-8'),
                              (root / 'licenses' / f'{name}.txt').read_text(encoding='utf-8'))
-        for package in (root / 'runtime').iterdir():
-            member = next(c['member'] for c in _lock(root)['components'].values()
-                          if package.name.startswith(f'{c["member"]}-'))
-            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', member])
+        for name in ('opencode', 'engram', 'ast-grep'):
+            package = mr.package_dir(name, root)
+            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', name])
+
+    def test_installs_npm_trees_with_only_the_run_time_files_and_offline_jsonc_parser(self):
+        root, archives = make_root(self.base)
+        # OMO's jsonc-parser dependency is installed first (COMPONENTS order) and copied into its node_modules.
+        mr.install(root, archives, components=('jsonc-parser', 'oh-my-opencode-slim'), download=_no_download)
+        omo = mr.package_dir('oh-my-opencode-slim', root)
+        jsonc = mr.package_dir('jsonc-parser', root)
+        # jsonc-parser was installed as a dependency; the OMO tree carries a verified copy of it.
+        self.assertTrue(jsonc.is_dir())
+        self.assertEqual(mr.installed('jsonc-parser', root, verify=True), jsonc)
+        self.assertEqual(sorted(p.name for p in omo.iterdir()), ['LICENSE', 'dist', 'node_modules', 'package.json', 'src'])
+        self.assertTrue((omo / 'node_modules' / 'jsonc-parser' / 'lib' / 'umd' / 'main.js').is_file())
+        self.assertFalse((omo / 'README.md').exists(), 'files outside the run-time set are not installed')
+        self.assertEqual(mr.installed('oh-my-opencode-slim', root, verify=True), omo)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'not a binary'):
+            mr.binary('oh-my-opencode-slim', root)
 
     def test_second_install_skips_verified_packages(self):
         root, archives = make_root(self.base)
@@ -288,6 +327,82 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(mr.install(root, None, components=('opencode',), download=fake_download), ['opencode'])
         self.assertEqual(calls, [(_lock(root)['components']['opencode']['url'],
                                   _lock(root)['components']['opencode']['archive_size'])])
+
+
+class TreeVerificationTests(unittest.TestCase):
+    """The installed npm tree is pinned as a whole: a missing, altered or extra file fails `verify`."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, self.archives = make_root(self.base)
+        mr.install(self.root, self.archives, components=('jsonc-parser', 'oh-my-opencode-slim'),
+                   download=_no_download)
+        self.tree = mr.package_dir('oh-my-opencode-slim', self.root)
+
+    def test_intact_tree_verifies(self):
+        self.assertEqual(mr.installed('oh-my-opencode-slim', self.root, verify=True), self.tree)
+
+    def test_altered_file_of_the_same_size_fails_only_verify(self):
+        target = self.tree / 'dist' / 'index.js'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        self.assertEqual(mr.installed('oh-my-opencode-slim', self.root), self.tree)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_missing_file_is_refused(self):
+        (self.tree / 'package.json').unlink()
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'wrong size|tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_extra_file_is_refused(self):
+        (self.tree / 'dist' / 'extra.js').write_bytes(b'injected\n')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'wrong size|tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_extra_file_in_the_copied_dependency_is_refused(self):
+        (self.tree / 'node_modules' / 'jsonc-parser' / 'lib' / 'umd' / 'evil.js').write_bytes(b'injected\n')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'wrong size|tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_symlink_inside_the_tree_is_refused(self):
+        (self.tree / 'dist' / 'link.js').symlink_to(self.tree / 'package.json')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'link or a non-regular'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_a_tampered_jsonc_parser_package_fails_its_own_pin(self):
+        # Same length, different bytes: only the tree digest can catch it.
+        target = mr.package_dir('jsonc-parser', self.root) / 'package.json'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'tree digest'):
+            mr.installed('jsonc-parser', self.root, verify=True)
+
+    def _tree_archive_case(self, data, message):
+        """Repin the OMO archive to `data` (so only the member check can refuse it), then install it."""
+        def repin(lock):
+            comp = lock['components']['oh-my-opencode-slim']
+            comp.update(archive_sha256=hashlib.sha256(data).hexdigest(), archive_size=len(data))
+        root, archives = make_root(tempfile.mkdtemp(dir=self.base), lock_edit=repin,
+                                   written={'oh-my-opencode-slim-3.0.9.tgz': data})
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, message):
+            mr.install(root, archives, components=('oh-my-opencode-slim',), download=_no_download)
+        self.assertFalse((root / 'runtime').exists() and any((root / 'runtime').iterdir()))
+
+    def test_unsafe_tree_members_refuse_the_whole_archive(self):
+        cases = {
+            'traversal': ([('package/../escape.js', b'x')], 'unsafe path'),
+            'absolute': ([('/package/package.json', b'x')], 'outside the package prefix'),
+            'outside prefix': ([('other/package.json', b'x')], 'outside the package prefix'),
+            'duplicate': ([('package/package.json', b'x'), ('package/package.json', b'y')], 'duplicate'),
+            'file then nested path': ([('package/dist/a', b'x'), ('package/dist/a/b', b'y')], 'cannot read package archive'),
+        }
+        for label, (members, message) in cases.items():
+            with self.subTest(label):
+                self._tree_archive_case(_tgz(members), message)
+
+    def test_a_symlink_member_in_a_tree_archive_is_refused(self):
+        self._tree_archive_case(_tgz(links=[('package/dist/index.js', '/etc/passwd')]), 'not a regular file')
 
 
 class BinaryVerificationTests(unittest.TestCase):
@@ -536,6 +651,7 @@ class ManagedEnvTests(unittest.TestCase):
             raise OSError('stop before any process starts')
 
         with mock.patch.object(mr, 'load_lock', return_value={'components': {}}), \
+                mock.patch.object(mr, '_verify_all', return_value=None), \
                 mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'), \
                 mock.patch.object(mr, '_read_secret', return_value='pw'), \
                 mock.patch.object(mr, '_role_models', side_effect=read_once), \
@@ -556,6 +672,7 @@ class ManagedEnvTests(unittest.TestCase):
 
         popen_stub = mock.Mock(side_effect=popen)
         patches = [mock.patch.object(mr, 'load_lock', return_value={'components': {}}),
+                   mock.patch.object(mr, '_verify_all', return_value=None),
                    mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'),
                    mock.patch.object(mr, '_read_secret', return_value='managed-secret-323'),
                    mock.patch.object(mr, '_role_models', return_value={}),

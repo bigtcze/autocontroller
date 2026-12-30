@@ -32,7 +32,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LOCK_NAME = 'runtime.lock.json'
-COMPONENTS = ('opencode', 'engram', 'ast-grep')
+COMPONENTS = ('opencode', 'engram', 'ast-grep', 'jsonc-parser', 'oh-my-opencode-slim')
+# Tree components are npm package tarballs (member `package`), installed as a whole directory. Their pin is the
+# installed tree, not one executable: binary_sha256 is _tree_digest() and binary_size the total bytes of its files.
+TREE_COMPONENTS = frozenset({'jsonc-parser', 'oh-my-opencode-slim'})
+# A tree's own packages, copied into its node_modules at install from the verified installed dependency. The OMO
+# server imports jsonc-parser statically (it is the only non-builtin static import in dist/server); its other
+# runtime dependencies are reached only through createRequire at run time and are not bundled.
+TREE_DEPENDENCIES = {'oh-my-opencode-slim': ('jsonc-parser',)}
+TREE_MEMBER = 'package'
+TREE_MEMBER_PREFIX = TREE_MEMBER + '/'
+NPM_URL_PREFIX = 'https://registry.npmjs.org/'
+MAX_TREE_BYTES = 64 * 1024 * 1024
 PLATFORM = 'linux-amd64'
 SCHEMA = 1
 HEX64 = re.compile(r'[0-9a-f]{64}')
@@ -148,10 +159,15 @@ def _check_component(name: str, comp, root: Path | None) -> dict:
     if not isinstance(asset, str) or not asset or '/' in asset or asset in ('.', '..'):
         _fail(f'{origin}: asset must be one plain file name')
     url = comp['url']
-    if not isinstance(url, str) or not url.startswith('https://github.com/') or '/releases/download/' not in url \
+    if name in TREE_COMPONENTS:
+        if asset != f'{name}-{version}.tgz' or url != f'{NPM_URL_PREFIX}{name}/-/{asset}':
+            _fail(f'{origin}: url must be the official npm tarball {NPM_URL_PREFIX}{name}/-/{name}-{version}.tgz')
+    elif not isinstance(url, str) or not url.startswith('https://github.com/') or '/releases/download/' not in url \
             or not url.endswith('/' + asset):
         _fail(f'{origin}: url must be a github.com release-download URL ending in the asset name')
     _safe_member(comp['member'], origin)
+    if (name in TREE_COMPONENTS) != (comp['member'] == TREE_MEMBER):
+        _fail(f'{origin}: member must be {TREE_MEMBER!r} for an npm package tree and the binary name otherwise')
     license_file = comp['license_file']
     if not isinstance(license_file, str) or not license_file.startswith('licenses/') \
             or '..' in license_file.split('/') or (root is not None and not (root / license_file).is_file()):
@@ -223,11 +239,86 @@ def _check_binary(component: str, comp: dict, path: Path, verify: bool) -> Path:
     return path
 
 
+def _tree_manifest(root: Path, *, hashes: bool) -> tuple[list[str], int]:
+    """(sorted manifest lines, total file bytes) of an installed npm tree.
+
+    One line per entry under root: `dir <rel>` for a directory and `file <sha256> <size> <rel>` for a regular file
+    (sha256 is `-` when hashes is False). A link, device or any other non-regular entry is refused, so the manifest
+    lists every file and directory that is there, and a missing, altered or extra entry changes it.
+    """
+    lines, total = [], 0
+
+    def unreadable(exc):
+        raise ManagedRuntimeError(f'cannot read installed tree {root}: {exc}') from exc
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=unreadable):
+        for name in dirs + files:
+            path = Path(current, name)
+            rel = path.relative_to(root).as_posix()
+            info = os.lstat(path)
+            if name in dirs and stat.S_ISDIR(info.st_mode):
+                lines.append(f'dir {rel}\n')
+            elif name in files and stat.S_ISREG(info.st_mode):
+                # One manifest line per entry: a newline in a name would make two entries read as one.
+                if '\n' in rel or '\r' in rel:
+                    _fail(f'installed tree has a file name with a line break: {path!r}')
+                total += info.st_size
+                digest = _sha256_file(path) if hashes else '-'
+                lines.append(f'file {digest} {info.st_size} {rel}\n')
+            else:
+                _fail(f'installed tree contains a link or a non-regular entry: {path}')
+    return sorted(lines), total
+
+
+def _tree_digest(lines: list[str]) -> str:
+    return hashlib.sha256(''.join(lines).encode('utf-8')).hexdigest()
+
+
+def _check_tree(component: str, comp: dict, path: Path, verify: bool) -> Path:
+    """An installed npm tree is the directory whose manifest matches the pin (binary_size, and with verify the digest)."""
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ManagedRuntimeError(f'{component} is not installed: {path}') from exc
+    if not stat.S_ISDIR(info.st_mode):
+        _fail(f'{component} package is not a regular directory: {path}')
+    lines, total = _tree_manifest(path, hashes=verify)
+    if total != comp['binary_size']:
+        _fail(f'{component} package has the wrong size: {path}')
+    if verify and _tree_digest(lines) != comp['binary_sha256']:
+        _fail(f'{component} package fails its pinned tree digest (a file is missing, altered or extra): {path}')
+    return path
+
+
+def _check_package(component: str, comp: dict, package: Path, *, verify: bool) -> Path:
+    """The installed form of one component: its executable, or the package directory of an npm tree."""
+    if component in TREE_COMPONENTS:
+        return _check_tree(component, comp, package, verify)
+    return _check_binary(component, comp, package / component, verify)
+
+
+def installed(component: str, root: Path = ROOT, *, verify: bool = False) -> Path:
+    """The installed form of a component (binary, or npm tree directory); verify checks its pinned digest."""
+    root = Path(root)
+    lock = load_lock(root)
+    return _check_package(component, _component_lock(lock, component, root), package_dir(component, root, lock),
+                          verify=verify)
+
+
+def _verify_all(root: Path) -> None:
+    """Every pinned component, installed and matching its digest; the launcher's gate before any start."""
+    for name in COMPONENTS:
+        if name in TREE_COMPONENTS:
+            installed(name, root, verify=True)
+        else:
+            binary(name, root, verify=True)
+
+
 def binary(component: str, root: Path = ROOT, *, verify: bool = False) -> Path:
     """The installed binary of a component; refuses anything but the exact pinned regular executable."""
-    root = Path(root)
-    comp = _component_lock(None, component, root)
-    return _check_binary(component, comp, package_dir(component, root, load_lock(root)) / component, verify)
+    if component in TREE_COMPONENTS:
+        _fail(f'{component} is an npm package tree, not a binary')
+    return installed(component, root, verify=verify)
 
 
 def _archive_bytes(comp: dict, archives: Path | None, download) -> bytes:
@@ -280,6 +371,69 @@ def _extract_member(data: bytes, comp: dict, dest: Path) -> None:
         raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
 
 
+def _tree_wanted(name: str, rel: str) -> bool:
+    """The npm tarball files a tree installs, per package. Nothing else is written; the tree digest covers what is kept.
+
+    oh-my-opencode-slim: package.json, dist/** and each bundled skill's SKILL.md, which the plugin reads at run time.
+    jsonc-parser: package.json and lib/** (its `main` is lib/umd/main.js; lib/** is its complete build output).
+    """
+    if rel == 'package.json':
+        return True
+    if name == 'jsonc-parser':
+        return rel.startswith('lib/')
+    if rel.startswith('dist/'):
+        return True
+    parts = rel.split('/')
+    return len(parts) == 4 and parts[:2] == ['src', 'skills'] and parts[3] == 'SKILL.md'
+
+
+def _extract_tree(name: str, data: bytes, dest: Path) -> None:
+    """Write the run-time files of an npm package tarball under dest (a new, empty directory).
+
+    Every member must be a regular file or a directory under the single `package/` prefix; a link, device, traversal,
+    absolute or backslash name, a duplicate, or an oversized member refuses the whole archive. Only the files
+    _tree_wanted names are written.
+    """
+    import io
+    seen: set[str] = set()
+    total = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+            for member in tar:
+                path = member.name[2:] if member.name.startswith('./') else member.name
+                if path == TREE_MEMBER and member.isdir():
+                    continue
+                if not path.startswith(TREE_MEMBER_PREFIX) or '\\' in path or path.startswith('/'):
+                    _fail(f'archive member is outside the package prefix: {member.name!r}')
+                rel = path[len(TREE_MEMBER_PREFIX):]
+                if any(part in ('', '.', '..') for part in rel.split('/')):
+                    _fail(f'archive member has an unsafe path: {member.name!r}')
+                if member.isdir():
+                    continue
+                if not member.isreg():
+                    _fail(f'archive member is not a regular file: {member.name!r}')
+                if rel in seen:
+                    _fail(f'duplicate archive member: {member.name!r}')
+                seen.add(rel)
+                if not _tree_wanted(name, rel):  # `name` is the component (the parameter), never the member
+                    continue
+                if member.size > MAX_MEMBER_BYTES:
+                    _fail(f'archive member is too large: {member.name!r}')
+                total += member.size
+                if total > MAX_TREE_BYTES:
+                    _fail('package tree exceeds its size limit')
+                handle = tar.extractfile(member)
+                if handle is None:
+                    _fail(f'unreadable archive member: {member.name!r}')
+                target = dest / rel
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with open(target, 'wb') as out:
+                    shutil.copyfileobj(handle, out, 1024 * 1024)
+                os.chmod(target, 0o600)
+    except (tarfile.TarError, EOFError, OSError) as exc:  # OSError: a member path that clashes with an earlier file
+        raise ManagedRuntimeError(f'cannot read package archive: {exc}') from exc
+
+
 def _extract_zip_member(data: bytes, comp: dict, dest: Path) -> None:
     """Write only the regular file named `member` from the zip; other members are ignored (same rules as tar)."""
     import io
@@ -302,14 +456,32 @@ def _extract_zip_member(data: bytes, comp: dict, dest: Path) -> None:
         raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
 
 
+def _install_tree(name: str, root: Path, lock: dict, data: bytes, target: Path, staging: Path) -> None:
+    """Build one npm tree in staging (the package directory, not yet final) and check it against its pin."""
+    comp = lock['components'][name]
+    _extract_tree(name, data, staging)
+    for dep in TREE_DEPENDENCIES.get(name, ()):
+        dep_dir = package_dir(dep, target, lock)
+        # The dependency is installed (and verified) before this tree: its files go under node_modules/<dep>.
+        _check_tree(dep, lock['components'][dep], dep_dir, verify=True)
+        shutil.copytree(dep_dir, staging / 'node_modules' / dep, symlinks=False)
+    if not (staging / 'package.json').is_file():
+        _fail(f'{name} package has no package.json')
+    shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+    lines, total = _tree_manifest(staging, hashes=True)
+    if total != comp['binary_size'] or _tree_digest(lines) != comp['binary_sha256']:
+        _fail(f'{name} package fails its pinned tree digest')
+
+
 def _install_component(name: str, root: Path, lock: dict, archives, download, target: Path) -> bool:
     """Install one pinned component under target/runtime; return False when an already-verified package is kept.
 
-    The lock and the license files come from root (the launcher's own tree); packages go under target.
+    The lock and the license files come from root (the launcher's own tree); packages go under target. A tree's
+    dependencies are installed first (listed earlier in COMPONENTS).
     """
     comp = lock['components'][name]
     try:
-        _check_binary(name, comp, package_dir(name, target, lock) / name, verify=True)
+        _check_package(name, comp, package_dir(name, target, lock), verify=True)
         return False
     except ManagedRuntimeError:
         pass
@@ -320,17 +492,23 @@ def _install_component(name: str, root: Path, lock: dict, archives, download, ta
     staging = Path(tempfile.mkdtemp(prefix='.stage-', dir=runtime_dir))
     try:
         os.chmod(staging, 0o700)
-        _extract_member(data, comp, staging / name)
-        os.chmod(staging / name, 0o700)
-        if _sha256_file(staging / name) != comp['binary_sha256']:
-            _fail(f'{name} binary fails its pinned SHA256')
-        shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+        if name in TREE_COMPONENTS:
+            build = staging / 'package'
+            build.mkdir(mode=0o700)
+            _install_tree(name, root, lock, data, target, build)
+        else:
+            _extract_member(data, comp, staging / name)
+            os.chmod(staging / name, 0o700)
+            if _sha256_file(staging / name) != comp['binary_sha256']:
+                _fail(f'{name} binary fails its pinned SHA256')
+            shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+            build = staging
         final = package_dir(name, target, lock)
         if final.is_dir() and not final.is_symlink():
             shutil.rmtree(final)
         elif final.is_symlink() or final.exists():
             final.unlink()
-        os.rename(staging, final)
+        os.rename(build, final)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return True
@@ -816,8 +994,7 @@ def serve(root: Path = ROOT) -> int:
     """Run the pinned OpenCode server on loopback with a per-runtime password until a signal stops it."""
     root = Path(root)
     lock = load_lock(root)
-    for name in COMPONENTS:
-        binary(name, root, verify=True)
+    _verify_all(root)
     base = state_dir(root)
     password = _read_secret(base)
     # NB7: one read of the role rows. The server is configured from these rows and roles_sha256 digests the same rows,
@@ -1104,8 +1281,7 @@ def _runtime_cli(argv: list[str], root: Path) -> int:
         return 0
     if args.command == 'verify':
         load_lock(root)
-        for name in COMPONENTS:
-            binary(name, root, verify=True)
+        _verify_all(root)
         print('verified: ' + ', '.join(COMPONENTS))
         return 0
     doc = _server_record(state_dir(root))

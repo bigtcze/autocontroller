@@ -56,6 +56,12 @@ license texts are in `licenses/`, and each installed package carries its
   `licenses/engram.txt`.
 - ast-grep 0.51.4 (https://github.com/ast-grep/ast-grep, tag `0.51.4`): MIT
   License, Copyright (c) 2022 Herrington Darkholme. See `licenses/ast-grep.txt`.
+- Oh My OpenCode Slim 3.0.9 (npm `oh-my-opencode-slim`, https://github.com/alvinunreal/oh-my-opencode-slim, tag
+  `v3.0.9`): MIT License, Copyright (c) 2025. See `licenses/oh-my-opencode-slim.txt`, byte-identical to the
+  package's `LICENSE`. Its run-time files are installed as a tree (see `docs/RUNTIME.md`, "Npm package trees").
+- jsonc-parser 3.3.1 (npm `jsonc-parser`, https://github.com/microsoft/node-jsonc-parser, tag `v3.3.1`): MIT
+  License, Copyright (c) Microsoft. See `licenses/jsonc-parser.txt`, copied byte for byte from the package's
+  `LICENSE.md`. It is installed offline inside the Oh My OpenCode Slim tree, which imports it.
 
 No third-party binaries are committed to this repository.
 
