@@ -916,6 +916,34 @@ describe('late recovery refreshes every query (#288 item 3)', () => {
   }, 25000);
 });
 
+describe('an errored status read is not the end of a wait (#288 third review)', () => {
+  it('views are refreshed when status returns ready, not when the status read fails', async () => {
+    let phase: 'starting' | 'errored' | 'ready' = 'starting';
+    const applied = { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' };
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => {
+        if (phase === 'errored') {
+          return apiError(500, 'internal_error');
+        }
+        return json(status(phase === 'ready' ? { apply: applied }
+          : { apply: applied, runtime: { live: false, health: 'unknown', unit: { state: 'activating' } } }));
+      },
+      'GET /api/v1/engram': () => json(HEALTHY_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    await screen.findByText(/Services are starting after Apply/);
+    phase = 'errored';
+    await screen.findByRole('button', { name: 'Read status again' }, { timeout: 8000 });
+    // Settings never polls, so another read of it can only come from the refresh.
+    const before = calls.filter((c) => c.key === 'GET /api/v1/settings').length;
+
+    phase = 'ready';
+    await userEvent.click(screen.getByRole('button', { name: 'Read status again' }));
+    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/settings').length).toBeGreaterThan(before), { timeout: 8000 });
+  }, 20000);
+});
+
 describe('startup failure copy names only the services (#288 item 8)', () => {
   it('a failed required unit is named once, with no hard-coded English "Failed:" detail', async () => {
     mockApi({

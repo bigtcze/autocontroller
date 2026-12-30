@@ -395,6 +395,24 @@ describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
     expect(restartRelevant(later, false, null)).toBe(true);
   });
 
+  it('a settled record stops the 2 s status polling even while its wait is still pending (item 3)', () => {
+    const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
+    expect(key).toBe('t-old');
+    expect(restartPending(status({ apply: APPLIED_OLD }), false, key)).toBe(false);
+    expect(restartPending(status({ apply: APPLIED_OLD }), false, null)).toBe(true);
+    // A settled record with a unit still running is a restart in progress: that still polls fast.
+    expect(restartPending(status({ apply: { ...APPLIED_OLD, unit: { state: 'activating' } } }), false, key)).toBe(true);
+  });
+
+  it('after every service is ready, the apply unit still running with applying keeps Memory waiting (item 1)', () => {
+    // lifecycle.lock is held until `applied` is written, so every service can be ready while Memory still answers 503.
+    const applying = status({
+      apply: { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    expect(startupWaiting(applying, 'healthy', false, 'memory_unavailable', null)).toBe(true);
+    expect(startupWaiting(applying, 'healthy', false, 'runtime_not_ready', null)).toBe(true);
+  });
+
   it('a settled record no longer keeps the bar polling Engram (rule 5)', () => {
     const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
     expect(restartRelevant(status({ apply: APPLIED_OLD }), false, key)).toBe(false);

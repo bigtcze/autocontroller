@@ -74,11 +74,15 @@ export function useRestartWait(code: string | null, onRetry?: () => Promise<unkn
       return undefined;
     }
     let current = true;
-    void Promise.resolve(recheckRef.current?.()).finally(() => {
-      if (current) {
-        setSettling(false);
-      }
-    });
+    // Twice: with no data, refetch() joins a request already in flight, which may have been refused before the services
+    // were ready. The second read starts after it. A page that loaded on the first one has unmounted this by then.
+    void Promise.resolve(recheckRef.current?.())
+      .then(() => (current ? recheckRef.current?.() : undefined))
+      .finally(() => {
+        if (current) {
+          setSettling(false);
+        }
+      });
     return () => {
       current = false;
     };

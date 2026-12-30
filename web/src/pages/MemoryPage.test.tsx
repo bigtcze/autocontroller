@@ -509,6 +509,9 @@ describe('Apply restart sequence on the Memory page never shows a red alert (#28
       { status: status(STOPPED, DOWN, { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' }), engram: STARTING_ENGRAM, memory: 'starting' },
       // 3. Services active but not ready (the controller is up, the runtime is not live yet).
       { status: status(RUNNING, DOWN, { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'activating' }, wait: 'pending' }), engram: STARTING_ENGRAM, memory: 'starting' },
+      // 3b. Every service is observed ready, but the apply unit still runs and the record is `applying`: the server holds
+      // lifecycle.lock until `applied` is written, so Memory still answers 503 (migration_pending). The wait holds.
+      { status: status(RUNNING, UP, { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'activating' }, wait: 'pending' }), engram: HEALTHY_ENGRAM, memory: 'starting' },
       // 4. `applied` with Engram still starting: the wait is pending, so the starting line.
       { status: status(RUNNING, UP, { record: { status: 'applied', message: 'Applied 1 change.', at: 't3' }, unit: { state: 'inactive' }, wait: 'pending' }), engram: STARTING_ENGRAM, memory: 'starting' },
       // 5. Engram healthy, the Memory response still held: the page keeps its waiting line, not an alert.

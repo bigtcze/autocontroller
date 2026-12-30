@@ -837,25 +837,28 @@ a recent record past that (up to 1 h), and nothing otherwise. The web never deci
   A required unit or Engram reporting `failed` is shown instead of waiting (see **Failed** below).
 - **Not ready** (`expired`, or a past-bound record): `Not ready: {{services}}.` names only the services observed not
   ready. It does not say a later problem came from Apply, and it offers **Read status again**, which re-reads status and
-  Engram. When a saved change still needs Apply, the line is skipped and Apply is offered.
+  Engram. It yields to a line with its own action: a saved change, a failed or interrupted apply, or no outcome. An apply
+  unit still running past the bound keeps showing **Applying all pending changes**.
 - **Ready:** once every required service is ready, the record is latched as settled for this session. A settled record
   never shows starting, failed or not ready again, and it stops the Engram poll.
 - **Recovery:** when a wait ends in ready, not ready or a failure, every query refreshes, so the views that waited load
-  without a reload. A new Apply starting does not refresh by itself.
+  without a reload. A new Apply starting or a failed status read does not refresh by itself.
 - **Failed:** a failed required service names the services that failed and offers **Retry Apply**. A failed apply record
   shows its message and **Retry Apply** in the Apply bar only; the views treat a `failed` record as idle. A running apply
-  unit outranks this line, so a Retry in progress is not shown as ignored.
+  unit outranks this line, so a Retry in progress is not shown as ignored. While a service is up but unhealthy, a change
+  saved within 300 s of Apply can show only the starting line until that bound passes.
 - **Interrupted:** a recorded apply whose unit is stopped shows its interrupted line and **Apply all pending changes**.
 - **Unknown Engram:** no answer, or an errored read, neither proves readiness nor reports a timeout.
 
 The bar polls status every 2 s only while a restart is pending: a launch in this tab, a running apply unit, or an
-`applying`/`applied` record whose wait is `pending`. Once the wait is `expired`, status uses the normal 15 s cadence.
+unsettled `applying`/`applied` record whose wait is `pending`. Once the wait is `expired`, status uses the normal 15 s cadence.
 Engram is read while a restart is relevant: the same cases, plus an `expired` `applied` record that is not yet settled.
 A settled record does not read Engram.
 
 A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` shows a waiting line
-instead of the error only while a restart is in progress: a launch in this tab, a starting view, or (after every service
-is ready) `runtime_not_ready` while the `applied` wait is pending. Any other error shows the normal error with **Retry**.
+instead of the error only while a restart is in progress: a launch in this tab, a running apply unit with a `pending`
+`applying` record (the lifecycle lock keeps Memory unavailable until `applied` is written), a starting view, or (after
+every service is ready) `runtime_not_ready` while the `applied` wait is pending. Any other error shows the normal error with **Retry**.
 The waiting line re-reads itself every 2 s, and a recheck never cancels a request still in flight.
 
 The waiting line holds across each recheck in the query layer. A startup 503 keeps its error while the refetch runs,
@@ -871,7 +874,8 @@ status only and never fetches, so it is safe before sign-in.
 A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
 apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is returned
 while the apply unit is loaded, or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an uninstall),
-so a second apply is never queued behind a running one. The lock is probed without waiting. An interrupted apply leaves
+so a second apply is never queued behind a running one. The lock is probed without waiting; if another operation takes
+it between that probe and the apply unit's start, the apply waits for it. An interrupted apply leaves
 the lock free, so Apply can be retried.
 
 - **Via CLI:** `autocontroller apply` (confirmation, or `--yes`). It refuses inside an agent session and runs under the

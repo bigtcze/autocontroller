@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { act, renderHook } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { useRestartWait } from './StateViews';
-import type { StatusResponse } from '../api/client';
+import { ApiError, type StatusResponse } from '../api/client';
 
 // A restart in progress: a startup 503 is a wait while the apply record says applying and the wait is pending.
 const RESTARTING = {
@@ -53,9 +53,43 @@ describe('useRestartWait keeps the waiting line until the falling-edge recheck s
     expect(rechecks).toBe(1);
     expect(result.current).toBe(true);
 
-    // The recheck settles: now the line clears, and it did not run again.
-    await act(async () => { finish(); await Promise.resolve(); await Promise.resolve(); });
+    // The first recheck may only have joined an older request: a second one starts after it, and the line holds.
+    await act(async () => { finish(); });
+    expect(rechecks).toBe(2);
+    expect(result.current).toBe(true);
+
+    await act(async () => { finish(); });
     expect(result.current).toBe(false);
-    expect(rechecks).toBe(1);
+    expect(rechecks).toBe(2);
+  });
+
+  it('a read refused before readiness and answered after it does not leave the query on its error', async () => {
+    const client = new QueryClient();
+    client.setQueryData(['status'], RESTARTING);
+    const refused = new ApiError(503, 'runtime_unavailable', 'x');
+    let ready = false;
+    let reads = 0;
+    let answerLate: () => void = () => undefined;
+    const read = () => {
+      reads += 1;
+      if (ready) {
+        return Promise.resolve('rows');
+      }
+      // The first read is refused at once; the second stays in flight until after readiness is seen.
+      return reads === 1 ? Promise.reject(refused)
+        : new Promise<string>((_resolve, reject) => { answerLate = () => reject(refused); });
+    };
+    const { result } = renderHook(() => {
+      const query = useQuery({ queryKey: ['late'], queryFn: read, retry: false });
+      useRestartWait('runtime_unavailable', () => query.refetch());
+      return query;
+    }, { wrapper: wrapperFor(client) });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    act(() => { void result.current.refetch(); });
+
+    ready = true;
+    await act(async () => { client.setQueryData(['status'], DONE); });
+    await act(async () => { answerLate(); });
+    await waitFor(() => expect(result.current.data).toBe('rows'));
   });
 });

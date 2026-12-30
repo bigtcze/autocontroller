@@ -430,7 +430,8 @@ export function restartRelevant(status: StatusResponse | undefined, launching: b
  * Whether the status should poll at the fast cadence: only while a restart is still pending. Once the server's wait
  * is `expired` (or no wait), the status goes back to the normal cadence; Engram stays on through restartRelevant.
  */
-export function restartPending(status: StatusResponse | undefined, launching: boolean): boolean {
+export function restartPending(status: StatusResponse | undefined, launching: boolean, settled: string | null = null):
+  boolean {
   if (launching) {
     return true;
   }
@@ -440,7 +441,7 @@ export function restartPending(status: StatusResponse | undefined, launching: bo
   if (RUNNING_UNIT_STATES.has(applyUnitState(status))) {
     return true;
   }
-  return applyWait(status) === 'pending';
+  return applyWait(status) === 'pending' && recordKey(status) !== settled;
 }
 
 /**
@@ -458,8 +459,10 @@ export function settledRecordKey(status: StatusResponse | undefined, engram: Eng
  * Whether a startup-class read failure (a 503 from a service) is an Apply restart the view should wait for, rather
  * than a normal error. Pure, and read from the cached status only: it never fetches.
  *
- * - Launching here: wait. Otherwise `starting` waits, and so does `ready` for `runtime_not_ready` while the `applied`
- *   record's wait is pending (the catalog is still loading after the restart). Everything else is a normal error.
+ * - Launching here: wait. So does a running apply unit whose `applying` record is inside its wait, even with every
+ *   service ready: the server holds its lifecycle lock until `applied` is written, and Memory answers 503 until then.
+ * - Otherwise `starting` waits, and so does `ready` for `runtime_not_ready` while the `applied` record's wait is pending
+ *   (the catalog is still loading after the restart). Everything else is a normal error.
  */
 export function startupWaiting(
   status: StatusResponse | undefined,
@@ -473,6 +476,10 @@ export function startupWaiting(
   }
   if (status === undefined) {
     return false;
+  }
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status)) && applyRecord(status)?.status === 'applying'
+    && applyWait(status) === 'pending') {
+    return true;
   }
   const view = startupView(status, engram, settled);
   if (view.kind === 'starting') {
