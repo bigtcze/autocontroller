@@ -266,16 +266,23 @@ describe('releases', () => {
   };
 
   it('shows the approval phrase and links, and offers no approve action', async () => {
-    const unknown = { ...RELEASE_ROW, project: 'other-project', decision: 'SOMETHING_NEW', release: { ...RELEASE_ROW.release, approval: null } };
-    mockApi({ 'GET /api/v1/releases': () => json({ releases: [RELEASE_ROW, unknown], available: true }) });
+    const unknown = { ...RELEASE_ROW, project: 'other-project', decision: 'SOMETHING_NEW', release: { ...RELEASE_ROW.release, approval: null, qualification: { sha: 'def5678', run_id: 556 } } };
+    const noDecision = { ...RELEASE_ROW, project: 'no-decision-project', decision: null, release: { ...RELEASE_ROW.release, approval: null, qualification: undefined } };
+    mockApi({ 'GET /api/v1/releases': () => json({ releases: [RELEASE_ROW, unknown, noDecision], available: true }) });
     renderApp(<ReleasesPage />, '/releases');
 
     expect(await screen.findByText('APPROVE v1.3.0 abc1234')).toBeTruthy();
     // A known decision code reads as a label; an unknown one stays as the backend sent it.
     expect(screen.getByText('Decision: Feature')).toBeTruthy();
     expect(screen.getByText('Decision: SOMETHING_NEW')).toBeTruthy();
+    // The row without a decision renders no decision line at all: only the two rows that have one.
+    expect(screen.getAllByText(/^Decision:/)).toHaveLength(2);
     expect(screen.getByRole('link', { name: 'Open coordinator issue' }).getAttribute('href')).toBe('https://github.com/example-owner/example-repo/issues/40');
-    expect(screen.getAllByRole('link', { name: 'Qualification run' })[0].getAttribute('href')).toBe('https://github.com/example-owner/example-repo/actions/runs/555');
+    // Each row links its own qualification run, in row order; the row without a run has no link.
+    expect(screen.getAllByRole('link', { name: 'Qualification run' }).map((link) => link.getAttribute('href'))).toEqual([
+      'https://github.com/example-owner/example-repo/actions/runs/555',
+      'https://github.com/example-owner/example-repo/actions/runs/556',
+    ]);
     expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
   });
 
