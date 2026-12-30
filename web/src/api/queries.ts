@@ -46,11 +46,10 @@ export const STARTUP_CODES = new Set(['runtime_unavailable', 'runtime_not_ready'
  * data.
  *
  * The hold belongs to one query key: `held` stores the key with the error, and it is used only for that same key. A
- * different key (another Memory filter or page, another session) never shows the previous key's error. A key that has
- * never errored has `errorUpdatedAt` 0 and nothing to hold.
+ * different key (another Memory filter or page, another session) never shows the previous key's error.
  */
 export function holdStartupError<T extends { error: unknown; isError: boolean; isPending: boolean; isFetching: boolean;
-  data: unknown; errorUpdatedAt: number }>(
+  data: unknown }>(
   result: T,
   queryKey: readonly unknown[],
   held: { current: { key: string; error: ApiError } | null },
@@ -65,13 +64,8 @@ export function holdStartupError<T extends { error: unknown; isError: boolean; i
     // The reset of a refetch for the same key: keep the held error on screen. `isPending` is false: no loader.
     return { ...result, error: kept.error, isError: true, isPending: false, isLoadingError: true };
   }
-  if (kept !== null && kept.key !== key) {
-    held.current = null;
-  }
-  if (!result.isFetching || result.data !== undefined || result.isError) {
-    // A success, a different error, or no refetch in progress: the hold ends.
-    held.current = null;
-  }
+  // Another key, a success, a different error, or no refetch in progress: the hold ends.
+  held.current = null;
   return result;
 }
 
@@ -79,8 +73,9 @@ export function holdStartupError<T extends { error: unknown; isError: boolean; i
  * The query's result with a startup error held across its recheck (see holdStartupError). Each read hook passes its
  * result and query key: the hook is not called inside a callback, and the hold is per key.
  */
-function useHeld<T extends { error: unknown; isError: boolean; isPending: boolean; isFetching: boolean; data: unknown;
-  errorUpdatedAt: number }>(result: T, queryKey: readonly unknown[]): T {
+function useHeld<T extends { error: unknown; isError: boolean; isPending: boolean; isFetching: boolean; data: unknown }>(
+  result: T, queryKey: readonly unknown[],
+): T {
   const held = useRef<{ key: string; error: ApiError } | null>(null);
   return holdStartupError(result, queryKey, held);
 }
