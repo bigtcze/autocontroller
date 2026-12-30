@@ -202,10 +202,11 @@ def generated_doc(role_rows: dict, operator: dict, default_model: str | None = N
         for key in ('temperature', 'skills'):
             if key in options:
                 entry[key] = options[key]
-        if role != 'orchestrator':
-            # A set `mcps` replaces OMO's default for the role, so the default is written with the controller's search.
-            # An operator `mcps` name is the operator's server, so `context7` here is assignable: DISABLED_MCPS only keeps
-            # OMO's remote copies off (see the live check in test_real_runtime_e2e).
+        # A set `mcps` replaces OMO's default for the role, so the controller's search is added to it. An operator `mcps`
+        # applies to any role, the orchestrator included; with none set, a subagent gets its OMO default plus the search,
+        # and the orchestrator keeps OMO's default (no key). An operator `mcps` name is the operator's server, so
+        # `context7` here is assignable: DISABLED_MCPS only keeps OMO's remote copies off (see test_real_runtime_e2e).
+        if 'mcps' in options or role != 'orchestrator':
             base = options['mcps'] if 'mcps' in options else OMO_DEFAULT_MCPS[role]
             entry['mcps'] = [*base, *(name for name in CONTROLLER_MCPS if name not in base)]
         agents[role] = entry

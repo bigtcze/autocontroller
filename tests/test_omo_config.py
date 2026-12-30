@@ -156,6 +156,16 @@ class GeneratedDocTests(unittest.TestCase):
     def test_the_orchestrator_keeps_the_omo_default_mcps(self):
         self.assertNotIn('mcps', oc.generated_doc({}, {})['agents']['orchestrator'])
 
+    def test_an_operator_mcps_list_for_the_orchestrator_reaches_the_generated_doc(self):
+        # Regression (issue #346): the orchestrator's `mcps` was dropped by a `role != 'orchestrator'` guard. The
+        # operator's list replaces OMO's default for it, and the controller's ast_grep is kept.
+        doc = oc.generated_doc({}, {'agents': {'orchestrator': {'mcps': ['exa']}}})
+        self.assertEqual(doc['agents']['orchestrator']['mcps'], ['exa', 'ast_grep'])
+        self.assertEqual(oc.generated_doc({}, {'agents': {'orchestrator': {'mcps': ['ast_grep']}}})
+                         ['agents']['orchestrator']['mcps'], ['ast_grep'], 'ast_grep is not repeated')
+        self.assertNotIn('mcps', oc.generated_doc({}, {'agents': {'orchestrator': {'temperature': 0.1}}})
+                         ['agents']['orchestrator'], 'no operator mcps: OMO default kept')
+
     def test_an_operator_mcps_list_replaces_the_default_and_keeps_the_controller_search(self):
         doc = oc.generated_doc({}, {'agents': {'fixer': {'mcps': ['exa']}, 'explorer': {'mcps': ['exa', 'ast_grep']}}})
         self.assertEqual(doc['agents']['fixer']['mcps'], ['exa', 'ast_grep'])
