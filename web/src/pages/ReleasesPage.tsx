@@ -39,6 +39,7 @@ const TYPE_LABEL = {
   MAINTENANCE: 'releases.typeMaintenance',
   HOTFIX: 'releases.typeHotfix',
   FEATURE: 'releases.typeFeature',
+  NO_RELEASE: 'releases.typeNone',
 } as const;
 
 /**
@@ -100,12 +101,18 @@ function ProjectReleases() {
   );
 }
 
+/** The label of a release type or decision code, or null for a code this console does not know. */
+function typeKey(code: string) {
+  return Object.hasOwn(TYPE_LABEL, code) ? TYPE_LABEL[code as keyof typeof TYPE_LABEL] : null;
+}
+
 const EMPTY_RELEASE: Release = { version_scope: [], notes: '', approval: null };
 
 function ReleaseDetails({ row, release }: { row: ReleaseRow; release: Release }) {
   const { t } = useTranslation();
   const repo = row.repo ?? '';
-  const typeLabel = release.type && release.type in TYPE_LABEL ? t(TYPE_LABEL[release.type as keyof typeof TYPE_LABEL]) : t('releases.typeNone');
+  const typeLabel = t(typeKey(release.type ?? '') ?? 'releases.typeNone');
+  const decisionKey = typeKey(row.decision ?? '');
   const qualificationRun = release.qualification?.run_id;
   const coordinatorUrl = release.number ? githubUrl(`https://github.com/${repo}/issues/${release.number}`) : undefined;
   const runUrl = qualificationRun ? githubUrl(`https://github.com/${repo}/actions/runs/${qualificationRun}`) : undefined;
@@ -120,7 +127,9 @@ function ReleaseDetails({ row, release }: { row: ReleaseRow; release: Release })
           </Group>
         ) : null}
       </Group>
-      <Text size="sm">{t('releases.decision', { decision: row.decision ?? '' })}</Text>
+      {row.decision ? (
+        <Text size="sm">{t('releases.decision', { decision: decisionKey ? t(decisionKey) : row.decision })}</Text>
+      ) : null}
       {release.tag || release.candidate || release.baseline || release.version_scope.length ? (
         <Facts>
           {release.tag ? <Fact label={t('releases.tag')}><Text size="sm" ff="monospace">{String(release.tag)}</Text></Fact> : null}

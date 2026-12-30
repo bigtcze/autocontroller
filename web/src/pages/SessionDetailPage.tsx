@@ -37,7 +37,7 @@ export function SessionDetailPage() {
     <Stack gap="lg">
       <PageHeader back={<Anchor component={Link} to="/sessions" size="sm">{t('sessions.backToList')}</Anchor>}
         title={data.session.title ?? data.session.id ?? t('sessions.detailTitle')} />
-      {live === 'paused' ? <Notice tone="warn">{t('sessions.paused')}</Notice> : null}
+      {live === 'paused' ? <Notice tone="warn">{t('sessions.pausedDetail')}</Notice> : null}
       {data.session.title_truncated ? <Notice tone="warn">{t('sessions.titleTruncated')}</Notice> : null}
       <SessionFacts session={data.session} t={t} association={[
         data.association === 'controller' ? t('sessions.associationController')
@@ -59,7 +59,7 @@ function SessionFacts({ session, association, t }: { session: SessionView; assoc
   const facts = sessionFacts(session);
   return (
     <Facts>
-      <Fact label={t('sessions.colOutcome')}><StatusBadge kind="session" value={sessionStatus(session)} /></Fact>
+      <Fact label={t('sessions.colStatus')}><StatusBadge kind="session" value={sessionStatus(session)} /></Fact>
       <Fact label={t('sessions.colRole')}><Text size="sm">{session.role ?? dash}</Text></Fact>
       <Fact label={t('sessions.colModel')}>
         <Text size="sm" ff="monospace">{facts.modelId ?? dash}</Text>

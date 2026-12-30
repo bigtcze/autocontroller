@@ -266,12 +266,16 @@ describe('releases', () => {
   };
 
   it('shows the approval phrase and links, and offers no approve action', async () => {
-    mockApi({ 'GET /api/v1/releases': () => json({ releases: [RELEASE_ROW], available: true }) });
+    const unknown = { ...RELEASE_ROW, project: 'other-project', decision: 'SOMETHING_NEW', release: { ...RELEASE_ROW.release, approval: null } };
+    mockApi({ 'GET /api/v1/releases': () => json({ releases: [RELEASE_ROW, unknown], available: true }) });
     renderApp(<ReleasesPage />, '/releases');
 
     expect(await screen.findByText('APPROVE v1.3.0 abc1234')).toBeTruthy();
+    // A known decision code reads as a label; an unknown one stays as the backend sent it.
+    expect(screen.getByText('Decision: Feature')).toBeTruthy();
+    expect(screen.getByText('Decision: SOMETHING_NEW')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'Open coordinator issue' }).getAttribute('href')).toBe('https://github.com/example-owner/example-repo/issues/40');
-    expect(screen.getByRole('link', { name: 'Qualification run' }).getAttribute('href')).toBe('https://github.com/example-owner/example-repo/actions/runs/555');
+    expect(screen.getAllByRole('link', { name: 'Qualification run' })[0].getAttribute('href')).toBe('https://github.com/example-owner/example-repo/actions/runs/555');
     expect(screen.queryByRole('button', { name: /approve/i })).toBeNull();
   });
 

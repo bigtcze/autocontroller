@@ -62,7 +62,7 @@ export function SessionsPage() {
                 <Table.Th>{t('sessions.colSession')}</Table.Th>
                 <Table.Th>{t('sessions.colRole')}</Table.Th>
                 <Table.Th>{t('sessions.colModel')}</Table.Th>
-                <Table.Th>{t('sessions.colOutcome')}</Table.Th>
+                <Table.Th>{t('sessions.colStatus')}</Table.Th>
                 <Table.Th>{t('sessions.colTiming')}</Table.Th>
                 <Table.Th>{t('sessions.colUsage')}</Table.Th>
                 <Table.Th>{t('sessions.colAssociation')}</Table.Th>

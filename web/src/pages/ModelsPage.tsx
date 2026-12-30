@@ -102,7 +102,7 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
           </Group>
 
           {visible.length === 0 ? <EmptyState message={t('models.empty')} /> : (
-            <Table.ScrollContainer minWidth={760}>
+            <Table.ScrollContainer minWidth={990}>
               <Table verticalSpacing="sm">
                 <Table.Thead>
                   <Table.Tr>

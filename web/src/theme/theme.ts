@@ -1,5 +1,5 @@
 import {
-  Alert, AppShell, Badge, createTheme, Drawer, Modal, MultiSelect, NumberInput, Paper, PasswordInput, Select, Table,
+  Alert, Anchor, AppShell, Badge, createTheme, Drawer, Modal, MultiSelect, NumberInput, Paper, PasswordInput, Select, Table,
   TextInput,
   type CSSVariablesResolver,
 } from '@mantine/core';
@@ -38,6 +38,8 @@ export const theme = createTheme({
   components: {
     // Notices stack above the page title, so they stay compact; their text is never shortened.
     Alert: Alert.extend({ styles: { root: { padding: '0.5rem 0.75rem' } } }),
+    // A link on its own line in a column keeps its text width, so its focus ring and click target do not span the row.
+    Anchor: Anchor.extend({ styles: { root: { width: 'fit-content' } } }),
     AppShell: AppShell.extend({ styles: { root: { '--app-shell-border-color': 'var(--ac-divider)' } } }),
     Badge: Badge.extend({
       defaultProps: { variant: 'light', radius: 'sm' },

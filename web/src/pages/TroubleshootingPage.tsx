@@ -9,7 +9,7 @@ import { useTroubleshooting } from '../api/queries';
 import { asDict, bool, num, text } from '../api/readers';
 import { recoveryResult, retryAttempt, sectionFailed } from '../api/troubleshootingView';
 import { ProjectState, StatusBadge, StatusLabel } from '../components/StatusBadge';
-import { PageHeader, Section } from '../components/PageLayout';
+import { localTime, PageHeader, Section } from '../components/PageLayout';
 import { Notice } from '../components/Notice';
 import { LoadingState } from '../components/StateViews';
 
@@ -208,7 +208,7 @@ function failureText(failure: Dict, t: TFunction): string {
   const stamp = text(failure.at);
   return t('troubleshooting.failureDetail', { kind: text(failure.kind) ?? t('troubleshooting.unknownValue'),
     message: text(failure.message) ?? t('troubleshooting.unknownValue') })
-    + (stamp ? t('troubleshooting.engramFailureAt', { time: stamp }) : '');
+    + (stamp ? t('troubleshooting.engramFailureAt', { time: localTime(stamp) }) : '');
 }
 
 /** The Engram retry state: "attempt N of M" while retrying, "Not retrying" when the backend reports null. */
@@ -286,7 +286,7 @@ function ProjectsSection({ section, t }: { section: unknown; t: TFunction }) {
                 const recoveryText = recovery === null || sectionFailed(recovery) ? t('troubleshooting.dataMissing')
                   : [recovery.pending === true ? t('troubleshooting.projectRecoveryPending') : null,
                     result ? t('troubleshooting.projectRecoveryResult', {
-                      status: result.status, time: result.at ?? t('troubleshooting.unknownValue'), message: result.message,
+                      status: result.status, time: result.at ? localTime(result.at) : t('troubleshooting.unknownValue'), message: result.message,
                     }) : t('troubleshooting.projectRecoveryNone')].filter(Boolean).join(t('troubleshooting.separator'));
                 return (
                   <Table.Tr key={`${name}-${index}`}>

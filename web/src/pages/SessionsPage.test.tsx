@@ -235,6 +235,9 @@ describe('Session detail', () => {
     const before = calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent').length;
     act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_grand' }));
     await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent').length).toBeGreaterThan(before));
+    // The paused notice speaks about this session, not about a list.
+    act(() => EventSourceStub.emit('session', { type: 'unavailable' }));
+    expect(await screen.findByText(/This session refreshes when it is back/)).toBeTruthy();
   });
 
   it('shows the PR association on the detail page', async () => {

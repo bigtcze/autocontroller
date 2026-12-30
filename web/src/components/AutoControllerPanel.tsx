@@ -83,15 +83,17 @@ export function AutoControllerPanel({ csrfToken }: { csrfToken: string | null })
   return (
     <Section title={t('autocontroller.title')}>
       <Stack gap="sm">
-        <Text size="xs" c="dimmed">{t('autocontroller.intro')}</Text>
+        <Text size="sm" c="dimmed">{t('autocontroller.intro')}</Text>
         {status.isError ? <Notice tone="warn">{t('autocontroller.pollingLost')}</Notice> : null}
 
         <Facts>
           <Fact label={t('autocontroller.installed')}>
-            <Text size="sm">{installedTag ?? t('autocontroller.notInstalled')}</Text>
+            <Text size="sm" ff={installedTag ? 'monospace' : undefined}>{installedTag ?? t('autocontroller.notInstalled')}</Text>
           </Fact>
           <Fact label={t('autocontroller.rollbackCandidate')}>
-            <Text size="sm">{rollback.available ? rollback.tag ?? '' : t('autocontroller.rollbackNone')}</Text>
+            <Text size="sm" ff={rollback.available ? 'monospace' : undefined}>
+              {rollback.available ? rollback.tag ?? '' : t('autocontroller.rollbackNone')}
+            </Text>
             <Text size="xs" c="dimmed">
               {status.data?.rollback && (status.data.rollback as { state_copy?: boolean }).state_copy
                 ? t('autocontroller.stateCopy')
