@@ -169,8 +169,13 @@ def read_operator(state: Path) -> dict:
     return validate_operator(doc)
 
 
-def generated_doc(role_rows: dict, operator: dict) -> dict:
-    """The effective OMO config: controller enforcement, role model/variant rows, then the validated operator settings."""
+def generated_doc(role_rows: dict, operator: dict, default_model: str | None = None) -> dict:
+    """The effective OMO config: controller enforcement, role model/variant rows, then the validated operator settings.
+
+    A role with no model row gets the managed default model (the managed config's top-level `model`) written as its
+    own `model`, with no variant. OMO would otherwise give an unset fixer the explorer's model (getModelForAgent), so
+    an upgraded install's fixer would silently change model (issue #346).
+    """
     doc: dict[str, Any] = {
         'autoUpdate': False,
         'marketplace': False,
@@ -190,6 +195,8 @@ def generated_doc(role_rows: dict, operator: dict) -> dict:
             entry['model'] = row['model']
             if row.get('variant') is not None:
                 entry['variant'] = row['variant']
+        elif default_model is not None:
+            entry['model'] = default_model
         options = operator_agents.get(role, {})
         for key in ('temperature', 'skills'):
             if key in options:
@@ -228,7 +235,7 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def write(config_dir: Path, role_rows: dict, operator: dict) -> None:
+def write(config_dir: Path, role_rows: dict, operator: dict, default_model: str | None = None) -> None:
     """Write the generated OMO config and append files into `config_dir`, removing anything else OMO would read.
 
     Removed: a `.jsonc` OMO config, every `<agent>.md` replacement prompt, and every `*_append.md` that is not one of
@@ -236,7 +243,7 @@ def write(config_dir: Path, role_rows: dict, operator: dict) -> None:
     """
     config_dir = Path(config_dir)
     # Validate and build the document first: a refused operator setting writes nothing.
-    text = json.dumps(generated_doc(role_rows, operator), indent=2, sort_keys=True) + '\n'
+    text = json.dumps(generated_doc(role_rows, operator, default_model), indent=2, sort_keys=True) + '\n'
     for name in STALE_CONFIG_NAMES:
         _remove(config_dir / name)
     prompts = config_dir / PROMPTS_DIR

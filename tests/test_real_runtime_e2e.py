@@ -360,15 +360,15 @@ class RoleModelMatrixTests(_Base):
         self.rt.assert_fixture_paths_only(self)
         return requests[0]['body']
 
-    def test_an_unset_fixer_takes_the_explorers_model_per_omo_and_no_variant(self):
-        # OMO 3.0.9 (server/index.js getModelForAgent): a fixer with no model override takes the explorer's model. The
-        # explorer's variant is NOT copied (OMO copies a variant only from an array-form model, which the generator never
-        # writes), so the fixer's request carries no reasoning_effort. The explorer row itself is unchanged.
+    def test_an_unset_fixer_uses_the_managed_default_not_the_explorers_model(self):
+        # Issue #346 letter A: OMO 3.0.9 would give an unset fixer the explorer's model (getModelForAgent). The generator
+        # writes the managed default for it, so the fixer keeps the default model with no variant, while the explorer row
+        # applies to the explorer alone.
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'),
                            'explorer': ('fixture/fixture-alt', 'low')})
         fixer = self._child_request('fixer', 'MX1')
-        self.assertEqual(fixer['model'], 'fixture-alt', 'OMO: the unset fixer inherits the explorer model')
-        self.assertNotIn('reasoning_effort', fixer, 'the explorer variant is not copied to the fixer')
+        self.assertEqual(fixer['model'], 'fixture', 'the managed default model, not the explorer model')
+        self.assertNotIn('reasoning_effort', fixer, 'no variant from the explorer row or the orchestrator')
 
     def test_an_operator_temperature_reaches_only_its_role_request(self):
         # Issue #346 slice 2: a per-role temperature from the operator settings is sent on that role's model request.
@@ -388,6 +388,29 @@ class RoleModelMatrixTests(_Base):
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
         fixer = self._child_request('fixer', 'MXS1')
         self.assertIn('simplify', json.dumps(fixer['messages']), 'the fixer prompt names its operator skill')
+
+    def test_a_hash_variant_managed_default_is_the_defaults_own_variant_not_an_inherited_one(self):
+        # Letter A, measured live: a managed default `provider/model#high` is split by OpenCode into model `model` and
+        # variant `high`, and the generated config carries it as the role's model string. The variant is the default's
+        # own, so an unset role sends it, and no other role's variant reaches it. The live verifier expects the same.
+        cfg = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(cfg.read_text(encoding='utf-8'))
+        doc['model'] = 'fixture/fixture-alt#high'
+        cfg.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'low')})
+        fixer = self._child_request('fixer', 'MXH1')
+        self.assertEqual(fixer['model'], 'fixture-alt')
+        self.assertEqual(fixer['reasoning_effort'], 'high', "the default's own #high variant, not the orchestrator's low")
+        self.assertEqual(verify_roles(self.rt), [], 'the live verifier expects the default and its own variant')
+
+    def test_a_plain_managed_default_sends_no_variant_to_an_unset_role(self):
+        # The control for the test above: a plain default with an orchestrator row that has a variant gives the unset
+        # fixer no variant at all.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        fixer = self._child_request('fixer', 'MXH2')
+        self.assertEqual(fixer['model'], 'fixture')
+        self.assertNotIn('reasoning_effort', fixer, 'no variant from the orchestrator row')
+        self.assertEqual(verify_roles(self.rt), [])
 
     def test_an_explorer_row_with_a_variant_applies_to_the_explorer(self):
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'),
@@ -431,7 +454,8 @@ def verify_roles(rt):
     definitions. Uses the same verifier the controller uses, reading through the production launcher."""
     import agent_roles
     import storage
-    expected = agent_roles.expected_roles(storage.read_role_models(rt.base / 'controller.db'))
+    default_model = managed_runtime.read_managed_config(rt.install_root)[1].get('model')
+    expected = agent_roles.expected_roles(storage.read_role_models(rt.base / 'controller.db'), default_model)
     read, query = _location_reader(rt)
     return agent_roles.verify_agents(read, query, expected)
 

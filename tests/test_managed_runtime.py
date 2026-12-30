@@ -635,8 +635,28 @@ class ManagedEnvTests(unittest.TestCase):
         agents = generated_omo(self.state)['agents']
         self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high',
                                             'permission': oc.ROLE_PERMISSIONS['oracle'], 'mcps': ['ast_grep']})
-        self.assertNotIn('model', agents['fixer'], 'an unset role has no model: OMO and the managed default decide')
+        self.assertNotIn('model', agents['fixer'], 'no managed default in this config: the role has no model key')
         self.assertNotIn('agent', json.loads(env['OPENCODE_CONFIG_CONTENT']).get('agent', {}).get('fixer', {}))
+
+    def test_an_unset_role_gets_the_managed_default_model_not_the_explorers(self):
+        # Issue #346 letter A: OMO gives an unset fixer the explorer's model; the generated config names the managed
+        # default for every role with no row, so an upgraded install's fixer keeps its default model.
+        db = self.base / 'controller.db'
+        storage.create_database(db, origin='fresh')
+        store = storage.Store(db)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.set_role_model('explorer', 'openai/gpt-5-mini', 'low')
+        mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)  # creates config/opencode.json on a fresh state
+        config = self.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['model'] = 'example-provider/default'
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
+        agents = generated_omo(self.state)['agents']
+        self.assertEqual(agents['explorer']['model'], 'openai/gpt-5-mini')
+        self.assertEqual(agents['fixer']['model'], 'example-provider/default', 'the managed default, not the explorer')
+        self.assertNotIn('variant', agents['fixer'], 'the default carries no variant')
 
     def test_roles_digest_describes_the_rows_the_server_is_configured_from(self):
         # NB7: the server's agents and the digest the web service compares both come from ONE set of rows. A row

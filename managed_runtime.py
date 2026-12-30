@@ -822,8 +822,9 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
     # OMO's generated config and append files (issue #346): the operator settings, the role rows and the controller's
     # enforcement. Written at every start, so a hand edit of the managed config dir cannot survive.
     omo = _omo_config()
+    default_model = _managed_default_model(root)
     try:
-        omo.write(config_dir, rows, omo.read_operator(base))
+        omo.write(config_dir, rows, omo.read_operator(base), default_model)
     except omo.OperatorSettingsError as exc:
         _fail(f'operator settings refused: {exc}')
     inline = {
@@ -868,6 +869,17 @@ def _agent_roles():
     """agent_roles and omo_config are imported lazily: `runtime install` runs from older trees that lack them."""
     import agent_roles
     return agent_roles
+
+
+def _managed_default_model(root: Path) -> str | None:
+    """The managed config's top-level `model` (the default an unset role uses), or None. `_check_config` read and
+    validated this file already, so an unreadable one never reaches here."""
+    try:
+        _raw, doc = read_managed_config(Path(root))
+    except ManagedRuntimeError:
+        return None
+    default = doc.get('model')
+    return default.strip() if isinstance(default, str) and default.strip() else None
 
 
 def _omo_config():

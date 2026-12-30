@@ -26,11 +26,21 @@ def payload_of(expected, role):
 
 
 class ExpectedRolesTests(unittest.TestCase):
-    def test_unset_roles_expect_no_model_or_variant(self):
+    def test_unset_roles_expect_no_model_without_a_managed_default(self):
         expected = expected_for()
         for role in ar.ROLES:
             self.assertNotIn('model', expected[role])
             self.assertNotIn('variant', expected[role])
+
+    def test_unset_roles_expect_the_managed_default_model_and_no_variant(self):
+        # Letter A: the managed default is what an unset role must resolve to, never another role's model or variant.
+        expected = ar.expected_roles({'explorer': {'model': 'openai/mini', 'variant': 'low'}}, 'example-provider/default')
+        self.assertEqual(expected['explorer'], {'mode': 'subagent', 'append': ar.APPEND_PROMPTS['explorer'],
+                                                'model': 'openai/mini', 'variant': 'low'})
+        self.assertEqual(expected['fixer']['model'], 'example-provider/default')
+        self.assertIsNone(expected['fixer']['variant'])
+        with self.assertRaises(ValueError):
+            ar.expected_roles({}, 'no-slash-default')
 
     def test_database_rows_set_model_and_variant_only_for_their_role(self):
         expected = expected_for({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'},

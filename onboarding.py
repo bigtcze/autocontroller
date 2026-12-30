@@ -167,7 +167,10 @@ def runtime_preflight(binary, directory=None, *, info=None):
     # The five live definitions at the project location must match the database-derived ones. Any mismatch,
     # missing role or unreachable server fails closed; nothing is started and no model is called.
     query='?location[directory]='+urllib.parse.quote(str(directory),safe='')
-    expected=agent_roles.expected_roles(storage.read_role_models(ROOT/'state'/storage.DB_NAME))
+    import managed_runtime
+    _raw, managed = managed_runtime.read_managed_config(ROOT)
+    default_model = managed.get('model') if isinstance(managed.get('model'), str) else None
+    expected=agent_roles.expected_roles(storage.read_role_models(ROOT/'state'/storage.DB_NAME), default_model)
     problems=agent_roles.verify_agents(lambda path: _api_get(binary,path), query, expected)
     if problems:
         raise ValueError('Native OpenCode agents do not match the controller roles: '+'; '.join(problems[:5])+'. '+RUNTIME_HINT)

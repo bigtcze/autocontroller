@@ -96,11 +96,13 @@ def unassigned_roles(role_models: dict, managed_doc: dict) -> list[str]:
     return [role for role in ROLES if not (role_models.get(role) or {}).get('model')]
 
 
-def expected_roles(role_models: dict) -> dict:
-    """What each role must resolve to: mode, the append text, and the stored model and variant when a row has a model.
+def expected_roles(role_models: dict, default_model: str | None = None) -> dict:
+    """What each role must resolve to: mode, the append text, and its model and variant.
 
-    A row with a model and no variant expects no variant, so an inherited variant is a mismatch. A role with no row, or
-    a row without a model, expects no model and no variant: OMO and the managed default decide.
+    A row with a model expects that model and its stored variant (none when the row has no variant, so an inherited
+    variant is a mismatch). A role with no model row expects the managed default model (`default_model`, the managed
+    config's top-level `model`) and no variant, which is what the generated config writes for it (omo_config.py).
+    With no default and no row the role expects no model: it is unassigned, and unassigned_roles reports it.
     Invalid stored values raise ValueError (storage refuses them first).
     """
     expected: dict[str, dict[str, Any]] = {}
@@ -111,11 +113,16 @@ def expected_roles(role_models: dict) -> dict:
         if model is not None:
             if not _MODEL_RE.fullmatch(model):
                 raise ValueError(f'invalid model for {role}: {model!r}')
-            want['model'] = model
             variant = row.get('variant')
             if variant is not None and not _VARIANT_RE.fullmatch(variant):
                 raise ValueError(f'invalid variant for {role}: {variant!r}')
+            want['model'] = model
             want['variant'] = variant
+        elif default_model is not None:
+            if not _MODEL_RE.fullmatch(default_model):
+                raise ValueError(f'invalid managed default model: {default_model!r}')
+            want['model'] = default_model
+            want['variant'] = None
         expected[role] = want
     return expected
 

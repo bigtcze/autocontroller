@@ -91,7 +91,19 @@ class GeneratedDocTests(unittest.TestCase):
         for role in agent_roles.ROLES:
             with self.subTest(role=role):
                 self.assertEqual(agents[role]['permission'], oc.ROLE_PERMISSIONS[role])
-                self.assertNotIn('model', agents[role], 'an unset role has no model: the managed default applies')
+                self.assertNotIn('model', agents[role], 'no managed default given: the role has no model key')
+
+    def test_an_unset_role_gets_the_managed_default_with_no_variant(self):
+        # OMO would give an unset fixer the explorer's model (getModelForAgent); the default is written for each role
+        # with no row, and a row's variant never reaches a role that has no row (issue #346 letter A).
+        rows = {'explorer': {'model': 'openai/mini', 'variant': 'low'}}
+        agents = oc.generated_doc(rows, {}, 'example-provider/default')['agents']
+        self.assertEqual(agents['explorer']['model'], 'openai/mini')
+        self.assertEqual(agents['explorer']['variant'], 'low')
+        for role in ('orchestrator', 'fixer', 'oracle', 'designer'):
+            with self.subTest(role=role):
+                self.assertEqual(agents[role]['model'], 'example-provider/default')
+                self.assertNotIn('variant', agents[role])
 
     def test_only_the_orchestrator_may_delegate_to_the_four_specialists_and_reach_its_children(self):
         perms = oc.ROLE_PERMISSIONS
