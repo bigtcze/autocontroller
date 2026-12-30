@@ -1,5 +1,5 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { acceptApply, markApplyNeeded, markIfPending, STAMP_KEY, currentSaveSeq } from './applyState';
+import { acceptApply, markApplyNeeded, markIfPending, restartingNow, STAMP_KEY, currentSaveSeq } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -160,12 +160,17 @@ export function useProjects(options: { refetchInterval?: number | false } = {}) 
   });
 }
 
-/** Engram is not part of the status snapshot, so it always polls. */
+/**
+ * Engram is not part of the status snapshot, so it always polls: every POLL_MS, or every LIVE_POLL_MS while an Apply
+ * restart is in progress, so Engram readiness shows promptly after Apply (#288).
+ */
 export function useEngram() {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: queryKeys.engram,
     queryFn: ({ signal }) => unwrap<EngramResponse>(api.GET('/api/v1/engram', { signal })),
-    refetchInterval: POLL_MS,
+    refetchInterval: () => (restartingNow(queryClient.getQueryData<StatusResponse>(queryKeys.status),
+      queryClient.isMutating({ mutationKey: ['apply'] }) > 0) ? LIVE_POLL_MS : POLL_MS),
     retry: 1,
   });
 }

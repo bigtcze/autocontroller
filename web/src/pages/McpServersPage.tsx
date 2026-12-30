@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { useMcp, useSaveMcp, useSession } from '../api/queries';
 import type { McpServer } from '../api/client';
 import { errorText } from '../api/errors';
-import { ErrorState, LoadingState } from '../components/StateViews';
+import { ErrorState, LoadingState, useRestartWait } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { McpServerList } from '../components/McpServerList';
 import { McpServerForm } from '../components/McpServerForm';
@@ -32,6 +32,8 @@ export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
   const theme = useMantineTheme();
   const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.sm})`);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // A runtime_error in a 200 answer during an Apply restart re-reads by itself until the runtime answers.
+  const runtimeWaiting = useRestartWait(Boolean(mcp.data?.runtime_error), () => void mcp.refetch());
 
   if (mcp.isPending) {
     return <LoadingState />;
@@ -97,7 +99,9 @@ export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
     <Stack gap="md">
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
       {toggleError ? <Notice tone="error">{toggleError}</Notice> : null}
-      <McpServerList servers={servers} selectedName={selectedName} runtimeError={mcp.data.runtime_error ?? null}
+      <McpServerList servers={servers} selectedName={selectedName}
+        runtimeError={mcp.data.runtime_error ? (runtimeWaiting ? null : mcp.data.runtime_error) : null}
+        runtimeStarting={runtimeWaiting}
         togglingName={toggle.isPending ? (toggle.variables?.name ?? null) : null}
         onSelect={(server) => { setSelectedName(server.name); setAdding(false); setNotice(null); setDrawerOpen(false); }}
         onToggle={onToggle} />

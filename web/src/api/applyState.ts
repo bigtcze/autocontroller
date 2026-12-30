@@ -1,5 +1,9 @@
-import { useQuery, type QueryClient } from '@tanstack/react-query';
+import { useCallback, useSyncExternalStore } from 'react';
+import { useIsMutating, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { StatusResponse } from './client';
+
+/** The status query key (same as queryKeys.status in queries.ts; kept here to avoid an import cycle). */
+const STATUS_KEY = ['status'] as const;
 
 /**
  * Apply intent of this signed-in session, held in the QueryClient cache (in memory; sign-out drops it). Two concerns,
@@ -261,4 +265,107 @@ function controllerSettled(status: StatusResponse): boolean {
   const runtime = status.runtime as { live?: unknown } | undefined;
   return controller?.running === true && runtime?.live === true
     && Object.values(status.pending).every((value) => value === false);
+}
+
+/** The server's wait state for the apply record (`apply.wait`): 'pending', 'expired', or null (no recent record). */
+function applyWait(status: StatusResponse): string | null {
+  const wait: unknown = (status.apply as { wait?: unknown } | undefined)?.wait;
+  return typeof wait === 'string' ? wait : null;
+}
+
+/**
+ * True while services restart after an Apply: this tab is launching one, the apply unit runs (until its wait expires),
+ * or a recent record says applying or applied. Pure; it never fetches, and the server bounds the wait.
+ */
+export function restartingNow(status: StatusResponse | undefined, launching: boolean): boolean {
+  if (launching) {
+    return true;
+  }
+  if (status === undefined) {
+    return false;
+  }
+  const wait = applyWait(status);
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status)) && wait !== 'expired') {
+    return true;
+  }
+  const state = applyRecord(status)?.status;
+  return wait === 'pending' && (state === 'applying' || state === 'applied');
+}
+
+export type StartupService = 'controller' | 'runtime' | 'engram';
+
+export type StartupView =
+  | { kind: 'idle' }
+  | { kind: 'starting'; waitingWork: boolean; notReady: StartupService[] }
+  | { kind: 'timedOut'; notReady: StartupService[] }
+  | { kind: 'failed'; notReady: StartupService[] }
+  | { kind: 'ready' };
+
+/**
+ * Where the services stand after an Apply, from one status snapshot and the Engram state. Only a recent apply record
+ * (`apply.wait` set) counts. Required: the controller unless its unit is inactive, the runtime unless its unit is
+ * inactive, and Engram whenever the controller is required. Ready needs positive evidence for each one. A required
+ * unit or Engram that failed is shown at once; otherwise a service still not ready is "starting" until the wait expires,
+ * then "timed out". `waitingWork` is true only when the status reports a drain while the apply runs.
+ */
+export function startupView(status: StatusResponse | undefined, engram: string | undefined): StartupView {
+  if (status === undefined) {
+    return { kind: 'idle' };
+  }
+  const controllerUnit = unitOf(status.controller);
+  const runtimeUnit = unitOf(status.runtime);
+  const controllerRequired = controllerUnit !== 'inactive';
+  const required: StartupService[] = [];
+  if (controllerRequired) required.push('controller');
+  if (runtimeUnit !== 'inactive') required.push('runtime');
+  if (controllerRequired) required.push('engram');
+
+  const controller = status.controller as { running?: unknown; health?: unknown };
+  const runtime = status.runtime as { live?: unknown; health?: unknown };
+  const ready: Record<StartupService, boolean> = {
+    controller: controller.running === true && controller.health === 'healthy',
+    runtime: runtime.live === true && runtime.health === 'healthy',
+    engram: engram === 'healthy',
+  };
+  const notReady = required.filter((service) => !ready[service]);
+  // A failure is shown at once, but only for a restart that is still in its wait window: an old failed unit with no
+  // recent record is not an Apply failure, so an idle system never shows one.
+  if (applyWait(status) === null) {
+    return { kind: 'idle' };
+  }
+  const failed = required.filter((service) => service === 'controller' ? controllerUnit === 'failed'
+    : service === 'runtime' ? runtimeUnit === 'failed' : engram === 'failed');
+  if (failed.length > 0) {
+    return { kind: 'failed', notReady: failed };
+  }
+  const applying = applyRecord(status)?.status === 'applying';
+  // Nothing is ready while the apply still runs: a controller stopped mid-apply reads inactive and must not drop out.
+  if (!applying && notReady.length === 0) {
+    return { kind: 'ready' };
+  }
+  if (applyWait(status) === 'expired') {
+    return { kind: 'timedOut', notReady: notReady.length > 0 ? notReady : required };
+  }
+  const drain = (status.drain as { requested?: unknown } | undefined)?.requested === true;
+  return { kind: 'starting', waitingWork: drain && applying, notReady: notReady.length > 0 ? notReady : required };
+}
+
+/**
+ * True while an Apply restart is in progress, from the cached status alone (never fetches; ErrorState is also shown
+ * before sign-in). Re-renders when the status or the Apply launch changes.
+ */
+export function useRestartingNow(): boolean {
+  const queryClient = useQueryClient();
+  const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
+  // A read-only subscription to the cache: no query is created, so nothing can write to the shared status key. The
+  // snapshot is a boolean, so a component re-renders only when the restart state changes, not on every status poll.
+  const subscribe = useCallback((notify: () => void) => queryClient.getQueryCache().subscribe(notify), [queryClient]);
+  return useSyncExternalStore(subscribe, () => restartingNow(
+    queryClient.getQueryData<StatusResponse>(STATUS_KEY), launching));
+}
+
+/** A service's systemd unit state from its status section, or 'unknown' when it could not be read. */
+function unitOf(section: unknown): string {
+  const state = (section as { unit?: { state?: unknown } } | undefined)?.unit?.state;
+  return typeof state === 'string' ? state : 'unknown';
 }

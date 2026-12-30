@@ -1,12 +1,13 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Box, Button, Group, Stack } from '@mantine/core';
 import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
 import {
-  adoptRunningApply, applyActive, applyView, clearCoveredSave, establishCover, recordKey, settleApply, useApplyIntent,
+  adoptRunningApply, applyView, clearCoveredSave, establishCover, recordKey, restartingNow, settleApply,
+  startupView, useApplyIntent, type StartupView,
 } from '../api/applyState';
-import { LIVE_POLL_MS, POLL_MS, useApply, useSession, useStatus } from '../api/queries';
+import { LIVE_POLL_MS, POLL_MS, useApply, useEngram, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
 
 const CoverContext = createContext<(covered: boolean) => void>(() => undefined);
@@ -49,10 +50,12 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   const queryClient = useQueryClient();
   const csrfToken = useSession().data?.csrf_token ?? null;
   const intent = useApplyIntent();
+  // Faster polling while the apply runs or the services are still starting after it, bounded by the server (#288).
   const status = useStatus({
-    refetchInterval: (data) => (data !== undefined ? (applyActive(data) ? LIVE_POLL_MS : POLL_MS)
+    refetchInterval: (data) => (data !== undefined ? (restartingNow(data, intent.launched) ? LIVE_POLL_MS : POLL_MS)
       : intent.launched ? LIVE_POLL_MS : POLL_MS),
   });
+  const engram = useEngram();
   const apply = useApply(csrfToken);
   const resetApply = apply.reset;
   // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too.
@@ -106,6 +109,20 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
     }
   }, [doneMessage, queryClient, t]);
 
+  // Services that were not ready after an Apply are ready now, or the wait ended (a recovery, or the record aged out):
+  // refresh every query, so the views that were waiting load by themselves, without a Retry or a reload.
+  const startup = startupView(snapshot, engram.data?.state);
+  const waiting = startup.kind === 'starting' || startup.kind === 'timedOut';
+  const wasWaiting = useRef(false);
+  useEffect(() => {
+    if (waiting) {
+      wasWaiting.current = true;
+    } else if (wasWaiting.current) {
+      wasWaiting.current = false;
+      void queryClient.invalidateQueries();
+    }
+  }, [waiting, queryClient]);
+
   // A "done" line is for the apply just finished. Once another prompt or problem is shown it is cleared, so it cannot
   // come back later. `idle` keeps it: the settled view after a success is idle by design.
   useEffect(() => {
@@ -130,8 +147,15 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
     apply.mutate({ baseline: recordKey(snapshot), seq: intent.seq });
   };
 
+  const services = (view: StartupView) => (view.kind === 'starting' || view.kind === 'timedOut' || view.kind === 'failed')
+    ? view.notReady.map((service) => t(`apply.service.${service}`)).join(', ') : '';
+  // The restart phases come first: a recorded apply that is still running, or services not yet ready, say what they wait for.
   const shown: Shown | null = status.isError ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }
-    : busy ? { tone: 'info', text: t('apply.running'), action: null }
+    : startup.kind === 'failed' ? { tone: 'error', text: t('apply.startFailed', { services: services(startup) }), action: 'apply', label: t('apply.retry') }
+      : startup.kind === 'timedOut' ? { tone: 'warn', text: t('apply.timedOut', { services: services(startup) }), action: 'reread' }
+        : startup.kind === 'starting' ? { tone: 'info', text: startup.waitingWork ? t('apply.waitingWork')
+          : t('apply.starting', { services: services(startup) }), action: null }
+          : busy ? { tone: 'info', text: t('apply.running'), action: null }
       : view.kind === 'needed' ? { tone: 'warn', text: t('apply.needed'), action: 'apply', label: t('apply.button') }
         : view.kind === 'failed' ? { tone: 'error', text: t('apply.failed', { detail: view.message }), action: 'apply', label: t('apply.retry') }
           : view.kind === 'noOutcome' ? { tone: 'warn', text: t('apply.noOutcome'), action: 'apply', label: t('apply.retry') }

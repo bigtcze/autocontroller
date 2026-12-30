@@ -501,6 +501,30 @@ class RuntimeHealthTest(unittest.TestCase):
             self.assertEqual(mgmt._runtime_health(Path("/x"), {"url": "http://127.0.0.1:9"}), "healthy")
 
 
+class ApplyWaitTest(unittest.TestCase):
+    """apply.wait (#288): the server's bound on how long the web waits after an Apply, from the record's own `at`."""
+
+    def record(self, status, age, at=NOW):
+        return {"status": status, "message": "m", "at": at - age}
+
+    def test_applying_waits_inside_its_bound_then_expires_then_has_no_wait(self):
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 600), NOW), "pending")
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 601), NOW), "expired")
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 3600), NOW), "expired")
+        self.assertIsNone(mgmt._apply_wait(self.record("applying", 3601), NOW))
+
+    def test_applied_waits_for_its_services_for_a_shorter_bound(self):
+        self.assertEqual(mgmt._apply_wait(self.record("applied", 300), NOW), "pending")
+        self.assertEqual(mgmt._apply_wait(self.record("applied", 301), NOW), "expired")
+
+    def test_failed_missing_malformed_or_future_records_have_no_wait(self):
+        self.assertIsNone(mgmt._apply_wait(self.record("failed", 1), NOW))
+        self.assertIsNone(mgmt._apply_wait(None, NOW))
+        self.assertIsNone(mgmt._apply_wait({"status": "applying", "message": "m", "at": "t1"}, NOW))
+        self.assertIsNone(mgmt._apply_wait({"status": "applying", "message": "m", "at": True}, NOW))
+        self.assertIsNone(mgmt._apply_wait(self.record("applying", -5), NOW))
+
+
 class StatusViewTest(unittest.TestCase):
     """management.status wiring: health and last_restart reach the response, and a failed query stays unknown."""
 

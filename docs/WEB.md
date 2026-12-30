@@ -827,6 +827,29 @@ snapshot, not from the click alone:
 - **Unknown:** the status read failed or the unit state is unreadable. The bar says the state cannot be confirmed and
   offers **Read status again**. It never reports success, and it does not launch without a status snapshot.
 
+**Restart phases (#288).** While the services restart after Apply, the bar says what it waits for, from the same
+snapshot, so a reload restores it. The server sends `apply.wait` with the status: `pending` while the record is inside
+its bound (`applying` for 600 s, `applied` for 300 s, measured by the server clock from the record's `at`), `expired`
+for a recent record past its bound (up to 1 h), and nothing otherwise (no record, an old one, a failed one). The web
+never decides the bound itself.
+
+- **Waiting for work:** the controller is draining (`drain.requested`) while the apply runs.
+- **Starting:** the required services are not yet positively ready. The controller (unless its unit is `inactive`) must
+  report running and healthy, the runtime (unless its unit is `inactive`) live and healthy, and Engram (whenever the
+  controller is required) `healthy`. A cleared flag, a missing status, or an accepted Apply does not count as ready.
+  The bar names the services still starting. Engram and the status poll every 2 s while this lasts.
+- **Ready:** once every required service is ready, the bar refreshes all queries, so the views that waited load without
+  a Retry or a reload.
+- **Timed out:** the wait expired with a service still not ready. The bar names the services and offers
+  **Read status again**. It does not spin indefinitely.
+- **Failed:** a required unit or Engram reports `failed` during the wait. It is shown at once, with the service and the
+  recorded failure, and **Retry Apply**.
+
+A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` during a restart shows a
+waiting line instead of the error, and re-reads itself every 2 s until the service answers. Any other error, a failed
+Apply, or a restart past its wait shows the normal error with **Retry**, unchanged. The same check reads the cached
+status only and never fetches, so it is safe before sign-in.
+
 A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
 apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is returned
 while the apply unit is loaded, or while `lifecycle.lock` is held (a CLI apply, an update, a rollback or an uninstall),

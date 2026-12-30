@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { App } from '../App';
 import { MemoryPage } from './MemoryPage';
 import { apiError, json, lastQueryClient, mockApi, pickOption, renderApp, type RecordedCall } from '../test/render';
 
@@ -183,6 +184,68 @@ describe('Memory page', () => {
     // The retained rows must not stay on screen. "Confirmed" still appears once as the status filter's own option, so
     // the row title is the check for the rows, not the word.
     expect(screen.queryByText('Record 1')).toBeNull();
+  });
+
+  it('during an Apply restart, shows a waiting line (not an error) and loads by itself once Engram is ready (#288)', async () => {
+    // Navigating to Memory while Engram starts: the memory store answers 503 until the restart finishes.
+    let ready = false;
+    const restarting = (engram: 'starting' | 'healthy') => json({
+      version: '1.2.3',
+      controller: { running: ready, health: ready ? 'healthy' : 'unknown', unit: { state: ready ? 'active' : 'activating' } },
+      runtime: { live: ready, health: ready ? 'healthy' : 'unknown', unit: { state: ready ? 'active' : 'activating' } },
+      web: { unit: { state: 'active' } },
+      drain: { requested: false },
+      pending: { config: false, roles: false, providers: false },
+      apply: {
+        record: { status: 'applied', message: 'Applied 1 change.', at: 't2' },
+        unit: { state: 'inactive' },
+        wait: ready ? null : 'pending',
+      },
+      projects: {},
+      engram: engram,
+    });
+    const { calls } = mockApi({
+      'GET /api/v1/session': () => json(SESSION),
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/status': () => restarting(ready ? 'healthy' : 'starting'),
+      'GET /api/v1/engram': () => json({ state: ready ? 'healthy' : 'starting', problems: [], notes: [], evidence: 'current' }),
+      'GET /api/v1/memory': () => (ready ? json(listPage(1, 25, 3)) : apiError(503, 'memory_unavailable')),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: ready }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByText(/The memory store is starting after Apply/)).toBeTruthy();
+    // It is a waiting line, not the error alert, and the page keeps its heading.
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('heading', { name: 'Memory' })).toBeTruthy();
+
+    ready = true;
+    // The memory list recovers without a Retry: it is re-read until it answers.
+    expect(await screen.findByText('Record 1', {}, { timeout: 8000 })).toBeTruthy();
+    expect(requests(calls, 'GET /api/v1/memory').length).toBeGreaterThan(1);
+  }, 15000);
+
+  it('does not mask an unrelated Memory error during an Apply restart', async () => {
+    // The restart is under way (the apply unit runs), but this failure is not a startup 503: it is a real error.
+    memoryRoutes({
+      'GET /api/v1/memory': () => apiError(500, 'internal'),
+      'GET /api/v1/status': () => json({
+        version: '1.2.3',
+        controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'activating' } },
+        web: { unit: { state: 'active' } },
+        drain: { requested: false },
+        pending: { config: false, roles: false, providers: false },
+        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+        projects: {},
+      }),
+    });
+    renderApp(<MemoryPage />, '/memory');
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(screen.queryByText(/is starting after Apply/)).toBeNull();
   });
 
   it('shows the unavailable state with retry while the filters and heading stay on screen', async () => {

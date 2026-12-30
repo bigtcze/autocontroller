@@ -9,7 +9,7 @@ import type { TFunction } from 'i18next';
 import { useProjects, useSessionList } from '../api/queries';
 import { useSessionLive } from '../api/sessionLive';
 import { githubUrl } from '../api/githubUrl';
-import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
+import { EmptyState, ErrorState, LoadingState, useStartupWait } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { PageHeader } from '../components/PageLayout';
 import { StatusBadge, StatusLabel } from '../components/StatusBadge';
@@ -33,6 +33,8 @@ export function SessionsPage() {
   const pages = list.data?.pages ?? [];
   const items = pages.flatMap((page) => page.items);
   const runtimeDown = list.error instanceof ApiError && list.error.code === 'runtime_unavailable';
+  // During an Apply restart the runtime-down notice is a wait: it re-reads by itself until the runtime answers.
+  const waiting = useStartupWait(list.error, () => void list.refetch());
 
   return (
     <Stack gap="lg">
@@ -50,7 +52,8 @@ export function SessionsPage() {
         onChange={(value) => setProject(value)} />
 
       {list.isPending ? <LoadingState /> : null}
-      {runtimeDown ? <Notice tone="error">{t('sessions.runtimeDown')}</Notice> : null}
+      {runtimeDown && waiting ? <Notice tone="info">{t('restart.runtimeStarting')}</Notice> : null}
+      {runtimeDown && !waiting ? <Notice tone="error">{t('sessions.runtimeDown')}</Notice> : null}
       {list.isError && !runtimeDown ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : null}
 
       {list.data && items.length === 0 ? <EmptyState message={t('sessions.empty')} /> : null}

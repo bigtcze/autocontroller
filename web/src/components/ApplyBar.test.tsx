@@ -464,3 +464,133 @@ describe('app-wide Apply bar', () => {
     expect(screen.queryByText(/^Applied\. Applied 1 change\.$/)).toBeNull();
   }, 15000);
 });
+
+/**
+ * A snapshot in the middle of an Apply restart: the apply record and unit say so, the server's wait bound is `wait`,
+ * and the services are as given (the default is a controller and runtime that are starting, not yet healthy).
+ */
+function restarting(options: {
+  record?: { status: 'applying' | 'applied' | 'failed'; message: string; at: string };
+  unit?: string;
+  wait?: 'pending' | 'expired' | null;
+  controller?: Record<string, unknown>;
+  runtime?: Record<string, unknown>;
+  drain?: boolean;
+} = {}) {
+  return status({
+    controller: options.controller ?? { running: false, health: 'unknown', unit: { state: 'activating' } },
+    runtime: options.runtime ?? { live: false, health: 'unknown', unit: { state: 'activating' } },
+    drain: { requested: options.drain ?? false },
+    apply: {
+      record: options.record ?? { status: 'applying', message: 'applying', at: 't1' },
+      unit: { state: options.unit ?? 'activating' },
+      wait: options.wait === undefined ? 'pending' : options.wait,
+    },
+  });
+}
+
+const STARTING_ENGRAM = { state: 'starting', problems: [], notes: [], evidence: 'current' };
+const HEALTHY_ENGRAM = { state: 'healthy', problems: [], notes: [], evidence: 'current' };
+
+describe('restart after Apply (#288)', () => {
+  it('shows a persistent progress line after a reload, from the server snapshot alone', async () => {
+    // A fresh page: no launch in this tab, the apply unit runs. The bar restores the progress from the snapshot.
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting()) });
+    renderApp(<App />, '/projects');
+    // The restart is shown as the services it waits for: the status line says so, with no failure alert.
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says it waits for running work while a drain is requested and the apply runs', async () => {
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting({ drain: true })) });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/waiting for running work to finish/i)).toBeTruthy();
+  });
+
+  it('names the services still starting, as a waiting line and not a failure, while the wait is pending', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive' })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services are starting after Apply: the controller, the AI runtime, Engram memory/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows the timeout with the services not ready and a recheck, not a spinner, once the wait expired', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive', wait: 'expired' })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services did not become ready in time: the controller, the AI runtime, Engram memory/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Read status again' })).toBeTruthy();
+  });
+
+  it('shows a real startup failure at once, naming the failed service, with a retry', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({
+        record: { status: 'failed', message: 'The controller did not start.', at: 't2' },
+        unit: 'inactive',
+        controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+      })),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/A required service failed to start after Apply: the controller/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
+  });
+
+  it('recovers by itself: when the services become ready the bar clears and every query refreshes, with no Retry', async () => {
+    let ready = false;
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(ready
+        ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' } })
+        : restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive' })),
+      'GET /api/v1/engram': () => json(ready ? HEALTHY_ENGRAM : STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    const before = calls.filter((c) => c.key === 'GET /api/v1/projects').length;
+
+    ready = true;
+    await waitFor(() => expect(screen.queryByText(/Services are starting after Apply/)).toBeNull(), { timeout: 8000 });
+    // Once the services are ready every query is refreshed, so the projects read happens again without any user action.
+    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(before));
+  }, 15000);
+
+  it('does not wait for intentionally stopped services: controller and runtime inactive means nothing is awaited', async () => {
+    // The services were stopped on purpose: their units are inactive, so no readiness is required and no wait shows.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy();
+    // No wait is awaited for the stopped services, so no starting line (and no failure) shows.
+    expect(screen.queryByText(/Services are starting after Apply/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not mask an unrelated error during Apply: a read that fails for another reason is shown as its own error', async () => {
+    // The projects list is an ordinary read: its 500 is a real error, and the restart does not turn it into a wait.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting()),
+      'GET /api/v1/projects': () => apiError(500, 'internal'),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/loads by itself when it is ready/)).toBeNull();
+  });
+});
