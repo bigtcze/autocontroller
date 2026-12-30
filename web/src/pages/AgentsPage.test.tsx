@@ -287,6 +287,70 @@ describe('AI Agents OMO settings (issue #346)', () => {
     expect(calls.some((c) => c.key === 'PUT /api/v1/roles/oracle')).toBe(false);
   });
 
+  it('an unrelated save leaves every stored value as it was, including an empty mcps list and a zero', async () => {
+    // A stored `mcps: []` (no servers but ast_grep) and `temperature: 0` are valid. Saving an unrelated change must not
+    // drop them: a dropped `mcps` key gives the role OMO's default servers, and a dropped zero is a different value.
+    const stored = {
+      agents: {
+        fixer: { mcps: [] },
+        oracle: { temperature: 0 },
+      },
+      disabled_hooks: [],
+      disabled_skills: ['x'],
+      questionTimeoutMs: 0,
+    };
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'GET /api/v1/omo-effective': () => json({ ...EFFECTIVE, pending: false }),
+      'GET /api/v1/omo-settings': () => json({ settings: stored, present: true, problem: null, revision: OMO_REVISION }),
+      'PUT /api/v1/omo-settings': () => json(OMO_SAVED),
+    });
+    const section = await screen.findByRole('region', { name: 'OMO agent settings' });
+    await within(section).findByRole('button', { name: 'Save settings' });
+    // An unrelated edit: the explorer's skills. Nothing stored for the other roles is touched.
+    const explorer = within(section).getByRole('group', { name: 'Explorer' });
+    await userEvent.type(within(explorer).getByRole('textbox', { name: 'Skills' }), 'docs');
+    await userEvent.click(within(section).getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/omo-settings')).toBe(true));
+    const put = calls.find((c) => c.key === 'PUT /api/v1/omo-settings')!;
+    const body = JSON.parse(String(put.body)) as { settings: Record<string, unknown> };
+    const agents = body.settings.agents as Record<string, Record<string, unknown>>;
+    expect(agents.fixer).toEqual({ mcps: [] });
+    expect(agents.oracle).toEqual({ temperature: 0 });
+    expect(agents.explorer).toEqual({ skills: ['docs'] });
+    expect(body.settings.questionTimeoutMs).toBe(0);
+    expect(body.settings.disabled_skills).toEqual(['x']);
+    expect(body.settings.disabled_hooks).toBeUndefined();
+  });
+
+  it('shows a stored empty mcps list as none, and an absent one as OMO default', async () => {
+    renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'GET /api/v1/omo-effective': () => json({
+        ...EFFECTIVE, pending: false,
+        roles: { ...EFFECTIVE.roles, fixer: { ...EFFECTIVE.roles.fixer, mcps: [], temperature: 0 },
+          designer: { ...EFFECTIVE.roles.designer, mcps: null } },
+      }),
+      'GET /api/v1/omo-settings': () => json({ settings: { agents: { fixer: { mcps: [] } } }, present: true, problem: null,
+        revision: OMO_REVISION }),
+      'PUT /api/v1/omo-settings': () => json(OMO_SAVED),
+    });
+    const section = await screen.findByRole('region', { name: 'OMO agent settings' });
+    await within(section).findByRole('button', { name: 'Save settings' });
+    // The MCP column is the last cell of each role's row in the effective table.
+    const fixer = within(section).getByRole('row', { name: /Fixer/ });
+    const fixerCells = within(fixer).getAllByRole('cell');
+    expect(fixerCells[fixerCells.length - 1].textContent).toBe('none');
+    expect(fixerCells[3].textContent).toBe('0');
+    const designer = within(section).getByRole('row', { name: /Designer/ });
+    const designerCells = within(designer).getAllByRole('cell');
+    expect(designerCells[designerCells.length - 1].textContent).toBe('OMO default');
+  });
+
   it('does not offer a save until the stored document has loaded, so an early click cannot erase it', async () => {
     // Item 1: while the settings load, the editor is replaced by a loading state; nothing can be sent.
     const { calls } = renderAgents({
