@@ -1173,6 +1173,93 @@ class ServerEnvironmentTests(_Base):
         self.rt.assert_fixture_paths_only(self)
 
 
+class OmoTreeGateTests(unittest.TestCase):
+    """Issue #346 item 7: a missing or tampered oh-my-opencode-slim tree, or an inactive plugin, fails closed before any
+    paid run. The OMO tree is copied into the temp install root (default_state=True), so the checkout's runtime/ is
+    never written; a checkout-rooted runtime would be a symlink into the checkout."""
+
+    OMO = 'oh-my-opencode-slim-3.0.9-4d4c1cff63d0'
+
+    def setUp(self):
+        rr.require_real_runtime(self)
+        self.rt = rr.RealRuntime(self, default_state=True)
+
+    def _own_trees(self):
+        """Replace the install root's runtime/ symlink with a directory holding private copies of the npm trees.
+
+        Both tree components are copied: a symlinked tree is refused by the pinned-tree check, so the copy is the only
+        way to test a tree that is really there. Every other pinned component stays a symlink into the checkout.
+        """
+        runtime = self.rt.install_root / 'runtime'
+        self.assertTrue(runtime.is_symlink(), 'the install root runtime/ is the checkout symlink before the copy')
+        runtime.unlink()
+        runtime.mkdir()
+        trees = {Path(rr.mr.package_dir(name, rr.ROOT)).name for name in rr.mr.TREE_COMPONENTS}
+        for child in (rr.ROOT / 'runtime').iterdir():
+            if child.name in trees:
+                shutil.copytree(child, runtime / child.name, symlinks=False)
+            else:
+                (runtime / child.name).symlink_to(child)
+        return runtime / self.OMO
+
+    def _assert_refused_before_any_request(self, result, message):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertIn('Reinstall the pinned runtime', result.stderr, 'the refusal names the remedy')
+        self.assertEqual(self.rt.fixture.agent_requests(), [], 'no model request before the refusal')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_a_same_size_tampered_omo_file_refuses_a_standalone_run_before_any_request(self):
+        tree = self._own_trees()
+        target = tree / 'dist' / 'index.js'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        result = self.rt.launcher('run', '--standalone', '--format', 'json', '--agent', 'orchestrator', 'hi')
+        self._assert_refused_before_any_request(result, 'tree digest')
+
+    def test_a_missing_omo_file_refuses_a_standalone_run_before_any_request(self):
+        tree = self._own_trees()
+        (tree / 'package.json').unlink()
+        result = self.rt.launcher('run', '--standalone', '--format', 'json', '--agent', 'orchestrator', 'hi')
+        self._assert_refused_before_any_request(result, self.OMO)
+
+    def test_an_extra_omo_file_refuses_a_managed_run_before_any_server_or_request(self):
+        # The managed run refuses on the OMO tree before it looks for a server, so no server is started here.
+        tree = self._own_trees()
+        (tree / 'dist' / 'injected.js').write_bytes(b'injected\n')
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', 'hi')
+        self._assert_refused_before_any_request(result, self.OMO)
+
+    def test_a_tampered_omo_tree_refuses_serve_before_the_server_starts(self):
+        tree = self._own_trees()
+        (tree / 'dist' / 'index.js').write_bytes(b'Q' * (tree / 'dist' / 'index.js').stat().st_size)
+        with self.assertRaises(AssertionError) as caught:
+            self.rt.start()
+        self.assertIn('tree digest', str(caught.exception))
+        self.assertFalse((self.rt.state / 'server.json').exists(), 'no server record is written')
+        # The refused launcher exited 1 by design and has no running server: nothing to stop on cleanup.
+        self.assertEqual(self.rt.server.wait(timeout=30), 1, 'serve refuses with exit 1')
+        self.rt.server = None
+
+    def test_an_inactive_or_non_exact_omo_plugin_is_not_the_one_the_probe_admits(self):
+        # The probe admits OMO only by its exact id, exact tree and active state (opencode_probe). The live /api/plugin
+        # must show it active at exactly the tree the probe checks, so a lookalike or inactive OMO cannot pass.
+        self.rt.start()
+        read, query = _location_reader(self.rt)
+        plugins = []
+        deadline = time.monotonic() + rr.TIMEOUT
+        while time.monotonic() < deadline:
+            plugins = read(f'/api/plugin{query}') or []
+            if any(p.get('id') == 'oh-my-opencode-slim' for p in plugins):
+                break
+            time.sleep(0.2)
+        omo = [p for p in plugins if p.get('id') == 'oh-my-opencode-slim']
+        self.assertEqual(len(omo), 1, 'OMO is listed exactly once by the live server')
+        self.assertEqual(omo[0]['state'], {'status': 'active'}, 'OMO is active, not failed or disabled')
+        self.assertEqual(omo[0]['source'],
+                         {'type': 'local', 'path': str(self.rt.install_root / 'runtime' / self.OMO)})
+        self.assertEqual(self.rt.fixture.agent_requests(), [], 'the plugin check makes no model request')
+
+
 class DefaultStateTests(unittest.TestCase):
     """Serve WITHOUT AUTOCONTROLLER_RUNTIME_STATE in the caller env (default <root>/state/runtime) still
     gives tool commands the caller's HOME and non-credential variables."""

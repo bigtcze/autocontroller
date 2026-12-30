@@ -1242,6 +1242,19 @@ def _refuse_while_transition_pending(argv: list[str], root: Path) -> None:
         raise ManagedRuntimeError(str(exc)) from exc
 
 
+def _verify_omo_tree(root: Path) -> None:
+    """The agent roles plugin (issue #346) must be the exact pinned tree before any client run or API call.
+
+    `serve` verifies every pinned component, but a `run` (including --standalone, which has no server) loads the tree
+    through managed_env without a digest check. A missing or altered tree refuses here, before any model request.
+    """
+    try:
+        installed(OMO_COMPONENT, root, verify=True)
+    except ManagedRuntimeError as exc:
+        _fail(f'{exc}. Reinstall the pinned runtime: python3 managed_runtime.py runtime fetch --out DIR && '
+              'python3 managed_runtime.py runtime install --archives DIR')
+
+
 def _passthrough(argv: list[str], root: Path) -> int:
     """Exec the pinned OpenCode binary; this returns only for refusals (exec never returns on success)."""
     head = argv[0] if argv else ''
@@ -1249,6 +1262,7 @@ def _passthrough(argv: list[str], root: Path) -> int:
         print(f'managed runtime: `{head}` is not available through the managed launcher', file=sys.stderr)
         return 2
     _refuse_while_transition_pending(argv, root)
+    _verify_omo_tree(root)
     opencode = str(binary('opencode', root))
     if head == 'run':
         # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.

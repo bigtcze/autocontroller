@@ -377,6 +377,14 @@ class TreeVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(mr.ManagedRuntimeError, 'link or a non-regular'):
             mr.installed('oh-my-opencode-slim', self.root, verify=True)
 
+    def test_the_run_gate_passes_the_intact_omo_tree_and_refuses_a_same_size_edit(self):
+        # Issue #346 item 7: `run` (including --standalone) verifies the OMO tree before any client passthrough.
+        mr._verify_omo_tree(self.root)
+        target = self.tree / 'dist' / 'index.js'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'tree digest.*Reinstall the pinned runtime'):
+            mr._verify_omo_tree(self.root)
+
     def test_a_tampered_jsonc_parser_package_fails_its_own_pin(self):
         # Same length, different bytes: only the tree digest can catch it.
         target = mr.package_dir('jsonc-parser', self.root) / 'package.json'
