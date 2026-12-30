@@ -87,11 +87,11 @@ export const LIVE_POLL_MS = 2_000;
 
 /** The first-run state. Setup is needed before login; it never requires a session. */
 export function useSetupState() {
-  return useHeld(useQuery({
+  return useQuery({
     queryKey: queryKeys.setup,
     queryFn: ({ signal }) => unwrap<SetupState>(api.GET('/api/v1/setup', { signal })),
     retry: false,
-  }), queryKeys.setup);
+  });
 }
 
 /**
@@ -216,14 +216,14 @@ export function useProjects(options: { refetchInterval?: number | false } = {}) 
  */
 export function useEngram(options: { enabled?: boolean } = {}) {
   const queryClient = useQueryClient();
-  return useHeld(useQuery({
+  return useQuery({
     queryKey: queryKeys.engram,
     queryFn: ({ signal }) => unwrap<EngramResponse>(api.GET('/api/v1/engram', { signal })),
     enabled: options.enabled ?? true,
     refetchInterval: () => (restartRelevant(queryClient.getQueryData<StatusResponse>(queryKeys.status),
       queryClient.isMutating({ mutationKey: ['apply'] }) > 0, settledFrom(queryClient)) ? LIVE_POLL_MS : POLL_MS),
     retry: 1,
-  }), queryKeys.engram);
+  });
 }
 
 export function useRuntime() {
@@ -520,11 +520,11 @@ export function useDeleteProviderModel(providerId: string, csrfToken: string | n
 }
 
 export function useRoles() {
-  return useHeld(useQuery({
+  return useQuery({
     queryKey: queryKeys.roles,
     queryFn: ({ signal }) => unwrap<RolesResponse>(api.GET('/api/v1/roles', { signal })),
     retry: false,
-  }), queryKeys.roles);
+  });
 }
 
 /** Saves one role (PUT {model, variant}). The server checks the model against the catalog and the variant against it. */

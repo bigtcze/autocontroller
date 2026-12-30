@@ -179,8 +179,9 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   };
 
   const serviceNames = (services: StartupService[]) => services.map((service) => t(`apply.service.${service}`)).join(', ');
-  const names = startup.kind === 'starting' || startup.kind === 'notReady' || startup.kind === 'failed'
-    ? serviceNames(startup.notReady) : '';
+  // A failure names only the services that failed, not the ones still starting beside them.
+  const names = startup.kind === 'failed' ? serviceNames(startup.failed)
+    : startup.kind === 'starting' || startup.kind === 'notReady' ? serviceNames(startup.notReady) : '';
   // The one line, in priority order: an unreadable status, the restart phases (a failed service, services still
   // starting, services not ready once the wait ended), then this tab's own apply state, then the saved-change prompt.
   let shown: Shown | null = null;

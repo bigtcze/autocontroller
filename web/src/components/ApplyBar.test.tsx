@@ -626,7 +626,7 @@ describe('restart edge cases (#288)', () => {
     renderApp(<App />, '/projects');
     expect(await screen.findByText(/outcome is not recorded/)).toBeTruthy();
     expect(screen.queryByText(/Services are starting/)).toBeNull();
-    expect(screen.queryByText(/did not become ready/)).toBeNull();
+    expect(screen.queryByText(/Not ready:/)).toBeNull();
   });
 
   it('a unit that is failed before a new apply starts is not reported as a failure after Apply', async () => {
@@ -677,26 +677,27 @@ describe('restart edge cases (#288)', () => {
     // readiness or timeout claim is made about services whose Engram state was never observed.
     await waitFor(() => expect(lastQueryClient()?.getQueryData(['status'])).toBeDefined(), { timeout: 5000 });
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
-    expect(screen.queryByText(/Services did not become ready in time/)).toBeNull();
-    expect(screen.queryByText(/Services are ready/)).toBeNull();
+    expect(screen.queryByText(/Not ready:/)).toBeNull();
+    expect(lastQueryClient()?.getQueryData<{ settled: string | null }>(['apply', 'intent'])?.settled ?? null).toBeNull();
   });
 
   it('a retained healthy Engram value after an errored read is not readiness', async () => {
     let engramOk = true;
+    let servicesReady = false;
+    const record = { status: 'applied', message: 'Applied 1 change.', at: 't2' } as const;
     mockApi({
       ...SIGNED_IN,
-      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive' })),
+      'GET /api/v1/status': () => json(restarting({ ...(servicesReady ? HEALTHY_SERVICES : {}), record, unit: 'inactive' })),
       'GET /api/v1/engram': () => (engramOk ? json(HEALTHY_ENGRAM) : apiError(500, 'internal')),
     });
     renderApp(<App />, '/projects');
-    expect(await screen.findByText(/Services are starting after Apply|did not become ready/, {}, { timeout: 5000 })).toBeTruthy();
+    await screen.findByText(/Services are starting after Apply: the controller, the AI runtime\./, {}, { timeout: 5000 });
     engramOk = false;
-    await act(async () => {
-      await lastQueryClient()?.refetchQueries({ queryKey: ['engram'] });
-    });
-    // The errored read is unknown: the waiting line is not replaced by a readiness claim.
-    expect(screen.queryByText(/Services are ready/)).toBeNull();
-    expect(screen.getByText(/Services are starting after Apply|did not become ready/)).toBeTruthy();
+    await act(async () => { await lastQueryClient()?.refetchQueries({ queryKey: ['engram'] }); });
+    servicesReady = true;
+    await act(async () => { await lastQueryClient()?.refetchQueries({ queryKey: ['status'] }); });
+    // The other services are ready, but the errored read leaves Engram unknown: it is still waited for.
+    expect(await screen.findByText(/Services are starting after Apply: Engram memory\./)).toBeTruthy();
   });
 
   it('a failed apply record names its recorded message', async () => {
@@ -959,8 +960,25 @@ describe('startup failure copy names only the services (#288)', () => {
     });
     renderApp(<App />, '/projects');
     // The apply unit has stopped (the real post-failure state): the failure line shows, and a running unit would not.
+    // Engram is still starting: once it has answered, it must not be named as failed.
+    await waitFor(() => expect(lastQueryClient()?.getQueryData(['engram'])).toBeDefined(), { timeout: 5000 });
     expect(await screen.findByText(/A required service failed to start after Apply: the controller\./)).toBeTruthy();
     expect(screen.queryByText(/Failed: /)).toBeNull();
-    expect(screen.queryByText(/controller, the controller/)).toBeNull();
+  });
+
+  it('a failed Engram is named alone, not with a runtime that is only still starting', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({
+        controller: HEALTHY_SERVICES.controller,
+        runtime: { live: false, health: 'unknown', unit: { state: 'active' } },
+        record: { status: 'applied', message: 'Applied 1 change.', at: 't2' },
+        unit: 'inactive',
+        wait: 'pending',
+      })),
+      'GET /api/v1/engram': () => json({ ...STARTING_ENGRAM, state: 'failed' }),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/A required service failed to start after Apply: Engram memory\./)).toBeTruthy();
   });
 });
