@@ -337,8 +337,8 @@ export function engramObservation(query: { isSuccess: boolean; data?: { state: s
  *
  * - A `failed` record is `idle`: applyView shows its message and Retry. Views never wait for it.
  * - `applying` (the new record is written before any service stops, so a running unit with an older record never
- *   reaches here as `applying`): only with a unit running or unknown. `pending` is `starting`. Past its wait, or with the
- *   unit stopped, it is `notReady` when something is observed not ready, else `idle`.
+ *   reaches here as `applying`): only with a unit running or unknown. `pending` is `starting`; past its wait it is
+ *   `notReady` when something is observed not ready, else `idle`. With the unit stopped it is `idle`.
  * - `applied` (not settled): `pending` is `starting`, or `failed` when a required unit or Engram reports failed. `expired`
  *   is `notReady` when observed not ready, else `idle`. `null` (past the server's window) is `idle`.
  * - Every required service is observed ready: `ready`. Once an `applied` record has been seen this way it is settled,
@@ -472,7 +472,7 @@ export function settledRecordKey(status: StatusResponse | undefined, engram: Eng
  *
  * - Launching here: wait. So does a running apply unit whose `applying` record is inside its wait, even with every
  *   service ready: the server holds its lifecycle lock until `applied` is written, and Memory answers 503 until then.
- * - Otherwise `starting` waits, and so does `ready` for `runtime_not_ready` while the `applied` record's wait is pending
+ * - Otherwise `starting` waits (for `memory_unavailable` only while the controller or Engram is awaited), and so does `ready` for `runtime_not_ready` while the `applied` record's wait is pending
  *   (the catalog is still loading after the restart). Everything else is a normal error.
  */
 export function startupWaiting(
@@ -494,7 +494,10 @@ export function startupWaiting(
   }
   const view = startupView(status, engram, settled);
   if (view.kind === 'starting') {
-    return true;
+    // Memory is served by Engram under the controller: with neither awaited, its error is its own. A running apply unit
+    // may hold the lifecycle lock, which also makes Memory unavailable.
+    return code !== 'memory_unavailable' || RUNNING_UNIT_STATES.has(applyUnitState(status))
+      || view.notReady.some((service) => service === 'engram' || service === 'controller');
   }
   return view.kind === 'ready' && code === 'runtime_not_ready' && applyWait(status) === 'pending'
     && applyRecord(status)?.status === 'applied';

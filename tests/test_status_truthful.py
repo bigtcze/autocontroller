@@ -564,6 +564,35 @@ class StatusViewTest(unittest.TestCase):
         ):
             return mgmt.status(self.root, now=now)
 
+    def test_a_record_written_during_the_status_read_still_has_its_wait(self):
+        # #288: the clock must be read after the record, or a record written during the unit reads has a negative age.
+        ticks = [NOW]
+
+        def clock():
+            return ticks[0]
+
+        def unit_read(*_args, **_kwargs):
+            ticks[0] += 1
+            (self.root / "state" / "apply.json").write_text(
+                json.dumps({"schema": 1, "status": "applying", "message": "applying", "at": ticks[0]})
+            )
+            return {"ActiveState": "active", "SubState": "running", "MainPID": 1, "NRestarts": 0}
+
+        with (
+            mock.patch.object(mgmt.time, "time", side_effect=clock),
+            mock.patch.object(mgmt, "unit_state", side_effect=unit_read),
+            mock.patch.object(mgmt, "_runtime_record", return_value=None),
+            mock.patch.object(mgmt, "projects", return_value=[]),
+            mock.patch.object(mgmt, "pending_changes", return_value={}),
+            mock.patch.object(mgmt, "_providers_now", return_value={}),
+            mock.patch("lifecycle.controller_running", return_value=False),
+            mock.patch("lifecycle.installed_version", return_value="2.0.0"),
+            mock.patch.object(mgmt, "config_digest", return_value="x"),
+            mock.patch.object(mgmt, "roles_digest", return_value="x"),
+        ):
+            doc = mgmt.status(self.root)
+        self.assertEqual(doc["apply"]["wait"], "pending")
+
     def test_active_unit_with_unresponsive_runtime_reports_unhealthy(self):
         record = {"url": "http://127.0.0.1:9", "password": "pw"}
         active = {"ActiveState": "active", "SubState": "running", "MainPID": 9, "NRestarts": 0}

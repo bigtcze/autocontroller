@@ -290,6 +290,20 @@ describe('startupWaiting: what the views wait for (#288)', () => {
   const HEALTHY = { running: true, health: 'healthy', unit: { state: 'active' } };
   const RUNTIME_OK = { live: true, health: 'healthy', unit: { state: 'active' } };
 
+  it('after a runtime-only apply, the memory store is not awaited: its own error shows', () => {
+    const stopped = { running: false, health: 'unknown', unit: { state: 'inactive' } };
+    const after = (restarted: string[], unit = 'inactive') => restart({
+      record: { ...RECENT, restarted } as typeof RECENT, unit, wait: 'pending', controller: stopped,
+      runtime: { live: false, health: 'unknown', unit: { state: 'active' } },
+    });
+    expect(startupView(after(['runtime']), 'healthy')).toEqual({ kind: 'starting', notReady: ['runtime'] });
+    expect(startupWaiting(after(['runtime']), 'other', false, 'memory_unavailable')).toBe(false);
+    expect(startupWaiting(after(['runtime']), 'healthy', false, 'memory_unavailable')).toBe(false);
+    expect(startupWaiting(after(['runtime']), 'other', false, 'runtime_unavailable')).toBe(true);
+    // While the apply unit still runs, the lifecycle lock makes Memory answer 503: it waits.
+    expect(startupWaiting(after(['runtime'], 'activating'), 'other', false, 'memory_unavailable')).toBe(true);
+  });
+
   it('after applied, a failed Engram is a real failure: views do not wait (not "starting")', () => {
     const snap = restart({ record: RECENT, wait: 'pending' });
     expect(startupWaiting(snap, 'failed', false, 'memory_unavailable')).toBe(false);

@@ -861,7 +861,8 @@ A settled record does not read Engram.
 A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` shows a waiting line
 instead of the error only while a restart is in progress: a launch in this tab, a running apply unit with a `pending`
 `applying` record (the lifecycle lock keeps Memory unavailable until `applied` is written), a starting view, or (after
-every service is ready) `runtime_not_ready` while the `applied` wait is pending. Any other error shows the normal error with **Retry**.
+every service is ready) `runtime_not_ready` while the `applied` wait is pending. After the apply unit has stopped, a
+starting view covers `memory_unavailable` only while the controller or Engram is still awaited. Any other error shows the normal error with **Retry**.
 The waiting line re-reads itself every 2 s, and a recheck never cancels a request still in flight.
 
 The waiting line holds across each recheck in the query layer. A startup 503 keeps its error while the refetch runs,

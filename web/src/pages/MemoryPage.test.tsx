@@ -231,6 +231,13 @@ describe('Memory page', () => {
   it('does not mask an unrelated Memory error during an Apply restart', async () => {
     // The restart is under way (the apply unit runs), but this failure is not a startup 503: it is a real error.
     memoryRoutes({
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: false }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+      'GET /api/v1/engram': () => json({ state: 'starting', problems: [], notes: [], evidence: 'current' }),
       'GET /api/v1/memory': () => apiError(500, 'internal'),
       'GET /api/v1/status': () => json({
         version: '1.2.3',
@@ -243,9 +250,11 @@ describe('Memory page', () => {
         projects: {},
       }),
     });
-    renderApp(<MemoryPage />, '/memory');
-    expect(await screen.findByRole('button', { name: 'Retry' })).toBeTruthy();
-    expect(screen.queryByText(/is starting after Apply/)).toBeNull();
+    renderApp(<App />, '/memory');
+    // The bar shows the restart is under way; the page still shows its own error.
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Retry' }, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/The memory store is starting after Apply/)).toBeNull();
   });
 
   it('shows the unavailable state with retry while the filters and heading stay on screen', async () => {
@@ -324,7 +333,7 @@ describe('a real failure is not waited for (#288)', () => {
         apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't-now' }, unit: { state: 'inactive' }, wait: 'pending' },
         projects: {},
       }),
-      'GET /api/v1/memory': () => apiError(503, 'runtime_unavailable'),
+      'GET /api/v1/memory': () => apiError(503, 'memory_unavailable'),
     });
     renderApp(<App />, '/memory');
     expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();

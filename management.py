@@ -749,7 +749,6 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
     import managed_runtime
     import lifecycle
     import storage
-    now = time.time() if now is None else now
     controller = _controller_marker(install_root)
     runtime = _runtime_record(install_root)
     units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME),
@@ -759,6 +758,8 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
                               _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
     # A failed apply records its raw failure text, so the record is redacted at this read boundary.
     apply_record = _scrub_value(_json_file(install_root / 'state' / 'apply.json'), _runtime_secrets(install_root))
+    # Read after the record: one written during the reads above would otherwise look like the future and get no wait.
+    now = time.time() if now is None else now
     summary = {}
     # One overall time budget for every project's activity probe in this read; it is not multiplied per project.
     # The troubleshooting document passes its own deadline so its sections share one budget.
