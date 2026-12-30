@@ -60,34 +60,30 @@ export function useRestartWait(code: string | null, onRetry?: () => Promise<unkn
   useRecheckWhile(waiting, onRetry);
   // When the wait ends (the services report ready), the page still holds the old 503 until one more read answers. That
   // read runs at once, and the waiting line stays until it settles, so the page never flashes its error in between.
+  const [previous, setPrevious] = useState(waiting);
   const [settling, setSettling] = useState(false);
-  // Set in render on the falling edge, so the same paint that drops the wait still shows the waiting line.
-  const wasWaiting = useRef(false);
-  const fell = wasWaiting.current && !waiting;
-  wasWaiting.current = waiting;
+  // State adjusted during render (not in an effect), so the paint that drops the wait still shows the waiting line.
+  if (previous !== waiting) {
+    setPrevious(waiting);
+    setSettling(previous);
+  }
   const recheckRef = useRef(onRetry);
   recheckRef.current = onRetry;
-  // The settle is not cancelled when `fell` flips back on the next render: only an unmount stops the state update.
-  const mounted = useRef(true);
   useEffect(() => {
-    // Set again on every mount: StrictMode runs mount, unmount and mount again in development.
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-  useEffect(() => {
-    if (!fell) {
-      return;
+    if (!settling) {
+      return undefined;
     }
-    setSettling(true);
+    let current = true;
     void Promise.resolve(recheckRef.current?.()).finally(() => {
-      if (mounted.current) {
+      if (current) {
         setSettling(false);
       }
     });
-  }, [fell]);
-  return waiting || fell || settling;
+    return () => {
+      current = false;
+    };
+  }, [settling]);
+  return waiting || settling;
 }
 
 /** The startup wait for a read's error: a runtime or memory 503 that clears once the service is ready. */

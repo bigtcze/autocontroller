@@ -884,12 +884,13 @@ describe('late recovery refreshes every query (#288 item 3)', () => {
     });
     renderApp(<App />, '/projects');
     expect(await screen.findByText(/Not ready:/)).toBeTruthy();
-    const before = calls.filter((c) => c.key === 'GET /api/v1/projects').length;
+    // Settings never polls, so another read of it can only come from the refresh.
+    const before = calls.filter((c) => c.key === 'GET /api/v1/settings').length;
 
     // Once the wait has expired the status polls at the normal cadence (POLL_MS, item 7), so the recovery is read on the
     // next poll: the wait must cover one full POLL_MS.
     recovered = true;
-    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(before), { timeout: 18000 });
+    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/settings').length).toBeGreaterThan(before), { timeout: 18000 });
   }, 25000);
   it('a wait that ended in a startup failure refreshes the views when the failed service recovers, with no Retry', async () => {
     // A required unit failed after the Apply: the failure line shows. When the unit recovers, the views that gave up must
@@ -908,10 +909,10 @@ describe('late recovery refreshes every query (#288 item 3)', () => {
     });
     renderApp(<App />, '/projects');
     expect(await screen.findByText(/failed to start after Apply/)).toBeTruthy();
-    const before = calls.filter((c) => c.key === 'GET /api/v1/projects').length;
+    const before = calls.filter((c) => c.key === 'GET /api/v1/settings').length;
 
     recovered = true;
-    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(before), { timeout: 18000 });
+    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/settings').length).toBeGreaterThan(before), { timeout: 18000 });
   }, 25000);
 });
 
