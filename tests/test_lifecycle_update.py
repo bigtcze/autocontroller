@@ -459,8 +459,10 @@ class World:
 
 
 class Base(unittest.TestCase):
+    world_class = World  # a subclass with its own World (test_lifecycle_runtime) overrides this, nothing else
+
     def setUp(self):
-        self.world = World()
+        self.world = self.world_class()
         self.addCleanup(self.world.cleanup)
         self.service = self.world.service
         # Each name is patched on the part whose functions read it (lifecycle_service / lifecycle_units).

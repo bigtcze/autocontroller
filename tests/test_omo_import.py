@@ -378,7 +378,9 @@ class OmoImportTests(unittest.TestCase):
         self.assertEqual(lifecycle_projects.database_state(db), "pending_migration")
         rows = management.projects(self.root, now=1_000_000.0)
         self.assertEqual([(r["name"], r["state"]) for r in rows], [(name, "unknown")])
-        self.assertEqual(management.status(self.root, now=1_000_000.0)["database"]["state"], "pending_migration")
+        # Unit reads stubbed as unreadable (None), as management.unit_state reports them: no real systemctl (#339).
+        with mock.patch.object(management, "unit_state", return_value=None):
+            self.assertEqual(management.status(self.root, now=1_000_000.0)["database"]["state"], "pending_migration")
         # The controller's locked activation migrates the schema and imports the preset role.
         self.real_restart()
         with mock.patch.object(ctl.subprocess, "run", return_value=mock.Mock(returncode=0)):
@@ -387,7 +389,8 @@ class OmoImportTests(unittest.TestCase):
         # Active: the views are normal, the project still lists, and the imported role survived the upgrade.
         self.assertEqual(lifecycle_projects.database_state(db), "normal")
         self.assertEqual(storage.read_role_models(db)["fixer"]["model"], "example-provider/omo-fixer")
-        self.assertEqual(management.status(self.root, now=1_000_000.0)["database"]["state"], "normal")
+        with mock.patch.object(management, "unit_state", return_value=None):
+            self.assertEqual(management.status(self.root, now=1_000_000.0)["database"]["state"], "normal")
         self.assertEqual([r["name"] for r in management.projects(self.root, now=1_000_000.0)], [name])
 
 

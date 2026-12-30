@@ -651,7 +651,10 @@ class PendingMigrationStatusTest(unittest.TestCase):
         self.assertEqual(storage.SCHEMA_VERSION, 8)
         self.assertEqual(lifecycle_projects.database_state(self.db), 'pending_migration')
         import management
-        snapshot = management.status(self.target, now=1_000_000.0)
+        # The unit reads are stubbed as unreadable (None, what management.unit_state gives when systemctl cannot answer):
+        # no fixture reaches the real `systemctl --user show` (#339).
+        with unittest.mock.patch.object(management, 'unit_state', return_value=None):
+            snapshot = management.status(self.target, now=1_000_000.0)
         self.assertEqual(snapshot['database']['state'], 'pending_migration')
         self.assertIn('controller.db pending migration', '\n'.join(lc.status_lines(self.target, active=False)))
         # The data is still read where the schema allows it: the project lists with its state, not unknown.
