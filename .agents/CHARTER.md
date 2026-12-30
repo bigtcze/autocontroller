@@ -3,7 +3,7 @@
 ## Purpose
 
 AutoController turns one GitHub repository URL into an evergreen, autonomous
-development workflow: it schedules the native agents of its managed OpenCode runtime
+development workflow: it schedules the agent roles of its managed OpenCode runtime
 (`orchestrator`, `fixer`, `oracle`) against real GitHub Issues in a dedicated
 GitHub Project, enforces required CI on the exact PR head and merged commit,
 and coordinates gated releases.

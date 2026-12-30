@@ -180,7 +180,7 @@ class ProbeAdapter:
             raise RuntimeError("Malformed OpenCode probe API response") from exc
 
     def _ready(self, read, cold=lambda value: value is None):
-        """Run ``read()`` until its answer is not cold, within READY_DEADLINE_SECONDS (native_agents.poll_ready rules).
+        """Run ``read()`` until its answer is not cold, within READY_DEADLINE_SECONDS (agent_roles.poll_ready rules).
 
         Cold means a native NotFound (``_ColdRead``) or an answer ``cold`` accepts (None, or an empty or
         still-incomplete list). A present answer is returned at once, so a wrong value fails in the caller.

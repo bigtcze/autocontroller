@@ -239,7 +239,7 @@ class RequiredModelsTests(unittest.TestCase):
         self.assertNotIn(OLD, self.collect())
 
     def test_finished_child_without_outcome_is_history_but_running_or_unrun_children_keep_their_model(self):
-        # Finding 1: idle time with no outcome is completed (task_tools and guard_settlement agree). A child that never
+        # Finding 1: idle time with no outcome is completed (OMO task_status and guard_settlement agree). A child that never
         # ran has no idle time, and a child still busy (busy newer than idle) or with a pending inbox item is in flight.
         cases = {
             "completed without outcome": (dict(time={"idle": 5}), False),
@@ -249,7 +249,7 @@ class RequiredModelsTests(unittest.TestCase):
             "busy newer than idle": (dict(time={"busy": 9, "idle": 5}), True),
             "zero idle time": (dict(time={"idle": 0}), True),
             "completed with pending inbox": (dict(time={"idle": 5}, inbox=[{"id": "m"}]), True),
-            # An interrupted child is not history: its orchestrator can continue it by sessionID (native_agents), on its
+            # An interrupted child is not history: its orchestrator can continue it by sessionID (OMO subagent continuation), on its
             # persisted model. Idle time never finishes it, so this row fails on a rule that finishes any idle child.
             "interrupted, idle recorded": (dict(time={"busy": 10, "idle": 20}, outcome="interrupted"), True),
         }

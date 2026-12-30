@@ -9,7 +9,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   `/api/v1/mcp`, and through the MCP Servers page in the web GUI. No marketplace, no proxy, no personal-config import.
 - **Model catalog** (issue #122): the runtime's models are cached in `controller.db` (schema 4), the Models and AI Agents
   pages in the web GUI show them, and roles are validated against the catalog. Custom models are added to the managed
-  provider config. No OMO configuration, no curated model database, no invented capabilities or prices.
+  provider config. No operator OMO configuration beyond the generated allow-list (per-role temperature, skills and MCP servers, plus a few plugin switches; see `docs/RUNTIME.md`), no OMO prompt or permission editing, no curated model database, no invented capabilities or prices.
 - **Installer** (`install.sh`): Debian 12/13, Ubuntu 24.04/26.04 with systemd;
   installs Git, Python, GitHub CLI, mise from distribution/vendor APT sources;
   installs the user service; `--install-only` updates program files only.

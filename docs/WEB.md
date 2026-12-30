@@ -268,7 +268,7 @@ Discovery of the model ids an OpenAI-compatible endpoint offers stays on the AI 
 
 ### AI Agents page
 
-The page sets the model and reasoning effort for each of the five native roles: orchestrator, oracle, fixer, designer and
+The page sets the model and reasoning effort for each of the five agent roles: orchestrator, oracle, fixer, designer and
 explorer. While the database is `pending_migration` and no role is stored, the page shows the pending text instead of the
 roles (see "Pending database" above). Each role is chosen and saved on its own (`PUT /api/v1/roles/{role}`). The model list offers only the models
 of offered providers (the same rule as the Models page), grouped by provider and searchable. Reasoning effort offers only the variants of the chosen model; "Default" stores no effort. A model
@@ -622,7 +622,7 @@ the attempt. Killed gh children are reaped.
 member affiliations). Accounts with more repositories than that see only the first page, and the response does not say
 so. Only repositories the account can push to, and that are not archived, are listed.
 
-`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while a native agent role has
+`POST onboarding` refuses with 409 while lifecycle.lock is held, while onboarding.lock is held, while an agent role has
 no model, or while GitHub is not connected with every scope. The agents check only asks whether each of the five
 roles has a model stored (not whether the catalog is fresh); a default `model` in the managed config satisfies it for every
 role. The CLI `autocontroller add` does not apply this check. The 409 for unassigned agents has `error` `refused` and names

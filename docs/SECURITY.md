@@ -26,7 +26,7 @@ Therefore:
 - **Default remote MCP servers send queries to third-party public services.** Exa (`exa`), Context7 (`context7`) and Grep.app
   (`gh_grep`, public GitHub code search) are remote defaults of a new managed config. Each query an agent sends to them
   leaves the host, so agents must not put secrets, credentials or private source code into those queries. Every role's prompt
-  says so (`AGENTS_RULE` in `native_agents.py`), and the explorer prompt adds the Grep.app specifics.
+  says so (`AGENTS_RULE` in `agent_roles.py`), and the explorer prompt adds the Grep.app specifics. Remote OMO copies of `context7` and `gh_grep` stay off (`disabled_mcps`), so they reach the network only when the operator configures them. Subagents get no operator MCP server unless its per-role `mcps` names it, so a server is not exposed to a role by default. The read-only roles (`oracle`, `explorer`) are denied the edit, write, patch and shell tools, and the named host-effect tools (worktree, session, automation, image and video) (`omo_config.ROLE_PERMISSIONS`). Their Code Mode (`execute`) refuses servers not assigned to the role and the `shell` tool, which is checked live. Other Code Mode host tools (for example `opencode_worktree_list`) are not yet checked for writes outside the checkout.
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
 

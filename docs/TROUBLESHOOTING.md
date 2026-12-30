@@ -29,8 +29,10 @@ These messages come from onboarding. Each one fails closed, so fix the cause and
 | Message (abridged) | Cause and fix |
 | --- | --- |
 | `The managed OpenCode runtime is not running or not reachable.` | The `autocontroller-runtime.service` unit is not running. Start it with `systemctl --user start autocontroller-runtime.service`, then rerun onboarding. The message names the same unit and the runtime config path, `state/runtime/config/opencode.json`. |
+| `Agent roles plugin (oh-my-opencode-slim) is missing, inactive or not the exact install tree` | The Oh My OpenCode Slim tree under `runtime/` is missing, altered or not the one `runtime.lock.json` pins, or the server did not load it. Nothing is run, so no paid model request is made. Reinstall the pinned runtime: `python3 managed_runtime.py runtime fetch --out DIR` then `runtime install --archives DIR`, then restart `autocontroller-runtime.service`. |
+| `operator settings refused: …` | `state/omo-settings.json` has a key or value outside the allow-list (see [RUNTIME.md](RUNTIME.md), "Agent roles"). Fix the named key, then restart the runtime. |
 | `The managed OpenCode runtime must report the pinned version …` | The running server is not the pinned OpenCode from `runtime.lock.json`. Restart the runtime unit; if it persists, rerun `install.sh`. |
-| `Native OpenCode agents do not match the controller roles: …` | The live native agents differ from the controller's role settings. Check `autocontroller roles list`, then restart `autocontroller-runtime.service`. Onboarding makes no model request, so a passing check does not prove the provider works. |
+| `Native OpenCode agents do not match the controller roles: …` | The live agent roles differ from the controller's role settings. Check `autocontroller roles list`, then restart `autocontroller-runtime.service`. Onboarding makes no model request, so a passing check does not prove the provider works. |
 | `Unset temporary GH_TOKEN/GITHUB_TOKEN` | Unset `GH_TOKEN` and `GITHUB_TOKEN`. The background service needs the persistent `gh` login. |
 | `Checkout origin does not match repository` | The existing checkout's `origin` is a different repository. Use the right URL or fix the checkout. |
 | `Existing checkout has local work; refusing to overwrite it` | Commit, stash or clean up local changes in the checkout. Onboarding does not discard work. |

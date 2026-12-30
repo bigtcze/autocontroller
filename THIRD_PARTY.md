@@ -34,13 +34,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### `native_agents.py` role prompts
+### Agent role prompts and permissions (Oh My OpenCode Slim 3.0.9)
 
-The role prompts of the native `orchestrator`, `fixer`, `oracle`, `designer` and `explorer` agents are adapted
-from the agent prompts of Oh My OpenCode Slim 3.0.5
+The prompts, permissions and tools of the `orchestrator`, `fixer`, `oracle`, `designer` and `explorer` agent roles
+come from the pinned Oh My OpenCode Slim 3.0.9 package
 ([alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)), licensed under the MIT
-License. The license text is in `licenses/oh-my-opencode-slim.txt`. Only the prompt wording was adapted; OMO-only
-tools and delegation syntax were removed.
+License. The package is installed unmodified as a tree (see `docs/RUNTIME.md`), and its license text is in
+`licenses/oh-my-opencode-slim.txt`. The controller does not copy or adapt OMO prompt text. `agent_roles.py` holds
+only the controller's own appended rules, written as OMO append prompts, and `omo_config.py` writes the controller's
+enforcement and the operator's allow-listed settings.
 
 ## Bundled runtime (release assets, not in the repository)
 

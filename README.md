@@ -67,13 +67,15 @@ Product scope, security boundaries and release policies remain under the control
 
 ## How it works
 
-AutoController uses its managed OpenCode runtime to coordinate its native agent roles:
+AutoController uses its managed OpenCode runtime, with the pinned Oh My OpenCode Slim plugin, to run its agent roles:
 
 | Agent | Responsibility |
 | --- | --- |
 | Orchestrator | Planning, coordination and engineering decisions |
 | Fixer | Implementation, testing and bug fixing |
-| Oracle | Independent code review |
+| Oracle | Independent code review (read-only) |
+| Designer | UI/UX work only, when assigned |
+| Explorer | Read-only codebase and documentation search |
 
 The controller manages the development lifecycle and enforces quality gates independently of the agents.
 
