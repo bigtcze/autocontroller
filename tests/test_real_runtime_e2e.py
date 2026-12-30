@@ -41,6 +41,9 @@ import storage
 LOCK = rr.mr.load_lock(rr.ROOT)
 OPENCODE_VERSION = LOCK['components']['opencode']['version']
 OPENCODE_SHA = LOCK['components']['opencode']['binary_sha256']
+# oh-my-opencode-slim's orchestrator prompt opens with its own <Role> block (issue #346). The subagents open with
+# "You are <Role>", which is what the lane markers below match. Measured on the pinned OMO 3.0.9 in a live run.
+OMO_ORCHESTRATOR_MARKER = 'Orchestrator plans, delegates, monitors, reconciles and verifies specialist work.'
 
 
 class _Base(unittest.TestCase):
@@ -204,7 +207,7 @@ class NativeAgentTests(_Base):
         self.rt.fixture.script({'text': 'ORCH-OK'})
         result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'B', 'hello')
         self.assertEqual(result.returncode, 0, result.stderr)
-        req = self.rt.fixture.agent_requests('You are Orchestrator')
+        req = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
         self.assertEqual(len(req), 1)
         self.assertEqual(req[0]['body']['model'], 'fixture-alt')
         self.assertEqual(req[0]['body']['reasoning_effort'], 'high')
@@ -226,7 +229,7 @@ class NativeAgentTests(_Base):
         self.assertEqual(child[0]['body']['reasoning_effort'], 'low', 'the fixer row sets its own variant')
         self.assertIn('FIXER-TASK-117', json.dumps(child[0]['body']['messages']))
 
-        final = self.rt.fixture.agent_requests('You are Orchestrator')[-1]['body']['messages']
+        final = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)[-1]['body']['messages']
         results = json.dumps([m.get('content') for m in final if m.get('role') == 'tool'])
         self.assertIn('background', results, 'the parent receives the background-spawn result')
         self.assertIn('<background-result', json.dumps(final), 'the completed child is delivered back')
@@ -708,7 +711,7 @@ class RestartContinuityTests(_Base):
 
     def _orchestrator_requests(self):
         return [r for r in self.rt.fixture.agent_requests()
-                if 'You are Orchestrator' in json.dumps(r['body'].get('messages') or [])]
+                if OMO_ORCHESTRATOR_MARKER in json.dumps(r['body'].get('messages') or [])]
 
 
 class ToolTests(_Base):
@@ -1414,8 +1417,8 @@ class WebRuntimeTests(unittest.TestCase):
         # The runtime reads the rows at start, so it restarts with the roles the web service just wrote.
         self.rt.stop()
         self.rt.start()
-        markers = {'orchestrator': 'You are Orchestrator', 'fixer': 'You are Fixer', 'oracle': 'You are Oracle',
-                   'designer': 'You are Designer', 'explorer': 'You are Explorer'}
+        markers = {'orchestrator': OMO_ORCHESTRATOR_MARKER, 'fixer': 'You are Fixer', 'oracle': 'You are Oracle',
+                   'designer': 'You are a Designer', 'explorer': 'You are Explorer'}
         for role, (model, variant) in selected.items():
             self.rt.fixture.script({'text': f'{role.upper()}-OK'})
             result = self.rt.launcher('run', '--format', 'json', '--agent', role, '--title', f'catalog-{role}', 'hello')
