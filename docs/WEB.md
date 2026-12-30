@@ -295,7 +295,16 @@ globals. The editor never offers a model, variant, prompt or permission; those s
   never changed by the warning.
 - An invalid or unreadable `state/runtime/omo-settings.json` stops the runtime from starting. The section shows the
   reason and hides the editor. **Reset settings file** removes the file (an explicit `DELETE`); then the editor returns
-  and a save writes the new values.
+  and a save writes the new values. A symbolic link, directory or FIFO at that path is reported the same way: a save
+  never replaces it, and a reset removes it (a symlink or FIFO is unlinked, an empty directory is removed, and a
+  non-empty directory is refused, never deleted recursively).
+- The editor is not offered until the stored document has loaded: the section shows a loading state, and on a load
+  error a **Try again** button. A save or reset echoes the `revision` it read; if the file changed since, the save is a
+  409 conflict, nothing is written and the section reloads the stored document.
+- A temperature or question timeout that is not a number in range, or a question timeout that is not a whole number,
+  is refused in the browser with the field named, before anything is sent. The server checks every value again.
+- An operator MCP server that no subagent names, or a name in `mcps` that is not a configured server, is shown as a
+  warning. A list of `!ast_grep` (or `!*`) is refused, because it would remove the controller's search.
 
 Writes take the same gates as a role write: a version transition pending (`409 busy`), a held `lifecycle.lock` or the
 onboarding lock (`409 busy`), and an atomic private (0600) write, so concurrent saves never leave a partial file.
@@ -618,7 +627,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
 | Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until` (epoch seconds, integers; `since` is a bound, sent to journalctl only on a batch with no cursor), `older`, `after`, `limit` ≤500; always newest first, with `older` (the oldest row the walk examined, page back) and `newest` (the newest row examined, the `after` cursor for a live tail); `severity` is applied in Python: the `LEVEL` word in the message (`CRITICAL`, `ERROR`, ...) wins, else journald `PRIORITY`, because units write plain stdout (an `ERROR` line is stored at `PRIORITY=6`); it filters over a bounded walk of up to 5 journalctl batches of at least 200 rows, within one 12 s deadline (each journalctl call at most 10 s); if the deadline passes after a good batch the rows read so far are returned with `truncated: true`; `GET troubleshooting` gives its logs section the time left of its 12 s budget (the budget bounds section starts and the journal/runtime calls, not each unit-state read); `available: false` when journalctl is missing, times out before any batch succeeds, or is unreadable) |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
-| OMO agent settings (issue #346) | `GET omo-settings` (the saved operator file, or its `problem`), `PUT omo-settings` (body `{settings}`, validated by `omo_config`; a refusal is 422 `invalid_settings` and writes nothing), `DELETE omo-settings` (explicit reset: removes the file), `GET omo-effective` (per role: model, variant and its source, temperature, skills, mcps; global settings; `versions`; `pending`; no secrets). Writes need CSRF and take the role write gates (409 `busy`). |
+| OMO agent settings (issue #346) | `GET omo-settings` (the saved operator file: `settings`, `present`, `problem`, and `revision`), `PUT omo-settings` (body `{revision, settings}`, validated by `omo_config`; a refusal is 422 `invalid_settings` and writes nothing; a stale `revision` is 409 `conflict`), `DELETE omo-settings` (body `{revision}`, explicit reset: removes the file, a symlink, FIFO or empty directory; a stale `revision` is 409 `conflict`), `GET omo-effective` (per role: model, variant and its source, temperature, skills, mcps, and the `mcp_warning` and `catalog_warning`; `versions`; `pending`; `notice`; no secrets). Writes need CSRF and take the role write gates (409 `busy`). |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |

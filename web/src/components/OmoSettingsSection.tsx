@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Button, Group, Stack, Table, Text, TextInput, Title, Textarea } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
-import type { OmoEffectiveResponse, OmoSettingsResponse } from '../api/client';
+import type { OmoEffectiveResponse, OmoRoleRow, OmoSettingsResponse } from '../api/client';
 import { errorText } from '../api/errors';
 import { useOmoEffective, useOmoSettings, useResetOmoSettings, useSaveOmoSettings } from '../api/queries';
 import { Notice } from './Notice';
@@ -9,16 +9,11 @@ import { Notice } from './Notice';
 /** The one role name list the server sends; the editor only shows the per-role fields it allows (omo_config). */
 const ROLE_ORDER = ['orchestrator', 'oracle', 'fixer', 'designer', 'explorer'] as const;
 
-/** One role's effective row, as omo_effective reports it (the generated type is a loose map, so it is named here). */
-type EffectiveRow = {
-  model: string | null;
-  variant: string | null;
-  source: string;
-  temperature: number | null;
-  skills: string[] | null;
-  mcps: string[] | null;
-  catalog_warning: string | null;
-};
+/** The largest question timeout OMO accepts (omo_config QUESTION_TIMEOUT_MAX_MS). */
+const QUESTION_TIMEOUT_MIN_MS = 60000;
+const QUESTION_TIMEOUT_MAX_MS = 2147483647;
+const TEMPERATURE_MIN = 0;
+const TEMPERATURE_MAX = 2;
 
 /** Comma-separated text to a list, or undefined when empty. The server validates every value (omo_config). */
 function listOf(text: string): string[] | undefined {
@@ -26,10 +21,24 @@ function listOf(text: string): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+/** A number the operator typed, or null when it is not a finite number (checked here, before anything is sent). */
+function numberOf(text: string): number | null {
+  const value = Number(text.trim());
+  return text.trim() !== '' && Number.isFinite(value) ? value : null;
+}
+
+/** An integer question timeout: 0 (off) or a millisecond count in OMO's range (omo_config validates it again). */
+function timeoutOf(text: string): number | null {
+  const value = numberOf(text);
+  return value !== null && Number.isInteger(value) && (value === 0 || (value >= QUESTION_TIMEOUT_MIN_MS && value <= QUESTION_TIMEOUT_MAX_MS))
+    ? value : null;
+}
+
 /**
  * OMO settings (issue #346): the effective configuration per role, the operator's saved values, and the invalid-file
- * reset. The server is the one validator (omo_config); a refused value is shown with its reason and nothing is saved.
- * A saved value is pending until Apply restarts the runtime, the same notice as the roles.
+ * reset. The server is the one validator (omo_config); the client checks numbers so a typo names its field before a
+ * save. A save echoes the revision it loaded, so a concurrent save is a conflict, never a lost update. A saved value is
+ * pending until Apply restarts the runtime, the same notice as the roles.
  */
 export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) {
   const { t } = useTranslation();
@@ -47,6 +56,9 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
   const current: OmoSettingsResponse | undefined = stored.data;
   const settings = (current?.settings ?? {}) as Record<string, unknown>;
   const agents = (settings.agents ?? {}) as Record<string, Record<string, unknown>>;
+  const busy = save.isPending || reset.isPending;
+  // Editing waits for the stored document: a save before it loads would send an empty document and erase it.
+  const loaded = stored.isSuccess && current !== undefined;
 
   const draftFor = (role: string) => drafts[role] ?? {
     temperature: agents[role]?.temperature != null ? String(agents[role].temperature) : '',
@@ -59,6 +71,9 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
   };
 
   const saveAll = () => {
+    if (!loaded || current === undefined) {
+      return;
+    }
     setMessage(null);
     const nextAgents: Record<string, Record<string, unknown>> = {};
     for (const role of ROLE_ORDER) {
@@ -66,7 +81,12 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
       const entry: Record<string, unknown> = {};
       const temperature = draft.temperature.trim();
       if (temperature !== '') {
-        entry.temperature = Number(temperature);
+        const value = numberOf(temperature);
+        if (value === null || value < TEMPERATURE_MIN || value > TEMPERATURE_MAX) {
+          setMessage({ tone: 'error', text: t('omo.badNumber', { field: `agents.${role}.temperature`, min: TEMPERATURE_MIN, max: TEMPERATURE_MAX }) });
+          return;
+        }
+        entry.temperature = value;
       }
       const skillList = listOf(draft.skills);
       if (skillList) {
@@ -94,9 +114,14 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
     }
     const timeoutValue = (questionTimeout ?? String(settings.questionTimeoutMs ?? '')).trim();
     if (timeoutValue !== '') {
-      body.questionTimeoutMs = Number(timeoutValue);
+      const value = timeoutOf(timeoutValue);
+      if (value === null) {
+        setMessage({ tone: 'error', text: t('omo.badTimeout', { min: QUESTION_TIMEOUT_MIN_MS, max: QUESTION_TIMEOUT_MAX_MS }) });
+        return;
+      }
+      body.questionTimeoutMs = value;
     }
-    save.mutate(body, {
+    save.mutate({ revision: current.revision, settings: body }, {
       onSuccess: () => {
         setDrafts({});
         setHooks(null);
@@ -109,8 +134,11 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
   };
 
   const resetFile = () => {
+    if (!current) {
+      return;
+    }
     setMessage(null);
-    reset.mutate(undefined, {
+    reset.mutate(current.revision, {
       onSuccess: () => {
         setDrafts({});
         setMessage({ tone: 'ok', text: t('omo.resetDone') });
@@ -124,10 +152,26 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
       <Stack gap="sm" component="section" aria-labelledby="omo-settings">
         <Title order={3} id="omo-settings">{t('omo.title')}</Title>
         <Notice tone="error">{t('omo.unavailable')}</Notice>
+        <Group gap="xs">
+          <Button size="xs" variant="light" onClick={() => { void effective.refetch(); void stored.refetch(); }}>
+            {t('omo.retry')}
+          </Button>
+        </Group>
+      </Stack>
+    );
+  }
+  if (!loaded) {
+    return (
+      <Stack gap="sm" component="section" aria-labelledby="omo-settings">
+        <Title order={3} id="omo-settings">{t('omo.title')}</Title>
+        <Text size="sm" c="dimmed" role="status">{t('omo.loading')}</Text>
       </Stack>
     );
   }
   const view: OmoEffectiveResponse | undefined = effective.data;
+  // An invalid file hides the editor: the operator resets the file, then saves again (the reason shows once, below).
+  const invalidReason = current.problem ?? null;
+  const invalid = invalidReason !== null;
 
   return (
     <Stack gap="sm" component="section" aria-labelledby="omo-settings">
@@ -136,19 +180,20 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
         <Text size="sm" c="dimmed">{t('omo.intro')}</Text>
       </Stack>
 
-      {current?.problem ? (
+      {invalid ? (
         <Stack gap="xs">
-          <Notice tone="error">{t('omo.invalidFile', { reason: current.problem })}</Notice>
+          <Notice tone="error">{t('omo.invalidFile', { reason: invalidReason })}</Notice>
           <Group gap="xs">
-            <Button size="xs" color="red" variant="light" onClick={resetFile} loading={reset.isPending}>
+            <Button size="xs" color="red" variant="light" onClick={resetFile} loading={reset.isPending} disabled={busy}>
               {t('omo.reset')}
             </Button>
           </Group>
         </Stack>
       ) : null}
 
-      {view?.problem && !current?.problem ? <Notice tone="error">{t('omo.invalidFile', { reason: view.problem })}</Notice> : null}
+      {!invalid && view?.problem ? <Notice tone="error">{t('omo.viewProblem', { reason: view.problem })}</Notice> : null}
       {view?.pending === true ? <Notice tone="warn">{t('omo.pending')}</Notice> : null}
+      {view?.notice ? <Notice tone="warn">{view.notice}</Notice> : null}
 
       {view?.roles ? (
         <div style={{ overflowX: 'auto' }}>
@@ -165,19 +210,22 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
             </Table.Thead>
             <Table.Tbody>
               {ROLE_ORDER.map((role) => {
-                const row = view.roles?.[role] as EffectiveRow | undefined;
+                const row: OmoRoleRow | undefined = view.roles?.[role];
                 return (
                   <Table.Tr key={role}>
-                    <Table.Td>{role}</Table.Td>
+                    <Table.Td>{t(`agents.roleName.${role}`)}</Table.Td>
                     <Table.Td>
                       {row?.model ?? t('omo.noModel')}
                       {row?.source === 'default' ? <Text size="xs" c="dimmed">{t('omo.fromDefault')}</Text> : null}
                       {row?.catalog_warning ? <Text size="xs" c="orange">{row.catalog_warning}</Text> : null}
                     </Table.Td>
                     <Table.Td>{row?.variant ?? t('omo.none')}</Table.Td>
-                    <Table.Td>{row?.temperature ?? t('omo.none')}</Table.Td>
-                    <Table.Td>{row?.skills?.join(', ') || t('omo.none')}</Table.Td>
-                    <Table.Td>{row?.mcps?.join(', ') || t('omo.none')}</Table.Td>
+                    <Table.Td>{row?.temperature ?? t('omo.omoDefault')}</Table.Td>
+                    <Table.Td>{row?.skills?.join(', ') || t('omo.omoDefault')}</Table.Td>
+                    <Table.Td>
+                      {row?.mcps?.join(', ') || t('omo.omoDefault')}
+                      {row?.mcp_warning ? <Text size="xs" c="orange">{row.mcp_warning}</Text> : null}
+                    </Table.Td>
                   </Table.Tr>
                 );
               })}
@@ -195,34 +243,34 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
         </Text>
       ) : null}
 
-      {current?.problem ? null : (
+      {invalid ? null : (
         <Stack gap="sm">
           <Text fw={600} size="sm">{t('omo.editTitle')}</Text>
           {ROLE_ORDER.map((role) => {
             const draft = draftFor(role);
             return (
               <Group key={role} gap="sm" align="flex-start" grow>
-                <Text size="sm" w="6.5rem" pt="xs">{role}</Text>
-                <TextInput label={t('omo.temperature')} value={draft.temperature} inputMode="decimal"
+                <Text size="sm" w="6.5rem" pt="xs">{t(`agents.roleName.${role}`)}</Text>
+                <TextInput label={t('omo.temperature')} value={draft.temperature} inputMode="decimal" disabled={busy}
                   onChange={(event) => setDraft(role, 'temperature', event.currentTarget.value)} />
-                <TextInput label={t('omo.skills')} value={draft.skills}
+                <TextInput label={t('omo.skills')} value={draft.skills} disabled={busy}
                   onChange={(event) => setDraft(role, 'skills', event.currentTarget.value)} />
-                <TextInput label={t('omo.mcps')} value={draft.mcps} description={t('omo.mcpsHint')}
+                <TextInput label={t('omo.mcps')} value={draft.mcps} description={t('omo.mcpsHint')} disabled={busy}
                   onChange={(event) => setDraft(role, 'mcps', event.currentTarget.value)} />
               </Group>
             );
           })}
           <Group gap="sm" align="flex-start" grow>
             <Textarea label={t('omo.disabledHooks')} value={hooks ?? ((settings.disabled_hooks as string[] | undefined) ?? []).join(', ')}
-              autosize minRows={1} onChange={(event) => setHooks(event.currentTarget.value)} />
+              autosize minRows={1} disabled={busy} onChange={(event) => setHooks(event.currentTarget.value)} />
             <Textarea label={t('omo.disabledSkills')} value={skills ?? ((settings.disabled_skills as string[] | undefined) ?? []).join(', ')}
-              autosize minRows={1} onChange={(event) => setSkills(event.currentTarget.value)} />
+              autosize minRows={1} disabled={busy} onChange={(event) => setSkills(event.currentTarget.value)} />
             <TextInput label={t('omo.questionTimeout')} value={questionTimeout ?? String(settings.questionTimeoutMs ?? '')}
-              inputMode="numeric" description={t('omo.questionTimeoutHint')}
+              inputMode="numeric" description={t('omo.questionTimeoutHint')} disabled={busy}
               onChange={(event) => setQuestionTimeout(event.currentTarget.value)} />
           </Group>
           <Group gap="xs">
-            <Button size="xs" onClick={saveAll} loading={save.isPending}>{t('omo.save')}</Button>
+            <Button size="xs" onClick={saveAll} loading={save.isPending} disabled={busy}>{t('omo.save')}</Button>
           </Group>
         </Stack>
       )}

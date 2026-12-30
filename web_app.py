@@ -463,25 +463,47 @@ class RolesOut(_Out):
 
 
 class OperatorSettingsIn(BaseModel):
-    """The OMO operator settings document. Its keys and values are checked by omo_config.validate_operator (the one
-    allow-list): this model only takes a JSON object, so no schema is repeated here."""
+    """The OMO operator settings document and the revision the client read. The document's keys and values are checked
+    by omo_config.validate_operator (the one allow-list): this model only takes a JSON object, so no schema is repeated."""
+    model_config = ConfigDict(extra='forbid')
+    revision: str = Field(min_length=1, max_length=128)
     settings: dict[str, Any]
+
+
+class OperatorRevisionIn(BaseModel):
+    """The revision the client read, for a reset (DELETE)."""
+    model_config = ConfigDict(extra='forbid')
+    revision: str = Field(min_length=1, max_length=128)
 
 
 class OperatorSettingsOut(_Out):
     settings: dict[str, Any] | None
     present: bool
     problem: str | None = None
+    revision: str
+
+
+class OmoRoleRowOut(_Out):
+    """One role's effective OMO row (omo_effective). Model and variant are the stored row or the managed default; a
+    None temperature, skills or mcps means OMO's default applies (the UI says so, not 'none')."""
+    model: str | None
+    variant: str | None
+    source: str
+    temperature: float | None
+    skills: list[str] | None
+    mcps: list[str] | None
+    catalog_warning: str | None
+    mcp_warning: str | None = None
 
 
 class OmoEffectiveOut(_Out):
-    """The effective OMO configuration (omo_effective): per role, the global settings, the version pair and pending."""
-    roles: dict[str, dict[str, Any]] | None
-    globals: dict[str, Any] | None
-    default_model: str | None
+    """The effective OMO configuration (omo_effective): per role, the version pair and pending. The global settings are
+    the saved document (GET omo-settings), not repeated here."""
+    roles: dict[str, OmoRoleRowOut] | None
     versions: dict[str, str | None]
     problem: str | None = None
     pending: bool | str | None = None
+    notice: str | None = None
 
 
 class SettingsOut(_Out):
@@ -1263,12 +1285,12 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     @app.put(f'{API_PREFIX}/omo-settings', response_model=OperatorSettingsOut,
              responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_SETTINGS, **ERR_BODY})
     def omo_settings_put(body: OperatorSettingsIn, session: Annotated[dict, Depends(_require_csrf)]):
-        return _call(mgmt.operator_settings_put, root, body.settings)
+        return _call(mgmt.operator_settings_put, root, body.revision, body.settings)
 
     @app.delete(f'{API_PREFIX}/omo-settings', response_model=OperatorSettingsOut,
-                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
-    def omo_settings_reset(session: Annotated[dict, Depends(_require_csrf)]):
-        return _call(mgmt.operator_settings_reset, root)
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_SETTINGS, **ERR_BODY})
+    def omo_settings_reset(body: OperatorRevisionIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.operator_settings_reset, root, body.revision)
 
     # ---- model catalog (issue #122): the persisted catalog is read without the runtime; refresh asks the live runtime.
 

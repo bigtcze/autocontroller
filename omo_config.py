@@ -86,7 +86,15 @@ QUESTION_TIMEOUT_MAX_MS = 2147483647
 
 
 class OperatorSettingsError(ValueError):
-    """An operator settings file that is unreadable, not an object, or has a key the controller does not allow."""
+    """An operator settings file that is unreadable, not an object, or has a key the controller does not allow.
+
+    `message` is for the runtime's own log and may name the path. `detail` is the authored text the web layer shows:
+    it never carries an absolute path or a foreign exception's text.
+    """
+
+    def __init__(self, message: str, *, detail: str | None = None):
+        super().__init__(message)
+        self.detail = message if detail is None else detail
 
 
 def _is_string_list(value: Any) -> bool:
@@ -99,13 +107,27 @@ def _valid_temperature(value: Any) -> bool:
 
 
 def _valid_skills(value: Any) -> bool:
-    return _is_string_list(value)
+    # An empty list is refused: OMO's getSkillPermissionsForAgent takes `[]` as a list of no skills and denies every
+    # skill, while the view would show "OMO default" for it. Omit the key to keep OMO's default.
+    return _is_string_list(value) and len(value) > 0
 
 
 def _valid_mcps(value: Any) -> bool:
     # OMO list syntax: server names and `*`, with `!name` to remove one. A name may be OMO's `context7` or `gh_grep`:
     # `disabled_mcps` keeps OMO's remote servers off, and an operator's own server with that name is assignable.
-    return _is_string_list(value)
+    # A deny that would remove the controller's own search is refused (see _removes_controller_mcp): OMO's parseList
+    # takes the deny over the allow, so `!ast_grep` or `!*` would drop the search that every subagent must keep.
+    return _is_string_list(value) and not _removes_controller_mcp(value)
+
+
+def _removes_controller_mcp(items: list[str]) -> bool:
+    """True when an OMO `mcps` list would deny a controller server (CONTROLLER_MCPS): `!<name>` or `!*` for it.
+
+    OMO's parseList (dist/server/chunks, `matchesListFilter`) returns nothing for a name that is in `deny`, and for every
+    name when `*` is denied, so any such entry removes the controller's search from the role.
+    """
+    denied = {item[1:] for item in items if item.startswith('!')}
+    return '*' in denied or any(name in denied for name in CONTROLLER_MCPS)
 
 
 # The allow-list of OMO keys an operator may set (slice 3 edits these). Each entry validates one value; the rest of the
@@ -125,10 +147,7 @@ ALLOWED: dict[str, Any] = {
     'disabled_skills': _is_string_list,
     'questionTimeoutMs': lambda v: (isinstance(v, int) and not isinstance(v, bool)
                                     and (v == 0 or QUESTION_TIMEOUT_MIN_MS <= v <= QUESTION_TIMEOUT_MAX_MS)),
-    'agents': lambda v: isinstance(v, dict) and set(v) <= set(agent_roles.ROLES) and all(
-        isinstance(opts, dict) and set(opts) <= set(AGENT_OPTIONS)
-        and all(AGENT_OPTIONS[key](value) for key, value in opts.items())
-        for opts in v.values()),
+    'agents': lambda v: _agents_problem(v) is None,
 }
 
 
@@ -145,9 +164,33 @@ def validate_operator(doc: Any) -> dict:
         if check is None:
             raise OperatorSettingsError(f'operator settings key {key!r} is not an allowed OMO setting '
                                         f'(allowed: {", ".join(sorted(ALLOWED))})')
-        if not check(doc[key]):
+        if key == 'agents':
+            problem = _agents_problem(doc[key])
+            if problem is not None:
+                raise OperatorSettingsError(problem)
+        elif not check(doc[key]):
             raise OperatorSettingsError(f'operator settings value for {key!r} is not valid')
     return dict(doc)
+
+
+def _agents_problem(agents: Any) -> str | None:
+    """The first bad role, option or value in an `agents` value, named as `agents.<role>.<key>` (item 8); None if valid."""
+    if not isinstance(agents, dict):
+        return "operator settings value for 'agents' must be an object of roles"
+    for role in sorted(agents):
+        if role not in agent_roles.ROLES:
+            return (f'operator settings key agents.{role} is not a role '
+                    f'(roles: {", ".join(agent_roles.ROLES)})')
+        opts = agents[role]
+        if not isinstance(opts, dict):
+            return f'operator settings value for agents.{role} must be an object'
+        for key in sorted(opts):
+            if key not in AGENT_OPTIONS:
+                return (f'operator settings key agents.{role}.{key} is not an allowed option '
+                        f'(allowed: {", ".join(sorted(AGENT_OPTIONS))})')
+            if not AGENT_OPTIONS[key](opts[key]):
+                return f'operator settings value for agents.{role}.{key} is not valid'
+    return None
 
 
 def read_operator(state: Path) -> dict:
@@ -156,12 +199,54 @@ def read_operator(state: Path) -> dict:
     if not path.exists() and not path.is_symlink():
         return {}
     if path.is_symlink() or not path.is_file():
-        raise OperatorSettingsError(f'operator settings are not a regular file: {path}')
+        raise OperatorSettingsError(f'operator settings are not a regular file: {path}',
+                                    detail='operator settings are not a regular file; reset them to remove it')
     try:
         doc = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise OperatorSettingsError(f'operator settings cannot be read: {exc.__class__.__name__}') from exc
+        raise OperatorSettingsError(f'operator settings cannot be read: {exc.__class__.__name__}',
+                                    detail='operator settings cannot be read; reset them to replace the file') from exc
     return validate_operator(doc)
+
+
+def _mcp_reach(items: list[str], known: set[str]) -> set[str]:
+    """The servers OMO gives a role with this `mcps` list: OMO's parseList (allow, minus deny; `*` allows every known
+    name; a `!*` denies all)."""
+    deny = {item[1:] for item in items if item.startswith('!')}
+    if '*' in deny:
+        return set()
+    allow = [item for item in items if not item.startswith('!')]
+    return (known if '*' in allow else set(allow) & known) - deny
+
+
+def mcp_warnings(operator: dict, configured: set[str], agents: dict) -> dict[str | None, list[str]]:
+    """Warnings for MCP names OMO would silently drop (item 6), against the servers the runtime really has.
+
+    `operator` is the validated operator settings; `agents` is the generated doc's `agents` (the effective `mcps` of each
+    role, OMO's defaults included). `configured` is the managed `mcp.servers` names. OMO keeps a name only when it is a
+    server OMO knows, and `ast_grep` is the controller's own, so both count as known.
+    Returns {role: [messages]}: an operator-typed name that is not configured is reported on its role. The key None
+    holds one message when an operator server reaches no subagent: a subagent gets an operator server only when its
+    effective `mcps` names it (v2.0.x's native agents gave every subagent every server; docs/RUNTIME.md).
+    """
+    warnings: dict[str | None, list[str]] = {}
+    known = set(configured) | set(CONTROLLER_MCPS)
+    for role in agent_roles.ROLES:
+        typed = operator.get('agents', {}).get(role, {}).get('mcps') or []
+        unknown = [name for name in typed if not name.startswith('!') and name != '*' and name not in known]
+        if unknown:
+            warnings.setdefault(role, []).append(
+                f'{", ".join(unknown)} is not a configured MCP server, so OMO ignores it; add the server or remove the name')
+    reached: set[str] = set()
+    for role in agent_roles.ROLES:
+        if role != 'orchestrator' and agents.get(role, {}).get('mcps') is not None:
+            reached |= _mcp_reach(agents[role]['mcps'], known)
+    unreached = sorted(name for name in configured if name not in CONTROLLER_MCPS and name not in reached)
+    if unreached:
+        warnings[None] = [
+            'no subagent role receives the operator MCP server(s) ' + ', '.join(unreached) +
+            '; a subagent gets an operator server only when its mcps names it (issue #346)']
+    return warnings
 
 
 def generated_doc(role_rows: dict, operator: dict, default_model: str | None = None) -> dict:

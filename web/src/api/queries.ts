@@ -565,13 +565,16 @@ export function useOmoSettings() {
   });
 }
 
-/** Saves the operator settings (PUT). A save is pending until Apply restarts the runtime. */
+/**
+ * Saves the operator settings (PUT). A save is pending until Apply restarts the runtime. `revision` is the one the
+ * client loaded: a stale one is a 409 conflict, and the stored document is reloaded so the next save starts from it.
+ */
 export function useSaveOmoSettings(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (settings: Record<string, unknown>) =>
+    mutationFn: ({ revision, settings }: { revision: string; settings: Record<string, unknown> }) =>
       unwrap<OmoSettingsResponse>(api.PUT('/api/v1/omo-settings', {
-        body: { settings },
+        body: { revision, settings },
         headers: csrfHeaders('PUT', csrfToken),
       })),
     onSuccess: (data) => {
@@ -580,6 +583,7 @@ export function useSaveOmoSettings(csrfToken: string | null) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
+    onError: (error) => reloadOnConflict(queryClient, error),
   });
 }
 
@@ -587,7 +591,8 @@ export function useSaveOmoSettings(csrfToken: string | null) {
 export function useResetOmoSettings(csrfToken: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => unwrap<OmoSettingsResponse>(api.DELETE('/api/v1/omo-settings', {
+    mutationFn: (revision: string) => unwrap<OmoSettingsResponse>(api.DELETE('/api/v1/omo-settings', {
+      body: { revision },
       headers: csrfHeaders('DELETE', csrfToken),
     })),
     onSuccess: (data) => {
@@ -596,7 +601,16 @@ export function useResetOmoSettings(csrfToken: string | null) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
+    onError: (error) => reloadOnConflict(queryClient, error),
   });
+}
+
+/** A conflict means the file changed since it was read: reload the stored document and the effective view. */
+function reloadOnConflict(queryClient: QueryClient, error: unknown) {
+  if (error instanceof ApiError && error.code === 'conflict') {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.omoSettings });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
+  }
 }
 
 /** Returns one role to the runtime default (DELETE). */

@@ -1338,9 +1338,9 @@
       },
       "OmoEffectiveOut": {
         "additionalProperties": true,
-        "description": "The effective OMO configuration (omo_effective): per role, the global settings, the version pair and pending.",
+        "description": "The effective OMO configuration (omo_effective): per role, the version pair and pending. The global settings are\nthe saved document (GET omo-settings), not repeated here.",
         "properties": {
-          "default_model": {
+          "notice": {
             "anyOf": [
               {
                 "type": "string"
@@ -1349,19 +1349,7 @@
                 "type": "null"
               }
             ],
-            "title": "Default Model"
-          },
-          "globals": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Globals"
+            "title": "Notice"
           },
           "pending": {
             "anyOf": [
@@ -1392,8 +1380,7 @@
             "anyOf": [
               {
                 "additionalProperties": {
-                  "additionalProperties": true,
-                  "type": "object"
+                  "$ref": "#/components/schemas/OmoRoleRowOut"
                 },
                 "type": "object"
               },
@@ -1420,11 +1407,113 @@
         },
         "required": [
           "roles",
-          "globals",
-          "default_model",
           "versions"
         ],
         "title": "OmoEffectiveOut",
+        "type": "object"
+      },
+      "OmoRoleRowOut": {
+        "additionalProperties": true,
+        "description": "One role's effective OMO row (omo_effective). Model and variant are the stored row or the managed default; a\nNone temperature, skills or mcps means OMO's default applies (the UI says so, not 'none').",
+        "properties": {
+          "catalog_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Warning"
+          },
+          "mcp_warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Warning"
+          },
+          "mcps": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcps"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "skills": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skills"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature"
+          },
+          "variant": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Variant"
+          }
+        },
+        "required": [
+          "model",
+          "variant",
+          "source",
+          "temperature",
+          "skills",
+          "mcps",
+          "catalog_warning"
+        ],
+        "title": "OmoRoleRowOut",
         "type": "object"
       },
       "OnboardingIn": {
@@ -1507,9 +1596,33 @@
         "title": "OnboardingOut",
         "type": "object"
       },
-      "OperatorSettingsIn": {
-        "description": "The OMO operator settings document. Its keys and values are checked by omo_config.validate_operator (the one\nallow-list): this model only takes a JSON object, so no schema is repeated here.",
+      "OperatorRevisionIn": {
+        "additionalProperties": false,
+        "description": "The revision the client read, for a reset (DELETE).",
         "properties": {
+          "revision": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "OperatorRevisionIn",
+        "type": "object"
+      },
+      "OperatorSettingsIn": {
+        "additionalProperties": false,
+        "description": "The OMO operator settings document and the revision the client read. The document's keys and values are checked\nby omo_config.validate_operator (the one allow-list): this model only takes a JSON object, so no schema is repeated.",
+        "properties": {
+          "revision": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Revision",
+            "type": "string"
+          },
           "settings": {
             "additionalProperties": true,
             "title": "Settings",
@@ -1517,6 +1630,7 @@
           }
         },
         "required": [
+          "revision",
           "settings"
         ],
         "title": "OperatorSettingsIn",
@@ -1540,6 +1654,10 @@
             ],
             "title": "Problem"
           },
+          "revision": {
+            "title": "Revision",
+            "type": "string"
+          },
           "settings": {
             "anyOf": [
               {
@@ -1555,7 +1673,8 @@
         },
         "required": [
           "settings",
-          "present"
+          "present",
+          "revision"
         ],
         "title": "OperatorSettingsOut",
         "type": "object"
@@ -5376,6 +5495,16 @@
     "/api/v1/omo-settings": {
       "delete": {
         "operationId": "omo_settings_reset_api_v1_omo_settings_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorRevisionIn"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {

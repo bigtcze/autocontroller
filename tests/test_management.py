@@ -1085,19 +1085,25 @@ class OperatorSettingsTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def _save(self, document):
+        """A save that echoes the revision just read, as the web client does."""
+        revision = mgmt.operator_settings_read(self.root)['revision']
+        return mgmt.operator_settings_put(self.root, revision, document)
+
     def test_a_valid_save_is_written_privately_and_read_back(self):
-        view = mgmt.operator_settings_put(self.root, {'agents': {'oracle': {'temperature': 0.2}}})
-        self.assertEqual(view, {'settings': {'agents': {'oracle': {'temperature': 0.2}}}, 'present': True,
-                                'problem': None})
+        view = self._save({'agents': {'oracle': {'temperature': 0.2}}})
+        self.assertEqual({k: v for k, v in view.items() if k != 'revision'},
+                         {'settings': {'agents': {'oracle': {'temperature': 0.2}}}, 'present': True, 'problem': None})
+        self.assertEqual(view['revision'], mgmt.operator_settings_read(self.root)['revision'])
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(mgmt.operator_settings_read(self.root)['settings'], {'agents': {'oracle': {'temperature': 0.2}}})
 
     def test_a_refused_value_names_the_key_and_writes_nothing(self):
-        mgmt.operator_settings_put(self.root, {'questionTimeoutMs': 0})
+        self._save({'questionTimeoutMs': 0})
         before = self.path.read_bytes()
         for bad in ({'agents': {'orchestrator': {'model': 'x/y'}}}, {'unknownKey': 1}, {'questionTimeoutMs': 5}):
             with self.assertRaises(mgmt.SettingsError) as caught:
-                mgmt.operator_settings_put(self.root, bad)
+                self._save(bad)
             self.assertIn('operator settings', str(caught.exception))
             self.assertEqual(self.path.read_bytes(), before, f'{bad} must write nothing')
 
@@ -1109,7 +1115,7 @@ class OperatorSettingsTests(unittest.TestCase):
             self.addCleanup(held.close)
             fcntl.flock(held, fcntl.LOCK_EX)
             with self.assertRaises(mgmt.SettingsBusy):
-                mgmt.operator_settings_put(self.root, {'questionTimeoutMs': 0})
+                self._save({'questionTimeoutMs': 0})
             self.assertFalse(self.path.exists(), f'{lock_name} held: nothing is written')
             fcntl.flock(held, fcntl.LOCK_UN)
             held.close()
@@ -1117,7 +1123,7 @@ class OperatorSettingsTests(unittest.TestCase):
     def test_a_pending_transition_refuses_the_write(self):
         with mock.patch.object(mgmt, '_refuse_transition_pending', side_effect=mgmt.SettingsBusy('recover first')):
             with self.assertRaises(mgmt.SettingsBusy):
-                mgmt.operator_settings_put(self.root, {'questionTimeoutMs': 0})
+                self._save({'questionTimeoutMs': 0})
         self.assertFalse(self.path.exists())
 
     def test_an_invalid_file_is_reported_with_its_reason_and_reset_makes_it_startable(self):
@@ -1127,14 +1133,44 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIsNone(view['settings'])
         self.assertIn("'not_allowed'", view['problem'])
         # The runtime's own reader refuses the same file, so the reason shown is the one serve would give.
-        self.assertIsNone(mgmt.operator_settings_reset(self.root)['problem'])
+        revision = mgmt.operator_settings_read(self.root)['revision']
+        self.assertIsNone(mgmt.operator_settings_reset(self.root, revision)['problem'])
         self.assertFalse(self.path.exists())
 
     def test_an_unreadable_file_is_reported_and_replaced_by_a_valid_save(self):
         self.path.write_text('[1, 2]', encoding='utf-8')
         self.assertIn('must be a JSON object', mgmt.operator_settings_read(self.root)['problem'])
-        mgmt.operator_settings_put(self.root, {'disabled_skills': ['x']})
+        self._save({'disabled_skills': ['x']})
         self.assertIsNone(mgmt.operator_settings_read(self.root)['problem'])
+
+    def test_an_unreadable_controller_database_is_a_problem_not_a_view_of_empty_rows(self):
+        # Issue #346 item 7: a database the controller cannot read must not show every role as the managed default. A file
+        # that is not a SQLite database is the deterministic fault (no load, no timing).
+        db = self.root / 'state' / storage.DB_NAME
+        db.parent.mkdir(parents=True, exist_ok=True)
+        db.write_bytes(b'this is not a sqlite database' * 8)
+        view = mgmt.omo_effective(self.root)
+        self.assertIsNone(view['roles'], 'no roles are shown for a database that cannot be read')
+        self.assertIn('could not be read from the controller database', view['problem'])
+        self.assertNotIn(str(self.root), view['problem'], 'the problem names no absolute path')
+
+    def test_an_unknown_mcp_name_and_the_upgrade_gap_are_warned_in_the_effective_view(self):
+        # Issue #346 item 6: OMO drops a name it does not know without a word. The view names it against the configured
+        # servers, and reports the v2.0.x gap when an operator server no subagent names is unreachable.
+        config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://example.invalid'}}}}),
+                          encoding='utf-8')
+        self._save({'agents': {'explorer': {'mcps': ['exa', 'ghost']}}})
+        view = mgmt.omo_effective(self.root)
+        self.assertIsNone(view['problem'])
+        self.assertIn('ghost is not a configured MCP server', view['roles']['explorer']['mcp_warning'])
+        self.assertIsNone(view['roles']['oracle']['mcp_warning'])
+        self.assertIsNone(view['notice'], 'explorer names the operator server, so there is no upgrade gap')
+        self._save({'agents': {'explorer': {'mcps': ['ast_grep']}}})
+        view = mgmt.omo_effective(self.root)
+        self.assertIn('no subagent role receives the operator MCP server(s) exa', view['notice'])
+        self.assertIsNone(view['roles']['explorer']['mcp_warning'])
 
     def test_the_effective_view_is_the_generator_output_with_versions_and_no_secret(self):
         import agent_roles
@@ -1145,13 +1181,14 @@ class OperatorSettingsTests(unittest.TestCase):
         self.addCleanup(store.close)
         with store.write() as tx:
             tx.set_role_model('oracle', 'openai/gpt-5', 'high')
-        mgmt.operator_settings_put(self.root, {'agents': {'oracle': {'temperature': 0.3, 'mcps': ['exa']}},
+        self._save({'agents': {'oracle': {'temperature': 0.3, 'mcps': ['exa']}},
                                                'disabled_skills': ['x']})
         view = mgmt.omo_effective(self.root)
         self.assertEqual(set(view['roles']), set(agent_roles.ROLES))
         self.assertEqual(view['roles']['oracle'], {'model': 'openai/gpt-5', 'variant': 'high', 'source': 'role',
                                                    'temperature': 0.3, 'skills': None,
-                                                   'mcps': ['exa', 'ast_grep'], 'catalog_warning': None})
+                                                   'mcps': ['exa', 'ast_grep'], 'catalog_warning': None,
+                                                   'mcp_warning': None})
         self.assertEqual(view['roles']['fixer']['source'], 'none', 'no row and no managed default')
         # Issue #346 item 1: a managed default `provider/model#variant` shows the split model and variant, as OpenCode splits it.
         config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
@@ -1159,8 +1196,11 @@ class OperatorSettingsTests(unittest.TestCase):
         config.write_text(json.dumps({'model': 'example-provider/default#high'}), encoding='utf-8')
         self.assertEqual(mgmt.omo_effective(self.root)['roles']['fixer'],
                          {'model': 'example-provider/default', 'variant': 'high', 'source': 'default',
-                          'temperature': None, 'skills': None, 'mcps': ['ast_grep'], 'catalog_warning': None})
-        self.assertEqual(view['globals']['disabled_skills'], ['x'])
+                          'temperature': None, 'skills': None, 'mcps': ['ast_grep'], 'catalog_warning': None,
+                          'mcp_warning': None})
+        self.assertEqual(mgmt.operator_settings_read(self.root)['settings']['disabled_skills'], ['x'],
+                         'the global settings are the saved document, not a copy in the effective view')
+        self.assertNotIn('globals', view)
         self.assertIsNone(view['problem'])
         self.assertIs(view['pending'], False, 'no runtime record: nothing is pending against a live server')
         text = json.dumps(view)
@@ -1196,12 +1236,124 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIsNone(view['roles'])
         self.assertIn("'not_allowed'", view['problem'])
 
+    def test_a_stale_revision_is_a_conflict_and_the_first_save_is_kept(self):
+        # Item 2: two saves that read the same revision: the second is refused, so no update is lost.
+        first = mgmt.operator_settings_read(self.root)['revision']
+        mgmt.operator_settings_put(self.root, first, {'disabled_skills': ['a']})
+        with self.assertRaises(mgmt.SettingsConflict):
+            mgmt.operator_settings_put(self.root, first, {'disabled_skills': ['b']})
+        self.assertEqual(mgmt.operator_settings_read(self.root)['settings'], {'disabled_skills': ['a']})
+
+    def test_a_save_while_another_process_holds_the_onboarding_lock_is_busy_and_writes_nothing(self):
+        # Item 2: the revision check and the write run under the onboarding lock, so a second writer cannot interleave
+        # between the check and the write. A child process holds the real flock; the save is refused, nothing written.
+        import subprocess
+        import sys
+        revision = mgmt.operator_settings_read(self.root)['revision']
+        import lifecycle
+        lock = self.root / lifecycle.ONBOARDING_LOCK
+        holder = subprocess.Popen(
+            [sys.executable, '-c',
+             'import fcntl, sys, time\n'
+             'f = open(sys.argv[1], "a")\n'
+             'fcntl.flock(f, fcntl.LOCK_EX)\n'
+             'print("held", flush=True)\n'
+             'sys.stdin.readline()\n',
+             str(lock)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: holder.poll() is None and holder.kill())
+        self.assertEqual(holder.stdout.readline().strip(), 'held')
+        with self.assertRaises(mgmt.SettingsBusy):
+            mgmt.operator_settings_put(self.root, revision, {'disabled_skills': ['late']})
+        self.assertFalse(self.path.exists(), 'a refused save writes nothing')
+        holder.stdin.write('\n')
+        holder.stdin.close()
+        self.assertEqual(holder.wait(timeout=30), 0, 'the holder releases the lock and exits')
+        self.assertIsNone(mgmt.operator_settings_put(self.root, revision, {'disabled_skills': ['a']})['problem'])
+        self.assertEqual(mgmt.operator_settings_read(self.root)['settings'], {'disabled_skills': ['a']})
+
+    def test_a_stale_reset_is_a_conflict_and_removes_nothing(self):
+        self._save({'disabled_skills': ['a']})
+        stale = 'f' * 64
+        with self.assertRaises(mgmt.SettingsConflict):
+            mgmt.operator_settings_reset(self.root, stale)
+        self.assertTrue(self.path.exists())
+
+    def test_a_save_or_reset_without_a_revision_is_refused(self):
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.operator_settings_put(self.root, '', {'disabled_skills': ['a']})
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.operator_settings_reset(self.root, '')
+        self.assertFalse(self.path.exists())
+
+    def test_a_directory_at_the_path_is_reported_and_reset_removes_it_without_following(self):
+        # Item 3: an empty directory is reported as a problem (not read), and reset removes it with rmdir.
+        self.path.mkdir()
+        view = mgmt.operator_settings_read(self.root)
+        self.assertIsNone(view['settings'])
+        self.assertIn('a directory', view['problem'])
+        self.assertNotIn(str(self.root), view['problem'])
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.operator_settings_put(self.root, view['revision'], {'disabled_skills': ['a']})
+        self.assertTrue(self.path.is_dir(), 'a save over a directory writes nothing')
+        after = mgmt.operator_settings_reset(self.root, view['revision'])
+        self.assertFalse(self.path.exists(), 'reset removes the empty directory')
+        self.assertIsNone(after['problem'])
+
+    def test_a_non_empty_directory_is_never_recursed_and_the_reset_reports_the_failure(self):
+        # Item 3: a directory with content is not deleted by a reset; the failure is reported, not hidden.
+        self.path.mkdir()
+        (self.path / 'keep.txt').write_text('x', encoding='utf-8')
+        view = mgmt.operator_settings_read(self.root)
+        with self.assertRaises(mgmt.SettingsError) as caught:
+            mgmt.operator_settings_reset(self.root, view['revision'])
+        self.assertIn('could not be removed', caught.exception.detail)
+        self.assertTrue((self.path / 'keep.txt').exists(), 'nothing inside the directory is removed')
+
+    def test_a_symlink_at_the_path_is_removed_as_a_link_and_its_target_is_untouched(self):
+        target = self.root / 'elsewhere.json'
+        target.write_text('{}', encoding='utf-8')
+        self.path.symlink_to(target)
+        view = mgmt.operator_settings_read(self.root)
+        self.assertIn('a symbolic link', view['problem'])
+        mgmt.operator_settings_reset(self.root, view['revision'])
+        self.assertFalse(self.path.is_symlink())
+        self.assertTrue(target.exists(), 'the link target is never deleted')
+
+    def test_a_fifo_at_the_path_is_reported_and_reset_removes_it(self):
+        import os as _os
+        _os.mkfifo(self.path)
+        view = mgmt.operator_settings_read(self.root)
+        self.assertIn('not a regular file', view['problem'])
+        mgmt.operator_settings_reset(self.root, view['revision'])
+        self.assertFalse(self.path.exists())
+
+    def test_a_save_over_a_fifo_or_a_symlink_is_refused_as_a_mapped_error_and_nothing_is_opened(self):
+        # Item 3: a save never replaces or opens a FIFO or a link; only a reset removes them. The refusal is a SettingsError
+        # (422 invalid_settings through public_error), and its text names no absolute path.
+        import os as _os
+        _os.mkfifo(self.path)
+        revision = mgmt.operator_settings_read(self.root)['revision']
+        with self.assertRaises(mgmt.SettingsError) as caught:
+            mgmt.operator_settings_put(self.root, revision, {'disabled_skills': ['a']})
+        self.assertEqual(mgmt.public_error(caught.exception)[1], 'invalid_settings')
+        self.assertNotIn(str(self.root), caught.exception.detail)
+        self.assertTrue(self.path.exists() and not self.path.is_file(), 'the FIFO is left in place')
+        self.path.unlink()
+        target = self.root / 'elsewhere.json'
+        target.write_text('{}', encoding='utf-8')
+        self.path.symlink_to(target)
+        with self.assertRaises(mgmt.SettingsError):
+            mgmt.operator_settings_put(self.root, mgmt.operator_settings_read(self.root)['revision'], {'disabled_skills': ['a']})
+        self.assertTrue(self.path.is_symlink(), 'the link is left in place')
+        self.assertEqual(target.read_text(encoding='utf-8'), '{}', 'the link target is never written')
+
     def test_a_save_is_pending_in_the_roles_digest_until_restart(self):
         db = self.root / 'state' / storage.DB_NAME
         storage.create_database(db, origin='fresh', now=1.0)
         rows_before = mgmt.roles_digest(self.root)
         self.assertIsNotNone(rows_before, 'the digest needs rows to fold the operator file into')
-        mgmt.operator_settings_put(self.root, {'disabled_skills': ['x']})
+        self._save({'disabled_skills': ['x']})
         self.assertNotEqual(mgmt.roles_digest(self.root), rows_before)
 
 

@@ -3,6 +3,7 @@
 Offline: writes only into a private temporary directory.
 """
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,17 +47,22 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(oc.validate_operator(doc), doc)
 
     def test_a_per_role_option_outside_the_allow_list_is_refused_by_name(self):
-        for doc in ({'agents': {'fixer': {'model': 'x/y'}}}, {'agents': {'fixer': {'variant': 'high'}}},
-                    {'agents': {'fixer': {'prompt': 'x'}}}, {'agents': {'fixer': {'permission': {}}}},
-                    {'agents': {'librarian': {'temperature': 0}}}):
-            with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, "'agents'"):
+        # Item 8: the refusal names the field as agents.<role>.<key>, so the operator sees which value to fix.
+        for doc, field in (({'agents': {'fixer': {'model': 'x/y'}}}, 'agents.fixer.model'),
+                           ({'agents': {'fixer': {'variant': 'high'}}}, 'agents.fixer.variant'),
+                           ({'agents': {'fixer': {'prompt': 'x'}}}, 'agents.fixer.prompt'),
+                           ({'agents': {'fixer': {'permission': {}}}}, 'agents.fixer.permission'),
+                           ({'agents': {'librarian': {'temperature': 0}}}, 'agents.librarian')):
+            with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, re.escape(field)):
                 oc.validate_operator(doc)
 
-    def test_per_role_values_outside_the_schema_are_refused(self):
-        for doc in ({'agents': {'fixer': {'temperature': 2.5}}}, {'agents': {'fixer': {'temperature': True}}},
-                    {'agents': {'fixer': {'skills': 'codemap'}}}, {'agents': {'fixer': {'mcps': [3]}}},
-                    {'agents': {'explorer': {'mcps': [3]}}}):
-            with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, "'agents'"):
+    def test_per_role_values_outside_the_schema_are_refused_naming_the_field(self):
+        for doc, field in (({'agents': {'fixer': {'temperature': 2.5}}}, 'agents.fixer.temperature'),
+                           ({'agents': {'fixer': {'temperature': True}}}, 'agents.fixer.temperature'),
+                           ({'agents': {'fixer': {'skills': 'codemap'}}}, 'agents.fixer.skills'),
+                           ({'agents': {'fixer': {'mcps': [3]}}}, 'agents.fixer.mcps'),
+                           ({'agents': {'explorer': {'mcps': [3]}}}, 'agents.explorer.mcps')):
+            with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, re.escape(field)):
                 oc.validate_operator(doc)
 
     def test_an_operator_server_named_like_an_omo_remote_is_assignable(self):
@@ -72,6 +78,65 @@ class OperatorSettingsTests(unittest.TestCase):
     def test_a_non_object_document_is_refused(self):
         with self.assertRaises(oc.OperatorSettingsError):
             oc.validate_operator(['disabled_hooks'])
+
+    def test_a_deny_of_the_controller_search_is_refused_by_name(self):
+        # Item 5: OMO's parseList drops a denied name even when it is also allowed, and `!*` denies every name.
+        for mcps in (['!ast_grep'], ['*', '!ast_grep'], ['!*'], ['context7', '!ast_grep'], ['*', '!*']):
+            with self.subTest(mcps=mcps), self.assertRaisesRegex(oc.OperatorSettingsError, 'agents.explorer.mcps'):
+                oc.validate_operator({'agents': {'explorer': {'mcps': mcps}}})
+
+    def test_an_empty_skills_list_is_refused_because_omo_would_deny_every_skill(self):
+        # Item 6: OMO's getSkillPermissionsForAgent takes `[]` as "no skills" and denies all of them, which the view
+        # (OMO default) would not show. An empty mcps list is OMO's "no servers", which the generated doc states.
+        with self.assertRaisesRegex(oc.OperatorSettingsError, 'agents.fixer.skills'):
+            oc.validate_operator({'agents': {'fixer': {'skills': []}}})
+
+    def test_a_refusal_never_carries_an_absolute_path_in_its_detail(self):
+        # Item 4: the web layer shows `detail`, which must not name the state directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / oc.OPERATOR_FILE
+            path.mkdir()
+            with self.assertRaises(oc.OperatorSettingsError) as caught:
+                oc.read_operator(Path(tmp))
+            self.assertNotIn(tmp, caught.exception.detail)
+            self.assertIn('reset', caught.exception.detail)
+            self.assertIn(tmp, str(caught.exception))
+            path.rmdir()
+            path.write_text('{not json', encoding='utf-8')
+            with self.assertRaises(oc.OperatorSettingsError) as caught:
+                oc.read_operator(Path(tmp))
+            self.assertNotIn(tmp, caught.exception.detail)
+
+    def test_an_unknown_mcp_name_is_reported_against_the_configured_servers(self):
+        # Item 6: OMO's parseList keeps only the servers it knows, so a name outside them is silently dropped.
+        doc = oc.validate_operator({'agents': {'explorer': {'mcps': ['docs', 'typo']}}})
+        agents = oc.generated_doc({}, doc)['agents']
+        warnings = oc.mcp_warnings(doc, {'docs'}, agents)
+        self.assertEqual(list(warnings), ['explorer'])
+        self.assertIn('typo', warnings['explorer'][0])
+        self.assertNotIn('docs', warnings['explorer'][0])
+
+    def test_a_configured_server_or_the_controller_search_is_not_reported(self):
+        doc = oc.validate_operator({'agents': {'explorer': {'mcps': ['docs', 'ast_grep']}}})
+        self.assertEqual(oc.mcp_warnings(doc, {'docs'}, oc.generated_doc({}, doc)['agents']), {})
+
+    def test_an_operator_server_no_role_receives_is_flagged_once_as_the_upgrade_gap(self):
+        # Item 6: a subagent gets an operator server only when its effective mcps names it, so an unnamed server is
+        # unreachable. OMO's own default servers (context7, gh_grep) are not operator servers and are not reported.
+        doc = oc.validate_operator({})
+        warnings = oc.mcp_warnings(doc, {'docs', 'ast_grep', 'context7', 'gh_grep'}, oc.generated_doc({}, doc)['agents'])
+        self.assertEqual(list(warnings), [None])
+        self.assertIn('docs', warnings[None][0])
+        self.assertNotIn('context7', warnings[None][0])
+        assigned = oc.validate_operator({'agents': {'fixer': {'mcps': ['docs']}}})
+        self.assertEqual(oc.mcp_warnings(assigned, {'docs'}, oc.generated_doc({}, assigned)['agents']), {})
+
+    def test_a_star_or_a_name_on_the_orchestrator_counts_as_reaching_a_subagent(self):
+        # The orchestrator's `mcps` does not reach a subagent, and `*` on a subagent reaches every configured server.
+        only_orchestrator = oc.validate_operator({'agents': {'orchestrator': {'mcps': ['docs']}}})
+        self.assertIn(None, oc.mcp_warnings(only_orchestrator, {'docs'}, oc.generated_doc({}, only_orchestrator)['agents']))
+        star = oc.validate_operator({'agents': {'explorer': {'mcps': ['*']}}})
+        self.assertEqual(oc.mcp_warnings(star, {'docs'}, oc.generated_doc({}, star)['agents']), {})
 
     def test_an_unreadable_settings_file_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -348,7 +348,9 @@ class RoleModelMatrixTests(_Base):
     Each case delegates to one role through the orchestrator and reads the role's own agent request."""
 
     def _child_request(self, role, title):
-        self.rt.start()
+        # Start the runtime unless this test already did (the pending proof starts, applies and then asks).
+        if self.rt.server is None or self.rt.server.poll() is not None:
+            self.rt.start()
         self.rt.fixture.script(
             {'tool': 'subagent', 'args': {'agent': role, 'description': 'probe', 'prompt': f'{role.upper()}-MATRIX-117'}},
             {'text': 'ORCH-DONE'})
@@ -381,17 +383,32 @@ class RoleModelMatrixTests(_Base):
         self.assertTrue(orchestrator, 'the orchestrator ran')
         self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the setting sends no temperature')
 
-    def test_a_setting_saved_through_the_management_api_reaches_a_new_session_after_restart(self):
-        # Issue #346 (slice 3): the UI and API save through management.operator_settings_put, the same path an operator
-        # uses. The saved file is pending until the runtime restarts; the restarted runtime's new session uses it.
+    def test_a_setting_saved_through_the_management_api_is_pending_until_apply_restarts_the_runtime(self):
+        # Issue #346 item 10: the proof the operator sees. A save on a running runtime is pending (the live server was
+        # started with the old digest); Apply restarts the runtime the way it does (stop, then serve again), which clears
+        # the pending state; and a NEW session's explorer request then carries the saved temperature. No real systemd:
+        # the runtime is the isolated RealRuntime serve, and the save goes through the management layer Apply reads.
         import management as mgmt
-        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state)})
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'explorer': ('fixture/fixture-alt', 'low')})
+        self.rt.start()
+        # The management layer reads the same state and controller database the runtime was started with (the web service
+        # runs with the same environment as serve), so the digest it compares is the one serve wrote.
+        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state),
+                                             'AUTOCONTROLLER_DB': self.rt.env['AUTOCONTROLLER_DB']})
         patch.start()
         self.addCleanup(patch.stop)
         root = self.rt.base / 'mgmt-install'
         root.mkdir(mode=0o700, exist_ok=True)
-        mgmt.operator_settings_put(root, {'agents': {'explorer': {'temperature': 0.7}}})
-        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'explorer': ('fixture/fixture-alt', 'low')})
+        self.assertIs(mgmt.omo_effective(root)['pending'], False, 'the runtime serves what is on disk: nothing pending')
+        revision = mgmt.operator_settings_read(root)['revision']
+        saved = mgmt.operator_settings_put(root, revision, {'agents': {'explorer': {'temperature': 0.7}}})
+        self.assertIsNone(saved['problem'])
+        self.assertIs(mgmt.omo_effective(root)['pending'], True, 'a saved setting is pending on the running runtime')
+        # Apply's restart: the runtime stops and serves again. serve reads the same file and writes the new digest.
+        self.assertEqual(self.rt.stop(), 0, 'the runtime exits 0 on SIGTERM, as Apply expects')
+        self.rt.start()
+        self.assertIsNotNone(self.rt.server_info, 'the restarted runtime wrote its server record')
+        self.assertIs(mgmt.omo_effective(root)['pending'], False, 'the restarted runtime serves the saved setting')
         explorer = self._child_request('explorer', 'MXU1')
         self.assertEqual(explorer['temperature'], 0.7, 'the saved setting reaches the explorer request of a new session')
         orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)

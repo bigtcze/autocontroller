@@ -122,6 +122,7 @@ export type CatalogModel = Schemas['CatalogModelOut'];
 export type RolesResponse = Schemas['RolesOut'];
 export type OmoSettingsResponse = Schemas['OperatorSettingsOut'];
 export type OmoEffectiveResponse = Schemas['OmoEffectiveOut'];
+export type OmoRoleRow = Schemas['OmoRoleRowOut'];
 export type McpListResponse = Schemas['McpListOut'];
 export type McpServer = Schemas['McpServerOut'];
 export type McpWriteResponse = Schemas['McpWriteOut'];

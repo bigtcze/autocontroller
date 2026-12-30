@@ -1238,23 +1238,35 @@ class SlicePlusWebTests(WebTestBase):
         path = root / 'state' / 'runtime' / 'omo-settings.json'
         status, _, raw = server.request('GET', '/api/v1/omo-settings', headers=headers)
         self.assertEqual(status, 200, raw)
-        self.assertEqual(json.loads(raw), {'settings': {}, 'present': False, 'problem': None})
-        status, _, raw = server.request('PUT', '/api/v1/omo-settings', {'settings': {'questionTimeoutMs': 0}},
-                                        headers=headers)
+        view = json.loads(raw)
+        self.assertEqual({k: view[k] for k in ('settings', 'present', 'problem')},
+                         {'settings': {}, 'present': False, 'problem': None})
+        revision = view['revision']
+        status, _, raw = server.request('PUT', '/api/v1/omo-settings',
+                                        {'revision': revision, 'settings': {'questionTimeoutMs': 0}}, headers=headers)
         self.assertEqual(status, 403, 'a write without the CSRF token is refused')
         status, _, raw = server.request('PUT', '/api/v1/omo-settings',
-                                        {'settings': {'agents': {'oracle': {'temperature': 0.5}}}}, headers=mutate)
+                                        {'revision': revision, 'settings': {'agents': {'oracle': {'temperature': 0.5}}}},
+                                        headers=mutate)
         self.assertEqual(status, 200, raw)
         self.assertEqual(json.loads(raw)['settings'], {'agents': {'oracle': {'temperature': 0.5}}})
         self.assertTrue(path.is_file())
         before = path.read_bytes()
+        # A second save that still echoes the first revision is a conflict (409), and writes nothing.
         status, _, raw = server.request('PUT', '/api/v1/omo-settings',
-                                        {'settings': {'agents': {'orchestrator': {'model': 'x/y'}}}}, headers=mutate)
+                                        {'revision': revision, 'settings': {'disabled_skills': ['late']}}, headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'conflict')
+        self.assertEqual(path.read_bytes(), before, 'a stale save writes nothing')
+        current = json.loads(server.request('GET', '/api/v1/omo-settings', headers=headers)[2])['revision']
+        status, _, raw = server.request('PUT', '/api/v1/omo-settings',
+                                        {'revision': current, 'settings': {'agents': {'orchestrator': {'model': 'x/y'}}}},
+                                        headers=mutate)
         self.assertEqual(status, 422, raw)
         self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+        self.assertIn('agents.orchestrator.model', json.loads(raw)['detail'])
         self.assertEqual(path.read_bytes(), before, 'a refused value writes nothing')
-        status, _, raw = server.request('DELETE', '/api/v1/omo-settings',
-                                        headers={**mutate, 'Content-Type': 'application/json'})
+        status, _, raw = server.request('DELETE', '/api/v1/omo-settings', {'revision': current}, headers=mutate)
         self.assertEqual(status, 200, raw)
         self.assertFalse(path.exists())
         self.assertFalse(json.loads(raw)['present'])

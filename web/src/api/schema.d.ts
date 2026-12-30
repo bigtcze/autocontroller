@@ -1588,29 +1588,49 @@ export interface components {
         };
         /**
          * OmoEffectiveOut
-         * @description The effective OMO configuration (omo_effective): per role, the global settings, the version pair and pending.
+         * @description The effective OMO configuration (omo_effective): per role, the version pair and pending. The global settings are
+         *     the saved document (GET omo-settings), not repeated here.
          */
         OmoEffectiveOut: {
-            /** Default Model */
-            default_model: string | null;
-            /** Globals */
-            globals: {
-                [key: string]: unknown;
-            } | null;
+            /** Notice */
+            notice?: string | null;
             /** Pending */
             pending?: boolean | string | null;
             /** Problem */
             problem?: string | null;
             /** Roles */
             roles: {
-                [key: string]: {
-                    [key: string]: unknown;
-                };
+                [key: string]: components["schemas"]["OmoRoleRowOut"];
             } | null;
             /** Versions */
             versions: {
                 [key: string]: string | null;
             };
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OmoRoleRowOut
+         * @description One role's effective OMO row (omo_effective). Model and variant are the stored row or the managed default; a
+         *     None temperature, skills or mcps means OMO's default applies (the UI says so, not 'none').
+         */
+        OmoRoleRowOut: {
+            /** Catalog Warning */
+            catalog_warning: string | null;
+            /** Mcp Warning */
+            mcp_warning?: string | null;
+            /** Mcps */
+            mcps: string[] | null;
+            /** Model */
+            model: string | null;
+            /** Skills */
+            skills: string[] | null;
+            /** Source */
+            source: string;
+            /** Temperature */
+            temperature: number | null;
+            /** Variant */
+            variant: string | null;
         } & {
             [key: string]: unknown;
         };
@@ -1649,11 +1669,21 @@ export interface components {
             [key: string]: unknown;
         };
         /**
+         * OperatorRevisionIn
+         * @description The revision the client read, for a reset (DELETE).
+         */
+        OperatorRevisionIn: {
+            /** Revision */
+            revision: string;
+        };
+        /**
          * OperatorSettingsIn
-         * @description The OMO operator settings document. Its keys and values are checked by omo_config.validate_operator (the one
-         *     allow-list): this model only takes a JSON object, so no schema is repeated here.
+         * @description The OMO operator settings document and the revision the client read. The document's keys and values are checked
+         *     by omo_config.validate_operator (the one allow-list): this model only takes a JSON object, so no schema is repeated.
          */
         OperatorSettingsIn: {
+            /** Revision */
+            revision: string;
             /** Settings */
             settings: {
                 [key: string]: unknown;
@@ -1665,6 +1695,8 @@ export interface components {
             present: boolean;
             /** Problem */
             problem?: string | null;
+            /** Revision */
+            revision: string;
             /** Settings */
             settings: {
                 [key: string]: unknown;
@@ -3956,7 +3988,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperatorRevisionIn"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
