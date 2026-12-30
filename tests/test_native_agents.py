@@ -84,10 +84,10 @@ class ExpectedRolesTests(unittest.TestCase):
         self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS['orchestrator'])
         self.assertIn('include the shared-host rule explicitly in every subagent assignment'.lower(),
                       ar.APPEND_PROMPTS['orchestrator'].lower())
-        for role in ('fixer', 'designer'):
+        # Shell-capable roles carry the shared-host rule in their own append (oracle keeps shell, issue #346 item 2).
+        for role in ('fixer', 'designer', 'oracle'):
             self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS[role], role)
-        for role in ('oracle', 'explorer'):
-            self.assertNotIn('mktemp', ar.APPEND_PROMPTS[role], role)
+        self.assertNotIn('mktemp', ar.APPEND_PROMPTS['explorer'])
 
     def test_the_checkout_restriction_reaches_every_writing_role_and_the_work_prompt(self):
         # Issue #346 item 5: fixer and designer write files, so they carry the checkout rule in their own append.
@@ -98,7 +98,7 @@ class ExpectedRolesTests(unittest.TestCase):
     def test_test_diagnostics_reach_every_role_that_runs_checks_and_only_adds_what_omo_does_not_state(self):
         # Issue #346 item 3: the roles that run checks (fixer, designer, and the orchestrator that delegates them) carry
         # the controller's diagnostics; the wording is the gap OMO's prompts do not state.
-        for role in ('orchestrator', 'fixer', 'designer'):
+        for role in ('orchestrator', 'fixer', 'designer', 'oracle'):
             self.assertIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS[role], role)
         for phrase in ('real exit status', 'sensitive output local', 'partial output', 'minor and pre-existing',
                        'proportional'):
@@ -108,12 +108,13 @@ class ExpectedRolesTests(unittest.TestCase):
                       ar.APPEND_PROMPTS['orchestrator'])
         self.assertNotIn('delegate validation', ar.TEST_DIAGNOSTICS)
         self.assertNotIn('delegate validation', ar.APPEND_PROMPTS['fixer'])
-        for role in ('oracle', 'explorer'):
-            self.assertNotIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS[role], role)
+        # Oracle keeps shell (issue #346 item 2), so it carries the diagnostics; explorer has no shell and no checks.
+        self.assertIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS['oracle'])
+        self.assertNotIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS['explorer'])
 
     def test_only_roles_with_a_shell_tool_are_told_about_the_background_timeout(self):
-        # Issue #314: the controller plugin drops a background `timeout`. Live tool lists: oracle has only the read-only
-        # git shell (issue #346 item 2) and explorer has no shell.
+        # Issue #314: the controller plugin drops a background `timeout`. Shell-capable roles (oracle keeps shell as
+        # v2.0.1 had it, issue #346) are told the rule; explorer has no shell.
         for role in ('orchestrator', 'fixer', 'designer', 'oracle'):
             self.assertIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
         self.assertNotIn(ar.SHELL_RULE, ar.APPEND_PROMPTS['explorer'])

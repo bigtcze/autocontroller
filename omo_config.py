@@ -59,26 +59,23 @@ DISABLED_TOOLS = ('ast_grep_search', 'ast_grep_replace', 'task_reply', 'task_rep
 #   every subagent: the controller's structural search (ast_grep_search) is allowed back, since OMO's subagent rules
 #                 deny ast_grep_* by default.
 _SUBAGENT_DENY = {'subagent': 'deny', 'task_status': 'deny', 'task_cancel': 'deny'}
-# Read-only roles also get no shell and no host effect (worktree, session, automation, image/video generation). The
+# Read-only roles also get no edit and no host effect (worktree, session, automation, image/video generation). The
 # host tools they could reach are the live `opencode_*`, `automation_*`, `generate_*` names (see the E2E check).
+# Explorer has no shell. Oracle keeps `shell` as v2.0.1 gave it (its READ_ONLY allowed `*`; issue #346): its prompt asks
+# for non-mutating diagnostics and reproducing checks, and the snapshot-tree check detects a changed checkout. Not a sandbox.
 _READ_ONLY = {'edit': 'deny', 'write': 'deny', 'patch': 'deny', 'apply_patch': 'deny', 'multiedit': 'deny',
-              'shell': 'deny', 'automation_create': 'deny', 'automation_delete': 'deny', 'automation_pause': 'deny',
+              'automation_create': 'deny', 'automation_delete': 'deny', 'automation_pause': 'deny',
               'automation_resume': 'deny', 'opencode_worktree_create': 'deny', 'opencode_worktree_remove': 'deny',
               'opencode_session_move': 'deny', 'opencode_session_rename': 'deny', 'opencode_session_interrupt': 'deny',
               'generate_image': 'deny', 'generate_video': 'deny'}
-# Oracle's shell (issue #346): on the pinned OpenCode 2.5.1, the last matching `shell` rule wins, and a rule with a
-# trailing `*` matches across shell operators (`git diff *` allowed `git diff --output=F` and `git diff && echo x > F`).
-# So only exact command lines are allowed, after `'*': 'deny'`. These are the read-only git commands oracle needs (the
-# review diff and the tree SHA). Not a sandbox: see docs/RUNTIME.md "Oracle shell".
-_ORACLE_SHELL = {'*': 'deny', 'git diff': 'allow', 'git status': 'allow', 'git rev-parse HEAD^{tree}': 'allow'}
 ROLE_PERMISSIONS = {
     'orchestrator': {'subagent': {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow', 'designer': 'allow',
                                   'explorer': 'allow'},
                      'task_status': 'allow', 'task_cancel': 'allow'},
     'fixer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
-    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': _ORACLE_SHELL, 'ast_grep_search': 'allow'},
+    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': 'allow', 'ast_grep_search': 'allow'},
     'designer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
-    'explorer': {**_SUBAGENT_DENY, **_READ_ONLY, 'ast_grep_search': 'allow'},
+    'explorer': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': 'deny', 'ast_grep_search': 'allow'},
 }
 
 # OMO 3.0.9 hooks, copied from its schema (dist/config/schema.d.ts, DISABLED_HOOKS_VALUES).

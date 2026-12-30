@@ -1215,11 +1215,12 @@ class ServerEnvironmentTests(_Base):
 
 
 class OracleShellTests(_Base):
-    """Issue #346 item 2: oracle keeps a narrow shell for read-only git (the review diff and the tree SHA), and a
-    write is refused. Each call is the real shell tool of the pinned runtime, run from an oracle subagent."""
+    """Issue #346 item 2 (v2.0.1 parity): oracle keeps its `shell` for non-mutating diagnostics and reproducing checks.
+    It can review a committed candidate, and the edit tool is still refused. This is instruction plus snapshot-tree
+    detection, not a sandbox: the shell itself is not restricted (docs/RUNTIME.md "Oracle shell")."""
 
     def _oracle_shell(self, command, title):
-        """Run one oracle turn that calls `shell` with `command`; return (tool result text, the file it was told to make)."""
+        """Run one oracle turn that calls `shell` with `command`; return the tool result text the model received."""
         self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'SH-117'}},
                                {'text': 'ORCH-DONE'})
         self.rt.fixture.script_lane('You are Oracle', {'tool': 'shell', 'args': {'command': command}},
@@ -1231,34 +1232,44 @@ class OracleShellTests(_Base):
         messages = requests[-1]['body']['messages'] if requests else []
         return next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
 
-    def test_oracle_gets_the_tree_sha_and_the_diff_from_read_only_git(self):
+    def test_oracle_reviews_a_committed_candidate_with_the_tree_sha_the_range_and_a_reproduction(self):
         self.rt.start()
         rr.git(['init', '-q', '-b', 'main'], self.rt.repo)
         (self.rt.repo / 'calc.py').write_text('x = 1\n', encoding='utf-8')
         rr.git(['add', '.'], self.rt.repo)
         rr.git(['commit', '-qm', 'base'], self.rt.repo)
+        base = rr.git(['rev-parse', 'HEAD'], self.rt.repo).stdout.strip()
         (self.rt.repo / 'calc.py').write_text('x = 2\n', encoding='utf-8')
+        rr.git(['commit', '-aqm', 'candidate'], self.rt.repo)  # the clean committed candidate oracle reviews
         tree = rr.git(['rev-parse', 'HEAD^{tree}'], self.rt.repo).stdout.strip()
-        rev = self._oracle_shell('git rev-parse HEAD^{tree}', 'SH1')
-        self.assertIn(tree, rev, 'oracle reads the tree SHA of the checkout')
-        diff = self._oracle_shell('git diff', 'SH2')
-        self.assertIn('+x = 2', diff, 'oracle reads the working-tree diff')
-        status = self._oracle_shell('git status', 'SH4')
-        self.assertIn('calc.py', status, 'oracle reads the working-tree status')
-        # A re-review range is not an exact line, so it is refused (docs/RUNTIME.md "Oracle shell", the known limit).
-        range_result = self._oracle_shell('git diff HEAD~1..HEAD', 'SH5')
-        self.assertIn('permission.rejected', range_result, 'a diff range is not an allowed exact line')
+        self.assertIn(tree, self._oracle_shell('git rev-parse HEAD^{tree}', 'SH1'),
+                      'oracle reads the tree SHA of the committed candidate')
+        self.assertIn('+x = 2', self._oracle_shell(f'git diff {base}..HEAD', 'SH2'),
+                      'oracle reads the base..HEAD diff of the committed candidate')
+        self.assertIn('candidate', self._oracle_shell('git log --oneline -1', 'SH3'),
+                      'oracle reads the candidate log')
+        self.assertIn('x = 2', self._oracle_shell('git show HEAD:calc.py', 'SH4'),
+                      'oracle reads the committed file')
+        self.assertIn('2', self._oracle_shell('python3 -c "print(1 + 1)"', 'SH5'),
+                      'oracle can run a reproducing command')
 
-    def test_a_shell_write_from_oracle_is_refused_and_changes_no_file(self):
+    def test_oracle_edit_tool_is_refused_on_the_real_runtime(self):
+        # The edit tools stay denied (omo_config `_READ_ONLY`): a file the model asks for with `edit` is never written.
         self.rt.start()
-        target = self.rt.repo / 'oracle-shell-117.txt'
-        for command in (f'echo PWNED > {target}', f'git diff --output={target}', 'git diff && echo PWNED > ' + str(target)):
-            with self.subTest(command=command):
-                # The pinned server refuses the call itself: the tool result is the permission rejection, not output.
-                result = self._oracle_shell(command, 'SH3')
-                self.assertIn('permission.rejected', result, f'the write is refused by permission: {command}')
-                self.assertFalse(target.exists(), f'the refused write did not happen: {command}')
-        self.assertEqual(rr.git(['status', '--porcelain'], self.rt.repo).stdout.strip(), '')
+        target = self.rt.repo / 'oracle-edit-117.txt'
+        self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'ED-117'}},
+                               {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'edit', 'args': {'filePath': str(target),
+                                                                              'oldString': '', 'newString': 'PWNED'}},
+                                    {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'ED1', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        messages = self.rt.fixture.agent_requests('You are Oracle')[-1]['body']['messages']
+        content = next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
+        # `edit: deny` removes the tool from oracle's list, so the pinned runtime answers "No tool named edit", not a
+        # permission rejection. Either way the call does not run.
+        self.assertIn('No tool named \\"edit\\"', content, 'the edit tool is not available to oracle')
+        self.assertFalse(target.exists(), 'the refused edit wrote no file')
 
 
 class ReadOnlyCodeModeTests(_Base):

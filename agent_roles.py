@@ -38,7 +38,7 @@ SHARED_HOST_RULE = (
     'directories and scripts with `mktemp`, never a globally named helper.'
 )
 
-# Only for roles with a shell tool (live tool lists: orchestrator, fixer, designer).
+# Only for roles with a shell tool (live tool lists: orchestrator, fixer, designer, oracle; explorer has none).
 SHELL_RULE = (
     'A `timeout` on a `background: true` shell command is ignored: stop long-lived processes explicitly, or bound them '
     'with coreutils `timeout` inside the command.'
@@ -92,9 +92,11 @@ APPEND_PROMPTS = {
         + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'oracle': (
-        'Controller rules: you are read-only and have no edit tool. Your shell allows only the exact read-only git commands '
-        '`git diff`, `git status` and `git rev-parse HEAD^{tree}`, and any other command is refused; inspect with read, glob, '
-        'grep, ast_grep_search and those commands. ' + AGENTS_RULE + ' ' + SHELL_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
+        'Controller rules: you are read-only: you have no edit tool and must not change files through shell, which is '
+        'instruction only, not a sandbox. Use shell only '
+        'for non-mutating diagnostics (for example `git diff`, `git log`, `git show`, `git rev-parse HEAD^{tree}`) and for '
+        'reproducing checks that do not change the checkout. Otherwise inspect with read, glob, grep and ast_grep_search. '
+        + AGENTS_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + SHELL_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
     ),
     'designer': (
         'Controller rules: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel). '
