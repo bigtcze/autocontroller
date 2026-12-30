@@ -1,7 +1,7 @@
 # Web management service
 
 The web service is an optional local HTTP API and panel for the installed controller: status, project diagnostics,
-recovery requests, logs, Engram and runtime status, settings, native role models, and a session-boundary `apply`.
+recovery requests, logs, Engram and runtime status, settings, agent role models, and a session-boundary `apply`.
 It is a separate unit (`autocontroller-web.service`) and is independent of the controller and runtime units. The
 service serves the built web GUI from `web/dist` under the install root, same-origin with the API, when
 `web/dist/index.html` is present; otherwise `/` returns a not-installed page. The API is the supported interface; the GUI is a

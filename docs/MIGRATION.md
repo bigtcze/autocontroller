@@ -56,7 +56,7 @@ kept and what is not migrated.
 
 - **Role models and variants.** At the first start of V2, the controller reads the Oh My OpenCode Slim config
   `oh-my-opencode-slim.json` from `$XDG_CONFIG_HOME/opencode/` (or `~/.config/opencode/` when that variable is unset)
-  and imports the model and variant of each native role into `state/controller.db`. This happens once, and only when
+  and imports the model and variant of each role into `state/controller.db`. This happens once, and only when
   that file is readable. A role whose model is not a valid `provider/model` is skipped. A missing or unreadable file
   imports nothing, and the start continues. The import is part of the schema upgrade from 1: if the start fails before
   the upgrade commits, nothing is imported and the database stays at schema 1, so the next start imports the roles.
@@ -92,7 +92,7 @@ controller first starts. Until then the database is a **pending migration**, not
 
 ## What you must do by hand
 
-1. **Assign a model to every native role that has none.** The five roles are `orchestrator`, `fixer`, `oracle`,
+1. **Assign a model to every role that has none.** The five roles are `orchestrator`, `fixer`, `oracle`,
    `designer` and `explorer`. A role with no model and no default model cannot run. Assign each one from a normal
    terminal:
 
@@ -140,7 +140,7 @@ longer need it.
 
 ## How to check the result
 
-- Run `autocontroller status`. It shows each project's phase and state. If any native role still has no model, one
+- Run `autocontroller status`. It shows each project's phase and state. If any role still has no model, one
   line names those roles and the `roles set` command to fix them. A line that says `native agents: unknown` means
   the controller could not read its configuration or database; check the install directory and the log.
 - Run `autocontroller roles list` and confirm that every role you use has a model.

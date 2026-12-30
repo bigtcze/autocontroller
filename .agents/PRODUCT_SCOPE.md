@@ -43,7 +43,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   every agent role (#141, slice 1; no rewrite).
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
-  native roles, and `apply` (restarts the controller without a drain, #338). One administrator with password login. The installer enables and
+  agent roles, and `apply` (restarts the controller without a drain, #338). One administrator with password login. The installer enables and
   starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) has Overview, account, Projects, Releases,
   Settings, AI provider, agent, model and MCP pages, with Sessions, Logs, Troubleshooting and Memory (#137) as described in
   their own sections of docs/WEB.md. Each release archive carries the compiled GUI as `web/dist/` (see docs/WEB.md).
