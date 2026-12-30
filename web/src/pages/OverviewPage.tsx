@@ -100,11 +100,11 @@ export function OverviewPage() {
       ) : null} />
 
       {status.isPending ? <LoadingState /> : null}
-      {status.isError ? <ErrorState error={status.error} onRetry={() => void status.refetch()} /> : null}
+      {status.isError ? <ErrorState error={status.error} onRetry={() => status.refetch()} /> : null}
 
       <Section title={t('overview.projects')}>
         {projects.isPending ? <LoadingState /> : null}
-        {projects.isError ? <Box mt="sm"><ErrorState error={projects.error} onRetry={() => void projects.refetch()} /></Box> : null}
+        {projects.isError ? <Box mt="sm"><ErrorState error={projects.error} onRetry={() => projects.refetch()} /></Box> : null}
         {projectRows && projectRows.projects.length === 0 ? (
           <Stack gap="sm" align="flex-start">
             <EmptyState message={t('overview.noProjects')} />
@@ -174,10 +174,10 @@ export function OverviewPage() {
             </Alert>
           ) : null}
           {engram.isError ? (
-            <ErrorState title={t('overview.engram')} error={engram.error} onRetry={() => void engram.refetch()} />
+            <ErrorState title={t('overview.engram')} error={engram.error} onRetry={() => engram.refetch()} />
           ) : null}
           {runtime.isError ? (
-            <ErrorState title={t('overview.runtimeVersion')} error={runtime.error} onRetry={() => void runtime.refetch()} />
+            <ErrorState title={t('overview.runtimeVersion')} error={runtime.error} onRetry={() => runtime.refetch()} />
           ) : null}
         </Stack>
       </Section>

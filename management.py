@@ -646,9 +646,18 @@ def _runtime_record(install_root: Path) -> dict | None:
 # The threshold is a judgement with margin above those waits, not a proven bound.
 CONTROLLER_HEARTBEAT_STALE_SECONDS = 300
 RESTART_NOTICE_SECONDS = 24 * 3600
-# How long an apply record may say it is in progress (applying) or still starting the services (applied) before the
-# web UI stops waiting: the apply's own health check is 30 s per step, so these are judgements with margin.
-APPLY_WAIT_SECONDS = {'applying': 600, 'applied': 300}
+# How long an apply record may say it is in progress (applying) or still starting (applied) before the web UI stops
+# waiting. Worst valid Apply of a running controller (onboarding._apply_under_lock, lifecycle_service defaults:
+# health_seconds 30, ready_timeout 180). Each systemctl call has its own timeout (120 s), --check 300 s:
+#   stop: unit_state 120 + controller stop 120 + runtime stop 120            = 360 s
+#   start: runtime start 120 + controller start 120                          = 240 s
+#   healthy: --check 300 + unit_state 120                                    = 420 s
+#   readiness: polls until max(30, 180) = 180 s, a last poll may add 1 + 120 = ~301 s
+# Total about 1,321 s. `applying` is 1,500 s: that covers the sum with margin for slower systemd. The one path with no
+# total bound is the py_compile fallback of --check (120 s per file, zero enabled projects).
+# `applied` is written after the controller's readiness was observed; 300 s covers only the runtime's own readiness,
+# which verified() does not wait for.
+APPLY_WAIT_SECONDS = {'applying': 1500, 'applied': 300}
 APPLY_EXPIRED_SECONDS = 3600
 
 

@@ -4,8 +4,8 @@ import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
 import {
-  adoptRunningApply, applyView, clearCoveredSave, engramObservation, establishCover, recordKey, restartingNow,
-  settleApply, startupView, useApplyIntent, type StartupView,
+  adoptRunningApply, applyView, clearCoveredSave, engramObservation, establishCover, latchSettled, recordKey,
+  restartRelevant, settleApply, settledRecordKey, startupView, useApplyIntent,
 } from '../api/applyState';
 import { LIVE_POLL_MS, POLL_MS, useApply, useEngram, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
@@ -50,20 +50,16 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   const queryClient = useQueryClient();
   const csrfToken = useSession().data?.csrf_token ?? null;
   const intent = useApplyIntent();
-  // Faster polling while the apply runs or the services are still starting after it, bounded by the server (#288).
+  // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too. Poll
+  // cadence follows it (not the launch flag), so a failed or no-outcome apply does not fast-poll forever.
+  const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
   const status = useStatus({
-    refetchInterval: (data) => (data !== undefined ? (restartingNow(data, intent.launched) ? LIVE_POLL_MS : POLL_MS)
-      : intent.launched ? LIVE_POLL_MS : POLL_MS),
+    refetchInterval: (data) => (restartRelevant(data, launching, intent.settled) ? LIVE_POLL_MS : POLL_MS),
   });
-  // Engram is read here only while a restart is relevant: in progress, or a recent record still governs the view (the
-  // same test startupView uses, whose `idle` means nothing to wait for). A page's own Engram reads are unaffected.
-  const restartRelevant = restartingNow(status.data, intent.launched)
-    || startupView(status.data, 'unknown').kind !== 'idle';
-  const engram = useEngram({ enabled: restartRelevant });
+  // Engram is read only while a restart is relevant (see restartRelevant), so an idle page does not read it from here.
+  const engram = useEngram({ enabled: restartRelevant(status.data, launching, intent.settled) });
   const apply = useApply(csrfToken);
   const resetApply = apply.reset;
-  // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too.
-  const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
   const [outcome, setOutcome] = useState<{ tone: NoticeTone; text: string } | null>(null);
 
   const snapshot = status.isError ? undefined : status.data;
@@ -118,8 +114,8 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
 
   // Services that were not ready after an Apply are ready now, or the wait ended (a recovery, or the record aged out):
   // refresh every query, so the views that were waiting load by themselves, without a Retry or a reload.
-  const startup = startupView(snapshot, engramState);
-  const waiting = startup.kind === 'starting' || startup.kind === 'timedOut';
+  const startup = startupView(snapshot, engramState, intent.settled);
+  const waiting = startup.kind === 'starting';
   const wasWaiting = useRef(false);
   useEffect(() => {
     if (waiting) {
@@ -129,6 +125,13 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
       void queryClient.invalidateQueries();
     }
   }, [waiting, queryClient]);
+  // The applied record whose services are all ready is latched for this session: it never waits or polls again.
+  const settledKey = settledRecordKey(snapshot, engramState);
+  useEffect(() => {
+    if (settledKey !== null && settledKey !== intent.settled) {
+      latchSettled(queryClient, settledKey);
+    }
+  }, [settledKey, intent.settled, queryClient]);
 
   // A "done" line is for the apply just finished. Once another prompt or problem is shown it is cleared, so it cannot
   // come back later. `idle` keeps it: the settled view after a success is idle by design.
@@ -154,20 +157,20 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
     apply.mutate({ baseline: recordKey(snapshot), seq: intent.seq });
   };
 
-  const services = (view: StartupView) => (view.kind === 'starting' || view.kind === 'timedOut' || view.kind === 'failed')
-    ? view.notReady.map((service) => t(`apply.service.${service}`)).join(', ') : '';
-  // The one line, in priority order: an unreadable status, the restart phases (a failed or timed-out service, a service
-  // still starting), then this tab's own apply state, then the saved-change prompt.
-  const names = services(startup);
+  const names = startup.kind === 'starting' || startup.kind === 'notReady' || startup.kind === 'failed'
+    ? startup.notReady.map((service) => t(`apply.service.${service}`)).join(', ') : '';
+  // The one line, in priority order: an unreadable status, the restart phases (a failed service, services still
+  // starting, services not ready once the wait ended), then this tab's own apply state, then the saved-change prompt.
   let shown: Shown | null = null;
   if (status.isError) {
     shown = { tone: 'warn', text: t('apply.unknown'), action: 'reread' };
   } else if (startup.kind === 'failed') {
     shown = { tone: 'error', text: t('apply.startFailed', { services: names, detail: startup.detail }), action: 'apply', label: t('apply.retry') };
-  } else if (startup.kind === 'timedOut') {
-    shown = { tone: 'warn', text: t('apply.timedOut', { services: names }), action: 'reread' };
   } else if (startup.kind === 'starting') {
-    shown = { tone: 'info', text: startup.waitingWork ? t('apply.waitingWork') : t('apply.starting', { services: names }), action: null };
+    shown = { tone: 'info', text: t('apply.starting', { services: names }), action: null };
+  } else if (startup.kind === 'notReady' && view.kind !== 'needed') {
+    // Neutral: it does not say the Apply caused the problem. A saved change still offers Apply (below).
+    shown = { tone: 'warn', text: t('apply.notReady', { services: names }), action: 'reread' };
   } else if (busy) {
     shown = { tone: 'info', text: t('apply.running'), action: null };
   } else if (view.kind === 'needed') {
@@ -201,7 +204,7 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
         ) : null}
         {shown?.action === 'reread' ? (
           <Group>
-            <Button size="xs" variant="default" onClick={() => void status.refetch()}>{t('apply.reread')}</Button>
+            <Button size="xs" variant="default" onClick={() => void Promise.all([status.refetch(), engram.refetch()])}>{t('apply.reread')}</Button>
           </Group>
         ) : null}
       </Stack>

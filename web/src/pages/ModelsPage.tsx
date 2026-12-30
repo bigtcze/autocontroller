@@ -85,8 +85,8 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
       {refresh.isError && !runtimeDown(refresh.error) ? <Notice tone="error">{errorText(refresh.error, t)}</Notice> : null}
 
       {models.isPending || providers.isPending ? <LoadingState /> : null}
-      {models.isError ? <ErrorState error={models.error} onRetry={() => void models.refetch()} /> : null}
-      {providers.isError ? <ErrorState error={providers.error} onRetry={() => void providers.refetch()} /> : null}
+      {models.isError ? <ErrorState error={models.error} onRetry={() => models.refetch()} /> : null}
+      {providers.isError ? <ErrorState error={providers.error} onRetry={() => providers.refetch()} /> : null}
 
       {models.data && providers.data && models.data.models.length === 0 ? (
         <EmptyState message={pendingMigration ? t('models.catalogPending') : t('models.catalogEmpty')} />

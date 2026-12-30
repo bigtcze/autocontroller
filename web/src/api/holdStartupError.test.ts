@@ -83,3 +83,24 @@ describe('holdStartupError (#288 review B)', () => {
     expect(out.isPending).toBe(true);
   });
 });
+
+describe('holdStartupError with placeholder data (#288 review, rule 8)', () => {
+  it('holds a same-key startup error while keepPreviousData shows placeholder rows during the refetch', () => {
+    const held = { current: null };
+    holdStartupError(errored('memory_unavailable'), KEY_A, held);
+    // The refetch of the same key keeps the previous rows as placeholder data (isPlaceholderData), with no error.
+    const placeholder = { ...RESET, data: { rows: [1] }, isPlaceholderData: true, isPending: false, isFetching: true };
+    const out = holdStartupError(placeholder, KEY_A, held);
+    expect(out.isError).toBe(true);
+    expect((out.error as ApiError).code).toBe('memory_unavailable');
+    expect(out.data).toBeUndefined();
+  });
+
+  it('a placeholder for another key is not a hold for this key', () => {
+    const held = { current: null };
+    holdStartupError(errored('memory_unavailable'), KEY_A, held);
+    const placeholder = { ...RESET, data: { rows: [1] }, isPlaceholderData: true, isPending: false, isFetching: true };
+    const out = holdStartupError(placeholder, KEY_B, held);
+    expect(out.isError).toBe(false);
+  });
+});

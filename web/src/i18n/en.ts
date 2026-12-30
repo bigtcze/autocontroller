@@ -548,9 +548,8 @@ export const en = {
     interrupted: 'An apply was started but its outcome is not recorded (it may have been interrupted, or the CLI ran it). Apply all pending changes to apply again.',
     unknown: 'The apply status cannot be confirmed right now. Nothing is assumed applied.',
     reread: 'Read status again',
-    waitingWork: 'Apply is waiting for running work to finish before it restarts the services. This can take a while.',
     starting: 'Services are starting after Apply: {{services}}. Pages update by themselves when they are ready.',
-    timedOut: 'Still not ready after the last Apply: {{services}}. Check the Troubleshooting page for the cause, then read status again.',
+    notReady: 'Not ready: {{services}}. Check the Troubleshooting page for the cause, then read status again.',
     startFailed: 'A required service failed to start after Apply: {{services}}. {{detail}} Check the Troubleshooting page and the logs, fix the cause, then retry Apply.',
     service: {
       controller: 'the controller',

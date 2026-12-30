@@ -422,3 +422,48 @@ describe('a held startup error belongs to its own query key (#288 review B, item
     release();
   }, 20000);
 });
+
+describe('a startup hold with placeholder rows (#288 review, rule 8)', () => {
+  it('a filter change with rows already loaded shows the new key loading, not the previous rows or its error', async () => {
+    let filtered = false;
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    const { calls } = memoryRoutes({
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+      'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
+      'GET /api/v1/status': () => json({
+        version: '1.2.3',
+        controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+        runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
+        web: { unit: { state: 'active' } },
+        drain: { requested: false },
+        pending: { config: false, roles: false, providers: false },
+        apply: { record: null, unit: { state: 'inactive' } },
+        projects: {},
+      }),
+      'GET /api/v1/memory': async () => {
+        if (!filtered) {
+          return json(listPage(1, 25, 60));
+        }
+        // The filtered key: its first request is a startup 503 that is held until the release.
+        await slow;
+        return apiError(503, 'memory_unavailable');
+      },
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByText('Showing 1 to 25 of 60')).toBeTruthy();
+    filtered = true;
+    await pickOption(screen.getByRole('combobox', { name: 'Status' }), 'Confirmed');
+    // The new key is loading (placeholder rows stay, as on any filter change). Its held startup error must not appear:
+    // the hold keeps only the same key's error, so the previous key's state never reaches the new one.
+    await waitFor(() => expect(requests(calls, 'GET /api/v1/memory').at(-1)?.url).toContain('status=confirmed'));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 300)); });
+    expect(screen.queryByText(/The memory store is starting after Apply/)).toBeNull();
+    release();
+  }, 20000);
+});

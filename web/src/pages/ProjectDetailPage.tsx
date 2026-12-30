@@ -43,10 +43,10 @@ export function ProjectDetailPage() {
     return <LoadingState />;
   }
   if (status.isError) {
-    return <ErrorState error={status.error} onRetry={() => void status.refetch()} />;
+    return <ErrorState error={status.error} onRetry={() => status.refetch()} />;
   }
   if (projects.isError) {
-    return <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />;
+    return <ErrorState error={projects.error} onRetry={() => projects.refetch()} />;
   }
   // Checked before recovery: the backend 404s recovery for an unknown project, which is not found, not an error.
   if (!listed) {
@@ -56,7 +56,7 @@ export function ProjectDetailPage() {
     return <LoadingState />;
   }
   if (recovery.isError) {
-    return <ErrorState error={recovery.error} onRetry={() => void recovery.refetch()} />;
+    return <ErrorState error={recovery.error} onRetry={() => recovery.refetch()} />;
   }
 
   const taskOpen = Boolean(listed?.task);
@@ -151,7 +151,7 @@ function DiagnosisView({ query }: { query: ReturnType<typeof useDiagnostics> }) 
     return <LoadingState />;
   }
   if (query.isError) {
-    return <ErrorState error={query.error} onRetry={() => void query.refetch()} />;
+    return <ErrorState error={query.error} onRetry={() => query.refetch()} />;
   }
   const data = query.data as Record<string, unknown>;
   const problems = Array.isArray(data.problems) ? data.problems.map(String) : [];

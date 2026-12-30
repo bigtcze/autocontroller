@@ -23,15 +23,29 @@ export function EmptyState({ message }: { message: string }) {
   );
 }
 
-/** Calls `recheck` every LIVE_POLL_MS while `active` holds, so a view re-reads by itself until it is ready. */
-export function useRecheckWhile(active: boolean, recheck?: () => void) {
+/**
+ * Calls `recheck` every LIVE_POLL_MS while `active` holds, so a view re-reads by itself until it is ready. The caller's
+ * `recheck` is a refetch, which TanStack cancels by default: a slow answer would be aborted every 2 s and never arrive.
+ * So this hook never runs a recheck while a previous one is still in flight, and callers need no option of their own.
+ */
+export function useRecheckWhile(active: boolean, recheck?: () => Promise<unknown> | void) {
   const recheckRef = useRef(recheck);
   recheckRef.current = recheck;
+  const inFlight = useRef(false);
   useEffect(() => {
     if (!active) {
       return undefined;
     }
-    const timer = setInterval(() => recheckRef.current?.(), LIVE_POLL_MS);
+    const timer = setInterval(() => {
+      // A recheck is skipped while a previous one is in flight: the refetch is not cancelled by the next tick.
+      if (inFlight.current) {
+        return;
+      }
+      inFlight.current = true;
+      void Promise.resolve(recheckRef.current?.()).finally(() => {
+        inFlight.current = false;
+      });
+    }, LIVE_POLL_MS);
     return () => clearInterval(timer);
   }, [active]);
 }
@@ -41,14 +55,14 @@ export function useRecheckWhile(active: boolean, recheck?: () => void) {
  * is null when the failure is not a startup code. While it is true, `onRetry` runs every LIVE_POLL_MS. Otherwise false,
  * and the caller shows its normal error.
  */
-export function useRestartWait(code: string | null, onRetry?: () => void): boolean {
+export function useRestartWait(code: string | null, onRetry?: () => Promise<unknown> | void): boolean {
   const waiting = useStartupWaiting(code);
   useRecheckWhile(waiting, onRetry);
   return waiting;
 }
 
 /** The startup wait for a read's error: a runtime or memory 503 that clears once the service is ready. */
-export function useStartupWait(error: unknown, onRetry?: () => void): boolean {
+export function useStartupWait(error: unknown, onRetry?: () => Promise<unknown> | void): boolean {
   return useRestartWait(error instanceof ApiError && STARTUP_CODES.has(error.code) ? error.code : null, onRetry);
 }
 

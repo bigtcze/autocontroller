@@ -29,13 +29,13 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
     return <LoadingState />;
   }
   if (roles.isError) {
-    return <ErrorState error={roles.error} onRetry={() => void roles.refetch()} />;
+    return <ErrorState error={roles.error} onRetry={() => roles.refetch()} />;
   }
   if (models.isError) {
-    return <ErrorState error={models.error} onRetry={() => void models.refetch()} />;
+    return <ErrorState error={models.error} onRetry={() => models.refetch()} />;
   }
   if (providers.isError) {
-    return <ErrorState error={providers.error} onRetry={() => void providers.refetch()} />;
+    return <ErrorState error={providers.error} onRetry={() => providers.refetch()} />;
   }
 
   // Only models of offered providers can be chosen; a stored value outside this list gets the warning in RoleSelector.

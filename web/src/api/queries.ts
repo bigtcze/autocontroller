@@ -1,6 +1,6 @@
 import { useRef } from 'react';
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { acceptApply, markApplyNeeded, markIfPending, restartingNow, STAMP_KEY, currentSaveSeq } from './applyState';
+import { acceptApply, markApplyNeeded, markIfPending, restartRelevant, settledFrom, STAMP_KEY, currentSaveSeq } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -49,7 +49,7 @@ export const STARTUP_CODES = new Set(['runtime_unavailable', 'runtime_not_ready'
  * different key (another Memory filter or page, another session) never shows the previous key's error.
  */
 export function holdStartupError<T extends { error: unknown; isError: boolean; isPending: boolean; isFetching: boolean;
-  data: unknown }>(
+  data: unknown; isPlaceholderData?: boolean }>(
   result: T,
   queryKey: readonly unknown[],
   held: { current: { key: string; error: ApiError } | null },
@@ -60,9 +60,11 @@ export function holdStartupError<T extends { error: unknown; isError: boolean; i
     return result;
   }
   const kept = held.current;
-  if (kept !== null && kept.key === key && !result.isError && result.isFetching && result.data === undefined) {
-    // The reset of a refetch for the same key: keep the held error on screen. `isPending` is false: no loader.
-    return { ...result, error: kept.error, isError: true, isPending: false, isLoadingError: true };
+  if (kept !== null && kept.key === key && !result.isError && result.isFetching
+    && (result.data === undefined || result.isPlaceholderData === true)) {
+    // The reset of a refetch for the same key: keep the held error on screen. `isPending` is false: no loader. Placeholder
+    // rows (keepPreviousData) belong to another key, so they are dropped too.
+    return { ...result, data: undefined, error: kept.error, isError: true, isPending: false, isLoadingError: true, isPlaceholderData: false } as T;
   }
   // Another key, a success, a different error, or no refetch in progress: the hold ends.
   held.current = null;
@@ -218,8 +220,8 @@ export function useEngram(options: { enabled?: boolean } = {}) {
     queryKey: queryKeys.engram,
     queryFn: ({ signal }) => unwrap<EngramResponse>(api.GET('/api/v1/engram', { signal })),
     enabled: options.enabled ?? true,
-    refetchInterval: () => (restartingNow(queryClient.getQueryData<StatusResponse>(queryKeys.status),
-      queryClient.isMutating({ mutationKey: ['apply'] }) > 0) ? LIVE_POLL_MS : POLL_MS),
+    refetchInterval: () => (restartRelevant(queryClient.getQueryData<StatusResponse>(queryKeys.status),
+      queryClient.isMutating({ mutationKey: ['apply'] }) > 0, settledFrom(queryClient)) ? LIVE_POLL_MS : POLL_MS),
     retry: 1,
   }), queryKeys.engram);
 }

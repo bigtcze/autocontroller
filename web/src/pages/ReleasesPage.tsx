@@ -70,7 +70,7 @@ function ProjectReleases() {
     return <LoadingState />;
   }
   if (releases.isError) {
-    return <ErrorState error={releases.error} onRetry={() => void releases.refetch()} />;
+    return <ErrorState error={releases.error} onRetry={() => releases.refetch()} />;
   }
 
   const rows = releases.data.releases as ReleaseRow[];

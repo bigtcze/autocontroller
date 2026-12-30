@@ -827,48 +827,35 @@ snapshot, not from the click alone:
 - **Unknown:** the status read failed or the unit state is unreadable. The bar says the state cannot be confirmed and
   offers **Read status again**. It never reports success, and it does not launch without a status snapshot.
 
-**Restart phases (#288).** While the services restart after Apply, the bar says what it waits for, from the same
-snapshot, so a reload restores it. The server sends `apply.wait` with the status: `pending` while the record is inside
-its bound (`applying` for 600 s, `applied` for 300 s, measured by the server clock from the record's `at`), `expired`
-for a recent record past its bound (up to 1 h), and nothing otherwise (no record, an old one, a failed one). The web
-never decides the bound itself.
+**Restart phases (#288).** While the services restart after Apply, the bar and the pages say what they wait for, from
+the same snapshot, so a reload restores it. The server sends `apply.wait` with the status: `pending` while an `applying`
+record is within 1,500 s or an `applied` record within 300 s (by the server clock, from the record's `at`), `expired` for
+a recent record past that (up to 1 h), and nothing otherwise. The web never decides the bound itself.
 
-- **Waiting for work:** the controller is draining (`drain.requested`) while the apply runs.
-- **Starting:** the required services are not yet positively ready. The controller (unless its unit is `inactive`) must
-  report running and healthy, the runtime (unless its unit is `inactive`) live and healthy, and Engram (whenever the
-  controller is required) `healthy`. A cleared flag, a missing status, or an accepted Apply does not count as ready.
-  The bar names the services still starting. Engram and the status poll every 2 s while this lasts.
-- **Ready:** once every required service is ready, the bar refreshes all queries, so the views that waited load without
-  a Retry or a reload.
-- **Still not ready after the last Apply:** the wait expired with a service still not observed ready. The bar names only
-  those services and offers **Read status again**. It does not spin indefinitely. The wording says what is known: the
-  services were not ready after the last Apply, not that this page's own read timed out.
-- **Failed:** a failed apply record, or a required unit or Engram that reports `failed`, once the apply has finished
-  (never while it still runs, since a failed unit may be the one it repairs). It is shown only with an observed
-  not-ready service, and it is never a wait. The bar names the service and the recorded message, or the failed units
-  when no message is recorded, and offers **Retry Apply**. A failure with every observed service ready is not shown.
-- **Bounded only:** a `starting` view is always inside a bound: an `applying` or `applied` record inside its `pending`
-  wait, or the apply unit running while the server reports a wait. An `applying` record past its bound (`expired`, or
-  `null` past the server's whole window) is **Still not ready**, not starting.
-- **Interrupted:** a recorded apply whose unit is stopped is an interrupted apply, not a restart. The bar keeps its
-  **Retry Apply**, even when the services are healthy.
-- **Unknown Engram:** no answer yet, or only an errored read, is unknown. It neither proves readiness nor reports a
-  timeout. A value kept from before an errored read is not current.
+- **Starting** (`applying` with the apply unit running or unknown and `pending`; or `applied` with `pending`, until every
+  service is ready): the bar names the required services not yet positively ready (the controller, the runtime, Engram).
+  A failed `applied` record, or a required unit or Engram reporting `failed`, is shown instead of waiting.
+- **Not ready** (`expired`, or a past-bound record): `Not ready: {{services}}.` names only the services observed not
+  ready. It does not say a later problem came from Apply, and it offers **Read status again**, which re-reads status and
+  Engram. When a saved change still needs Apply, the line is skipped and Apply is offered.
+- **Ready:** once every required service is ready, the record is latched as settled for this session. A settled record
+  never shows starting, failed or not ready again, and it stops the Engram poll. Ready also refreshes every query, so the
+  views that waited load without a reload.
+- **Failed:** a failed apply record shows its message and **Retry Apply** (the Apply bar only; views treat it as idle).
+- **Interrupted:** a recorded apply whose unit is stopped shows its interrupted line and **Retry Apply**.
+- **Unknown Engram:** no answer, or an errored read, neither proves readiness nor reports a timeout.
 
-The bar polls Engram only while a restart is relevant (a running apply unit, or a recent record inside its wait). An
-idle page does not read Engram from the bar.
+The bar polls status every 2 s, and Engram too, while a restart is relevant: a launch in this tab, a running apply unit,
+or an `applying`/`applied` record with a non-null wait that is not settled. Otherwise it uses the normal 15 s cadence.
 
 A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` shows a waiting line
-instead of the error only when `startupWaiting` says a restart is in progress: the launch is in this tab, the apply
-unit runs inside the server's window, or `startupView` is `starting`. Once every service is observed ready, only
-`runtime_not_ready` waits (the catalog is still loading after the restart). `memory_unavailable` then is a normal error.
-An errored status read counts as unknown, not as the retained snapshot. The page re-reads itself every 2 s while the
-line shows. Any other error, a failed Apply, or a restart past its wait shows the normal error with **Retry**, unchanged.
+instead of the error only while a restart is in progress: a launch in this tab, a starting view, or (after every service
+is ready) `runtime_not_ready` while the `applied` wait is pending. Any other error shows the normal error with **Retry**.
+The waiting line re-reads itself every 2 s, and a recheck never cancels a request still in flight.
 
-The waiting line holds across each recheck in the query layer, not per page. A startup 503 of a read keeps its error
-(and `isError`) while the refetch runs, and `isPending` stays false, so the page does not swap to a loader and unmount
-its interval. The hold belongs to one query key: a changed filter, page or session id shows its own loader, never the
-previous key's error. A success or a different error ends the hold, so no stale alert flashes at recovery.
+The waiting line holds across each recheck in the query layer. A startup 503 keeps its error while the refetch runs,
+including placeholder rows from keeping previous data, and `isPending` stays false. The hold belongs to one query key:
+a changed filter, page or session id shows its own loader, never the previous key's error.
 
 Expected downtime during a restart: Overview shows **Engram memory is starting after Apply** in place of Engram's
 problems while Engram is starting. Its problems return as the red alert only for a real failure or past the wait. The

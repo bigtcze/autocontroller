@@ -34,7 +34,7 @@ export function SessionsPage() {
   const items = pages.flatMap((page) => page.items);
   const runtimeDown = list.error instanceof ApiError && list.error.code === 'runtime_unavailable';
   // During an Apply restart the runtime-down notice is a wait: it re-reads by itself until the runtime answers.
-  const waiting = useStartupWait(list.error, () => void list.refetch());
+  const waiting = useStartupWait(list.error, () => list.refetch());
 
   return (
     <Stack gap="lg">
@@ -54,7 +54,7 @@ export function SessionsPage() {
       {list.isPending ? <LoadingState /> : null}
       {runtimeDown && waiting ? <Notice tone="info">{t('restart.runtimeStarting')}</Notice> : null}
       {runtimeDown && !waiting ? <Notice tone="error">{t('sessions.runtimeDown')}</Notice> : null}
-      {list.isError && !runtimeDown ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : null}
+      {list.isError && !runtimeDown ? <ErrorState error={list.error} onRetry={() => list.refetch()} /> : null}
 
       {list.data && items.length === 0 ? <EmptyState message={t('sessions.empty')} /> : null}
       {items.length > 0 ? (

@@ -181,7 +181,7 @@ describe('app-wide Apply bar', () => {
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(finished
         ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } })
-        : status({ apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: unit } } })),
+        : status({ apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: unit }, wait: 'pending' } })),
     });
     renderApp(<App />, '/projects');
     expect(await screen.findByText(shown)).toBeTruthy();
@@ -251,7 +251,7 @@ describe('app-wide Apply bar', () => {
       'GET /api/v1/status': () => json(phase === 'before'
         ? status({ pending: { config: true, roles: false, providers: false } })
         : phase === 'running'
-          ? status({ pending: { config: true, roles: false, providers: false }, apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'inactive' } } })
+          ? status({ pending: { config: true, roles: false, providers: false }, apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'inactive' }, wait: 'pending' } })
           : status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' } } })),
       'POST /api/v1/apply': () => {
         phase = 'running';
@@ -507,12 +507,6 @@ describe('restart after Apply (#288)', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('says it waits for running work while a drain is requested and the apply runs', async () => {
-    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting({ drain: true })) });
-    renderApp(<App />, '/projects');
-    expect(await screen.findByText(/waiting for running work to finish/i)).toBeTruthy();
-  });
-
   it('names the services still starting, as a waiting line and not a failure, while the wait is pending', async () => {
     mockApi({
       ...SIGNED_IN,
@@ -531,11 +525,11 @@ describe('restart after Apply (#288)', () => {
       'GET /api/v1/engram': () => json(STARTING_ENGRAM),
     });
     renderApp(<App />, '/projects');
-    expect(await screen.findByText(/Still not ready after the last Apply: the controller, the AI runtime, Engram memory/)).toBeTruthy();
+    expect(await screen.findByText(/Not ready: the controller, the AI runtime, Engram memory/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Read status again' })).toBeTruthy();
   });
 
-  it('shows a real startup failure at once, naming the failed service, with a retry', async () => {
+  it('shows a failed Apply record once, with its message and Retry, and no waiting or startup line (rule 1)', async () => {
     mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(restarting({
@@ -545,8 +539,9 @@ describe('restart after Apply (#288)', () => {
       })),
     });
     renderApp(<App />, '/projects');
-    expect(await screen.findByText(/A required service failed to start after Apply: the controller/)).toBeTruthy();
+    expect(await screen.findByText(/The controller did not start/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
+    expect(screen.queryByText(/starting after Apply/)).toBeNull();
   });
 
   it('recovers by itself: when the services become ready the bar clears and every query refreshes, with no Retry', async () => {
@@ -660,8 +655,8 @@ describe('restart review fixes (#288)', () => {
     });
     renderApp(<App />, '/projects');
     // The unit is running, so this is a waiting line for the services, never the timeout for the old record.
-    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
-    expect(screen.queryByText(/Still not ready after the last Apply/)).toBeNull();
+    expect(await screen.findByText(/Not ready: the controller/)).toBeTruthy();
+    expect(screen.queryByText(/starting after Apply/)).toBeNull();
   });
 
   it('an Engram read that has not answered yet neither proves readiness nor shows a timeout', async () => {
@@ -748,5 +743,68 @@ describe('restart review fixes: Overview and Engram (#288)', () => {
     expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy();
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
     expect(calls.filter((c) => c.key === 'GET /api/v1/engram')).toHaveLength(0);
+  });
+});
+
+describe('restart rules (#288 review): bar, Engram and recheck', () => {
+  it('an accepted Apply whose outcome never shows does not fast-poll the status forever (rule 7)', async () => {
+    // The Apply is accepted (202), but no restart or record ever appears. The launch flag stays set, so a cadence keyed on
+    // it would poll every 2 s for good. The cadence follows the in-flight mutation and the record, so it returns to 15 s.
+    let statusReads = 0;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => { statusReads += 1; return json(status({ pending: { config: true, roles: false, providers: false } })); },
+      'POST /api/v1/apply': () => json({ accepted: true }, 202),
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: APPLY }));
+    await waitFor(() => expect(statusReads).toBeGreaterThan(0));
+    // The launch settles (no mutation pending). Over 6 s the live cadence (2 s) would read about 3 times; the normal
+    // cadence (15 s) reads at most once.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 500)); });
+    const settledAt = statusReads;
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 6000)); });
+    expect(statusReads - settledAt).toBeLessThanOrEqual(1);
+  }, 15000);
+
+  it('Read status again re-reads Engram as well as the status (rule 5)', async () => {
+    let engramReads = 0;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive', wait: 'expired' })),
+      'GET /api/v1/engram': () => { engramReads += 1; return json(STARTING_ENGRAM); },
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: 'Read status again' }));
+    await waitFor(() => expect(engramReads).toBeGreaterThanOrEqual(2));
+  });
+
+  it('a not-ready line offers Apply when a saved change still needs it (rule 6)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        pending: { config: true, roles: false, providers: false },
+        controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'expired' },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
+  });
+
+  it('an old failed record with an empty catalog is not a wait for the views (rule 1, with empty providers)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        apply: { record: { status: 'failed', message: 'The controller did not start.', at: 't-old' }, unit: { state: 'inactive' }, wait: null },
+        controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+      })),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/The controller did not start/)).toBeTruthy();
+    expect(screen.queryByText(/starting after Apply/)).toBeNull();
   });
 });

@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { StatusResponse } from './client';
 import { QueryClient } from '@tanstack/react-query';
 import {
-  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, startupView, startupWaiting, APPLY_INTENT_KEY,
-  STAMP_KEY, type ApplyIntent,
+  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, recordKey, restartRelevant, settledRecordKey, startupView, startupWaiting, APPLY_INTENT_KEY,
+  STAMP_KEY, type ApplyIntent, type EngramObservation, type StartupView,
 } from './applyState';
 
-const IDLE: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: null };
-const LAUNCHED: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null };
+const IDLE: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: null, settled: null };
+const LAUNCHED: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null, settled: null };
 
 function status(overrides: Record<string, unknown> = {}): StatusResponse {
   return {
@@ -159,28 +159,28 @@ describe('applyView', () => {
   });
 
   it('is success only for a record that changed from the launch baseline', () => {
-    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: 'old' };
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: 'old', settled: null };
     expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }), launched)).toEqual({
       kind: 'done', message: 'Applied 2 changes.',
     });
     // The same record as before the launch is not this apply's outcome.
-    const same: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
+    const same: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at), settled: null };
     expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'inactive' } } }), same).kind).toBe('noOutcome');
   });
 
   it('never reports success when the unit state is unreadable after a launch', () => {
-    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null };
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null, settled: null };
     expect(applyView(status({ apply: { record: APPLIED, unit: { state: 'unknown' } } }), launched).kind).toBe('unknown');
   });
 
   it('shows a fresh failure with its message while the controller is not settled, as after a reload', () => {
-    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at), settled: null };
     const stopped = status({ controller: { running: false, health: 'unknown', unit: { state: 'inactive' } }, apply: { record: FAILED, unit: { state: 'inactive' } } });
     expect(applyView(stopped, launched)).toEqual({ kind: 'failed', message: 'systemd refused the unit.' });
   });
 
   it('keeps a fresh failure of an apply launched here visible even when the controller is settled', () => {
-    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at) };
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: String(APPLIED.at), settled: null };
     const settled = status({ apply: { record: FAILED, unit: { state: 'inactive' } } });
     expect(applyView(settled, launched)).toEqual({ kind: 'failed', message: 'systemd refused the unit.' });
   });
@@ -193,7 +193,7 @@ describe('applyView', () => {
   });
 
   it('says an unrecorded launch has no outcome, and a dangling applying record is interrupted', () => {
-    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null };
+    const launched: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: true, baseline: null, settled: null };
     expect(applyView(status({ pending: { config: false, roles: false, providers: true } }), launched).kind).toBe('noOutcome');
     expect(applyView(status({ apply: { record: { status: 'applying', message: '', at: 'x' }, unit: { state: 'inactive' } } }), IDLE).kind)
       .toBe('interrupted');
@@ -231,11 +231,11 @@ describe('startupView (#288 review)', () => {
     expect(startupView(restart({ record: RECENT, wait: 'expired' }), 'unknown')).toEqual({ kind: 'idle' });
   });
 
-  it('a timeout names only the services observed not ready', () => {
+  it('an expired applied record names only the services observed not ready, as a not-ready line (no wait)', () => {
     const view = startupView(restart({
       record: RECENT, wait: 'expired', controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
     }), 'healthy');
-    expect(view).toEqual({ kind: 'timedOut', notReady: ['controller'] });
+    expect(view).toEqual({ kind: 'notReady', notReady: ['controller'] });
   });
 
   it('a unit that was failed before a new apply starts is not a failure while that apply runs', () => {
@@ -248,20 +248,20 @@ describe('startupView (#288 review)', () => {
     expect(view.kind === 'starting' && view.notReady).toContain('controller');
   });
 
-  it('a failed unit after the apply finished is a failure, with the recorded message as its detail', () => {
+  it('a failed record is idle for the views: applyView shows its message and Retry', () => {
     const view = startupView(restart({
       record: { status: 'failed', message: 'The controller did not start.', at: 't2' },
       controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
     }), 'healthy');
-    expect(view).toEqual({ kind: 'failed', notReady: ['controller'], detail: 'The controller did not start.' });
+    expect(view).toEqual({ kind: 'idle' });
   });
 
-  it('an old expired record under a new running apply is not a timeout', () => {
+  it('an old expired record under a new running apply is a not-ready line, never a wait', () => {
     const view = startupView(restart({
       record: RECENT, unit: 'activating', wait: 'expired',
       controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
     }), 'unknown');
-    expect(view.kind).toBe('starting');
+    expect(view.kind).toBe('notReady');
   });
 
   it('stopped services (controller and runtime inactive) are never awaited', () => {
@@ -316,5 +316,85 @@ describe('startupWaiting: what the views wait for (#288 review A)', () => {
   it('a timeout is a normal error, not a wait', () => {
     const snap = restart({ record: RECENT, wait: 'expired', controller: { running: false, health: 'unknown', unit: { state: 'activating' } } });
     expect(startupWaiting(snap, 'unknown', false, 'runtime_unavailable')).toBe(false);
+  });
+});
+
+describe('startupView expected results by rule (#288 review)', () => {
+  // Each row: record, wait, apply unit, controller, Engram, and the expected kind. Runtime is active and live.
+  const ACTIVE_RUNTIME = { live: true, health: 'healthy', unit: { state: 'active' } };
+  const DOWN_RUNTIME = { live: false, health: 'unknown', unit: { state: 'active' } };
+  const OK = { running: true, health: 'healthy', unit: { state: 'active' } };
+  const DOWN = { running: false, health: 'unknown', unit: { state: 'activating' } };
+  const FAILED = { running: false, health: 'unknown', unit: { state: 'failed' } };
+  type Row = {
+    name: string; record: 'applying' | 'applied' | 'failed' | null; wait: 'pending' | 'expired' | null; unit: string;
+    controller: Record<string, unknown>; engram: EngramObservation; expected: StartupView['kind'];
+  };
+  const rows: Row[] = [
+    // Rule 1: a failed record is idle, whatever is observed.
+    { name: 'failed, controller down', record: 'failed', wait: null, unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'idle' },
+    { name: 'failed, controller failed', record: 'failed', wait: null, unit: 'inactive', controller: FAILED, engram: 'failed', expected: 'idle' },
+    // Rule 2: applying waits only with a running unit and a pending wait.
+    { name: 'applying, pending, controller down', record: 'applying', wait: 'pending', unit: 'activating', controller: DOWN, engram: 'unknown', expected: 'starting' },
+    { name: 'applying, pending, all ready', record: 'applying', wait: 'pending', unit: 'active', controller: OK, engram: 'healthy', expected: 'ready' },
+    { name: 'applying, expired, controller down', record: 'applying', wait: 'expired', unit: 'activating', controller: DOWN, engram: 'unknown', expected: 'notReady' },
+    { name: 'applying, expired, Engram unknown only', record: 'applying', wait: 'expired', unit: 'activating', controller: OK, engram: 'unknown', expected: 'idle' },
+    { name: 'applying, unit stopped (killed)', record: 'applying', wait: 'pending', unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'idle' },
+    // Rule 3: applied waits only while pending, and a failed required service is a failure.
+    { name: 'applied, pending, controller down', record: 'applied', wait: 'pending', unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'starting' },
+    { name: 'applied, pending, controller failed', record: 'applied', wait: 'pending', unit: 'inactive', controller: FAILED, engram: 'failed', expected: 'failed' },
+    { name: 'applied, expired, controller down', record: 'applied', wait: 'expired', unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'notReady' },
+    { name: 'applied, expired, Engram failed only', record: 'applied', wait: 'expired', unit: 'inactive', controller: OK, engram: 'failed', expected: 'notReady' },
+    { name: 'applied, null wait, controller down', record: 'applied', wait: null, unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'idle' },
+    // Stopped and absent records never wait.
+    { name: 'no record, controller down', record: null, wait: null, unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'idle' },
+  ];
+
+  for (const row of rows) {
+    it(row.name, () => {
+      const record = row.record === null ? null : { status: row.record, message: 'm', at: 't' };
+      const snap = restart({
+        record, wait: row.wait, unit: row.unit,
+        controller: row.controller,
+        runtime: row.unit === 'inactive' ? { live: false, health: 'unknown', unit: { state: 'inactive' } } : ACTIVE_RUNTIME,
+      });
+      expect(startupView(snap, row.engram).kind).toBe(row.expected);
+    });
+  }
+
+  it('a runtime that is active but not live, after applied with a pending wait, is starting', () => {
+    const snap = restart({ record: RECENT, wait: 'pending', controller: OK, runtime: DOWN_RUNTIME });
+    expect(startupView(snap, 'healthy').kind).toBe('starting');
+  });
+});
+
+describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
+  const APPLIED_OLD = { record: { status: 'applied', message: 'Applied 1 change.', at: 't-old' }, unit: { state: 'inactive' }, wait: 'pending' };
+  const HEALTHY_ENGRAM: EngramObservation = 'healthy';
+
+  it('a settled applied record never produces starting or not-ready again, even inside its wait (rule 4)', () => {
+    const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
+    expect(key).toBe('t-old');
+    // The controller goes down later in the same record window: the latched record stays ready in the views.
+    const later = status({ controller: { running: false, health: 'unknown', unit: { state: 'activating' } }, apply: APPLIED_OLD });
+    expect(startupView(later, 'unknown', key).kind).toBe('ready');
+    expect(startupView(later, 'unknown', null).kind).toBe('starting');
+    expect(restartRelevant(later, false, key)).toBe(false);
+    expect(restartRelevant(later, false, null)).toBe(true);
+  });
+
+  it('a settled record no longer keeps the bar polling Engram (rule 5)', () => {
+    const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
+    expect(restartRelevant(status({ apply: APPLIED_OLD }), false, key)).toBe(false);
+    expect(restartRelevant(status({ apply: APPLIED_OLD }), false, null)).toBe(true);
+  });
+
+  it('a recovery after an expired record re-reads Engram: the gate follows the record, not a cached unknown (rule 5)', () => {
+    // `expired` is a non-null wait (the server keeps it up to 1 h), so the gate stays on until the record settles.
+    const expired = status({ apply: { record: { status: 'applied', message: 'a', at: 't' }, unit: { state: 'inactive' }, wait: 'expired' } });
+    expect(restartRelevant(expired, false, null)).toBe(true);
+    expect(restartRelevant(expired, false, recordKey(expired))).toBe(false);
+    const pendingAgain = status({ apply: { record: { status: 'applied', message: 'a', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' } });
+    expect(restartRelevant(pendingAgain, false, null)).toBe(true);
   });
 });

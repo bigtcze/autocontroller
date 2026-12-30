@@ -505,6 +505,7 @@ describe('startup wait holds through a slow recheck on another page (#288 review
     renderProviders({
       'GET /api/v1/status': () => json({
         ...STATUS,
+        runtime: { live: false, health: 'unknown', unit: { state: 'activating' } },
         apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
       }),
       'GET /api/v1/providers': async () => {
@@ -531,6 +532,7 @@ describe('a held startup error never flashes as an alert at recovery (#288 revie
     renderProviders({
       'GET /api/v1/status': () => json({
         ...STATUS,
+        runtime: { live: false, health: 'unknown', unit: { state: 'activating' } },
         apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
       }),
       'GET /api/v1/providers': () => (online ? json({ providers: [GROQ] }) : apiError(503, 'runtime_unavailable')),

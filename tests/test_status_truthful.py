@@ -508,10 +508,12 @@ class ApplyWaitTest(unittest.TestCase):
         return {"status": status, "message": "m", "at": at - age}
 
     def test_applying_waits_inside_its_bound_then_expires_then_has_no_wait(self):
-        self.assertEqual(mgmt._apply_wait(self.record("applying", 600), NOW), "pending")
-        self.assertEqual(mgmt._apply_wait(self.record("applying", 601), NOW), "expired")
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 1500), NOW), "pending")
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 1501), NOW), "expired")
         self.assertEqual(mgmt._apply_wait(self.record("applying", 3600), NOW), "expired")
         self.assertIsNone(mgmt._apply_wait(self.record("applying", 3601), NOW))
+        # The worst valid Apply is about 1,321 s (see APPLY_WAIT_SECONDS): it must still be inside its wait.
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 1321), NOW), "pending")
 
     def test_applied_waits_for_its_services_for_a_shorter_bound(self):
         self.assertEqual(mgmt._apply_wait(self.record("applied", 300), NOW), "pending")
