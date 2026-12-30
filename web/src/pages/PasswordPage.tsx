@@ -47,18 +47,18 @@ export function PasswordPage() {
     <Stack gap="lg">
       <PageHeader title={t('password.title')} />
       <form onSubmit={submit} noValidate aria-label={t('password.title')} style={{ maxWidth: '28rem' }}>
-      <Stack gap="md">
-        {error && <Alert color="red" variant="light" role="alert">{error}</Alert>}
-        {done && <Alert color="green" variant="light" role="status">{t('password.done')}</Alert>}
-        <PasswordInput label={t('password.current')} value={current} autoComplete="current-password"
-          onChange={(event) => setCurrent(event.currentTarget.value)} required />
-        <PasswordInput label={t('password.next')} description={t('setup.passwordHint', { min: MIN_PASSWORD })} value={next}
-          autoComplete="new-password"
-          onChange={(event) => setNext(event.currentTarget.value)} required />
-        <PasswordInput label={t('password.confirm')} value={confirm} autoComplete="new-password"
-          onChange={(event) => setConfirm(event.currentTarget.value)} required />
-        <Button type="submit" loading={change.isPending} style={{ alignSelf: 'flex-start' }}>{t('action.changePassword')}</Button>
-      </Stack>
+        <Stack gap="md">
+          {error && <Alert color="red" variant="light" role="alert">{error}</Alert>}
+          {done && <Alert color="green" variant="light" role="status">{t('password.done')}</Alert>}
+          <PasswordInput label={t('password.current')} value={current} autoComplete="current-password"
+            onChange={(event) => setCurrent(event.currentTarget.value)} required />
+          <PasswordInput label={t('password.next')} description={t('setup.passwordHint', { min: MIN_PASSWORD })} value={next}
+            autoComplete="new-password"
+            onChange={(event) => setNext(event.currentTarget.value)} required />
+          <PasswordInput label={t('password.confirm')} value={confirm} autoComplete="new-password"
+            onChange={(event) => setConfirm(event.currentTarget.value)} required />
+          <Button type="submit" loading={change.isPending} style={{ alignSelf: 'flex-start' }}>{t('action.changePassword')}</Button>
+        </Stack>
       </form>
     </Stack>
   );

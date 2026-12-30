@@ -10,8 +10,8 @@ import { asDict, text } from '../api/readers';
 import { useDeleteMemory, useMemoryDetail, useMemoryList, useSession, useUpdateMemory, type MemoryQuery } from '../api/queries';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice, type NoticeTone } from '../components/Notice';
-import { PageHeader } from '../components/PageLayout';
-import { StatusBadge } from '../components/StatusBadge';
+import { localTime, PageHeader } from '../components/PageLayout';
+import { StatusBadge, statusLabel } from '../components/StatusBadge';
 import classes from '../theme/console.module.css';
 
 const ALL = 'all';
@@ -27,16 +27,6 @@ type Editable = keyof typeof LIMITS;
 
 function bytes(value: string): number {
   return new TextEncoder().encode(value).length;
-}
-
-function statusLabel(status: string, t: TFunction): string {
-  switch (status) {
-    case 'candidate': return t('memory.statusCandidate');
-    case 'confirmed': return t('memory.statusConfirmed');
-    case 'shared': return t('memory.statusShared');
-    case 'retired': return t('memory.statusRetired');
-    default: return t('memory.statusUnknown');
-  }
 }
 
 /** A status this console does not know reads "Unknown", never as a healthy one. */
@@ -61,8 +51,7 @@ function scopeText(id: string, scopes: MemoryScope[], t: TFunction): string {
 function formatTime(value: unknown, fallback: string): string {
   const raw = text(value);
   if (raw !== null) {
-    const date = new Date(raw);
-    return Number.isNaN(date.getTime()) ? raw : date.toLocaleString();
+    return localTime(raw);
   }
   return value === null || value === undefined || value === '' ? fallback : plainValue(value);
 }
@@ -140,7 +129,7 @@ export function MemoryPage() {
   const scopeOptions = [{ value: ALL, label: t('memory.allScopes') },
     ...scopes.map((item) => ({ value: item.id, label: scopeText(item.id, scopes, t) }))];
   const statusOptions = [{ value: ALL, label: t('memory.allStatuses') },
-    ...STATUSES.map((value) => ({ value, label: statusLabel(value, t) }))];
+    ...STATUSES.map((value) => ({ value, label: statusLabel('memory', value, t) }))];
   const from = (page - 1) * pageSize + 1;
 
   return (

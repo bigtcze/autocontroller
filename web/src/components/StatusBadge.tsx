@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { Stack, Text } from '@mantine/core';
+import type { TFunction } from 'i18next';
 import { CirclePlay, CircleX, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Translations } from '../i18n/en';
@@ -154,6 +155,12 @@ export function StatusLabel({ tone, raw, children }: { tone: Tone; raw?: boolean
       {children}
     </span>
   );
+}
+
+/** The translated label for a backend value, from the same table as `StatusBadge`. Unknown codes return the value. */
+export function statusLabel(kind: StatusKind, value: string, t: TFunction): string {
+  const entry = TABLES[kind][value];
+  return entry ? t(entry.key) : value;
 }
 
 /** A translated status label for a backend value. Unknown codes show the backend value verbatim. */

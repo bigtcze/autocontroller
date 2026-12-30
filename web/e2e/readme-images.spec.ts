@@ -44,8 +44,8 @@ const projects: Schemas['ProjectOut'][] = [
   { name: 'docs-site', repo: 'example-owner/docs-site', state: 'DUE', enabled: true },
   { name: 'legacy-importer', repo: 'example-owner/legacy-importer', state: 'DISABLED', enabled: false },
 ];
-// WAITING is not in this fixture, although the controller writes it. It used to truncate in the old badge; its detail
-// ("until <Z> (<reason>)") now wraps below the label, so it can be added when the images are next regenerated.
+// WAITING is not in this fixture, although the controller writes it: the Overview images are compared pixel for pixel
+// and show only these rows, so a row is added together with regenerated images.
 
 const status: Schemas['StatusOut'] = {
   version: '2.0.0',

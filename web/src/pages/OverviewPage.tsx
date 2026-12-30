@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
-import { Fact, Facts, PageHeader, Row, RowList, Section } from '../components/PageLayout';
+import { Fact, Facts, localTime, PageHeader, Row, RowList, Section } from '../components/PageLayout';
 import { ProjectIdentity, ProjectStatus } from '../components/ProjectStatus';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { StatusBadge } from '../components/StatusBadge';
@@ -25,12 +25,6 @@ function isStatusResponse(value: unknown): value is StatusResponse {
  */
 function projectState(status: StatusResponse | undefined, project: ProjectSummary): string {
   return status?.projects[project.name] ?? project.state;
-}
-
-/** A backend timestamp in the user's locale; a value that does not parse is shown as it is. */
-function localTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
 /**
