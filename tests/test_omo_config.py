@@ -55,10 +55,19 @@ class OperatorSettingsTests(unittest.TestCase):
     def test_per_role_values_outside_the_schema_are_refused(self):
         for doc in ({'agents': {'fixer': {'temperature': 2.5}}}, {'agents': {'fixer': {'temperature': True}}},
                     {'agents': {'fixer': {'skills': 'codemap'}}}, {'agents': {'fixer': {'mcps': [3]}}},
-                    {'agents': {'explorer': {'mcps': ['context7']}}}, {'agents': {'explorer': {'mcps': ['gh_grep']}}},
-                    {'agents': {'explorer': {'mcps': ['!context7']}}}):
+                    {'agents': {'explorer': {'mcps': [3]}}}):
             with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, "'agents'"):
                 oc.validate_operator(doc)
+
+    def test_an_operator_server_named_like_an_omo_remote_is_assignable(self):
+        # Letter B: `disabled_mcps` keeps OMO's remote context7/gh_grep off, so an operator's own server with that name
+        # can be assigned to any role.
+        for name in oc.DISABLED_MCPS:
+            with self.subTest(name=name):
+                doc = {'agents': {'explorer': {'mcps': [name]}}}
+                self.assertEqual(oc.validate_operator(doc), doc)
+                self.assertEqual(oc.generated_doc({}, doc)['agents']['explorer']['mcps'], [name, 'ast_grep'])
+                self.assertEqual(oc.generated_doc({}, doc)['disabled_mcps'], list(oc.DISABLED_MCPS))
 
     def test_a_non_object_document_is_refused(self):
         with self.assertRaises(oc.OperatorSettingsError):
@@ -160,11 +169,6 @@ class GeneratedDocTests(unittest.TestCase):
         self.assertEqual(doc['agents']['fixer']['skills'], ['codemap'])
         self.assertEqual(doc['agents']['fixer']['model'], 'openai/mini', 'the row still owns the model')
         self.assertNotIn('temperature', doc['agents']['oracle'], 'an unset role has no temperature')
-
-    def test_operator_mcps_can_never_re_enable_the_omo_remote_servers(self):
-        for name in oc.DISABLED_MCPS:
-            with self.subTest(name=name), self.assertRaises(oc.OperatorSettingsError):
-                oc.validate_operator({'agents': {'explorer': {'mcps': [name]}}})
 
     def test_librarian_is_never_disabled(self):
         # OMO's `librarian` is the explorer's name in some builds; disabling it would disable explorer (issue #346).

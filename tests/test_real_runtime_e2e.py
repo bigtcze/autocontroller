@@ -2018,6 +2018,60 @@ class OperatorMcpAssignmentTests(_Base):
         self.assertFalse(target.exists(), 'a write through execute is refused: the file was not created')
 
 
+class OmoRemoteNameTests(_Base):
+    """Issue #346 letter B: OMO's remote servers are named `context7` and `gh_grep`, switched off by `disabled_mcps`.
+    With no operator server of either name, naming them in a role's `mcps` registers nothing remote. Offline: the operator
+    server is a local stdio fixture, and the OMO remote URLs are never reached (no network, no quota)."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_path = rr.TESTS / 'mcp_stdio_fixture.py'
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['mcp'] = {'servers': {'stdio-fixture': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]}}}
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+
+    def test_naming_omo_remote_names_without_an_operator_server_registers_no_remote_tool(self):
+        # The operator settings name OMO's remote names for explorer. No operator server has those names, so the only
+        # tools explorer may be offered are the fixture server's and the controller's search: no context7_* or gh_grep_*.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'explorer': {'mcps': ['context7', 'gh_grep', 'stdio-fixture']}}}), encoding='utf-8')
+        self.rt.start()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'explorer', 'description': 'probe', 'prompt': 'REMOTE-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Explorer', {'text': 'EXP-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'LB', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests('You are Explorer')
+        self.assertTrue(requests, 'explorer ran')
+        names = {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+        self.assertFalse({n for n in names if n.startswith(('context7_', 'gh_grep_'))},
+                         'no remote OMO tool is offered for a name with no operator server')
+        self.assertIn('ast_grep_search', names, 'the controller search is kept')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_the_omo_remote_names_are_not_connected_servers(self):
+        # The live server lists only the operator's servers: OMO's context7 and gh_grep never connect, because they are
+        # disabled and no operator server carries those names.
+        self.rt.start()
+        read, query = _location_reader(self.rt)
+        deadline = time.monotonic() + 60
+        connected = {}
+        while time.monotonic() < deadline:
+            # The live shape is `data`: a list of {name, status: {status}} (ast_grep and the operator servers).
+            entries = read(f'/api/mcp{query}') or []
+            connected = {e['name']: e['status'].get('status') for e in entries}
+            if connected.get('stdio-fixture') == 'connected':
+                break
+            time.sleep(0.5)
+        self.assertEqual(connected.get('stdio-fixture'), 'connected', 'the operator server connected: the list is live')
+        self.assertFalse(set(connected) & {'context7', 'gh_grep'},
+                         f'no OMO remote server is listed: {sorted(connected)}')
+        self.rt.assert_fixture_paths_only(self)
+
+
 class McpServerTests(_Base):
     """Issue #123 against the real pinned OpenCode, offline: a connected stdio server, a failed remote and a failed
     local server, and a disabled server beside the managed task server. An unavailable optional MCP server must not

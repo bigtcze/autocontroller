@@ -109,8 +109,9 @@ def _valid_skills(value: Any) -> bool:
 
 
 def _valid_mcps(value: Any) -> bool:
-    # OMO list syntax: server names and `*`, with `!name` to remove one. OMO's own remote MCPs are not valid here.
-    return _is_string_list(value) and not any(item.lstrip('!') in DISABLED_MCPS for item in value)
+    # OMO list syntax: server names and `*`, with `!name` to remove one. A name may be OMO's `context7` or `gh_grep`:
+    # `disabled_mcps` keeps OMO's remote servers off, and an operator's own server with that name is assignable.
+    return _is_string_list(value)
 
 
 # The allow-list of OMO keys an operator may set (slice 3 edits these). Each entry validates one value; the rest of the
@@ -203,7 +204,8 @@ def generated_doc(role_rows: dict, operator: dict, default_model: str | None = N
                 entry[key] = options[key]
         if role != 'orchestrator':
             # A set `mcps` replaces OMO's default for the role, so the default is written with the controller's search.
-            # Operator entries never name OMO's own remote MCPs (DISABLED_MCPS): _valid_mcps refuses them.
+            # An operator `mcps` name is the operator's server, so `context7` here is assignable: DISABLED_MCPS only keeps
+            # OMO's remote copies off (see the live check in test_real_runtime_e2e).
             base = options['mcps'] if 'mcps' in options else OMO_DEFAULT_MCPS[role]
             entry['mcps'] = [*base, *(name for name in CONTROLLER_MCPS if name not in base)]
         agents[role] = entry
