@@ -200,7 +200,7 @@ describe('applyView', () => {
   });
 });
 
-/** A snapshot with the services as given, the apply record and unit, and the server's wait (#288 review). */
+/** A snapshot with the services as given, the apply record and unit, and the server's wait (#288). */
 function restart(options: {
   record?: { status: 'applying' | 'applied' | 'failed'; message: string; at: string } | null;
   unit?: string;
@@ -218,8 +218,8 @@ function restart(options: {
 
 const RECENT = { status: 'applied', message: 'Applied 2 changes.', at: 't-now' } as const;
 
-describe('startupView (#288 review)', () => {
-  it('applying with controller and runtime both inactive is a restart in progress, not ready (item 6)', () => {
+describe('startupView (#288)', () => {
+  it('applying with controller and runtime both inactive is a restart in progress, not ready', () => {
     // Nothing is required, so no service is awaited. That is not readiness: the restart is still running. The list is
     // empty, so the bar must not print a "starting: " line naming nothing.
     const view = startupView(restart({
@@ -267,7 +267,7 @@ describe('startupView (#288 review)', () => {
     expect(view).toEqual({ kind: 'idle' });
   });
 
-  it('an old expired record under a new running apply is a wait (item 2: the new restart is in progress)', () => {
+  it('an old expired record under a new running apply is a wait', () => {
     // The unit runs before its `applying` record is written, so the older record's `expired` wait does not apply.
     const view = startupView(restart({
       record: RECENT, unit: 'activating', wait: 'expired',
@@ -286,7 +286,7 @@ describe('startupView (#288 review)', () => {
   });
 });
 
-describe('startupWaiting: what the views wait for (#288 review A)', () => {
+describe('startupWaiting: what the views wait for (#288)', () => {
   const HEALTHY = { running: true, health: 'healthy', unit: { state: 'active' } };
   const RUNTIME_OK = { live: true, health: 'healthy', unit: { state: 'active' } };
 
@@ -331,7 +331,7 @@ describe('startupWaiting: what the views wait for (#288 review A)', () => {
   });
 });
 
-describe('startupView expected results by rule (#288 review)', () => {
+describe('startupView expected results by rule (#288)', () => {
   // Each row: record, wait, apply unit, controller, Engram, and the expected kind. Runtime is active and live.
   const ACTIVE_RUNTIME = { live: true, health: 'healthy', unit: { state: 'active' } };
   const DOWN_RUNTIME = { live: false, health: 'unknown', unit: { state: 'active' } };
@@ -343,16 +343,16 @@ describe('startupView expected results by rule (#288 review)', () => {
     controller: Record<string, unknown>; engram: EngramObservation; expected: StartupView['kind'];
   };
   const rows: Row[] = [
-    // Rule 1: a failed record is idle, whatever is observed.
+    // A failed record is idle, whatever is observed.
     { name: 'failed, controller down', record: 'failed', wait: null, unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'idle' },
     { name: 'failed, controller failed', record: 'failed', wait: null, unit: 'inactive', controller: FAILED, engram: 'failed', expected: 'idle' },
-    // Rule 2: applying waits only with a running unit and a pending wait.
+    // Applying waits only with a running unit and a pending wait.
     { name: 'applying, pending, controller down', record: 'applying', wait: 'pending', unit: 'activating', controller: DOWN, engram: 'unknown', expected: 'starting' },
     { name: 'applying, pending, all ready', record: 'applying', wait: 'pending', unit: 'active', controller: OK, engram: 'healthy', expected: 'ready' },
     { name: 'applying, expired, controller down', record: 'applying', wait: 'expired', unit: 'activating', controller: DOWN, engram: 'unknown', expected: 'notReady' },
     { name: 'applying, expired, Engram unknown only', record: 'applying', wait: 'expired', unit: 'activating', controller: OK, engram: 'unknown', expected: 'idle' },
     { name: 'applying, unit stopped (killed)', record: 'applying', wait: 'pending', unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'idle' },
-    // Rule 3: applied waits only while pending, and a failed required service is a failure.
+    // Applied waits only while pending, and a failed required service is a failure.
     { name: 'applied, pending, controller down', record: 'applied', wait: 'pending', unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'starting' },
     { name: 'applied, pending, controller failed', record: 'applied', wait: 'pending', unit: 'inactive', controller: FAILED, engram: 'failed', expected: 'failed' },
     { name: 'applied, expired, controller down', record: 'applied', wait: 'expired', unit: 'inactive', controller: DOWN, engram: 'unknown', expected: 'notReady' },
@@ -380,11 +380,11 @@ describe('startupView expected results by rule (#288 review)', () => {
   });
 });
 
-describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
+describe('settled latch and Engram gate (#288)', () => {
   const APPLIED_OLD = { record: { status: 'applied', message: 'Applied 1 change.', at: 't-old' }, unit: { state: 'inactive' }, wait: 'pending' };
   const HEALTHY_ENGRAM: EngramObservation = 'healthy';
 
-  it('a settled applied record never produces starting or not-ready again, even inside its wait (rule 4)', () => {
+  it('a settled applied record never produces starting or not-ready again, even inside its wait', () => {
     const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
     expect(key).toBe('t-old');
     // The controller goes down later in the same record window: the latched record stays ready in the views.
@@ -395,7 +395,7 @@ describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
     expect(restartRelevant(later, false, null)).toBe(true);
   });
 
-  it('a settled record stops the 2 s status polling even while its wait is still pending (item 3)', () => {
+  it('a settled record stops the 2 s status polling even while its wait is still pending', () => {
     const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
     expect(key).toBe('t-old');
     expect(restartPending(status({ apply: APPLIED_OLD }), false, key)).toBe(false);
@@ -404,7 +404,7 @@ describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
     expect(restartPending(status({ apply: { ...APPLIED_OLD, unit: { state: 'activating' } } }), false, key)).toBe(true);
   });
 
-  it('after every service is ready, the apply unit still running with applying keeps Memory waiting (item 1)', () => {
+  it('after every service is ready, the apply unit still running with applying keeps Memory waiting', () => {
     // lifecycle.lock is held until `applied` is written, so every service can be ready while Memory still answers 503.
     const applying = status({
       apply: { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'activating' }, wait: 'pending' },
@@ -413,13 +413,13 @@ describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
     expect(startupWaiting(applying, 'healthy', false, 'runtime_not_ready', null)).toBe(true);
   });
 
-  it('a settled record no longer keeps the bar polling Engram (rule 5)', () => {
+  it('a settled record no longer keeps the bar polling Engram', () => {
     const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
     expect(restartRelevant(status({ apply: APPLIED_OLD }), false, key)).toBe(false);
     expect(restartRelevant(status({ apply: APPLIED_OLD }), false, null)).toBe(true);
   });
 
-  it('an expired wait returns the status to the normal cadence, while Engram stays on (item 7)', () => {
+  it('an expired wait returns the status to the normal cadence, while Engram stays on', () => {
     const expired = status({ apply: { record: { status: 'applied', message: 'a', at: 't' }, unit: { state: 'inactive' }, wait: 'expired' } });
     expect(restartPending(expired, false)).toBe(false);
     expect(restartRelevant(expired, false, null)).toBe(true);
@@ -428,7 +428,7 @@ describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
     expect(restartPending(undefined, true)).toBe(true);
   });
 
-  it('a recovery after an expired record re-reads Engram: the gate follows the record, not a cached unknown (rule 5)', () => {
+  it('a recovery after an expired record re-reads Engram: the gate follows the record, not a cached unknown', () => {
     // `expired` is a non-null wait (the server keeps it up to 1 h), so the gate stays on until the record settles.
     const expired = status({ apply: { record: { status: 'applied', message: 'a', at: 't' }, unit: { state: 'inactive' }, wait: 'expired' } });
     expect(restartRelevant(expired, false, null)).toBe(true);

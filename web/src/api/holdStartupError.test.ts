@@ -29,7 +29,7 @@ const NEW_KEY: Result = {
   error: null, isError: false, isPending: true, isFetching: true, data: undefined, isLoadingError: false, errorUpdatedAt: 0,
 };
 
-describe('holdStartupError (#288 review B)', () => {
+describe('holdStartupError (#288)', () => {
   it('holds a startup 503 through the refetch reset: error kept, not pending', () => {
     const held = { current: null };
     holdStartupError(errored('runtime_unavailable'), KEY_A, held);
@@ -84,7 +84,7 @@ describe('holdStartupError (#288 review B)', () => {
   });
 });
 
-describe('holdStartupError with placeholder data (#288 review, rule 8)', () => {
+describe('holdStartupError with placeholder data (#288)', () => {
   it('holds a same-key startup error while keepPreviousData shows placeholder rows during the refetch', () => {
     const held = { current: null };
     holdStartupError(errored('memory_unavailable'), KEY_A, held);

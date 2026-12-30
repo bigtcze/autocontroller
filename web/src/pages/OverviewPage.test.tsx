@@ -29,7 +29,7 @@ function settledStatus() {
   };
 }
 
-describe('Overview shows a real Engram problem after a settled Apply (#288 item 1)', () => {
+describe('Overview shows a real Engram problem after a settled Apply (#288)', () => {
   it('an Engram problem after the record settled is shown, not hidden as "starting after Apply"', async () => {
     // Engram was healthy while every service was ready, so the record settled (the latch). Later Engram reports a real
     // problem (degraded) still inside the 5-minute bound. The Overview must show the problem: a settled record never

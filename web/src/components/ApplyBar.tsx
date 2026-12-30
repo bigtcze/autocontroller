@@ -53,7 +53,7 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too. Poll
   // cadence follows it (not the launch flag), so a failed or no-outcome apply does not fast-poll forever.
   const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
-  // The status polls fast only while the restart is pending; an expired wait goes back to the normal cadence (item 7).
+  // The status polls fast only while the restart is pending; an expired wait goes back to the normal cadence.
   const status = useStatus({
     refetchInterval: (data) => (restartPending(data, launching, intent.settled) ? LIVE_POLL_MS : POLL_MS),
   });
@@ -116,7 +116,7 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   // Services that were not ready after an Apply are ready now, or the wait ended (a recovery, or the record aged out):
   // refresh every query, so the views that were waiting load by themselves, without a Retry or a reload.
   const startup = startupView(snapshot, engramState, intent.settled);
-  // Item 3: the wait ends in recovery (ready), in a not-ready line, or in a failure: refresh every query, so the views
+  // The wait ends in recovery (ready), in a not-ready line, or in a failure: refresh every query, so the views
   // that were waiting load without a Retry. A new Apply starting is not a recovery, so it does not refresh.
   // An errored or missing status read is neither a recovery nor the end of a wait.
   const startupKind = startup.kind;
@@ -189,13 +189,13 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   if (status.isError) {
     shown = { tone: 'warn', text: t('apply.unknown'), action: 'reread' };
   } else if (busy && startup.kind !== 'starting') {
-    // Item 2: a launch in flight or a running apply unit outranks a startup failure, so Retry is not shown as ignored
+    // A launch in flight or a running apply unit outranks a startup failure, so Retry is not shown as ignored
     // while the apply is still running. A waiting line (below) keeps its own names.
     shown = { tone: 'info', text: t('apply.running'), action: null };
   } else if (startup.kind === 'failed') {
     shown = { tone: 'error', text: t('apply.startFailed', { services: names }), action: 'apply', label: t('apply.retry') };
   } else if (startup.kind === 'starting' && startup.notReady.length > 0) {
-    // Item 6: an empty list is not a waiting line (it names nothing); the running line covers the unit instead.
+    // An empty list is not a waiting line (it names nothing); the running line covers the unit instead.
     shown = { tone: 'info', text: t('apply.starting', { services: names }), action: null };
   } else if (busy) {
     shown = { tone: 'info', text: t('apply.running'), action: null };

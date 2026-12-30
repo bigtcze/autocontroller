@@ -29,7 +29,7 @@ function wrapperFor(client: QueryClient) {
   return ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
-describe('useRestartWait keeps the waiting line until the falling-edge recheck settles (#288 item 5)', () => {
+describe('useRestartWait keeps the waiting line until the falling-edge recheck settles (#288)', () => {
   it('after the wait ends, the recheck runs once and the line holds until it settles, then clears', async () => {
     const client = new QueryClient();
     client.setQueryData(['status'], RESTARTING);

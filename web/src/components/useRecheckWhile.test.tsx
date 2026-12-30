@@ -7,7 +7,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('useRecheckWhile never starts a recheck over one in flight (#288 review, rule 9)', () => {
+describe('useRecheckWhile never starts a recheck over one in flight (#288)', () => {
   it('a slow recheck is not restarted by the next tick: it runs once until it settles', async () => {
     vi.useFakeTimers();
     let calls = 0;

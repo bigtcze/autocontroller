@@ -496,7 +496,7 @@ describe('OAuth poll failure and expiry', () => {
   });
 });
 
-describe('startup wait holds through a slow recheck on another page (#288 review B)', () => {
+describe('startup wait holds through a slow recheck on another page (#288)', () => {
   it('keeps the waiting line, not a loader, while a recheck of the runtime 503 is in flight', async () => {
     // The apply unit runs: the runtime is starting after Apply, so its 503 is a wait. Each recheck is slow.
     let reads = 0;
@@ -526,7 +526,7 @@ describe('startup wait holds through a slow recheck on another page (#288 review
   }, 20000);
 });
 
-describe('a held startup error never flashes as an alert at recovery (#288 review B)', () => {
+describe('a held startup error never flashes as an alert at recovery (#288)', () => {
   it('after the runtime answers, the list shows and no alert appears from the held error', async () => {
     let online = false;
     renderProviders({

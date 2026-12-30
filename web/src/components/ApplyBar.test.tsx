@@ -529,7 +529,7 @@ describe('restart after Apply (#288)', () => {
     expect(screen.getByRole('button', { name: 'Read status again' })).toBeTruthy();
   });
 
-  it('shows a failed Apply record once, with its message and Retry, and no waiting or startup line (rule 1)', async () => {
+  it('shows a failed Apply record once, with its message and Retry, and no waiting or startup line', async () => {
     mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(restarting({
@@ -595,8 +595,8 @@ describe('restart after Apply (#288)', () => {
   });
 });
 
-/** Regression evidence for the #288 review: each test fails on the commit it was written against (0b1d479). */
-describe('restart review fixes (#288)', () => {
+/** Regression cases for the Apply restart (#288). */
+describe('restart edge cases (#288)', () => {
   it('a finished, healthy restart whose record is still applying is not "starting" with every service listed', async () => {
     // Every required service reads ready, but the record still says applying: nothing is starting, so no line lists them.
     mockApi({
@@ -712,7 +712,7 @@ describe('restart review fixes (#288)', () => {
   });
 });
 
-describe('restart review fixes: Overview and Engram (#288)', () => {
+describe('restart edge cases: Overview and Engram (#288)', () => {
   it('Overview shows a waiting line, not the red Engram alert, while Engram is still starting after Apply', async () => {
     // Engram reports its problems while it starts: during the restart those are the expected downtime, not a failure.
     mockApi({
@@ -737,7 +737,7 @@ describe('restart review fixes: Overview and Engram (#288)', () => {
   });
 
   it('the bar does not read Engram on a page while no restart is relevant', async () => {
-    // Item 5: an idle system must not poll Engram from the bar. Overview reads it on its own, so the check is on the bar.
+    // An idle system must not poll Engram from the bar. Overview reads it on its own, so the check is on the bar.
     const { calls } = mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status()) });
     renderApp(<App />, '/projects');
     expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy();
@@ -746,8 +746,8 @@ describe('restart review fixes: Overview and Engram (#288)', () => {
   });
 });
 
-describe('restart rules (#288 review): bar, Engram and recheck', () => {
-  it('an accepted Apply whose outcome never shows does not fast-poll the status forever (rule 7)', async () => {
+describe('restart rules (#288): bar, Engram and recheck', () => {
+  it('an accepted Apply whose outcome never shows does not fast-poll the status forever', async () => {
     // The Apply is accepted (202), but no restart or record ever appears. The launch flag stays set, so a cadence keyed on
     // it would poll every 2 s for good. The cadence follows the in-flight mutation and the record, so it returns to 15 s.
     let statusReads = 0;
@@ -767,7 +767,7 @@ describe('restart rules (#288 review): bar, Engram and recheck', () => {
     expect(statusReads - settledAt).toBeLessThanOrEqual(1);
   }, 15000);
 
-  it('Read status again re-reads Engram as well as the status (rule 5)', async () => {
+  it('Read status again re-reads Engram as well as the status', async () => {
     let engramReads = 0;
     mockApi({
       ...SIGNED_IN,
@@ -779,7 +779,7 @@ describe('restart rules (#288 review): bar, Engram and recheck', () => {
     await waitFor(() => expect(engramReads).toBeGreaterThanOrEqual(2));
   });
 
-  it('a not-ready line offers Apply when a saved change still needs it (rule 6)', async () => {
+  it('a not-ready line offers Apply when a saved change still needs it', async () => {
     mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(status({
@@ -793,7 +793,7 @@ describe('restart rules (#288 review): bar, Engram and recheck', () => {
     expect(await screen.findByRole('button', { name: APPLY })).toBeTruthy();
   });
 
-  it('an old failed record with an empty catalog is not a wait for the views (rule 1, with empty providers)', async () => {
+  it('an old failed record with an empty catalog is not a wait for the views', async () => {
     mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(status({
@@ -809,8 +809,8 @@ describe('restart rules (#288 review): bar, Engram and recheck', () => {
   });
 });
 
-describe('restart rules (#288 re-review): running, no outcome, nothing required', () => {
-  it('a running apply unit with an older record is a restart in progress: the waiting line, not a startup failure (item 2)', async () => {
+describe('restart rules (#288): running, no outcome, nothing required', () => {
+  it('a running apply unit with an older record is a restart in progress: the waiting line, not a startup failure', async () => {
     // Retry Apply launched a new restart: the unit runs, but its `applying` record is not written yet. The old record
     // (a failed services start) must not show as the failure: the running restart is what the operator sees.
     mockApi({
@@ -827,7 +827,7 @@ describe('restart rules (#288 re-review): running, no outcome, nothing required'
     expect(screen.queryByText(/failed to start after Apply/)).toBeNull();
   });
 
-  it('noOutcome keeps its Retry Apply button even when services are not ready (item 4)', async () => {
+  it('noOutcome keeps its Retry Apply button even when services are not ready', async () => {
     // This tab's Apply was accepted, but no record ever changed, and the services are down. The own-action line (noOutcome)
     // keeps its Retry button; the not-ready line must not take its place.
     mockApi({
@@ -848,7 +848,7 @@ describe('restart rules (#288 re-review): running, no outcome, nothing required'
     expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
   });
 
-  it('applying with controller and runtime both inactive is not ready: no empty "starting" list (item 6)', async () => {
+  it('applying with controller and runtime both inactive is not ready: no empty "starting" list', async () => {
     // Nothing is required (both inactive) while the restart's record is applying: the bar must not say the services are
     // ready, and must not print an empty waiting list.
     mockApi({
@@ -866,7 +866,7 @@ describe('restart rules (#288 re-review): running, no outcome, nothing required'
   });
 });
 
-describe('late recovery refreshes every query (#288 item 3)', () => {
+describe('late recovery refreshes every query (#288)', () => {
   it('a wait that ended in not-ready refreshes the views when the services recover, with no Retry', async () => {
     // The wait expired with the runtime still down: the not-ready line shows. When the services recover later, the views
     // that gave up must load again by themselves.
@@ -887,7 +887,7 @@ describe('late recovery refreshes every query (#288 item 3)', () => {
     // Settings never polls, so another read of it can only come from the refresh.
     const before = calls.filter((c) => c.key === 'GET /api/v1/settings').length;
 
-    // Once the wait has expired the status polls at the normal cadence (POLL_MS, item 7), so the recovery is read on the
+    // Once the wait has expired the status polls at the normal cadence (POLL_MS), so the recovery is read on the
     // next poll: the wait must cover one full POLL_MS.
     recovered = true;
     await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/settings').length).toBeGreaterThan(before), { timeout: 18000 });
@@ -916,7 +916,7 @@ describe('late recovery refreshes every query (#288 item 3)', () => {
   }, 25000);
 });
 
-describe('an errored status read is not the end of a wait (#288 third review)', () => {
+describe('an errored status read is not the end of a wait (#288)', () => {
   it('views are refreshed when status returns ready, not when the status read fails', async () => {
     let phase: 'starting' | 'errored' | 'ready' = 'starting';
     const applied = { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' };
@@ -944,7 +944,7 @@ describe('an errored status read is not the end of a wait (#288 third review)', 
   }, 20000);
 });
 
-describe('startup failure copy names only the services (#288 item 8)', () => {
+describe('startup failure copy names only the services (#288)', () => {
   it('a failed required unit is named once, with no hard-coded English "Failed:" detail', async () => {
     mockApi({
       ...SIGNED_IN,

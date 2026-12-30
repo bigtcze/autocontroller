@@ -21,7 +21,7 @@ function wrapperFor(client: QueryClient) {
   return ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }
 
-describe('useStartupWaiting reads the status only when it is current (#288 review, item 4)', () => {
+describe('useStartupWaiting reads the status only when it is current (#288)', () => {
   it('an errored status refetch keeps its retained data, so the view does not wait on a stale snapshot', async () => {
     const client = new QueryClient();
     client.setQueryData(['status'], RESTARTING);

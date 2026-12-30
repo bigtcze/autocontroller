@@ -303,7 +303,7 @@ describe('startup wait holds through a slow recheck (#288)', () => {
   }, 20000);
 });
 
-describe('a real failure is not waited for (#288 review A)', () => {
+describe('a real failure is not waited for (#288)', () => {
   it('after applied, with Engram failed, the Memory page shows the normal error, not a waiting line', async () => {
     // The apply finished (applied, inside its window) but Engram failed: a real failure, so no wait.
     memoryRoutes({
@@ -332,7 +332,7 @@ describe('a real failure is not waited for (#288 review A)', () => {
   }, 15000);
 });
 
-describe('a killed apply and an unrelated 503 are not waited for (#288 review A)', () => {
+describe('a killed apply and an unrelated 503 are not waited for (#288)', () => {
   const READY_STATUS = {
     version: '1.2.3',
     controller: { running: true, health: 'healthy', unit: { state: 'active' } },
@@ -381,7 +381,7 @@ describe('a killed apply and an unrelated 503 are not waited for (#288 review A)
   }, 15000);
 });
 
-describe('a held startup error belongs to its own query key (#288 review B, item 3)', () => {
+describe('a held startup error belongs to its own query key (#288)', () => {
   it('after a filter change, the new key loads and shows no error from the previous key', async () => {
     let filtered = false;
     let release: () => void = () => undefined;
@@ -423,7 +423,7 @@ describe('a held startup error belongs to its own query key (#288 review B, item
   }, 20000);
 });
 
-describe('a startup hold with placeholder rows (#288 review, rule 8)', () => {
+describe('a startup hold with placeholder rows (#288)', () => {
   it('a filter change with rows already loaded shows the new key loading, not the previous rows or its error', async () => {
     let filtered = false;
     let release: () => void = () => undefined;
@@ -468,7 +468,7 @@ describe('a startup hold with placeholder rows (#288 review, rule 8)', () => {
   }, 20000);
 });
 
-describe('Apply restart sequence on the Memory page never shows a red alert (#288 re-review)', () => {
+describe('Apply restart sequence on the Memory page never shows a red alert (#288)', () => {
   /** One server snapshot per step of the reproduction; the Apply POST moves the fake server to its first step. */
   type Step = {
     status: Record<string, unknown>;
