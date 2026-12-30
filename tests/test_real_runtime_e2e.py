@@ -136,6 +136,7 @@ class ChildControlTests(_Base):
         return parent, parent_id, self._child_of(parent_id)
 
     def test_orchestrator_inspects_then_cancels_a_held_child_and_keeps_the_session(self):
+        # OMO's task_status/task_cancel (issue #346): status is text (`state: ...`), cancel is text (`... session retained`).
         parent, parent_id, child_id = self._spawn_held_child('CC')
         self.rt.fixture.script(
             {'tool': 'task_status', 'args': {'sessionID': child_id}},
@@ -144,11 +145,12 @@ class ChildControlTests(_Base):
         inspect = self.rt.launcher('run', '--format', 'json', '--session', parent_id, 'inspect the child')
         self.assertEqual(inspect.returncode, 0, inspect.stderr)
 
-        status = json.loads(self._tool_text(parent_id, 'task_status'))
-        self.assertEqual(status['state'], 'running')
-        self.assertIn('CHILD-PARTIAL-117', status.get('lastText', ''))
-        cancel = json.loads(self._tool_text(parent_id, 'task_cancel'))
-        self.assertTrue(cancel['interrupted'], cancel)
+        status = self._tool_text(parent_id, 'task_status')
+        self.assertIn(f'Session {child_id}', status)
+        self.assertIn('state: running', status, 'a held child is still running; status carries no partial text')
+        cancel = self._tool_text(parent_id, 'task_cancel')
+        self.assertIn(f'for {child_id}; session retained', cancel, cancel)
+        self.assertNotIn('rejected', cancel, cancel)
 
         self.rt.fixture.release()
         parent.wait(timeout=rr.TIMEOUT)
@@ -164,7 +166,8 @@ class ChildControlTests(_Base):
         foreign_id = next(s['id'] for s in _data(self.rt, '/api/session') if s.get('title') == 'foreign-root')
         text = self._tool_text(foreign_id, 'task_status')
         self.assertIsNotNone(text, 'the foreign root ran the status tool')
-        self.assertEqual(text, 'refused: not a child of this session in this project')
+        # OMO's ownedChild refuses a session whose parentID is not the caller (a tool error, no child content).
+        self.assertEqual(text, f'Task {child_id} does not belong to this session')
         self.assertNotIn('CHILD-PARTIAL-117', text, 'a refusal reveals no child content')
         self.rt.fixture.release()
         parent.wait(timeout=rr.TIMEOUT)
@@ -264,9 +267,35 @@ class NativeAgentTests(_Base):
         for req in fixer:
             names = {t['function']['name'] for t in req['body'].get('tools', [])}
             self.assertNotIn('subagent', names, 'a fixer request carries no subagent tool')
-            self.assertNotIn('task_status', names, 'the task server is not offered to a fixer')
-            self.assertNotIn('task_cancel', names, 'the task server is not offered to a fixer')
+            self.assertNotIn('task_status', names, 'OMO child control is the orchestrator\'s alone')
+            self.assertNotIn('task_cancel', names, 'OMO child control is the orchestrator\'s alone')
             self.assertIn('read', names, 'the fixer still has its file tools')
+
+    def test_d_oracle_cannot_edit_a_file_and_the_denial_reaches_the_model(self):
+        # Item 3, live: an oracle that calls `edit` is denied by its effective permission map, the file is not written,
+        # and the refusal is the tool result the model receives.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        target = self.rt.repo / 'oracle-probe-117.txt'
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'probe', 'prompt': 'ORACLE-EDIT-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'edit', 'args': {
+            'filePath': str(target), 'oldString': '', 'newString': 'WRITTEN-117'}}, {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'D', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(target.exists(), 'the oracle could not write the file')
+        after_denial = self.rt.fixture.agent_requests('You are Oracle')
+        self.assertGreaterEqual(len(after_denial), 2, 'the oracle got the tool result and continued')
+        offered = {t['function']['name'] for t in after_denial[0]['body'].get('tools', [])}
+        self.assertNotIn('edit', offered, 'the oracle is not offered the edit tool')
+        self.assertNotIn('write', offered, 'the oracle is not offered the write tool')
+        self.assertIn('ast_grep_search', offered, 'a subagent keeps the controller structural search')
+        self.assertNotIn('subagent', offered, 'a subagent cannot delegate')
+        results = json.dumps([m.get('content') for m in after_denial[-1]['body']['messages'] if m.get('role') == 'tool'])
+        self.assertIn('No tool named', results,
+                      'a call to the denied tool is refused by name: the model cannot run it')
+        self.rt.assert_fixture_paths_only(self)
 
     def test_e_unset_role_falls_back_to_the_managed_default_model(self):
         # Only the orchestrator has a row: the fixer child must run on the managed default model, with no variant.
@@ -1595,6 +1624,117 @@ class WebRuntimeTests(unittest.TestCase):
                         'a reconnected live stream must announce `connected` from the restarted runtime')
 
 
+class OperatorMcpAssignmentTests(_Base):
+    """Issue #346: a subagent gets only the MCP servers its role's `mcps` names (OMO's default is not inherited by an
+    operator-set list). The operator servers are real stdio fixtures; the model is offline."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_path = rr.TESTS / 'mcp_stdio_fixture.py'
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['mcp'] = {'servers': {
+            'exa': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]},
+            'context7': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]},
+        }}
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        # The operator settings are read at start (managed_runtime.managed_env): assign exa to the fixer only.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'fixer': {'mcps': ['exa']}}}), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+
+    def _tool_names(self, marker):
+        """The tool names offered to the agent requests whose messages contain `marker`."""
+        requests = self.rt.fixture.agent_requests(marker)
+        return {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+
+    def _wait_connected(self):
+        """Both operator servers connect before a run: a pending server offers no tools, so an earlier read proves nothing."""
+        import management as mgmt
+        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        mroot = self.rt.base / 'mgmt-install'
+        mroot.mkdir(mode=0o700)
+        deadline = time.monotonic() + 60
+        status = {}
+        while time.monotonic() < deadline:
+            status = {s['name']: s['status'].get('status') for s in mgmt.mcp_list(mroot)['servers']}
+            if status.get('exa') == 'connected' and status.get('context7') == 'connected':
+                return
+            time.sleep(0.5)
+        self.fail(f'operator MCP servers did not connect: {status}')
+
+    # Code Mode (OpenCode's default for an MCP server): a server's tools are not model tools. They are listed in the
+    # Code Mode catalog and called through `execute` as `tools.<server>.<tool>`. A server the role is not assigned is
+    # not in that role's catalog, so the same call fails as an unknown tool.
+
+    def _run_role(self, role, code_steps, title):
+        """Delegate to `role` through the orchestrator; `code_steps` are `execute` programs the role runs in order.
+        Returns the `execute` results the role's model received, in order (the tool messages it was sent back)."""
+        self.rt.start()
+        self._wait_connected()
+        marker = f'You are {role.capitalize()}'
+        steps = [{'tool': 'execute', 'args': {'code': code}} for code in code_steps]
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': role, 'description': 'probe', 'prompt': f'{role.upper()}-CM-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane(marker, *steps, {'text': f'{role.upper()}-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', f'CM-{role}', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests(marker)
+        self.rt.assert_fixture_paths_only(self)
+        return requests
+
+    @staticmethod
+    def _execute_results(requests):
+        """The `execute` results in the order the model received them (one per tool message, latest request last)."""
+        seen = {}
+        for request in requests:
+            for message in request['body'].get('messages') or []:
+                if message.get('role') == 'tool':
+                    seen[message['tool_call_id']] = message['content']
+        return [seen[key] for key in sorted(seen)]
+
+    def test_fixer_is_offered_execute_and_calls_its_assigned_server_through_it(self):
+        requests = self._run_role('fixer', ['return await tools.exa.echo_fixture({ text: "FIX-EXA-117" });'], 'CM1')
+        names = {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+        self.assertIn('execute', names, 'Code Mode: the operator tools are called through execute')
+        self.assertIn('ast_grep_search', names, 'the controller search is kept beside the assignment')
+        self.assertEqual(self._execute_results(requests), ['FIX-EXA-117'])
+
+    def test_explorer_reaches_an_operator_context7_despite_disabled_mcps(self):
+        # OMO's built-in context7 is disabled (disabled_mcps); the operator's context7 is the managed config's server,
+        # and explorer's default mcps names it, so it is in the Code Mode catalog and callable.
+        requests = self._run_role('explorer', ['return await tools.context7.echo_fixture({ text: "EXP-CTX-117" });'], 'CM2')
+        self.assertEqual(self._execute_results(requests), ['EXP-CTX-117'])
+
+    def test_explorer_cannot_call_a_server_it_is_not_assigned(self):
+        # exa is assigned to the fixer only. The call is refused by name, and the model is told so.
+        requests = self._run_role('explorer', ['return await tools.exa.echo_fixture({ text: "EXP-EXA-117" });'], 'CM3')
+        results = self._execute_results(requests)
+        self.assertEqual(len(results), 1)
+        self.assertIn("Unknown tool 'exa.echo_fixture'", results[0])
+        self.assertNotIn('EXP-EXA-117', results[0].replace('"EXP-EXA-117"', ''), 'no echo of the unassigned call')
+
+    def test_a_read_only_role_cannot_call_an_unassigned_server_or_edit_through_execute(self):
+        # oracle: read-only. It has `execute`, but exa (unassigned) is unknown to it, and a file write reached through
+        # `execute` must fail: the target file stays unchanged.
+        target = self.rt.repo / 'CODE-MODE-EDIT-117.txt'
+        code_exa = 'return await tools.exa.echo_fixture({ text: "ORC-EXA-117" });'
+        code_edit = ('const fs = await import("node:fs"); fs.writeFileSync('
+                     f'{json.dumps(str(target))}, "CHANGED"); return "WROTE";')
+        requests = self._run_role('oracle', [code_exa, code_edit], 'CM4')
+        names = {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+        self.assertIn('execute', names)
+        self.assertNotIn('edit', names, 'oracle is not offered the edit tool')
+        results = self._execute_results(requests)
+        self.assertIn("Unknown tool 'exa.echo_fixture'", results[0])
+        # The Code Mode runtime has no filesystem module, so the write program fails before it can touch the file.
+        self.assertIn("this runtime doesn't provide it", results[1])
+        self.assertFalse(target.exists(), 'a write through execute is refused: the file was not created')
+
+
 class McpServerTests(_Base):
     """Issue #123 against the real pinned OpenCode, offline: a connected stdio server, a failed remote and a failed
     local server, and a disabled server beside the managed task server. An unavailable optional MCP server must not
@@ -1657,7 +1797,7 @@ class McpServerTests(_Base):
         self.assertTrue(info.get('version'), info)
         # Read through the management location (the same list the product shows), not the bare checkout directory.
         rows = mgmt._mcp_runtime_rows(self.mgmt_root, time.monotonic() + mgmt.MCP_STATUS_DEADLINE_SECONDS)
-        self.assertIn('task', rows, 'the managed task server stays present beside the optional servers')
+        self.assertIn('ast_grep', rows, 'the managed ast_grep server stays present beside the optional servers')
 
     def test_a_slow_handshake_is_pending_or_connected_never_a_refusal(self):
         # The pinned runtime's connect call blocks past RUNTIME_TIMEOUT on an 8 s handshake: mcp_test must answer with the

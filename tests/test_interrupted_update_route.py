@@ -37,7 +37,7 @@ import storage  # noqa: E402
 
 OLD_TAG, NEW_TAG = 'v1.1.0', 'v1.2.0'
 # Programs the previous release did not ship. The new onboarding.py imports agent_roles at startup.
-NEW_ONLY_FILES = ('agent_roles.py', 'omo_config.py', 'task_tools.py', 'ast_grep_tools.py')
+NEW_ONLY_FILES = ('agent_roles.py', 'omo_config.py', 'managed_mcp.py', 'ast_grep_tools.py')
 # A directory the previous release did not ship: the new release's program dirs carry it, the old set does not.
 NEW_ONLY_DIR = 'newdir'
 NEW_ONLY = (*NEW_ONLY_FILES, NEW_ONLY_DIR)

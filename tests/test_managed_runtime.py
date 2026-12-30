@@ -20,6 +20,7 @@ from unittest import mock
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import managed_runtime as mr
+import omo_config as oc
 import release_fixture as rf
 import storage
 
@@ -609,10 +610,9 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual(config['agents'], {**release_policy.DECISION_AGENT_CONFIG['agents'],
                                             **opencode_probe.PROBE_AGENT_CONFIG})
         self.assertEqual(set(config['agents']), {release_policy.DECISION_AGENT, opencode_probe.PROBE_AGENT})
+        # The only controller MCP server is the structural search (issue #346): child status and cancel are OMO's.
         self.assertEqual(config['mcp'], {'ast_grep': {'type': 'local', 'codemode': False,
-                                                      'command': [mr.sys.executable, str(self.root / 'ast_grep_tools.py')]},
-                                         'task': {'type': 'local', 'codemode': False,
-                                                  'command': [mr.sys.executable, str(self.root / 'task_tools.py')]}})
+                                                      'command': [mr.sys.executable, str(self.root / 'ast_grep_tools.py')]}})
         # The five roles come from oh-my-opencode-slim: the inline config names only the builtins it disables.
         self.assertEqual(set(config['agent']), {'build', 'general', 'explore', 'plan'})
 
@@ -625,8 +625,9 @@ class ManagedEnvTests(unittest.TestCase):
             tx.set_role_model('oracle', 'openai/gpt-5', 'high')
         env = mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
         agents = generated_omo(self.state)['agents']
-        self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high'})
-        self.assertNotIn('fixer', agents, 'an unset role has no entry: OMO and the managed default decide')
+        self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high',
+                                            'permission': oc.ROLE_PERMISSIONS['oracle'], 'mcps': ['ast_grep']})
+        self.assertNotIn('model', agents['fixer'], 'an unset role has no model: OMO and the managed default decide')
         self.assertNotIn('agent', json.loads(env['OPENCODE_CONFIG_CONTENT']).get('agent', {}).get('fixer', {}))
 
     def test_roles_digest_describes_the_rows_the_server_is_configured_from(self):
@@ -719,7 +720,8 @@ class ManagedEnvTests(unittest.TestCase):
         missing = self.base / 'missing' / 'controller.db'
         mr.managed_env({'AUTOCONTROLLER_DB': str(missing)}, self.root)
         self.assertFalse(missing.exists())
-        self.assertNotIn('fixer', generated_omo(self.state).get('agents', {}))
+        # Every role carries the controller's permission map; a role without a row has no model key.
+        self.assertNotIn('model', generated_omo(self.state).get('agents', {}).get('fixer', {}))
 
     def test_refuses_operator_agent_overrides_for_native_role_ids(self):
         config = self.state / 'config'

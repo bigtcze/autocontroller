@@ -31,10 +31,50 @@ STALE_CONFIG_NAMES = ('oh-my-opencode-slim.jsonc',)
 DISABLED_AGENTS = ('observer', 'council', 'councillor')
 # OMO's remote MCPs. The managed opencode.json `mcp` list is the operator's, so OMO's copies are disabled.
 DISABLED_MCPS = ('context7', 'gh_grep')
-# OMO's AST tools are disabled: the managed `ast_grep` MCP (ast_grep_tools.py) is the one structural search, and
-# nothing may download or run a second ast-grep binary. OMO's native task_status/task_cancel duplicate the controller's
-# task_tools.py (same names); the controller's are kept, so OMO's copies are disabled.
-DISABLED_TOOLS = ('ast_grep_search', 'ast_grep_replace', 'task_status', 'task_cancel')
+# OMO 3.0.9 default `mcps` per role (chunks/plugin-rxtdfewa.js DEFAULT_AGENT_MCPS). OMO writes one `<server>_*`
+# permission per configured MCP server from an agent's `mcps` list, so a subagent with no list has no MCP tools. A
+# role's `mcps` value replaces OMO's default, so the default is written here with the controller's `ast_grep` added.
+# The orchestrator keeps OMO's default (no `mcps` key is written for it).
+OMO_DEFAULT_MCPS = {'designer': [], 'oracle': [], 'explorer': ['context7', 'gh_grep'], 'fixer': []}
+# The controller's structural search, offered to every subagent (issue #346: the regression against 932f99a).
+CONTROLLER_MCPS = ('ast_grep',)
+# OMO tools removed from registration (issue #346). `disabled_tools` removes a tool entirely, so no role can see it:
+#   ast_grep_search/ast_grep_replace  the managed `ast_grep` MCP (ast_grep_tools.py) is the one structural search, and
+#                                     nothing may run a second ast-grep binary.
+#   task_reply, task_report           answer a child's permission request, or report a child to its parent: no role
+#                                     gets either (the orchestrator's own delegation is `subagent`).
+#   acp_run                           runs an external ACP agent: a network and out-of-checkout surface.
+#   marketplace_inspect/_manage       installs and inspects marketplace packages: outside the controller's contract.
+# task_status and task_cancel stay registered (OMO's native lifecycle, same parent and directory boundary); the
+# orchestrator alone is allowed them (see ROLE_PERMISSIONS).
+DISABLED_TOOLS = ('ast_grep_search', 'ast_grep_replace', 'task_reply', 'task_report', 'acp_run',
+                  'marketplace_inspect', 'marketplace_manage')
+
+# The controller's enforcement, per role, as OMO `permission` rules (issue #346). OMO merges these over its own role
+# defaults (applyOverrides -> mergeTaskStance); its `task` stance and `question`/`skill` values are kept.
+#   orchestrator: delegates with `subagent` only to the four specialists (no other agent name, no nesting), and alone
+#                 may read and interrupt its own children (task_status, task_cancel).
+#   oracle, explorer: read-only. OMO leaves the edit tools open for them, so they are denied by name here.
+#   fixer, designer: no child control and no delegation. Subagents may not nest.
+#   every subagent: the controller's structural search (ast_grep_search) is allowed back, since OMO's subagent rules
+#                 deny ast_grep_* by default.
+_SUBAGENT_DENY = {'subagent': 'deny', 'task_status': 'deny', 'task_cancel': 'deny'}
+# Read-only roles also get no shell and no host effect (worktree, session, automation, image/video generation). The
+# host tools they could reach are the live `opencode_*`, `automation_*`, `generate_*` names (see the E2E check).
+_READ_ONLY = {'edit': 'deny', 'write': 'deny', 'patch': 'deny', 'apply_patch': 'deny', 'multiedit': 'deny',
+              'shell': 'deny', 'automation_create': 'deny', 'automation_delete': 'deny', 'automation_pause': 'deny',
+              'automation_resume': 'deny', 'opencode_worktree_create': 'deny', 'opencode_worktree_remove': 'deny',
+              'opencode_session_move': 'deny', 'opencode_session_rename': 'deny', 'opencode_session_interrupt': 'deny',
+              'generate_image': 'deny', 'generate_video': 'deny'}
+ROLE_PERMISSIONS = {
+    'orchestrator': {'subagent': {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow', 'designer': 'allow',
+                                  'explorer': 'allow'},
+                     'task_status': 'allow', 'task_cancel': 'allow'},
+    'fixer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
+    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'ast_grep_search': 'allow'},
+    'designer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
+    'explorer': {**_SUBAGENT_DENY, **_READ_ONLY, 'ast_grep_search': 'allow'},
+}
 
 # OMO 3.0.9 hooks, copied from its schema (dist/config/schema.d.ts, DISABLED_HOOKS_VALUES).
 OMO_HOOKS = ('phase-reminder', 'foreground-fallback', 'deepwork-goal', 'chat-headers', 'cache-monitor',
@@ -59,11 +99,41 @@ def _is_string_list(value: Any) -> bool:
 # Not allowed: anything that sets models or variants (role rows own them), per-agent prompts or permissions (the
 # controller owns roles), MCP and tool lists the controller enforces, marketplace, companion, autoUpdate, presets,
 # multiplexer, tmux, webfetch and fallback (retries spend model quota without the controller's accounting).
+def _valid_temperature(value: Any) -> bool:
+    # OMO's schema: a number from 0 to 2 (not a bool).
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 2
+
+
+def _valid_skills(value: Any) -> bool:
+    return _is_string_list(value)
+
+
+def _valid_mcps(value: Any) -> bool:
+    # OMO list syntax: server names and `*`, with `!name` to remove one. OMO's own remote MCPs are not valid here.
+    return _is_string_list(value) and not any(item.lstrip('!') in DISABLED_MCPS for item in value)
+
+
+# The allow-list of OMO keys an operator may set (slice 3 edits these). Each entry validates one value; the rest of the
+# OMO schema is refused by name. Why these keys:
+#   disabled_hooks    switches off OMO's own runtime hooks by name (the enum is OMO's schema).
+#   disabled_skills   OMO skill names to hide from every agent.
+#   questionTimeoutMs bounded auto-answer for OMO's question tool, so an unattended run cannot block forever (0 is off).
+#   agents            per-role OMO options that do not conflict with controller ownership (OMO 3.0.9 AgentOverrideConfig):
+#                     `temperature` (0-2), `skills` (names), `mcps` (server names, OMO list syntax). Roles, model,
+#                     variant, prompt and permission stay controller-owned, so they are refused here by name.
+# Not allowed: anything that sets models or variants (role rows own them), per-agent prompts or permissions (the
+# controller owns roles), companion, autoUpdate, presets, multiplexer, tmux, webfetch and fallback (retries spend model
+# quota without the controller's accounting).
+AGENT_OPTIONS = {'temperature': _valid_temperature, 'skills': _valid_skills, 'mcps': _valid_mcps}
 ALLOWED: dict[str, Any] = {
     'disabled_hooks': lambda v: isinstance(v, list) and all(item in OMO_HOOKS for item in v),
     'disabled_skills': _is_string_list,
     'questionTimeoutMs': lambda v: (isinstance(v, int) and not isinstance(v, bool)
                                     and (v == 0 or QUESTION_TIMEOUT_MIN_MS <= v <= QUESTION_TIMEOUT_MAX_MS)),
+    'agents': lambda v: isinstance(v, dict) and set(v) <= set(agent_roles.ROLES) and all(
+        isinstance(opts, dict) and set(opts) <= set(AGENT_OPTIONS)
+        and all(AGENT_OPTIONS[key](value) for key, value in opts.items())
+        for opts in v.values()),
 }
 
 
@@ -109,18 +179,29 @@ def generated_doc(role_rows: dict, operator: dict) -> dict:
         'disabled_mcps': list(DISABLED_MCPS),
         'disabled_tools': list(DISABLED_TOOLS),
     }
+    operator = validate_operator(operator)
+    operator_agents = operator.pop('agents', {})
     agents: dict[str, dict[str, Any]] = {}
     for role in agent_roles.ROLES:
         row = role_rows.get(role) or {}
-        if row.get('model') is None:
-            continue
-        entry: dict[str, Any] = {'model': row['model']}
-        if row.get('variant') is not None:
-            entry['variant'] = row['variant']
+        # The enforcement is written for every role, with or without a model row: it is the controller's contract.
+        entry: dict[str, Any] = {'permission': ROLE_PERMISSIONS[role]}
+        if row.get('model') is not None:
+            entry['model'] = row['model']
+            if row.get('variant') is not None:
+                entry['variant'] = row['variant']
+        options = operator_agents.get(role, {})
+        for key in ('temperature', 'skills'):
+            if key in options:
+                entry[key] = options[key]
+        if role != 'orchestrator':
+            # A set `mcps` replaces OMO's default for the role, so the default is written with the controller's search.
+            # Operator entries never name OMO's own remote MCPs (DISABLED_MCPS): _valid_mcps refuses them.
+            base = options['mcps'] if 'mcps' in options else OMO_DEFAULT_MCPS[role]
+            entry['mcps'] = [*base, *(name for name in CONTROLLER_MCPS if name not in base)]
         agents[role] = entry
-    if agents:
-        doc['agents'] = agents
-    doc.update(validate_operator(operator))
+    doc['agents'] = agents
+    doc.update(operator)
     return doc
 
 

@@ -36,7 +36,7 @@ _FINISHED_OUTCOMES = frozenset({"succeeded", "failed"})
 def _finished(session: dict[str, Any]) -> bool:
     """A session that has finished: an outcome that is final, or idle time that is positive and not older than busy.
 
-    Idle time alone is enough (task_tools and guard_settlement both treat an idle session without an outcome as
+    Idle time alone is enough (OMO's task_status and guard_settlement both treat an idle session without an outcome as
     completed), because a finished child often has no outcome. Any other outcome is not finished, whatever its idle
     time: an interrupted session can still be continued on its persisted model, and an unknown outcome fails closed.
     A session that never ran has no idle time, and it stays in flight. An unknown or malformed time block is not
@@ -540,13 +540,13 @@ class ProbeAdapter:
         ids = {plugin["id"] for plugin in others}
         if not required <= ids or any(not name.startswith("opencode.") for name in ids):
             raise RuntimeError("Probe plugin inventory does not match the allowlist")
-        # The managed task server must be present. Other MCP servers are operator choices (issue #123: Exa and Context7,
-        # issue #141: Grep.app, and custom servers from the management API). They may be connected, disabled or failed
-        # (an unreachable remote is a failed row) and cannot reach the probe agent, whose permissions deny every tool;
-        # a missing task server still refuses.
+        # The managed ast_grep server must be present (the controller's own MCP server, issue #346). Other MCP servers
+        # are operator choices (issue #123: Exa and Context7, issue #141: Grep.app, and custom servers from the management
+        # API). They may be connected, disabled or failed (an unreachable remote is a failed row) and cannot reach the
+        # probe agent, whose permissions deny every tool; a missing managed server still refuses.
         mcp = self._rows(self._ready(lambda: self._location_data("/api/mcp"), cold=lambda v: not v))
-        if "task" not in {row.get("name") for row in mcp}:
-            raise RuntimeError("Probe MCP inventory lacks the managed task server")
+        if "ast_grep" not in {row.get("name") for row in mcp}:
+            raise RuntimeError("Probe MCP inventory lacks the managed ast_grep server")
         agents = self._rows(self._ready(
             lambda: self._location_data("/api/agent"),
             cold=lambda v: not isinstance(v, list) or not any(

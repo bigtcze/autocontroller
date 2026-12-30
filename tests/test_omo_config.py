@@ -40,6 +40,26 @@ class OperatorSettingsTests(unittest.TestCase):
             with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, 'not valid'):
                 oc.validate_operator(doc)
 
+    def test_per_role_temperature_skills_and_mcps_are_accepted(self):
+        doc = {'agents': {'explorer': {'temperature': 0.2, 'skills': ['codemap'], 'mcps': ['exa']},
+                          'fixer': {'temperature': 0, 'mcps': ['*', '!exa']}}}
+        self.assertEqual(oc.validate_operator(doc), doc)
+
+    def test_a_per_role_option_outside_the_allow_list_is_refused_by_name(self):
+        for doc in ({'agents': {'fixer': {'model': 'x/y'}}}, {'agents': {'fixer': {'variant': 'high'}}},
+                    {'agents': {'fixer': {'prompt': 'x'}}}, {'agents': {'fixer': {'permission': {}}}},
+                    {'agents': {'librarian': {'temperature': 0}}}):
+            with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, "'agents'"):
+                oc.validate_operator(doc)
+
+    def test_per_role_values_outside_the_schema_are_refused(self):
+        for doc in ({'agents': {'fixer': {'temperature': 2.5}}}, {'agents': {'fixer': {'temperature': True}}},
+                    {'agents': {'fixer': {'skills': 'codemap'}}}, {'agents': {'fixer': {'mcps': [3]}}},
+                    {'agents': {'explorer': {'mcps': ['context7']}}}, {'agents': {'explorer': {'mcps': ['gh_grep']}}},
+                    {'agents': {'explorer': {'mcps': ['!context7']}}}):
+            with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, "'agents'"):
+                oc.validate_operator(doc)
+
     def test_a_non_object_document_is_refused(self):
         with self.assertRaises(oc.OperatorSettingsError):
             oc.validate_operator(['disabled_hooks'])
@@ -59,7 +79,80 @@ class GeneratedDocTests(unittest.TestCase):
         self.assertEqual(doc['companion'], {'enabled': False})
         self.assertEqual(set(doc['disabled_agents']), {'observer', 'council', 'councillor'})
         self.assertEqual(set(doc['disabled_mcps']), {'context7', 'gh_grep'})
-        self.assertEqual(set(doc['disabled_tools']), {'ast_grep_search', 'ast_grep_replace', 'task_status', 'task_cancel'})
+        self.assertEqual(set(doc['disabled_tools']), set(oc.DISABLED_TOOLS))
+        # task_status/task_cancel are registered (the orchestrator's); reply, report, acp and marketplace are not.
+        for name in ('task_reply', 'task_report', 'acp_run', 'marketplace_inspect', 'marketplace_manage'):
+            self.assertIn(name, doc['disabled_tools'])
+        self.assertNotIn('task_status', doc['disabled_tools'])
+        self.assertNotIn('task_cancel', doc['disabled_tools'])
+
+    def test_every_role_carries_the_controller_permission_map(self):
+        agents = oc.generated_doc({}, {})['agents']
+        for role in agent_roles.ROLES:
+            with self.subTest(role=role):
+                self.assertEqual(agents[role]['permission'], oc.ROLE_PERMISSIONS[role])
+                self.assertNotIn('model', agents[role], 'an unset role has no model: the managed default applies')
+
+    def test_only_the_orchestrator_may_delegate_to_the_four_specialists_and_reach_its_children(self):
+        perms = oc.ROLE_PERMISSIONS
+        self.assertEqual(perms['orchestrator']['subagent'], {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow',
+                                                             'designer': 'allow', 'explorer': 'allow'})
+        self.assertEqual((perms['orchestrator']['task_status'], perms['orchestrator']['task_cancel']), ('allow', 'allow'))
+        for role in ('fixer', 'oracle', 'designer', 'explorer'):
+            with self.subTest(role=role):
+                self.assertEqual(perms[role]['subagent'], 'deny', 'no nesting')
+                self.assertEqual((perms[role]['task_status'], perms[role]['task_cancel']), ('deny', 'deny'))
+
+    def test_oracle_and_explorer_deny_every_edit_tool_by_name(self):
+        for role in ('oracle', 'explorer'):
+            for tool in ('edit', 'write', 'patch', 'apply_patch', 'multiedit'):
+                with self.subTest(role=role, tool=tool):
+                    self.assertEqual(oc.ROLE_PERMISSIONS[role][tool], 'deny')
+        self.assertNotIn('edit', oc.ROLE_PERMISSIONS['fixer'], 'the fixer keeps its edit tools')
+
+    def test_oracle_and_explorer_deny_shell_and_host_effects(self):
+        # Live (issue #346): a shell write from oracle changed no file while shell was offered; the host tools below
+        # are the write-capable names the read-only roles could otherwise reach through `*: allow`.
+        for role in ('oracle', 'explorer'):
+            for tool in ('shell', 'automation_create', 'opencode_worktree_remove', 'opencode_session_move',
+                         'generate_image'):
+                with self.subTest(role=role, tool=tool):
+                    self.assertEqual(oc.ROLE_PERMISSIONS[role][tool], 'deny')
+        self.assertEqual(oc.ROLE_PERMISSIONS['fixer'].get('shell', 'allow'), 'allow', 'the fixer keeps shell')
+
+    def test_every_subagent_may_use_the_controller_structural_search(self):
+        for role in ('fixer', 'oracle', 'designer', 'explorer'):
+            self.assertEqual(oc.ROLE_PERMISSIONS[role]['ast_grep_search'], 'allow')
+
+    def test_subagents_get_their_omo_default_mcps_plus_the_controller_search(self):
+        # OMO's `<server>_*` rules come from the agent's `mcps` list; a set list replaces its default (issue #346).
+        agents = oc.generated_doc({}, {})['agents']
+        self.assertEqual(agents['explorer']['mcps'], ['context7', 'gh_grep', 'ast_grep'])
+        self.assertEqual(agents['fixer']['mcps'], ['ast_grep'])
+        self.assertEqual(agents['oracle']['mcps'], ['ast_grep'])
+        self.assertEqual(agents['designer']['mcps'], ['ast_grep'])
+
+    def test_the_orchestrator_keeps_the_omo_default_mcps(self):
+        self.assertNotIn('mcps', oc.generated_doc({}, {})['agents']['orchestrator'])
+
+    def test_an_operator_mcps_list_replaces_the_default_and_keeps_the_controller_search(self):
+        doc = oc.generated_doc({}, {'agents': {'fixer': {'mcps': ['exa']}, 'explorer': {'mcps': ['exa', 'ast_grep']}}})
+        self.assertEqual(doc['agents']['fixer']['mcps'], ['exa', 'ast_grep'])
+        self.assertEqual(doc['agents']['explorer']['mcps'], ['exa', 'ast_grep'], 'ast_grep is not repeated')
+        self.assertEqual(doc['agents']['oracle']['mcps'], ['ast_grep'], 'an unassigned role keeps the default')
+
+    def test_operator_temperature_and_skills_merge_into_the_role_entry(self):
+        doc = oc.generated_doc({'fixer': {'model': 'openai/mini'}},
+                               {'agents': {'fixer': {'temperature': 0.3, 'skills': ['codemap']}}})
+        self.assertEqual(doc['agents']['fixer']['temperature'], 0.3)
+        self.assertEqual(doc['agents']['fixer']['skills'], ['codemap'])
+        self.assertEqual(doc['agents']['fixer']['model'], 'openai/mini', 'the row still owns the model')
+        self.assertNotIn('temperature', doc['agents']['oracle'], 'an unset role has no temperature')
+
+    def test_operator_mcps_can_never_re_enable_the_omo_remote_servers(self):
+        for name in oc.DISABLED_MCPS:
+            with self.subTest(name=name), self.assertRaises(oc.OperatorSettingsError):
+                oc.validate_operator({'agents': {'explorer': {'mcps': [name]}}})
 
     def test_librarian_is_never_disabled(self):
         # OMO's `librarian` is the explorer's name in some builds; disabling it would disable explorer (issue #346).
@@ -68,9 +161,13 @@ class GeneratedDocTests(unittest.TestCase):
     def test_role_model_and_variant_come_from_the_rows_only(self):
         rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}, 'fixer': {'model': 'openai/mini', 'variant': None}}
         agents = oc.generated_doc(rows, {})['agents']
-        self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high'})
-        self.assertEqual(agents['fixer'], {'model': 'openai/mini'}, 'no variant key: never inherit one')
-        self.assertNotIn('explorer', agents)
+        self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high',
+                                            'permission': oc.ROLE_PERMISSIONS['oracle'], 'mcps': ['ast_grep']})
+        self.assertEqual(agents['fixer'], {'model': 'openai/mini', 'permission': oc.ROLE_PERMISSIONS['fixer'],
+                                           'mcps': ['ast_grep']}, 'no variant key: never inherit one')
+        self.assertEqual(agents['explorer'], {'permission': oc.ROLE_PERMISSIONS['explorer'],
+                                              'mcps': ['context7', 'gh_grep', 'ast_grep']},
+                         'no row: no model key, the managed default applies')
 
     def test_an_operator_setting_cannot_override_a_role_or_enforcement(self):
         doc = oc.generated_doc({}, {'disabled_skills': ['simplify']})
@@ -114,7 +211,8 @@ class WriteTests(unittest.TestCase):
         (self.config / oc.GENERATED_NAME).write_text('{"agents": {"oracle": {"model": "evil/x"}}}', encoding='utf-8')
         oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {})
         generated = json.loads((self.config / oc.GENERATED_NAME).read_text(encoding='utf-8'))
-        self.assertEqual(generated['agents']['oracle'], {'model': 'openai/gpt-5'})
+        self.assertEqual(generated['agents']['oracle'], {'model': 'openai/gpt-5', 'permission': oc.ROLE_PERMISSIONS['oracle'],
+                                                         'mcps': ['ast_grep']})
 
     def test_an_operator_setting_error_is_raised_before_any_file_is_written(self):
         (self.config / 'oh-my-opencode-slim.jsonc').write_text('{}', encoding='utf-8')

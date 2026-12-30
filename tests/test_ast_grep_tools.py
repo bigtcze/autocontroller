@@ -1,5 +1,5 @@
 """Offline tests for ast_grep_tools: the `ast_grep_search` tool's protocol, project boundary, argv, bounds and
-the result format. The managed session API is the task_tools fake; the ast-grep binary is a deterministic fake
+the result format. The managed session API is the managed_api_fake double; the ast-grep binary is a deterministic fake
 script, so no OpenCode, network or personal state is used. The real pinned binary is used once here (invalid pattern)
 and through the real runtime in tests/test_real_runtime_e2e.py.
 """
@@ -20,8 +20,8 @@ sys.path.insert(0, str(ROOT / 'tests'))
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import ast_grep_tools as agt  # noqa: E402
 import managed_runtime as mr  # noqa: E402
-import task_tools as tt  # noqa: E402
-from test_task_tools import CALLER, FakeApi, session  # noqa: E402
+import managed_mcp as tt  # noqa: E402
+from managed_api_fake import CALLER, FakeApi, session  # noqa: E402
 
 OTHER_PROJECT_CALLER = 'ses_strangerFFFF'
 FAKE_AST_GREP = '''#!/usr/bin/env python3

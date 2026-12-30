@@ -115,7 +115,7 @@ class ProbeAdapterTests(unittest.TestCase):
                                 {'type': 'document', 'path': str(self.adapter.state_home / 'config' / 'opencode.json'),
                                  'info': {'$schema': 'https://opencode.ai/config.json'}}],
                 '/api/plugin': plugins,
-                '/api/mcp': self.mcp if self.mcp else [{'name': 'task', 'status': {'status': 'connected'}}],
+                '/api/mcp': self.mcp if self.mcp else [{'name': 'ast_grep', 'status': {'status': 'connected'}}],
                 '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
                                 'steps': self.steps,
                                 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'},
@@ -393,15 +393,15 @@ class ProbeAdapterTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.ensure()
         self.plugin_override = None
-        # The managed task server must still be present: an operator's servers alone do not satisfy the probe.
+        # The managed ast_grep server must still be present: an operator's servers alone do not satisfy the probe.
         self.mcp = [{'name': 'exa', 'status': {'status': 'connected'}}]
-        with self.assertRaisesRegex(RuntimeError, 'lacks the managed task server'):
+        with self.assertRaisesRegex(RuntimeError, 'lacks the managed ast_grep server'):
             self.ensure()
 
-    def test_operator_mcp_servers_beside_the_managed_task_server_are_allowed(self):
+    def test_operator_mcp_servers_beside_the_managed_ast_grep_server_are_allowed(self):
         # Issue #123: Exa and Context7 (and custom servers) may be configured; issue #141: an unreachable Grep.app
         # (failed) beside them does not refuse the probe either.
-        self.mcp = [{'name': 'task', 'status': {'status': 'connected'}},
+        self.mcp = [{'name': 'ast_grep', 'status': {'status': 'connected'}},
                     {'name': 'exa', 'status': {'status': 'failed'}},
                     {'name': 'context7', 'status': {'status': 'connected'}},
                     {'name': 'gh_grep', 'status': {'status': 'failed'}}]

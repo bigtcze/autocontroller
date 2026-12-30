@@ -57,11 +57,12 @@ MAX_MEMBER_BYTES = 1024 * 1024 * 1024
 ENV_STATE = 'AUTOCONTROLLER_RUNTIME_STATE'
 ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
 ENV_DB = 'AUTOCONTROLLER_DB'
-TASK_TOOLS_NAME = 'task_tools.py'
 AST_GREP_TOOLS_NAME = 'ast_grep_tools.py'
 # The pinned oh-my-opencode-slim tree: the plugin that defines the five agent roles (issue #346).
 OMO_COMPONENT = 'oh-my-opencode-slim'
-# MCP server names the managed config owns. An operator entry under any of them is refused (single source).
+# MCP server names the managed config owns. An operator entry under any of them is refused (single source). `task` stays
+# reserved though no managed server uses it: OMO's permission rules match `task_*`, and an MCP tool is named
+# `<server>_<tool>`, so an operator server named `task` would fall under the orchestrator-only task_status/task_cancel rules.
 MANAGED_MCP_NAMES = frozenset({'task', 'ast_grep'})
 # Remote MCP servers written into a new managed config (issue #123; gh_grep is issue #141). Remote servers run no local
 # process. Existing managed configs are never rewritten, so an administrator's edits and removals persist.
@@ -837,11 +838,9 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         # The controller-owned background-shell plugin (issue #314) and the exact installed OMO tree (issue #346): two
         # local directories under this install root, loaded by their exact absolute paths. Nothing else is loaded.
         'plugins': [_controller_plugin(root), str(installed(OMO_COMPONENT, root))],
-        # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
-        'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
-                         'codemode': False},
-                # Read-only structural search with the pinned ast-grep binary (ast_grep_tools.py, issue #141).
-                'ast_grep': {'type': 'local', 'command': [sys.executable, str(Path(root) / AST_GREP_TOOLS_NAME)],
+        # Read-only structural search with the pinned ast-grep binary (ast_grep_tools.py, issue #141). Child-session
+        # status and cancel are OMO's native task_status/task_cancel, enabled for the orchestrator only (issue #346).
+        'mcp': {'ast_grep': {'type': 'local', 'command': [sys.executable, str(Path(root) / AST_GREP_TOOLS_NAME)],
                              'codemode': False}},
     }
     env.update({
