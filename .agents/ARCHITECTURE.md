@@ -11,7 +11,7 @@
 | `opencode-project-safe.py`, `guard_*.py` | Wrapper around the pinned OpenCode CLI/API owning exactly one root session per task. The CLI and guarded run are in the wrapper; the guard logic is split into `guard_*.py` modules beside it (see docs/ARCHITECTURE.md "Guard modules") |
 | `release_policy.py` | Pure release decisions (SemVer, release-type gates, approval identity, maintenance eligibility, Renovate identity, qualification validation and repair-label provisioning); release-notes prompt, output normalisation and validation |
 | `release_artifacts.py` | Reproducible `autocontroller-<tag>.tar.gz` and `SHA256SUMS` from a git commit; validated extraction and verification; `qualify` CLI for the release workflow |
-| `lifecycle.py`, `lifecycle_*.py` | Installed-controller lifecycle: agent guard, locks, drain handshake, verified update and rollback, remove, uninstall, status, doctor and memory inspect helpers. `lifecycle.py` is the only module callers import; the parts hold one concern each (see docs/ARCHITECTURE.md "Lifecycle modules") |
+| `lifecycle.py`, `lifecycle_*.py` | Installed-controller lifecycle: agent guard, locks, drain handshake (rollback, recover, remove, uninstall), verified update (no drain) and rollback, remove, uninstall, status, doctor and memory inspect helpers. `lifecycle.py` is the only module callers import; the parts hold one concern each (see docs/ARCHITECTURE.md "Lifecycle modules") |
 | `storage.py`, `storage_*.py` | SQLite controller state. `storage.py` is the only module callers import; the parts hold schema and migrations, one domain each, and the legacy import (see docs/ARCHITECTURE.md "Storage modules") |
 | `state_copy.py` | Update-safety copy of controller state (plan, space check, SQLite backup, restore of exactly the copied files; refuses links and special files); called only by the lifecycle parts (`lifecycle_*.py`) |
 | `bootstrap_policy.py` | Golden Standard version, bootstrap and upgrade prompts, and exact-commit contract verification |
@@ -59,8 +59,9 @@ User-level systemd service on a dedicated VM account. Program files are copied
 by `install.sh`. The controller never updates itself. A user runs
 `autocontroller update` or `rollback` from their own shell; agent sessions are
 refused by an environment-marker guard (a logical guard, not a sandbox). Update
-drains the workers, verifies the release, swaps the program files, and
-health-checks the service; a failed check rolls back automatically. Source
+stops the controller at once (no drain, #338), verifies the release, swaps the
+program files, and health-checks the service; a failed check rolls back automatically.
+Rollback drains the workers first. Source
 checkouts (including this repository) are never executed as the production
 instance.
 

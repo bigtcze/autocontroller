@@ -38,8 +38,8 @@ type Action = 'apply' | 'reread' | null;
 type Shown = { tone: NoticeTone; text: string; action: Action; label?: string };
 
 /**
- * The one Apply action for the whole console. It applies ALL pending changes (config, roles, providers) at a session
- * boundary, and shows progress and the actual outcome from the status snapshot. Nothing about success is latched from
+ * The one Apply action for the whole console. It applies ALL pending changes (config, roles, providers) by stopping the
+ * controller at once, with no drain, and shows progress and the actual outcome from the status snapshot. Nothing about success is latched from
  * an earlier read: a missing or failed status read is never success.
  */
 export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {

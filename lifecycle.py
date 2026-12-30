@@ -200,12 +200,14 @@ V2_FLOOR_TAG = 'v1.1.0'  # #127 V2: the first release that can take a V2 update;
 
 
 def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = False, environ,
-           ask=input, drain_timeout: float = lifecycle_service.DEFAULT_DRAIN_TIMEOUT, health_seconds: int = 30,
+           ask=input, health_seconds: int = 30,
            check=None, sleep=time.sleep, clock=time.monotonic, ready_timeout: float = lifecycle_service.DEFAULT_READY_TIMEOUT,
            runtime_download=None, web_venv=lifecycle_release.provision_web_venv, unit_dir: Path | None = None,
            enforce_v2_floor: bool = False, retire_legacy_sessions: bool = False,
            record: bool = False) -> str:
-    """Update target to a release. `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
+    """Update target to a release. The service is stopped at once, with no drain (#338): a running session is
+    interrupted, its checkpoint is kept, and the task is recovered by the new controller after the restart.
+    `enforce_v2_floor` (the CLI's `update --install-root`) refuses an installed release
     older than V2_FLOOR_TAG before anything is stopped; the library default keeps the existing behaviour.
 
     #127 V2 2d: when the installed release predates V2 and a pending marker belongs to a V1.1 session, the update
@@ -218,19 +220,19 @@ def update(target: Path, repo: str, *, gh, tag: str | None = None, yes: bool = F
             yes=yes, ask=ask)
     with lifecycle_base.operation(target):
         if not record:
-            return _update_locked(target, repo, gh=gh, tag=tag, drain_timeout=drain_timeout,
+            return _update_locked(target, repo, gh=gh, tag=tag,
                                   health_seconds=health_seconds, check=check, sleep=sleep, clock=clock,
                                   ready_timeout=ready_timeout, runtime_download=runtime_download,
                                   web_venv=web_venv, unit_dir=unit_dir, enforce_v2_floor=enforce_v2_floor,
                                   retire_legacy_sessions=retire_legacy_sessions)
         return lifecycle_transition._recorded(target, 'update', tag, lambda: _update_locked(
-            target, repo, gh=gh, tag=tag, drain_timeout=drain_timeout, health_seconds=health_seconds,
+            target, repo, gh=gh, tag=tag, health_seconds=health_seconds,
             check=check, sleep=sleep, clock=clock, ready_timeout=ready_timeout, runtime_download=runtime_download,
             web_venv=web_venv, unit_dir=unit_dir, enforce_v2_floor=enforce_v2_floor,
             retire_legacy_sessions=retire_legacy_sessions))
 
 
-def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_seconds, check, sleep, clock,
+def _update_locked(target: Path, repo: str, *, gh, tag, health_seconds, check, sleep, clock,
                    ready_timeout, runtime_download, web_venv, unit_dir, enforce_v2_floor, retire_legacy_sessions) -> str:
     """The update under lifecycle.lock (taken by update). Returns the result line."""
     lifecycle_transition.check_history(target)
@@ -269,7 +271,7 @@ def _update_locked(target: Path, repo: str, *, gh, tag, drain_timeout, health_se
     try:
         legacy = lifecycle_legacy._legacy_retirement_plan(target, before, stage['tag'], retire_legacy_sessions)
         warnings = lifecycle_transition._transition(target, 'update', stage['src'], new_program, from_tag=before, to_tag=stage['tag'],
-                               drain_timeout=drain_timeout, health_seconds=health_seconds, check=check,
+                               drain_timeout=None, health_seconds=health_seconds, check=check,
                                sleep=sleep, clock=clock, ready_timeout=ready_timeout, unit_dir=unit_dir,
                                legacy_retire=legacy)
     finally:

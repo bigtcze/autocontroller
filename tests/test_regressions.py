@@ -268,6 +268,78 @@ class FreshRootFlagTests(unittest.TestCase):
         self.assertEqual(self.run_once(marker=True,stop_during=True),124)
         self.assertFalse((self.w.budget.fresh_root_due() is not None), 'controller shutdown is not a recovery timeout')
 
+    def test_wrapper_killed_by_sigterm_while_stopping_is_an_operator_stop_not_a_failure(self):
+        """#338: `systemctl stop` (KillMode=control-group) SIGTERMs the wrapper too, and the wrapper has no handler,
+        so it can be dead, exit -15, before the controller's loop sees the stop. The stop must return 124 (the rc of
+        the stopped path), and the post-run memory_gate must not run, since it would raise and record a backoff."""
+        class SignalKilled:
+            pid=4244
+            def poll(self): return -15
+            def wait(self,timeout=None): return -15
+        def popen(*args,**kwargs):
+            # The wrapper is started, then the same SIGTERM sets the controller stop and kills the wrapper. The stop
+            # is set after the start (run_wrapper returns early if stop is already set), and the loop sees the dead
+            # process first, so it never enters the stop branch.
+            self.stop.set()
+            return SignalKilled()
+        self.w.state.global_cfg['_memory_runtime']=object()  # memory configured: the owned session must be interrupted
+        with patch.object(m.subprocess,'Popen',side_effect=popen), \
+             patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
+             patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+             patch.object(self.w.execution,'memory_gate') as gate, \
+             patch.object(self.w.execution,'interrupt_memory_session') as interrupt, \
+             patch.object(self.w.state,'env',return_value={}):
+            rc,_=self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+        self.assertEqual(rc,124, 'an operator stop returns the stopped rc, not a failure')
+        # memory_gate runs once before the spawn and again after the run. The post-run call is the one that raises
+        # "Controller stopping" and so records a backoff; a stop must return before it.
+        self.assertEqual(gate.call_count,1, 'only the pre-spawn gate runs; the post-run gate would record a backoff')
+        self.assertTrue(interrupt.called, 'the owned session is interrupted when the memory runtime is configured')
+        self.assertFalse((self.w.budget.fresh_root_due() is not None))
+
+    def test_sigterm_exit_just_before_the_controller_stop_is_still_an_operator_stop(self):
+        """#338 signal ordering: the wrapper exits -15 first; the controller's own SIGTERM handler sets stop a moment
+        later, during the bounded wait. The fake sets stop from inside that wait, so the ordering is deterministic."""
+        class SignalKilled:
+            pid=4247
+            def poll(self): return -15
+            def wait(self,timeout=None): return -15
+        # The controller's SIGTERM handler sets stop while the bounded wait (state.stop.wait) is running. Setting it
+        # from the wait itself makes the ordering deterministic: the wait returns True and the stop path is taken.
+        class StopDuringWait(threading.Event):
+            def wait(self_, timeout=None):
+                self_.set()  # the controller's handler sets this event during the bounded wait
+                return True
+        self.w.state.stop=StopDuringWait()
+        self.w.state.global_cfg['_memory_runtime']=object()
+        with patch.object(m.subprocess,'Popen',return_value=SignalKilled()), \
+             patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
+             patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+             patch.object(self.w.execution,'memory_gate') as gate, \
+             patch.object(self.w.execution,'interrupt_memory_session') as interrupt, \
+             patch.object(self.w.state,'env',return_value={}):
+            rc,_=self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+        self.assertEqual(rc,124, 'a SIGTERM exit followed by the controller stop is an operator stop')
+        self.assertEqual(gate.call_count,1, 'the post-run gate must not refuse and record a backoff')
+        self.assertTrue(interrupt.called)
+
+    def test_sigterm_exit_without_a_controller_stop_keeps_the_failure_path(self):
+        """A SIGTERM exit the controller did not cause (no stop set) is still an ordinary failure, not a stop."""
+        class SignalKilled:
+            pid=4245
+            def poll(self): return -15
+            def wait(self,timeout=None): return -15
+        with patch.object(m.subprocess,'Popen',return_value=SignalKilled()), \
+             patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'','')), \
+             patch.object(self.w.execution,'drain_group'), patch.object(self.w.execution,'prune_logs'), \
+             patch.object(self.w.execution,'memory_gate') as gate, \
+             patch.object(self.w.execution,'interrupt_memory_session') as interrupt, \
+             patch.object(self.w.state,'env',return_value={}):
+            rc,_=self.w.execution.run_wrapper('PROMPT','issue',1,timeout_seconds=60)
+        self.assertEqual(rc,-15)
+        self.assertTrue(gate.called, 'a non-stop exit keeps the normal post-run path')
+        self.assertFalse(interrupt.called)
+
     def test_failed_retire_defers_the_fresh_root_and_keeps_the_flag(self):
         set_fresh_root(self.w,'timeout')
         with patch.object(m.subprocess,'run',return_value=subprocess.CompletedProcess([],2,'','not verified')) as run, \

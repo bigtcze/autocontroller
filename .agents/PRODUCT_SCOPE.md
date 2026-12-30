@@ -43,7 +43,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   every agent role (#141, slice 1; no rewrite).
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
-  native roles, and `apply` at a session boundary. One administrator with password login. The installer enables and
+  native roles, and `apply` (restarts the controller without a drain, #338). One administrator with password login. The installer enables and
   starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) has Overview, account, Projects, Releases,
   Settings, AI provider, agent, model and MCP pages, with Sessions, Logs, Troubleshooting and Memory (#137) as described in
   their own sections of docs/WEB.md. Each release archive carries the compiled GUI as `web/dist/` (see docs/WEB.md).
@@ -75,7 +75,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   four supported containers, and published only after asset digest verification.
 - **Lifecycle CLI** (`lifecycle.py` and its `lifecycle_*.py` parts; offline-tested; `update`/`rollback` between
   published releases not yet exercised, see below): `update` and `rollback`
-  (verified release, drain, one kept previous release, health check, automatic
+  (verified release, stop without a drain for update and a drain for rollback, one kept previous release, health check, automatic
   rollback), `remove`, `uninstall`, `status`, `doctor` (both also per project:
   `status <project>`, `doctor <project>`), `recover <project>` (submits one
   request; the running controller alone executes it, see

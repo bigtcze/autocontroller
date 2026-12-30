@@ -14,6 +14,9 @@ LOG = logging.getLogger("autonomous-dev")
 DEFAULT_HOME = Path.home()
 DEFAULT_ROOT = DEFAULT_HOME / "repositories"
 QUOTA_POLL_SECONDS = 60
+# #338: how long a child's -SIGTERM exit waits for the controller's own stop (signal delivery ordering under systemd's
+# control-group stop). A real stop sets the event at once and the wait returns early, so this bounds only a failure.
+STOP_SIGNAL_GRACE_SECONDS = 2
 
 
 class StallBusy(Exception):

@@ -601,7 +601,7 @@ export const en = {
     openRelease: 'Open on GitHub',
     update: 'Update to {{tag}}',
     updateTitle: 'Update AutoController to {{tag}}?',
-    updateBody: 'The controller stops while {{tag}} is installed, then starts again. Work in progress is drained first. If the new release fails its health check, it is restored automatically.',
+    updateBody: 'The controller stops at once while {{tag}} is installed, then starts again. A session that is running is interrupted; its checkpoint is kept and the same session resumes after the restart. If the new release fails its health check, it is restored automatically.',
     rollback: 'Roll back',
     rollbackTitle: 'Roll back AutoController?',
     rollbackBody: 'The controller stops while the previous release ({{tag}}) is put back, then starts again.',

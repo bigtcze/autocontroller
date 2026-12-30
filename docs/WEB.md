@@ -798,7 +798,7 @@ controller's execution of the request, are covered by the lifecycle recovery tes
 
 ## Apply
 
-Some changes only take effect after a restart. `apply` makes them take effect at a session boundary. It applies **all**
+Some changes only take effect after a restart. `apply` makes them take effect now, by restarting the controller without a drain. It applies **all**
 pending changes (config, AI agent roles and providers) at once; it cannot apply one of them.
 
 **In the web UI** there is one Apply bar, rendered by the app layout under the header on every page. It appears only
@@ -833,7 +833,7 @@ the lock free, so Apply can be retried.
   `/usr/bin/python3` (the same interpreter as the unit files) and a 30 s launch timeout. The unit runs past a web
   restart. A loaded apply unit returns 409; a missing or failing `systemd-run` returns 503.
 - **Controller running:** a controller process holds `state/controller.lock`, including while it starts or stops. The
-  controller is drained at a session boundary and stopped, then the runtime and controller are started and verified
+  controller is stopped at once, with no drain (#338: a running session is interrupted, its checkpoint is kept, and the restarted controller resumes the same root session), then the runtime and controller are started and verified
   with the same health check as `update`. A failed check stops the services and records `failed`. If the lock state
   cannot be decided, the controller counts as running.
 - **Controller not running:** no process holds `state/controller.lock`. If the runtime is active it is restarted to
@@ -841,7 +841,7 @@ the lock free, so Apply can be retried.
 - **Record:** `state/apply.json` (`schema`, `status` = `applying` | `applied` | `failed`, `message`, `at`), 0600, written
   atomically. `GET status` returns it.
 
-Tests cover the operation with patched lifecycle calls (running, stopped, failed health, drain timeout) and the HTTP
+Tests cover the operation with patched lifecycle calls (running, stopped, failed health, a refused stop) and the HTTP
 launch with a fake `systemd-run` (argv, 409, 503). They do not run against systemd.
 
 ## Pending changes

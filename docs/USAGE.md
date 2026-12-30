@@ -17,8 +17,8 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `autocontroller memory inspect OWNER/REPO [--query TEXT] [--shared]` | Read-only inspection of one repository's memory, optionally filtered by query, or of the shared scope. |
 | `autocontroller start` / `stop` | Starts the managed runtime, then the controller. `stop` stops the controller, then the runtime. |
 | `autocontroller roles list`, `roles set ROLE MODEL [--variant V]`, `roles clear ROLE` | Shows or changes a native role's model and variant (`orchestrator`, `fixer`, `oracle`, `designer`, `explorer`). Then restart `autocontroller-runtime.service`. |
-| `autocontroller apply [--yes]` | Makes pending role and config changes take effect at a session boundary. A running controller (a process holding `state/controller.lock`, including while it starts or stops; undecidable lock state counts as running) is drained, stopped, then started and verified; a stopped controller only has an active runtime restarted (config then applies at its next start). Writes `state/apply.json`. Asks for confirmation (`--yes` skips it). See [WEB.md](WEB.md#apply). |
-| `autocontroller update [--tag vX.Y.Z] [--yes] [--health-seconds N] [--drain-timeout S]` | Updates to the latest stable release, or to `--tag`. See [OPERATIONS.md](OPERATIONS.md). From v1.1.x to V2, start the update from the extracted V2 release instead ([MIGRATION.md](MIGRATION.md#the-update-command)). |
+| `autocontroller apply [--yes]` | Makes pending role and config changes take effect now. A running controller (a process holding `state/controller.lock`, including while it starts or stops; undecidable lock state counts as running) is stopped at once, with no drain (a running session is interrupted, and the restarted controller resumes the same root session from its checkpoint), then started and verified; a stopped controller only has an active runtime restarted (config then applies at its next start). Writes `state/apply.json`. Asks for confirmation (`--yes` skips it). See [WEB.md](WEB.md#apply). |
+| `autocontroller update [--tag vX.Y.Z] [--yes] [--health-seconds N]` | Updates to the latest stable release, or to `--tag`. The controller is stopped at once, with no drain (a running session is interrupted, and the restarted controller resumes the same root session from its checkpoint). See [OPERATIONS.md](OPERATIONS.md). From v1.1.x to V2, start the update from the extracted V2 release instead ([MIGRATION.md](MIGRATION.md#the-update-command)). |
 | `autocontroller rollback [--yes] [--health-seconds N] [--drain-timeout S] [--recover] [--restore-state]` | Restores the previous release kept by the last successful update. `--restore-state` also puts that release's controller state back from its copy; local work and data since the update are lost. `--recover` resolves an interrupted rollback. |
 | `autocontroller remove <repo> [--force] [--delete-local-data] [--drain-timeout S]` | Removes one repository from the configuration. |
 | `autocontroller uninstall [--purge] [--drain-timeout S]` | Removes the installed program files and service links. |
@@ -30,7 +30,7 @@ Command reference for the `autocontroller` CLI. Run these from a normal terminal
 | `--yes` | update, rollback, remove, uninstall | Skips the confirmation prompt. It does not bypass the purge confirmation. |
 | `--tag vX.Y.Z` | update | Installs this release instead of the latest stable one. Downgrades are refused. |
 | `--health-seconds N` | update, rollback | How long the service must stay active and ready after a change. Default 30. |
-| `--drain-timeout S` | update, rollback, remove, uninstall | How long to wait for workers to park at a safe point. Default 3600 seconds. |
+| `--drain-timeout S` | rollback, remove, uninstall, update --recover | How long to wait for workers to park at a safe point. Default 3600 seconds. Accepted but ignored by `update` and `apply`, which do not drain (#338). |
 | `--force` | remove | Removes a repository even while it has an unfinished cycle. Its checkout, GitHub state and memory are kept. A session the wrapper still owns is interrupted before the runtime stops (#328); if that cannot be confirmed, nothing changes. See [OPERATIONS.md](OPERATIONS.md#force-and-the-owned-session-328). |
 | `--delete-local-data` | remove | Also deletes the repository's checkout, under the safety rules in [OPERATIONS.md](OPERATIONS.md). |
 | `--purge` | uninstall | Also deletes `config.json` and `state/`. You must type `purge` at the prompt. |
@@ -124,6 +124,6 @@ autocontroller stop
 autocontroller start
 ```
 
-`autocontroller apply` also makes the change take effect, at a session boundary (see the commands table above).
+`autocontroller apply` also makes the change take effect now, by stopping the controller without a drain (see the commands table above).
 
 `add` and `remove` already restart the service. Keys are documented in [CONFIGURATION.md](CONFIGURATION.md). Onboarding writes `config.json`, so edit it only for the keys listed there.

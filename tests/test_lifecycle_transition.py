@@ -95,31 +95,38 @@ class TransitionGateTest(Base):
         self.assertIn('rolled back', self.rollback())
         self.assertEqual(self.world.tag(), 'v1.0.0')
 
-    def test_database_created_during_the_drain_refuses_after_stop_and_restarts_service(self):
-        # Fix 1 defence: a controller.db that appears while the drain runs is re-checked after the stop.
+    def create_db_while_stopping(self):
+        """Make controller.db appear between the pre-stop gate and the post-stop check (#338: plain update has no drain
+        sleep, so the database is created by the controller stop itself)."""
+        real_stop = lifecycle_service.stop_service
+
+        def stop(*args, **kwargs):
+            if not self.db.exists():
+                self.create_db(version=1)
+            return real_stop(*args, **kwargs)
+        return unittest.mock.patch.object(lifecycle_service, 'stop_service', stop)
+
+    def test_database_created_during_the_stop_refuses_after_stop_and_restarts_service(self):
+        # Fix 1 defence: a controller.db that appears while the controller is stopping is re-checked after the stop.
         # Start at v1.0.0 with no database; the JSON-only v1.1.0 target passes the pre-stop gate.
-        self.world.on_sleep = lambda seconds: self.create_db(version=1) if not self.db.exists() else None
         self.publish_next(drop_storage=True)
-        try:
+        with self.create_db_while_stopping():
             with self.assertRaisesRegex(lc.LifecycleError, 'update to a JSON-only release is unsupported'):
                 self.update()
-        finally:
-            self.world.on_sleep = None
         self.assertEqual(self.service.verbs, ['stop', 'start'])
         self.assertTrue(self.service.active, 'the service was active before and must be restarted')
         self.assertFalse(self.record_path().exists(), 'the record must be removed on refusal')
         self.assertEqual(self.world.tag(), 'v1.0.0', 'the refused update leaves the installed release unchanged')
 
-    def test_post_drain_refusal_reports_a_failed_restart(self):
-        self.world.on_sleep = lambda seconds: self.create_db(version=1) if not self.db.exists() else None
+    def test_post_stop_refusal_reports_a_failed_restart(self):
         self.publish_next(drop_storage=True)
         self.service.fail_start_for.add('v1.0.0')  # the restart after the refusal does not come back
         try:
-            with self.assertRaisesRegex(lc.LifecycleError,
-                                        r'service did not restart; run `autocontroller start`') as ctx:
-                self.update()
+            with self.create_db_while_stopping():
+                with self.assertRaisesRegex(lc.LifecycleError,
+                                            r'service did not restart; run `autocontroller start`') as ctx:
+                    self.update()
         finally:
-            self.world.on_sleep = None
             self.service.fail_start_for.discard('v1.0.0')
         self.assertIn('update to a JSON-only release is unsupported', str(ctx.exception))
         self.assertFalse(self.service.active)
@@ -217,7 +224,7 @@ class StopFailureTest(Base):
         super().setUp()
         self.record_path = self.world.install / storage.TRANSITION_RECORD
 
-    def test_keyboard_interrupt_during_the_drain_leaves_no_record_and_starts_nothing(self):
+    def test_keyboard_interrupt_during_the_stop_leaves_no_record_and_starts_nothing(self):
         with unittest.mock.patch.object(lifecycle_service, '_stop_after_drain', side_effect=KeyboardInterrupt()):
             with self.assertRaises(KeyboardInterrupt):
                 self.update()

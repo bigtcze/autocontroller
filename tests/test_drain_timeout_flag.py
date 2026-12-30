@@ -1,4 +1,5 @@
-"""NIT: `--drain-timeout` is accepted by update, rollback, remove and uninstall and reaches lifecycle.
+"""NIT: `--drain-timeout` is accepted by update, rollback, remove and uninstall. It reaches lifecycle for rollback,
+remove and uninstall; plain update accepts it and ignores it (#338: no drain).
 
 onboarding.main is run in-process with sys.argv patched and every lifecycle entry point replaced by a
 recorder, so nothing runs, no config is read and no systemctl/gh is touched.
@@ -53,10 +54,12 @@ class DrainTimeoutFlagTest(unittest.TestCase):
         self.assertEqual(len(calls), 1, calls)
         return calls[0]
 
-    def test_update_forwards_drain_timeout(self):
+    def test_update_accepts_but_does_not_forward_drain_timeout(self):
+        # #338: plain update stops at once without a drain, so the value is accepted (argparse still validates it)
+        # and never reaches lifecycle.update.
         name, kwargs = self.run_main('update', '--yes', '--drain-timeout', '42')
         self.assertEqual(name, 'update')
-        self.assertEqual(kwargs['drain_timeout'], 42.0)
+        self.assertNotIn('drain_timeout', kwargs)
 
     def test_rollback_forwards_drain_timeout(self):
         name, kwargs = self.run_main('rollback', '--yes', '--drain-timeout', '17.5')
@@ -88,8 +91,11 @@ class DrainTimeoutFlagTest(unittest.TestCase):
         self.assertEqual(kwargs['health_seconds'], 0.5)
 
     def test_default_is_the_lifecycle_default(self):
-        name, kwargs = self.run_main('update', '--yes')
+        # rollback still drains with the lifecycle default; plain update takes no drain timeout (#338).
+        name, kwargs = self.run_main('rollback', '--yes')
         self.assertEqual(kwargs['drain_timeout'], lc.DEFAULT_DRAIN_TIMEOUT)
+        name, kwargs = self.run_main('update', '--yes')
+        self.assertNotIn('drain_timeout', kwargs)
 
     def test_recover_routes_to_lifecycle_recover_with_drain_timeout(self):
         name, kwargs = self.run_main('rollback', '--recover', '--yes', '--drain-timeout', '30')

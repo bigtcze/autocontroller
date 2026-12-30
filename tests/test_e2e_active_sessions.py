@@ -280,6 +280,99 @@ class InterruptionRestartTests(ActiveSessionBase):
         self.assertEqual(self.gh.project_status('example-owner/1', second), 'In Progress')
 
 
+class OperatorStopWhileBusyTests(ActiveSessionBase):
+    """#338: a plain update or apply stops the controller while a session is busy. The stop is the controller's
+    SIGTERM handler (autonomy-controller.py `stop_signal`), which sets the worker's stop event. The busy wrapper is
+    stopped promptly, its checkpoint is kept, nothing is counted as a failure, and the next controller resumes the
+    same root to completion."""
+
+    def test_stop_while_busy_keeps_checkpoint_and_the_restarted_controller_resumes_the_same_root(self):
+        import threading
+        issue = self.add_backlog('Feature S')
+        self.world.script('alpha', [
+            {'output': 'AUTOCONTROLLER_SELECT_ISSUE #%d' % issue},
+            # The root and a subagent never go inactive on their own: the wrapper stays in its settle loop.
+            {'root_active_polls': -1, 'output': 'coding handed off',
+             'descendants': [{'title': 'explore', 'active_polls': -1}]},
+        ])
+        self.world.script_resume('alpha', 'code', [
+            {'actions': [pr_action(issue)],
+             'descendants': [{'title': 'review', 'agent': 'oracle', 'outcome': 'succeeded', 'snapshot_tree': 'head',
+                              'final_text': 'ORACLE_REVIEW_OUTCOME: approve tree={tree}'}]}])
+        self.drive('alpha', 1)  # selection -> In Progress
+
+        # The coding turn runs in the controller's worker thread, as it does in production.
+        log_before_stop = len(self.log_rows())  # rows after this index are what the stop itself produced
+        stopped_worker = self.world.worker('alpha')
+        errors = []
+
+        def coding():
+            try:
+                stopped_worker.one_iteration()
+            except BaseException as exc:  # reported by the assertions below, never swallowed silently
+                errors.append(exc)
+        thread = threading.Thread(target=coding, name='alpha-coding')
+        thread.start()
+        root = None
+        for _ in range(600):  # wait until the root is busy AND its coding session is logged (bounded)
+            roots = [r for r in self.roots('alpha issue #') if r.get('active_polls') == -1]
+            logged = [r for r in self.log_rows()[log_before_stop:] if r.get('kind') == 'session'
+                      and r.get('phase') == 'code']
+            if roots and logged:
+                root = roots[0]['id']
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(root, 'the coding root must be busy, and logged, before the stop')
+        self.assertEqual(logged[0]['session_id'], root, 'the logged coding session is the busy root')
+
+        # SIGTERM equivalent: the controller's stop event, set while the session is still busy.
+        stop_at = time.monotonic()
+        self.world.stop.set()
+        thread.join(timeout=60)
+        stop_took = time.monotonic() - stop_at
+        self.assertFalse(thread.is_alive(), 'the worker returns after the stop')
+        self.assertEqual(errors, [])
+        # (a) the stop completes without waiting for the session to finish. The session never ends on its own here,
+        # so the worker can only return through the stop path. The bound is the wrapper's 30 s SIGTERM grace, not a
+        # tight latency target: a shared host can be slow, and a real stop measured well under 2 s.
+        self.assertLess(stop_took, 30, f'a busy stop took {stop_took:.1f}s')
+        # The wrapper's memory-interrupt step (interrupt_memory_session -> --interrupt-owned) ends the owned tree after
+        # the stop, so the root is interrupted, not left busy. Only the owned root and its subagent are interrupted.
+        interrupted = [r['session_id'] for r in self.log_rows() if r.get('kind') == 'interrupt']
+        self.assertIn(root, interrupted, 'the owned root is interrupted by the stop')
+        self.assertEqual(self.world.opencode_sessions()[root]['active_polls'], 0)
+
+        # (b) the checkpoint and marker are kept; nothing is counted as a failure, backoff, retry or handoff.
+        self.assertEqual(self.checkpoint()['kind'], 'issue')
+        self.assertEqual(self.checkpoint()['number'], issue)
+        self.assertEqual(self.marker_doc()['session_id'], root, 'the marker still names the same root')
+        self.assertEqual(cdb.read_retries(self.world.worker('alpha')), {},
+                         'a stop is not a failure: no retry or backoff is recorded')
+        self.assertEqual(self.checkpoint().get('retry_same_task'), None)
+        self.assertEqual(self.marker_doc().get('resume_attempts', 0), 0,
+                         'no recovery turn was admitted for the stopped run')
+        after_stop = self.log_rows()[log_before_stop:]
+        self.assertFalse([r for r in after_stop if r.get('kind') == 'resume'],
+                         'no recovery turn ran during the stop')
+        self.assertEqual(len(self.sessions('code')), 1, 'no second coding session (no handoff, no fresh root)')
+        self.assertEqual(len(self.roots('alpha issue #')), 1, 'no fresh root was created')
+
+        # (c) a new controller (new stop event, as a restarted process has) resumes the same root to completion.
+        self.world.stop = threading.Event()
+        self.world.set_active_polls(root, 2)
+        self.world.set_active_polls(self.world_child_id('explore'), 2)
+        self.expire_retries('alpha')
+        self.drive('alpha', 1)  # the restarted worker only observes the native execution until the subagent drains
+        self.finish_explore_execution()
+        self.drive('alpha', 3)
+        self.assertIn('Resuming interrupted root session: ' + root, self.wrapper_log_text())
+        self.assertEqual(len(self.roots('alpha issue #')), 1, 'the restarted controller reuses the same root')
+        self.assertEqual(len(self.sessions('code')), 1, 'no second coding session after the restart')
+        resumes = [r for r in self.log_rows() if r.get('kind') == 'resume' and r['session_id'] == root]
+        self.assertEqual(len(resumes), 1, 'the task resumes exactly once')
+        self.assertEqual(self.checkpoint()['phase'], 'ci')
+
+
 class ApiOutageTests(ActiveSessionBase):
     def test_unallocated_marker_retries_exact_id_after_rejected_create(self):
         import secrets

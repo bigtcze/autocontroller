@@ -57,7 +57,7 @@ def ensure_transition_allowed(target: Path, tree: Path, verb: str, *, state_repl
 def ensure_database_compatible(target: Path, tree: Path, verb: str, *, state_replaced: bool = False):
     """The controller.db part of the gate: a JSON-only target or an unreadable schema refuses (D6 items 9, 14).
 
-    Run before the stop and again after the drain (the drain can take minutes, and activation can publish a database).
+    Run before the stop and again after it (a drain can take minutes, and activation can publish a database).
     With `state_replaced` (rollback --restore-state) the previous copy replaces controller.db, so the live schema is not
     read; the JSON-only refusal still applies.
     """
@@ -86,7 +86,7 @@ def _write_transition(target: Path, doc: dict):
 
 
 def _transition(target: Path, action: str, source_tree: Path, source_program: dict, *, source_absent=(),
-                from_tag: str | None, to_tag: str | None, drain_timeout: float, health_seconds: int, check,
+                from_tag: str | None, to_tag: str | None, drain_timeout: float | None, health_seconds: int, check,
                 sleep, clock, ready_timeout: float, unit_dir: Path | None = None, state_source: Path | None = None,
                 legacy_retire: list[dict] | None = None):
     """The one version transition used by update and rollback (D4 steps 1-8).
@@ -96,7 +96,9 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     restored transition never leaves a request for the old release's controller state.
 
     Preconditions, then the record (staged), stop, snapshot into rollback/incoming, install and prune,
-    verify. Success: record committing, commit_swap (incoming becomes previous), history, remove record.
+    verify. The stop drains the workers first when `drain_timeout` is a number (rollback); None stops at once with no
+    drain (plain update, #338: a running session is interrupted and its checkpoint is kept).
+    Success: record committing, commit_swap (incoming becomes previous), history, remove record.
     Failure: stop, abort_swap (restore incoming), verify the restore, history, remove record, raise.
 
     #127 V2 (item 3): `unit_dir` is the user unit directory of this install. With it, the units the NEW tree declares
@@ -153,7 +155,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
         lifecycle_base._remove(record)
         raise
     try:
-        # The drain can take minutes: a controller.db or a JSON-only/schema change that appeared meanwhile must
+        # The stop can take minutes (a rollback drains first): a controller.db or a JSON-only/schema change that appeared meanwhile must
         # refuse now, after the stop, with the service restored as it was. Our own record is not a refusal here.
         ensure_database_compatible(target, source_tree, action, state_replaced=state_source is not None)
         if action == 'update':
@@ -167,7 +169,7 @@ def _transition(target: Path, action: str, source_tree: Path, source_program: di
     created_links: list[str] = []
     state_touched = False  # set once a previous state copy starts to replace the live state (rollback --restore-state)
     try:
-        # Taken after the drain and stop, so the databases are quiescent. A plan that fails now (a
+        # Taken after the stop, so the databases are quiescent. A plan that fails now (a
         # special file, an unknown link) refuses before install, and the service is restored by the except below.
         try:
             post_stop = sc.plan(target)

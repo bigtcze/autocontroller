@@ -66,7 +66,7 @@ Repositories that cannot use branch protection or rulesets cannot be onboarded u
 
 - **Failed health check.** The command names the failed check and restores the previous release. Read the reason in its output and in `updates/history.json`.
 - **Readiness timeout.** The controller did not publish `state/ready.json` in time. A rollback to a pre-readiness release always times out; reinstall that release instead. See [OPERATIONS.md](OPERATIONS.md#health-checks).
-- **Drain timeout.** Workers did not park in time, so nothing was replaced. Wait for the cycle to finish, or retry with a longer `--drain-timeout`.
+- **Drain timeout.** Workers did not park in time, so nothing was replaced. This applies to `rollback`, `remove` and `uninstall` (and `update --recover`). Wait for the cycle to finish, or retry with a longer `--drain-timeout`. Plain `update` and `apply` do not drain and cannot hit this.
 - **`--check failed`.** The new program's `--check` (config, paths and GitHub Project permissions) refused. The restore runs automatically; read the output for the reason.
 - **`PROGRAM.json is not schema 1 ...`**, or `--install-root` or `--retire-legacy-sessions` is not accepted. The installed v1.x command cannot install V2. Start the update from the extracted V2 release ([MIGRATION.md](MIGRATION.md#the-update-command)).
 - **`Engram vX is active but vY pins Engram vZ`.** The active Engram is newer than the one that release pins. Nothing was stopped. Update to a release that pins at least the active version.
