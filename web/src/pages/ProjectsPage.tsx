@@ -34,10 +34,10 @@ export function ProjectsPage() {
     return <LoadingState />;
   }
   if (projects.isError) {
-    return <ErrorState error={projects.error} onRetry={() => void projects.refetch()} />;
+    return <ErrorState error={projects.error} onRetry={() => projects.refetch()} />;
   }
   if (settings.isError) {
-    return <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />;
+    return <ErrorState error={settings.error} onRetry={() => settings.refetch()} />;
   }
 
   const togglePaused = (project: ProjectSummary) => {

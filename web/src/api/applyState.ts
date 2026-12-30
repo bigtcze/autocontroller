@@ -1,5 +1,11 @@
-import { useQuery, type QueryClient } from '@tanstack/react-query';
+import { useCallback, useSyncExternalStore } from 'react';
+import { useIsMutating, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { StatusResponse } from './client';
+
+/** The status query key (same as queryKeys.status in queries.ts; kept here to avoid an import cycle). */
+const STATUS_KEY = ['status'] as const;
+/** The Engram query key (same as queryKeys.engram in queries.ts; kept here to avoid an import cycle). */
+const ENGRAM_KEY = ['engram'] as const;
 
 /**
  * Apply intent of this signed-in session, held in the QueryClient cache (in memory; sign-out drops it). Two concerns,
@@ -17,10 +23,25 @@ export type ApplyIntent = {
   cover: string | null | undefined;
   launched: boolean;
   baseline: string | null | undefined;
+  /** The `applied` record key whose services were all observed ready: it never waits again (settledRecordKey). */
+  settled: string | null;
 };
 
 export const APPLY_INTENT_KEY = ['apply', 'intent'] as const;
-const NO_INTENT: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: undefined };
+/**
+ * The services after an Apply, as every view judges them: the snapshot, the Engram observation and this session's
+ * settled record. There is one way in, so a page cannot pass the view without the settled key (see startupView).
+ */
+export function useStartupView(status: StatusResponse | undefined, engram: EngramObservation): StartupView {
+  return startupView(status, engram, useApplyIntent().settled);
+}
+
+/** The session's settled record key (see settledRecordKey), or null. */
+export function settledFrom(queryClient: QueryClient): string | null {
+  return (queryClient.getQueryData<ApplyIntent>(APPLY_INTENT_KEY) ?? NO_INTENT).settled;
+}
+
+const NO_INTENT: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: undefined, settled: null };
 
 /** The save sequence stamped on a status snapshot: the sequence the intent had when that read started. */
 export const STAMP_KEY = '__applySeq';
@@ -136,6 +157,11 @@ export function adoptRunningApply(queryClient: QueryClient, status: StatusRespon
   }));
 }
 
+/** Latches a settled `applied` record (see settledRecordKey). Only ever set, never cleared: a later record is a new key. */
+export function latchSettled(queryClient: QueryClient, key: string) {
+  queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), settled: key }));
+}
+
 /** The outcome of an accepted Apply was shown: stop comparing against its baseline. `cover` is left alone. */
 export function settleApply(queryClient: QueryClient) {
   queryClient.setQueryData<ApplyIntent>(APPLY_INTENT_KEY, (previous) => ({ ...(previous ?? NO_INTENT), launched: false, baseline: undefined }));
@@ -153,7 +179,13 @@ export function useApplyIntent(): ApplyIntent {
   return intent.data;
 }
 
-export type ApplyRecord = { status: 'applying' | 'applied' | 'failed'; message: string; at: string | number };
+export type ApplyRecord = {
+  status: 'applying' | 'applied' | 'failed';
+  message: string;
+  at: string | number;
+  /** The services a finished Apply restarted; absent in other records. */
+  restarted?: unknown[];
+};
 
 /** The apply record of a status snapshot, or null. A record that is not well formed reads as null. */
 export function applyRecord(status: StatusResponse): ApplyRecord | null {
@@ -161,12 +193,12 @@ export function applyRecord(status: StatusResponse): ApplyRecord | null {
   if (typeof record !== 'object' || record === null) {
     return null;
   }
-  const { status: state, message, at } = record as Record<string, unknown>;
+  const { status: state, message, at, restarted } = record as Record<string, unknown>;
   if ((state !== 'applying' && state !== 'applied' && state !== 'failed') || typeof message !== 'string'
     || (typeof at !== 'string' && typeof at !== 'number')) {
     return null;
   }
-  return { status: state, message, at };
+  return { status: state, message, at, restarted: Array.isArray(restarted) ? restarted : undefined };
 }
 
 /** Identity of a record: its `at` changes with every apply. */
@@ -261,4 +293,242 @@ function controllerSettled(status: StatusResponse): boolean {
   const runtime = status.runtime as { live?: unknown } | undefined;
   return controller?.running === true && runtime?.live === true
     && Object.values(status.pending).every((value) => value === false);
+}
+
+/** The server's wait state for the apply record (`apply.wait`): 'pending', 'expired', or null (no recent record). */
+function applyWait(status: StatusResponse): string | null {
+  const wait: unknown = (status.apply as { wait?: unknown } | undefined)?.wait;
+  return typeof wait === 'string' ? wait : null;
+}
+
+export type StartupService = 'controller' | 'runtime' | 'engram';
+
+/**
+ * What the services are doing after an Apply. `starting` waits (inside the bound); `notReady` only lists what is not
+ * ready once the wait has ended; `failed` is a required unit or Engram that failed after the record was written.
+ */
+export type StartupView =
+  | { kind: 'idle' }
+  | { kind: 'starting'; notReady: StartupService[] }
+  | { kind: 'notReady'; notReady: StartupService[] }
+  | { kind: 'failed'; notReady: StartupService[]; failed: StartupService[] }
+  | { kind: 'ready' };
+
+/**
+ * Engram's state as the bar may use it: `unknown` when the read has not answered, or the last read failed (a retained
+ * value from before the failure is not current). Only a current answer can prove readiness or failure.
+ */
+export type EngramObservation = 'healthy' | 'failed' | 'other' | 'unknown';
+
+/**
+ * The Engram observation of a query: only a current answer counts. No answer yet, or a failed read (its retained data is
+ * not current), is `unknown`. Shared by the Apply bar and the Overview, so both judge Engram the same way.
+ */
+export function engramObservation(query: { isSuccess: boolean; data?: { state: string } }): EngramObservation {
+  if (!query.isSuccess || query.data === undefined) {
+    return 'unknown';
+  }
+  return query.data.state === 'healthy' ? 'healthy' : query.data.state === 'failed' ? 'failed' : 'other';
+}
+
+/**
+ * The services after an Apply, from one status snapshot, the Engram observation and the settled latch (`settled`: the
+ * record key that was once seen with every required service ready). Pure.
+ *
+ * - A `failed` record is `idle`: applyView shows its message and Retry. Views never wait for it.
+ * - `applying` (the new record is written before any service stops, so a running unit with an older record never
+ *   reaches here as `applying`): only with a unit running or unknown. `pending` is `starting`; past its wait it is
+ *   `notReady` when something is observed not ready, else `idle`. With the unit stopped it is `idle`.
+ * - `applied` (not settled): `pending` is `starting`, or `failed` when a required unit or Engram reports failed. `expired`
+ *   is `notReady` when observed not ready, else `idle`. `null` (past the server's window) is `idle`.
+ * - Every required service is observed ready: `ready`. Once an `applied` record has been seen this way it is settled,
+ *   and it never reports `starting`, `failed` or `notReady` again (see settledRecordKey).
+ * - An unanswered Engram is not ready, and it is never listed as not ready.
+ */
+export function startupView(status: StatusResponse | undefined, engram: EngramObservation, settled: string | null = null):
+  StartupView {
+  if (status === undefined) {
+    return { kind: 'idle' };
+  }
+  const record = applyRecord(status);
+  const unit = applyUnitState(status);
+  const running = RUNNING_UNIT_STATES.has(unit);
+  if (record?.status === 'failed' && !running) {
+    return { kind: 'idle' };
+  }
+  // A running apply unit whose record is not `applying` yet is a new restart: the lock wait comes before the record is
+  // written (onboarding.py), so the older record's wait (possibly `expired`) does not apply to it. It waits.
+  const newRestart = running && record?.status !== 'applying';
+  const wait = newRestart ? 'pending' : applyWait(status);
+  const applying = running || (record?.status === 'applying' && unit === 'unknown');
+  const applied = record?.status === 'applied';
+  if (!applying && !applied) {
+    return { kind: 'idle' };
+  }
+  if (applied && !running && settled !== null && recordKey(status) === settled) {
+    return { kind: 'ready' };
+  }
+
+  const controllerUnit = unitOf(status.controller);
+  const runtimeUnit = unitOf(status.runtime);
+  const required: StartupService[] = [];
+  if (controllerUnit !== 'inactive') required.push('controller');
+  if (runtimeUnit !== 'inactive') required.push('runtime');
+  if (controllerUnit !== 'inactive') required.push('engram');
+  // A finished Apply is waited for only as far as it restarted services (Engram runs under the controller). A stopped
+  // controller is not started by Apply, whatever its unit says. A running unit is a newer Apply than this record.
+  const restarted = applied && !running ? record?.restarted : undefined;
+  const awaited = restarted === undefined ? required
+    : required.filter((service) => restarted.includes(service === 'engram' ? 'controller' : service));
+
+  const controller = status.controller as { running?: unknown; health?: unknown };
+  const runtime = status.runtime as { live?: unknown; health?: unknown };
+  const ready: Record<StartupService, boolean> = {
+    controller: controller.running === true && controller.health === 'healthy',
+    runtime: runtime.live === true && runtime.health === 'healthy',
+    engram: engram === 'healthy',
+  };
+  const notReady = awaited.filter((service) => !ready[service]);
+  if (notReady.length === 0) {
+    // A restart still running is not readiness: a new restart (its unit runs before its record is written), or an
+    // `applying` record with nothing required (the controller and the runtime both inactive). The list is empty, so
+    // the bar names no service for it.
+    const restarting = newRestart || (applying && awaited.length === 0);
+    return restarting ? { kind: 'starting', notReady } : { kind: 'ready' };
+  }
+  const observedNotReady = notReady.filter((service) => !(service === 'engram' && engram === 'unknown'));
+  const late = (): StartupView => (observedNotReady.length > 0 ? { kind: 'notReady', notReady: observedNotReady } : { kind: 'idle' });
+
+  if (applying) {
+    return wait === 'pending' ? { kind: 'starting', notReady } : late();
+  }
+  // applied: a failed required unit or Engram after the apply is a failure.
+  const failedUnits = awaited.filter((service) => service === 'controller' ? controllerUnit === 'failed'
+    : service === 'runtime' ? runtimeUnit === 'failed' : engram === 'failed');
+  if (failedUnits.length > 0 && wait === 'pending') {
+    return { kind: 'failed', notReady: observedNotReady, failed: failedUnits };
+  }
+  if (wait === 'pending') {
+    return { kind: 'starting', notReady };
+  }
+  return wait === 'expired' ? late() : { kind: 'idle' };
+}
+
+/**
+ * Whether the bar should read Engram at all: a restart is relevant. True while launching here, while the apply unit
+ * runs, or while an `applying` record or an `applied` record inside its wait has not settled. A settled record and an
+ * idle or failed one do not read Engram. Pure; it does not depend on startupView.
+ */
+export function restartRelevant(status: StatusResponse | undefined, launching: boolean, settled: string | null): boolean {
+  if (launching) {
+    return true;
+  }
+  if (status === undefined) {
+    return false;
+  }
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status))) {
+    return true;
+  }
+  const record = applyRecord(status);
+  if (record?.status === 'applying') {
+    return applyWait(status) !== null;
+  }
+  // An `applied` record stays relevant (Engram is read) until its services are latched, even past its wait.
+  return record?.status === 'applied' && applyWait(status) !== null && recordKey(status) !== settled;
+}
+
+/**
+ * Whether the status should poll at the fast cadence: only while a restart is still pending. Once the server's wait
+ * is `expired` (or no wait), the status goes back to the normal cadence; Engram stays on through restartRelevant.
+ */
+export function restartPending(status: StatusResponse | undefined, launching: boolean, settled: string | null = null):
+  boolean {
+  if (launching) {
+    return true;
+  }
+  if (status === undefined) {
+    return false;
+  }
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status))) {
+    return true;
+  }
+  return applyWait(status) === 'pending' && recordKey(status) !== settled;
+}
+
+/**
+ * The record key of the latest `applied` record whose services were all observed ready. It latches: a record once
+ * settled never waits again. Pure; the caller stores it in the session intent.
+ */
+export function settledRecordKey(status: StatusResponse | undefined, engram: EngramObservation): string | null {
+  if (status === undefined || applyRecord(status)?.status !== 'applied') {
+    return null;
+  }
+  return startupView(status, engram).kind === 'ready' ? recordKey(status) : null;
+}
+
+/**
+ * Whether a startup-class read failure (a 503 from a service) is an Apply restart the view should wait for, rather
+ * than a normal error. Pure, and read from the cached status only: it never fetches.
+ *
+ * - Launching here: wait. So does a running apply unit whose `applying` record is inside its wait, even with every
+ *   service ready: the server holds its lifecycle lock until `applied` is written, and Memory answers 503 until then.
+ * - Otherwise `starting` waits (for `memory_unavailable` only while the controller or Engram is awaited), and so does `ready` for `runtime_not_ready` while the `applied` record's wait is pending
+ *   (the catalog is still loading after the restart). Everything else is a normal error.
+ */
+export function startupWaiting(
+  status: StatusResponse | undefined,
+  engram: EngramObservation,
+  launching: boolean,
+  code: string,
+  settled: string | null = null,
+): boolean {
+  if (launching) {
+    return true;
+  }
+  if (status === undefined) {
+    return false;
+  }
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status)) && applyRecord(status)?.status === 'applying'
+    && applyWait(status) === 'pending') {
+    return true;
+  }
+  const view = startupView(status, engram, settled);
+  if (view.kind === 'starting') {
+    // Memory is served by Engram under the controller: with neither awaited, its error is its own. A running apply unit
+    // may hold the lifecycle lock, which also makes Memory unavailable.
+    return code !== 'memory_unavailable' || RUNNING_UNIT_STATES.has(applyUnitState(status))
+      || view.notReady.some((service) => service === 'engram' || service === 'controller');
+  }
+  return view.kind === 'ready' && code === 'runtime_not_ready' && applyWait(status) === 'pending'
+    && applyRecord(status)?.status === 'applied';
+}
+
+/**
+ * The views' startup wait for a read failing with `code` (null when the failure is not a startup code). Reads the
+ * cached status and Engram only, so it never fetches and is safe before sign-in.
+ */
+export function useStartupWaiting(code: string | null): boolean {
+  const queryClient = useQueryClient();
+  const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
+  const subscribe = useCallback((notify: () => void) => queryClient.getQueryCache().subscribe(notify), [queryClient]);
+  return useSyncExternalStore(subscribe, () => {
+    if (code === null) {
+      return false;
+    }
+    const settled = settledFrom(queryClient);
+    // An errored status read keeps its retained data, which is not current: it counts as unknown, as Engram does.
+    const statusState = queryClient.getQueryState(STATUS_KEY);
+    const status = statusState?.status === 'success' ? queryClient.getQueryData<StatusResponse>(STATUS_KEY) : undefined;
+    const engram = queryClient.getQueryState(ENGRAM_KEY);
+    const observation: EngramObservation = engram?.status === 'success' && engram.data !== undefined
+      ? engramObservation({ isSuccess: true, data: engram.data as { state: string } })
+      : 'unknown';
+    return startupWaiting(status, observation, launching, code, settled);
+  });
+}
+
+/** A service's systemd unit state from its status section, or 'unknown' when it could not be read. */
+function unitOf(section: unknown): string {
+  const state = (section as { unit?: { state?: unknown } } | undefined)?.unit?.state;
+  return typeof state === 'string' ? state : 'unknown';
 }

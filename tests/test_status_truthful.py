@@ -501,6 +501,32 @@ class RuntimeHealthTest(unittest.TestCase):
             self.assertEqual(mgmt._runtime_health(Path("/x"), {"url": "http://127.0.0.1:9"}), "healthy")
 
 
+class ApplyWaitTest(unittest.TestCase):
+    """apply.wait (#288): the server's bound on how long the web waits after an Apply, from the record's own `at`."""
+
+    def record(self, status, age, at=NOW):
+        return {"status": status, "message": "m", "at": at - age}
+
+    def test_applying_waits_inside_its_bound_then_expires_then_has_no_wait(self):
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 1500), NOW), "pending")
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 1501), NOW), "expired")
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 3600), NOW), "expired")
+        self.assertIsNone(mgmt._apply_wait(self.record("applying", 3601), NOW))
+        # The worst valid Apply is about 1,321 s (see APPLY_WAIT_SECONDS): it must still be inside its wait.
+        self.assertEqual(mgmt._apply_wait(self.record("applying", 1321), NOW), "pending")
+
+    def test_applied_waits_for_its_services_for_a_shorter_bound(self):
+        self.assertEqual(mgmt._apply_wait(self.record("applied", 300), NOW), "pending")
+        self.assertEqual(mgmt._apply_wait(self.record("applied", 301), NOW), "expired")
+
+    def test_failed_missing_malformed_or_future_records_have_no_wait(self):
+        self.assertIsNone(mgmt._apply_wait(self.record("failed", 1), NOW))
+        self.assertIsNone(mgmt._apply_wait(None, NOW))
+        self.assertIsNone(mgmt._apply_wait({"status": "applying", "message": "m", "at": "t1"}, NOW))
+        self.assertIsNone(mgmt._apply_wait({"status": "applying", "message": "m", "at": True}, NOW))
+        self.assertIsNone(mgmt._apply_wait(self.record("applying", -5), NOW))
+
+
 class StatusViewTest(unittest.TestCase):
     """management.status wiring: health and last_restart reach the response, and a failed query stays unknown."""
 
@@ -537,6 +563,35 @@ class StatusViewTest(unittest.TestCase):
             mock.patch.object(mgmt, "roles_digest", return_value="x"),
         ):
             return mgmt.status(self.root, now=now)
+
+    def test_a_record_written_during_the_status_read_still_has_its_wait(self):
+        # #288: the clock must be read after the record, or a record written during the unit reads has a negative age.
+        ticks = [NOW]
+
+        def clock():
+            return ticks[0]
+
+        def unit_read(*_args, **_kwargs):
+            ticks[0] += 1
+            (self.root / "state" / "apply.json").write_text(
+                json.dumps({"schema": 1, "status": "applying", "message": "applying", "at": ticks[0]})
+            )
+            return {"ActiveState": "active", "SubState": "running", "MainPID": 1, "NRestarts": 0}
+
+        with (
+            mock.patch.object(mgmt.time, "time", side_effect=clock),
+            mock.patch.object(mgmt, "unit_state", side_effect=unit_read),
+            mock.patch.object(mgmt, "_runtime_record", return_value=None),
+            mock.patch.object(mgmt, "projects", return_value=[]),
+            mock.patch.object(mgmt, "pending_changes", return_value={}),
+            mock.patch.object(mgmt, "_providers_now", return_value={}),
+            mock.patch("lifecycle.controller_running", return_value=False),
+            mock.patch("lifecycle.installed_version", return_value="2.0.0"),
+            mock.patch.object(mgmt, "config_digest", return_value="x"),
+            mock.patch.object(mgmt, "roles_digest", return_value="x"),
+        ):
+            doc = mgmt.status(self.root)
+        self.assertEqual(doc["apply"]["wait"], "pending")
 
     def test_active_unit_with_unresponsive_runtime_reports_unhealthy(self):
         record = {"url": "http://127.0.0.1:9", "password": "pw"}

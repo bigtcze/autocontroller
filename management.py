@@ -646,6 +646,38 @@ def _runtime_record(install_root: Path) -> dict | None:
 # The threshold is a judgement with margin above those waits, not a proven bound.
 CONTROLLER_HEARTBEAT_STALE_SECONDS = 300
 RESTART_NOTICE_SECONDS = 24 * 3600
+# How long an apply record may say it is in progress (applying) or still starting (applied) before the web UI stops
+# waiting. Worst valid Apply of a running controller (onboarding._apply_under_lock, lifecycle_service defaults:
+# health_seconds 30, ready_timeout 180). Each systemctl call has its own timeout (120 s), --check 300 s:
+#   stop: unit_state 120 + controller stop 120 + runtime stop 120            = 360 s
+#   start: runtime start 120 + controller start 120                          = 240 s
+#   healthy: --check 300 + unit_state 120                                    = 420 s
+#   readiness: polls until max(30, 180) = 180 s, a last poll may add 1 + 120 = ~301 s
+# Total about 1,321 s. `applying` is 1,500 s: that covers the sum with margin for slower systemd. The one path with no
+# total bound is the py_compile fallback of --check (120 s per file, zero enabled projects).
+# `applied` is written after the controller's readiness was observed; 300 s covers only the runtime's own readiness,
+# which verified() does not wait for.
+APPLY_WAIT_SECONDS = {'applying': 1500, 'applied': 300}
+APPLY_EXPIRED_SECONDS = 3600
+
+
+def _apply_wait(record: dict | None, now: float) -> str | None:
+    """'pending' while an apply record is inside its wait bound, 'expired' for a recent one past it, else None.
+
+    Computed here with the server clock from the record's `at`, so the web needs no clock of its own and a reload keeps
+    the same bound. A missing, malformed, future or old record, or a failed one, has no wait (None).
+    """
+    if not isinstance(record, dict) or record.get('status') not in APPLY_WAIT_SECONDS:
+        return None
+    at = record.get('at')
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    age = now - at
+    if age < 0:
+        return None
+    if age <= APPLY_WAIT_SECONDS[record['status']]:
+        return 'pending'
+    return 'expired' if age <= APPLY_EXPIRED_SECONDS else None
 
 
 def _health(value: bool | None) -> str:
@@ -717,7 +749,6 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
     import managed_runtime
     import lifecycle
     import storage
-    now = time.time() if now is None else now
     controller = _controller_marker(install_root)
     runtime = _runtime_record(install_root)
     units = {'controller': unit_state(UNIT_CONTROLLER), 'runtime': unit_state(UNIT_RUNTIME),
@@ -725,6 +756,10 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
     pending = pending_changes(config_digest(install_root), roles_digest(install_root),
                               controller, runtime, _providers_now(install_root),
                               _json_file(install_root / 'state' / managed_runtime.PROVIDERS_LOADED))
+    # A failed apply records its raw failure text, so the record is redacted at this read boundary.
+    apply_record = _scrub_value(_json_file(install_root / 'state' / 'apply.json'), _runtime_secrets(install_root))
+    # Read after the record: one written during the reads above would otherwise look like the future and get no wait.
+    now = time.time() if now is None else now
     summary = {}
     # One overall time budget for every project's activity probe in this read; it is not multiplied per project.
     # The troubleshooting document passes its own deadline so its sections share one budget.
@@ -742,9 +777,8 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
         'web': {'unit': _unit_summary(unit_state(UNIT_WEB))},
         'drain': {'requested': (install_root / 'state' / 'drain.request').exists()},
         'pending': pending,
-        # A failed apply records its raw failure text, so the record is redacted at this read boundary.
-        'apply': {'record': _scrub_value(_json_file(install_root / 'state' / 'apply.json'), _runtime_secrets(install_root)),
-                  'unit': _unit_summary(units['apply'])},
+        'apply': {'record': apply_record, 'unit': _unit_summary(units['apply']),
+                  'wait': _apply_wait(apply_record, now)},
         'projects': summary,
         # One explicit database state (#301): a pending migration is not a corrupt database, and says what to do.
         'database': {'state': lifecycle.database_state(install_root / 'state' / storage.DB_NAME)},

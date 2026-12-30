@@ -1,5 +1,6 @@
+import { useRef } from 'react';
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { acceptApply, markApplyNeeded, markIfPending, STAMP_KEY, currentSaveSeq } from './applyState';
+import { acceptApply, markApplyNeeded, markIfPending, restartRelevant, settledFrom, STAMP_KEY, currentSaveSeq } from './applyState';
 import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramResponse, type ProjectsResponse,
   type ProviderConfigResponse, type ProviderOauthStart, type ProviderOauthState, type ProviderWrite,
   type ModelsResponse, type McpConfigResponse, type McpListResponse, type McpTestResponse, type McpToolsResponse,
@@ -31,6 +32,55 @@ export const queryKeys = {
   releases: ['releases'] as const,
   settings: ['settings'] as const,
 };
+
+/** The runtime-backed and memory reads an Apply restart makes answer 503 until the service is ready. */
+export const STARTUP_CODES = new Set(['runtime_unavailable', 'runtime_not_ready', 'memory_unavailable']);
+
+/**
+ * Holds a startup-class error (a 503 from a service that is starting after Apply) across a recheck.
+ *
+ * TanStack resets an errored query with no data to `pending` (error null, isError false) for each refetch. Every page
+ * shows `isPending` as a loader and `isError` as the error, so a recheck would swap the waiting line for a loader and
+ * unmount its interval. The hold keeps the startup error while the refetch runs: `error` and `isError` stay, and
+ * `isPending` is false, so the page keeps its ErrorState. Only startup codes are held, and only while fetching with no
+ * data.
+ *
+ * The hold belongs to one query key: `held` stores the key with the error, and it is used only for that same key. A
+ * different key (another Memory filter or page, another session) never shows the previous key's error.
+ */
+export function holdStartupError<T extends { error: unknown; isError: boolean; isPending: boolean; isFetching: boolean;
+  data: unknown; isPlaceholderData?: boolean }>(
+  result: T,
+  queryKey: readonly unknown[],
+  held: { current: { key: string; error: ApiError } | null },
+): T {
+  const key = JSON.stringify(queryKey);
+  if (result.isError && result.error instanceof ApiError && STARTUP_CODES.has(result.error.code)) {
+    held.current = { key, error: result.error };
+    return result;
+  }
+  const kept = held.current;
+  if (kept !== null && kept.key === key && !result.isError && result.isFetching
+    && (result.data === undefined || result.isPlaceholderData === true)) {
+    // The reset of a refetch for the same key: keep the held error on screen. `isPending` is false: no loader. Placeholder
+    // rows (keepPreviousData) belong to another key, so they are dropped too.
+    return { ...result, data: undefined, error: kept.error, isError: true, isPending: false, isLoadingError: true, isPlaceholderData: false } as T;
+  }
+  // Another key, a success, a different error, or no refetch in progress: the hold ends.
+  held.current = null;
+  return result;
+}
+
+/**
+ * The query's result with a startup error held across its recheck (see holdStartupError). Each read hook passes its
+ * result and query key: the hook is not called inside a callback, and the hold is per key.
+ */
+function useHeld<T extends { error: unknown; isError: boolean; isPending: boolean; isFetching: boolean; data: unknown }>(
+  result: T, queryKey: readonly unknown[],
+): T {
+  const held = useRef<{ key: string; error: ApiError } | null>(null);
+  return holdStartupError(result, queryKey, held);
+}
 
 /** Poll interval for a GitHub connect attempt, onboarding and a recovery request while they are pending. */
 export const LIVE_POLL_MS = 2_000;
@@ -160,23 +210,29 @@ export function useProjects(options: { refetchInterval?: number | false } = {}) 
   });
 }
 
-/** Engram is not part of the status snapshot, so it always polls. */
-export function useEngram() {
+/**
+ * Engram is not part of the status snapshot, so it polls while enabled: every POLL_MS, or every LIVE_POLL_MS while an Apply
+ * restart is in progress, so Engram readiness shows promptly after Apply (#288).
+ */
+export function useEngram(options: { enabled?: boolean } = {}) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: queryKeys.engram,
     queryFn: ({ signal }) => unwrap<EngramResponse>(api.GET('/api/v1/engram', { signal })),
-    refetchInterval: POLL_MS,
+    enabled: options.enabled ?? true,
+    refetchInterval: () => (restartRelevant(queryClient.getQueryData<StatusResponse>(queryKeys.status),
+      queryClient.isMutating({ mutationKey: ['apply'] }) > 0, settledFrom(queryClient)) ? LIVE_POLL_MS : POLL_MS),
     retry: 1,
   });
 }
 
 export function useRuntime() {
-  return useQuery({
+  return useHeld(useQuery({
     queryKey: queryKeys.runtime,
     queryFn: ({ signal }) => unwrap<RuntimeResponse>(api.GET('/api/v1/runtime', { signal })),
     retry: 0,
     refetchInterval: runtimeWarmingPoll,
-  });
+  }), queryKeys.runtime);
 }
 
 // ---- AI providers. Every mutation invalidates the provider list and the advanced JSON document, so no screen keeps
@@ -200,12 +256,12 @@ export function runtimeWarmingPoll(query: { state: { error: unknown } }): number
  * while the runtime restarts after activation the list polls until it answers (#301).
  */
 export function useProviders() {
-  return useQuery({
+  return useHeld(useQuery({
     queryKey: queryKeys.providers,
     queryFn: ({ signal }) => unwrap<ProvidersResponse>(api.GET('/api/v1/providers', { signal })),
     retry: false,
     refetchInterval: runtimeWarmingPoll,
-  });
+  }), queryKeys.providers);
 }
 
 /**
@@ -894,7 +950,7 @@ export const SESSION_QUERY_ROOT = ['sessions'] as const;
  * SESSION_QUERY_ROOT, so a live notice can invalidate every page with one prefix.
  */
 export function useSessionList(project: string | null) {
-  return useInfiniteQuery({
+  return useHeld(useInfiniteQuery({
     queryKey: [...SESSION_QUERY_ROOT, 'list', project],
     queryFn: ({ signal, pageParam }) => unwrap<SessionListResponse>(api.GET('/api/v1/sessions', {
       params: { query: { project: project ?? undefined, cursor: pageParam ?? undefined, limit: 50 } },
@@ -903,24 +959,24 @@ export function useSessionList(project: string | null) {
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.cursor ?? undefined,
     retry: false,
-  });
+  }), [...SESSION_QUERY_ROOT, 'list', project]);
 }
 
 /** One session with its child tree. 503 runtime_unavailable is an error, distinct from an empty result. */
 export function useSessionDetail(id: string) {
-  return useQuery({
+  return useHeld(useQuery({
     queryKey: [...SESSION_QUERY_ROOT, 'detail', id],
     queryFn: ({ signal }) => unwrap<SessionDetailResponse>(api.GET('/api/v1/sessions/{session_id}', {
       params: { path: { session_id: id } },
       signal,
     })),
     retry: false,
-  });
+  }), [...SESSION_QUERY_ROOT, 'detail', id]);
 }
 
 /** Messages of one session, paged by the runtime cursor ("load more"). */
 export function useSessionMessages(id: string) {
-  return useInfiniteQuery({
+  return useHeld(useInfiniteQuery({
     queryKey: [...SESSION_QUERY_ROOT, 'messages', id],
     queryFn: ({ signal, pageParam }) => unwrap<SessionMessagesResponse>(api.GET('/api/v1/sessions/{session_id}/messages', {
       params: { path: { session_id: id }, query: { cursor: pageParam ?? undefined, limit: 100 } },
@@ -929,19 +985,19 @@ export function useSessionMessages(id: string) {
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.cursor ?? undefined,
     retry: false,
-  });
+  }), [...SESSION_QUERY_ROOT, 'messages', id]);
 }
 
 /** The changed files and patches of one session. */
 export function useSessionDiff(id: string) {
-  return useQuery({
+  return useHeld(useQuery({
     queryKey: [...SESSION_QUERY_ROOT, 'diff', id],
     queryFn: ({ signal }) => unwrap<SessionDiffResponse>(api.GET('/api/v1/sessions/{session_id}/diff', {
       params: { path: { session_id: id } },
       signal,
     })),
     retry: false,
-  });
+  }), [...SESSION_QUERY_ROOT, 'diff', id]);
 }
 
 /** Global troubleshooting: always 200, each section fault-isolated. Passive refresh only. */
@@ -1033,7 +1089,7 @@ export const MEMORY_QUERY_ROOT = ['memory'] as const;
 
 /** One page of knowledge records, paged and filtered on the server. */
 export function useMemoryList(query: MemoryQuery) {
-  return useQuery({
+  return useHeld(useQuery({
     queryKey: [...MEMORY_QUERY_ROOT, 'list', query],
     queryFn: ({ signal }) => unwrap<MemoryListResponse>(api.GET('/api/v1/memory', {
       params: { query: { scope: query.scope, status: query.status, q: query.q, page: query.page,
@@ -1043,19 +1099,19 @@ export function useMemoryList(query: MemoryQuery) {
     // The previous page stays on screen while the next one loads, so paging does not flash empty.
     placeholderData: keepPreviousData,
     retry: false,
-  });
+  }), [...MEMORY_QUERY_ROOT, 'list', query]);
 }
 
 /** One record in full. The drawer mounts it only while a record is selected. */
 export function useMemoryDetail(scope: string, ident: number) {
-  return useQuery({
+  return useHeld(useQuery({
     queryKey: [...MEMORY_QUERY_ROOT, 'detail', scope, ident],
     queryFn: ({ signal }) => unwrap<MemoryDetailResponse>(api.GET('/api/v1/memory/{scope}/{ident}', {
       params: { path: { scope, ident } },
       signal,
     })),
     retry: false,
-  });
+  }), [...MEMORY_QUERY_ROOT, 'detail', scope, ident]);
 }
 
 /** Saves the editable fields with the revision the record was loaded at (PATCH). Refreshes the list and the record. */

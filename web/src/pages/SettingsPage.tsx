@@ -32,7 +32,7 @@ export function SettingsPage() {
     return <LoadingState />;
   }
   if (settings.isError) {
-    return <ErrorState error={settings.error} onRetry={() => void settings.refetch()} />;
+    return <ErrorState error={settings.error} onRetry={() => settings.refetch()} />;
   }
 
   const config = settings.data.config as Config;

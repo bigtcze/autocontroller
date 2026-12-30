@@ -27,7 +27,7 @@ export function GithubConnectPanel({ csrfToken }: { csrfToken: string | null }) 
     return <LoadingState />;
   }
   if (github.isError) {
-    return <ErrorState error={github.error} onRetry={() => void github.refetch()} />;
+    return <ErrorState error={github.error} onRetry={() => github.refetch()} />;
   }
   const status = github.data;
 

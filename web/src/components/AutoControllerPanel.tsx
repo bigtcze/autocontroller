@@ -77,7 +77,7 @@ export function AutoControllerPanel({ csrfToken }: { csrfToken: string | null })
     return <LoadingState />;
   }
   if (status.isError && !status.data) {
-    return <ErrorState error={status.error} onRetry={() => void status.refetch()} />;
+    return <ErrorState error={status.error} onRetry={() => status.refetch()} />;
   }
 
   return (

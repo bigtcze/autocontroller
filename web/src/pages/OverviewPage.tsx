@@ -3,6 +3,7 @@ import { Alert, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
+import { engramObservation, useStartupView } from '../api/applyState';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { Fact, Facts, localTime, PageHeader, Row, RowList, Section } from '../components/PageLayout';
 import { ProjectIdentity, ProjectStatus } from '../components/ProjectStatus';
@@ -49,6 +50,9 @@ export function OverviewPage() {
   // Engram and the runtime version are their own queries; an errored one shows its error, never its retained data.
   const engramData = engram.isError ? undefined : engram.data;
   const runtimeData = runtime.isError ? undefined : runtime.data;
+  // During an Apply restart, Engram still starting (not failed, not past the bound) is a waiting line (#288).
+  const startup = useStartupView(snapshot, engramObservation(engram));
+  const engramWaiting = startup.kind === 'starting' && startup.notReady.includes('engram');
 
   // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
   // an error snapshot (status_unavailable) marks the stream not live and refetches, so ErrorState shows instead.
@@ -96,11 +100,11 @@ export function OverviewPage() {
       ) : null} />
 
       {status.isPending ? <LoadingState /> : null}
-      {status.isError ? <ErrorState error={status.error} onRetry={() => void status.refetch()} /> : null}
+      {status.isError ? <ErrorState error={status.error} onRetry={() => status.refetch()} /> : null}
 
       <Section title={t('overview.projects')}>
         {projects.isPending ? <LoadingState /> : null}
-        {projects.isError ? <Box mt="sm"><ErrorState error={projects.error} onRetry={() => void projects.refetch()} /></Box> : null}
+        {projects.isError ? <Box mt="sm"><ErrorState error={projects.error} onRetry={() => projects.refetch()} /></Box> : null}
         {projectRows && projectRows.projects.length === 0 ? (
           <Stack gap="sm" align="flex-start">
             <EmptyState message={t('overview.noProjects')} />
@@ -160,16 +164,20 @@ export function OverviewPage() {
               {t('overview.restartNotice', { time: localTime(restart.at), count: restart.restarts })}
             </Alert>
           ) : null}
-          {engramData && engramData.problems.length > 0 ? (
+          {/* While an Apply restart has Engram still starting, its problems are the expected downtime: a waiting line,
+              not a red alert. The bound and real failures keep the alert (see startupView). */}
+          {engramWaiting ? (
+            <Alert color="blue" variant="light" role="status">{t('restart.engramStarting')}</Alert>
+          ) : engramData && engramData.problems.length > 0 ? (
             <Alert color="red" variant="light" role="status" title={t('overview.engram')}>
               {engramData.problems.map((problem) => <Text key={problem} size="sm">{problem}</Text>)}
             </Alert>
           ) : null}
           {engram.isError ? (
-            <ErrorState title={t('overview.engram')} error={engram.error} onRetry={() => void engram.refetch()} />
+            <ErrorState title={t('overview.engram')} error={engram.error} onRetry={() => engram.refetch()} />
           ) : null}
           {runtime.isError ? (
-            <ErrorState title={t('overview.runtimeVersion')} error={runtime.error} onRetry={() => void runtime.refetch()} />
+            <ErrorState title={t('overview.runtimeVersion')} error={runtime.error} onRetry={() => runtime.refetch()} />
           ) : null}
         </Stack>
       </Section>

@@ -33,7 +33,7 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
     return <LoadingState />;
   }
   if (providers.isError) {
-    return <ErrorState error={providers.error} onRetry={() => void providers.refetch()} />;
+    return <ErrorState error={providers.error} onRetry={() => providers.refetch()} />;
   }
 
   const list = providers.data.providers;

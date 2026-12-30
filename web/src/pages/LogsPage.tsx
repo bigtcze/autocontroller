@@ -348,7 +348,7 @@ export function LogsPage({ bufferMax = BUFFER_MAX }: { bufferMax?: number }) {
       </Stack>
 
       {pages.isPending ? <LoadingState /> : null}
-      {pages.isError ? <ErrorState error={pages.error} onRetry={() => void pages.refetch()} /> : null}
+      {pages.isError ? <ErrorState error={pages.error} onRetry={() => pages.refetch()} /> : null}
       {unavailable ? (
         <Notice tone="warn">{t('logs.unavailable', { reason: reason ?? t('troubleshooting.unknownValue') })}</Notice>
       ) : null}

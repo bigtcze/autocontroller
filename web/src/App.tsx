@@ -42,10 +42,10 @@ export function App() {
     );
   }
   if (setup.isError) {
-    return <Center mih="100vh" p="md"><ErrorState error={setup.error} onRetry={() => void setup.refetch()} /></Center>;
+    return <Center mih="100vh" p="md"><ErrorState error={setup.error} onRetry={() => setup.refetch()} /></Center>;
   }
   if (session.isError) {
-    return <Center mih="100vh" p="md"><ErrorState error={session.error} onRetry={() => void session.refetch()} /></Center>;
+    return <Center mih="100vh" p="md"><ErrorState error={session.error} onRetry={() => session.refetch()} /></Center>;
   }
 
   if (setup.data?.required) {

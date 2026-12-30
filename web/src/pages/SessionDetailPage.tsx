@@ -30,7 +30,7 @@ export function SessionDetailPage() {
     return <Notice tone="error">{t('sessions.notFound')}</Notice>;
   }
   if (detail.isError) {
-    return <ErrorState error={detail.error} onRetry={() => void detail.refetch()} />;
+    return <ErrorState error={detail.error} onRetry={() => detail.refetch()} />;
   }
   const data = detail.data;
   return (
@@ -142,7 +142,7 @@ function Messages({ id, t }: { id: string; t: TFunction }) {
     return <LoadingState />;
   }
   if (messages.isError) {
-    return <ErrorState error={messages.error} onRetry={() => void messages.refetch()} />;
+    return <ErrorState error={messages.error} onRetry={() => messages.refetch()} />;
   }
   return (
     <Section title={t('sessions.messages')}>
@@ -253,7 +253,7 @@ function Changes({ id, t }: { id: string; t: TFunction }) {
     return <LoadingState />;
   }
   if (diff.isError) {
-    return <ErrorState error={diff.error} onRetry={() => void diff.refetch()} />;
+    return <ErrorState error={diff.error} onRetry={() => diff.refetch()} />;
   }
   const files = diff.data.files;
   return (

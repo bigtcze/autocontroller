@@ -43,7 +43,7 @@ export function SetupWizardPage() {
   }
   const failed = queries.find((query) => query.isError);
   if (failed) {
-    return <ErrorState error={failed.error} onRetry={() => void failed.refetch()} />;
+    return <ErrorState error={failed.error} onRetry={() => failed.refetch()} />;
   }
 
   const providerList = providers.data?.providers ?? [];

@@ -12,17 +12,19 @@ import classes from '../theme/console.module.css';
  * per-server enable switch. A legacy entry is read only. Each row is a button, so the list is keyboard reachable and
  * the selected server is announced with aria-pressed.
  */
-export function McpServerList({ servers, selectedName, onSelect, onToggle, togglingName, runtimeError }: {
+export function McpServerList({ servers, selectedName, onSelect, onToggle, togglingName, runtimeError, runtimeStarting = false }: {
   servers: McpServer[];
   selectedName: string | null;
   onSelect: (server: McpServer) => void;
   onToggle: (server: McpServer, enabled: boolean) => void;
   togglingName: string | null;
   runtimeError: string | null;
+  runtimeStarting?: boolean;
 }) {
   const { t } = useTranslation();
   return (
     <Stack gap="sm">
+      {runtimeStarting ? <Notice tone="info">{t('restart.runtimeStarting')}</Notice> : null}
       {runtimeError ? <Notice tone="warn">{t('mcp.runtimeError', { message: runtimeError })}</Notice> : null}
       {servers.length === 0 ? <EmptyState message={t('mcp.empty')} /> : null}
       <Stack gap={4} role="group" aria-label={t('mcp.list')}>

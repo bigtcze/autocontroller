@@ -157,7 +157,7 @@ export function MemoryPage() {
       </Group>
 
       {list.isPending && !listData ? <LoadingState /> : null}
-      {list.isError ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : null}
+      {list.isError ? <ErrorState error={list.error} onRetry={() => list.refetch()} /> : null}
 
       {listData && items.length === 0 ? (
         <EmptyState message={filtersActive ? t('memory.noMatches') : t('memory.empty')} />
@@ -232,7 +232,7 @@ function MemoryRecord({ scope, ident, scopeName, csrfToken, onDeleted }: {
     return <LoadingState />;
   }
   if (detail.isError || !detail.data) {
-    return <ErrorState error={detail.error} onRetry={() => void detail.refetch()} />;
+    return <ErrorState error={detail.error} onRetry={() => detail.refetch()} />;
   }
   const record = detail.data;
 
