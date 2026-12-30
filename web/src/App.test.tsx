@@ -283,15 +283,21 @@ describe('overview and navigation', () => {
     expect(screen.queryByText('Not available yet')).toBeNull();
   });
 
-  it('exposes all thirteen navigation entries, Setup and Memory included, with accessible names', async () => {
-    mockApi(SIGNED_IN);
-    renderApp(<App />);
+  it('exposes all thirteen navigation entries, grouped by task, and marks only the current page', async () => {
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }) });
+    renderApp(<App />, '/projects');
     const nav = await screen.findByRole('navigation', { name: /main navigation/i });
-    const names = within(nav).getAllByRole('link').map((link) => link.textContent);
-    expect(names).toEqual([
-      'Overview', 'Setup', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs',
-      'Memory', 'Troubleshooting', 'Releases', 'Settings',
-    ]);
+    const names = (group: string) => within(within(nav).getByRole('group', { name: group })).getAllByRole('link')
+      .map((link) => link.textContent);
+    expect(names('Work')).toEqual(['Overview', 'Projects', 'Sessions', 'Releases']);
+    expect(names('Configuration')).toEqual(['AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Settings', 'Setup']);
+    expect(names('Diagnostics')).toEqual(['Logs', 'Memory', 'Troubleshooting']);
+    expect(within(nav).getAllByRole('link')).toHaveLength(13);
+    const current = () => within(nav).getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page')
+      .map((link) => link.textContent);
+    expect(current()).toEqual(['Projects']);
+    await userEvent.click(within(nav).getByRole('link', { name: 'Overview' }));
+    expect(current()).toEqual(['Overview']);
   });
 
   it('reaches the password change page from the account menu', async () => {

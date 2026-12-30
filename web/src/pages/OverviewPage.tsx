@@ -1,11 +1,13 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Box, Group, Paper, SimpleGrid, Stack, Table, Text, Title, Button, Badge } from '@mantine/core';
+import { useEffect, useState } from 'react';
+import { Anchor, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
+import { Fact, Facts, LongValue, PageHeader, Row, RowList, Section } from '../components/PageLayout';
+import { ProjectStatus } from '../components/ProjectStatus';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
-import { ProjectState, StatusBadge, isKnownStatus } from '../components/StatusBadge';
+import { StatusBadge } from '../components/StatusBadge';
 import type { ProjectSummary, StatusResponse } from '../api/client';
 
 /**
@@ -25,7 +27,10 @@ function projectState(status: StatusResponse | undefined, project: ProjectSummar
   return status?.projects[project.name] ?? project.state;
 }
 
-/** Real controller state from the management API. No metrics are invented; each card shows its own error. */
+/**
+ * Real controller state from the management API: the projects and their current work first, the system facts after.
+ * No metrics are invented; each separately read value shows its own error.
+ */
 export function OverviewPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -73,111 +78,105 @@ export function OverviewPage() {
     void runtime.refetch();
   };
 
+  const loader = <Loader size="xs" role="status" aria-label={t('status.loading')} />;
+
   return (
-    <Stack gap="lg">
-      <Group justify="space-between" align="center">
-        <Title order={2}>{t('overview.title')}</Title>
+    <Stack gap="xl">
+      <PageHeader title={t('overview.title')} actions={(
+        <Button size="xs" variant="default" onClick={refreshAll}>{t('overview.refresh')}</Button>
+      )} meta={live || updatedAt ? (
         <Group gap="xs">
-          {live ? <Badge color="green" variant="light">{t('overview.live')}</Badge> : null}
+          {live ? <Text size="xs" fw={600} c="var(--ac-ok)">{t('overview.live')}</Text> : null}
           {updatedAt ? (
             <Text size="xs" c="dimmed">{t('overview.lastUpdated', { time: updatedAt.toLocaleTimeString() })}</Text>
           ) : null}
-          <Button size="xs" variant="default" onClick={refreshAll}>{t('overview.refresh')}</Button>
         </Group>
-      </Group>
+      ) : null} />
 
       {status.isPending ? <LoadingState /> : null}
       {status.isError ? <ErrorState error={status.error} onRetry={() => void status.refetch()} /> : null}
 
-      {snapshot ? (
-        <>
-          <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }} spacing="md">
-            <StatCard title={t('overview.controller')}>
-              <UnitHealth unit={snapshot.controller.unit} health={snapshot.controller.health} />
-            </StatCard>
-            <StatCard title={t('overview.runtime')}>
-              <UnitHealth unit={snapshot.runtime.unit} health={snapshot.runtime.health} />
-              {snapshot.runtime.last_restart ? (
-                <Text size="xs" c="yellow.8" w="100%">
-                  {t('overview.restartNotice', {
-                    time: snapshot.runtime.last_restart.at,
-                    count: snapshot.runtime.last_restart.restarts,
-                  })}
-                </Text>
+      <Section title={t('overview.projects')}>
+        {projects.isPending ? <LoadingState /> : null}
+        {projects.isError ? <Box mt="sm"><ErrorState error={projects.error} onRetry={() => void projects.refetch()} /></Box> : null}
+        {projectRows && projectRows.projects.length === 0 ? (
+          <Stack gap="sm" align="flex-start">
+            <EmptyState message={t('overview.noProjects')} />
+            <Paper withBorder p="md" radius="md" maw="32rem">
+              <Text size="sm" fw={600}>{t('overview.finishSetupTitle')}</Text>
+              <Text size="sm" c="dimmed" mb="sm">{t('overview.finishSetupBody')}</Text>
+              <Button component={Link} to="/setup" size="xs">{t('overview.finishSetup')}</Button>
+            </Paper>
+          </Stack>
+        ) : null}
+        {projectRows && projectRows.projects.length > 0 ? (
+          <RowList>
+            {projectRows.projects.map((project) => (
+              <Row key={project.name} main={(
+                <Stack gap={0}>
+                  <Anchor component={Link} to={`/projects/${encodeURIComponent(project.name)}`} size="sm" fw={600}
+                    c="var(--mantine-color-text)">{project.name}</Anchor>
+                  <Text size="xs" c="dimmed" ff="monospace" component="div">
+                    <LongValue>{project.repo ?? t('overview.noRepo')}</LongValue>
+                  </Text>
+                </Stack>
+              )}>
+                <ProjectStatus project={project} state={projectState(snapshot, project)} />
+              </Row>
+            ))}
+          </RowList>
+        ) : null}
+      </Section>
+
+      <Section title={t('overview.system')}>
+        <Box mt="sm">
+          <Facts>
+            {snapshot ? (
+              <>
+                <Fact label={t('overview.controller')}>
+                  <UnitHealth unit={snapshot.controller.unit} health={snapshot.controller.health} />
+                </Fact>
+                <Fact label={t('overview.runtime')}>
+                  <UnitHealth unit={snapshot.runtime.unit} health={snapshot.runtime.health} />
+                  {snapshot.runtime.last_restart ? (
+                    <Text size="xs" c="var(--ac-attention)" maw="18rem">
+                      {t('overview.restartNotice', {
+                        time: snapshot.runtime.last_restart.at,
+                        count: snapshot.runtime.last_restart.restarts,
+                      })}
+                    </Text>
+                  ) : null}
+                </Fact>
+                <Fact label={t('overview.web')}>
+                  <StatusBadge kind="unit" value={snapshot.web.unit.state} />
+                </Fact>
+              </>
+            ) : null}
+            <Fact label={t('overview.engram')}>
+              {engram.isPending ? loader : null}
+              {engram.isError ? <ErrorState error={engram.error} onRetry={() => void engram.refetch()} /> : null}
+              {engramData ? (
+                <>
+                  <StatusBadge kind="engram" value={engramData.state} />
+                  {engramData.problems.map((problem) => (
+                    <Text key={problem} size="sm" c="var(--ac-danger)" maw="24rem">{problem}</Text>
+                  ))}
+                </>
               ) : null}
-            </StatCard>
-            <StatCard title={t('overview.web')}>
-              <StatusBadge kind="unit" value={snapshot.web.unit.state} />
-            </StatCard>
-            <StatCard title={t('overview.version')}>
-              <Text size="sm" ff="monospace">{snapshot.version}</Text>
-            </StatCard>
-          </SimpleGrid>
-        </>
-      ) : null}
-
-      <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md">
-        <Paper withBorder p="md" radius="md">
-          <Title order={4} mb="sm">{t('overview.projects')}</Title>
-          {projects.isPending ? <LoadingState /> : null}
-          {projects.isError ? <ErrorState error={projects.error} onRetry={() => void projects.refetch()} /> : null}
-          {projectRows && projectRows.projects.length === 0 ? (
-            <Stack gap="sm" align="flex-start">
-              <EmptyState message={t('overview.noProjects')} />
-              <Paper withBorder p="md" radius="md" w="100%">
-                <Text size="sm" fw={600}>{t('overview.finishSetupTitle')}</Text>
-                <Text size="sm" c="dimmed" mb="sm">{t('overview.finishSetupBody')}</Text>
-                <Button component={Link} to="/setup" size="xs">{t('overview.finishSetup')}</Button>
-              </Paper>
-            </Stack>
-          ) : null}
-          {projectRows && projectRows.projects.length > 0 ? (
-            <Table.ScrollContainer minWidth={320}>
-              <Table verticalSpacing="xs" striped={false} highlightOnHover>
-                <Table.Tbody>
-                  {projectRows.projects.map((project) => {
-                    const state = projectState(snapshot, project);
-                    return (
-                      <Table.Tr key={project.name}>
-                        <Table.Td><Text size="sm" fw={500}>{project.name}</Text></Table.Td>
-                        <Table.Td><Text size="sm" ff="monospace" c="dimmed">{project.repo ?? t('overview.noRepo')}</Text></Table.Td>
-                        <Table.Td>
-                          {/* A known state keeps its label width in a narrow column (no "R…"). Raw text such as
-                              "WAITING until …" may still truncate, as it does everywhere else. */}
-                          <Box miw={isKnownStatus('project', state) ? 'max-content' : undefined}>
-                            <ProjectState value={state} />
-                          </Box>
-                        </Table.Td>
-                      </Table.Tr>
-                    );
-                  })}
-                </Table.Tbody>
-              </Table>
-            </Table.ScrollContainer>
-          ) : null}
-        </Paper>
-
-        <Paper withBorder p="md" radius="md">
-          <Title order={4} mb="sm">{t('overview.engram')}</Title>
-          {engram.isPending ? <LoadingState /> : null}
-          {engram.isError ? <ErrorState error={engram.error} onRetry={() => void engram.refetch()} /> : null}
-          {engramData ? (
-            <Stack gap="xs">
-              <Group gap="xs"><StatusBadge kind="engram" value={engramData.state} /></Group>
-              {engramData.problems.map((problem) => (
-                <Text key={problem} size="sm" c="red">{problem}</Text>
-              ))}
-            </Stack>
-          ) : null}
-        </Paper>
-      </SimpleGrid>
-
-      <Paper withBorder p="md" radius="md">
-        <Title order={4} mb="sm">{t('overview.runtime')}</Title>
-        {runtime.isPending ? <LoadingState /> : null}
-        {runtime.isError ? <ErrorState error={runtime.error} onRetry={() => void runtime.refetch()} /> : null}
-        {runtimeData ? <Text size="sm" ff="monospace">{runtimeData.version}</Text> : null}
-      </Paper>
+            </Fact>
+            {snapshot ? (
+              <Fact label={t('overview.version')}>
+                <Text size="sm" ff="monospace">{snapshot.version}</Text>
+              </Fact>
+            ) : null}
+            <Fact label={t('overview.runtimeVersion')}>
+              {runtime.isPending ? loader : null}
+              {runtime.isError ? <ErrorState error={runtime.error} onRetry={() => void runtime.refetch()} /> : null}
+              {runtimeData ? <Text size="sm" ff="monospace">{runtimeData.version}</Text> : null}
+            </Fact>
+          </Facts>
+        </Box>
+      </Section>
     </Stack>
   );
 }
@@ -188,13 +187,4 @@ export function OverviewPage() {
  */
 function UnitHealth({ unit, health }: { unit: StatusResponse['controller']['unit']; health: 'healthy' | 'unhealthy' | 'unknown' }) {
   return unit.state === 'active' ? <StatusBadge kind="health" value={health} /> : <StatusBadge kind="unit" value={unit.state} />;
-}
-
-function StatCard({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <Paper withBorder p="md" radius="md">
-      <Text size="xs" c="dimmed" tt="uppercase" fw={600}>{title}</Text>
-      <Group gap="xs" mt={4} align="center">{children}</Group>
-    </Paper>
-  );
 }

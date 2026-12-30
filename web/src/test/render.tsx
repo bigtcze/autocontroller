@@ -6,7 +6,7 @@ import { MantineProvider } from '@mantine/core';
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router';
 import { createQueryClient } from '../api/queryClient';
-import { theme } from '../theme/theme';
+import { cssVariablesResolver, theme } from '../theme/theme';
 import { colorSchemeManager } from '../theme/colorScheme';
 
 let latestQueryClient: QueryClient | undefined;
@@ -27,7 +27,7 @@ export function renderApp(ui: ReactElement, path = '/', options: { persistColorS
   // env="test" turns off Mantine transitions and portals, so dropdown content (menus, selects) is mounted and visible
   // in jsdom as soon as it opens, without waiting for an open transition.
   return render(
-    <MantineProvider theme={theme} env="test" {...colorProps}>
+    <MantineProvider theme={theme} cssVariablesResolver={cssVariablesResolver} env="test" {...colorProps}>
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={[path]}>{ui}</MemoryRouter>
       </QueryClientProvider>

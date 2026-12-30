@@ -31,6 +31,17 @@ describe('health and project state badges (issue #322)', () => {
     expect(screen.queryByText('Running')).toBeNull();
   });
 
+  it('makes a release awaiting approval prominent and leaves an idle project quiet', () => {
+    renderWith(<><StatusBadge kind="release" value="approval" /><StatusBadge kind="project" value="IDLE" /></>);
+    expect(screen.getByText('Awaiting approval').getAttribute('data-tone')).toBe('attention');
+    expect(screen.getByText('Idle').getAttribute('data-tone')).toBe('idle');
+  });
+
+  it('keeps an unknown backend value verbatim', () => {
+    renderWith(<StatusBadge kind="release" value="something-new" />);
+    expect(screen.getByText('something-new')).toBeTruthy();
+  });
+
   it('keeps the state code as a badge and shows the detail whole beside it', () => {
     renderWith(<ProjectState value="RECOVERY_FAILED until 2026-05-14T09:00:00Z (infra down)" />);
     expect(screen.getByText('Recovery failed')).toBeTruthy();
