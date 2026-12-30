@@ -1329,6 +1329,7 @@ class RenovateDeterministicMergeTests(E2EBase):
 
     GREEN = [{'name': 'required', 'bucket': 'pass'}, {'name': 'renovate/stability-days', 'bucket': 'pass'}]
     PENDING = [{'name': 'required', 'bucket': 'pass'}, {'name': 'renovate/stability-days', 'bucket': 'pending'}]
+    PENDING_CI = [{'name': 'required', 'bucket': 'pending'}]  # CI still running: the backlog holds briefly (issue #340)
     FAILED = [{'name': 'required', 'bucket': 'fail'}]
 
     def setUp(self):
@@ -1399,6 +1400,83 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
         self.drive('alpha', 1)
         self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def _backlog(self) -> int:
+        return self.gh.add_issue(R, title='Feature', body='x', project='example-owner/1', status='Backlog')
+
+    def _clock(self) -> list:
+        """A fake monotonic clock for the CI hold window (issue #340). Advance it with `now[0] += seconds`."""
+        now = [1000.0]
+        patcher = unittest.mock.patch.object(ew.ctl.time, 'monotonic', lambda: now[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return now
+
+    def test_pending_renovate_ci_holds_the_backlog_then_merges_when_green(self):
+        pr = self._original(None)  # the required check has not been reported yet
+        self._backlog()
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        delay = worker.one_iteration()
+        self.assertIsNone(self.checkpoint(), 'no Issue is selected while the Renovate CI runs')
+        self.assertEqual(self.sessions(), [])
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, controller_worker.RENOVATE_CI_WAIT_SECONDS)
+        now[0] += 60
+        self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
+        worker.one_iteration()
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (pr, 'postmerge'))
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(self.sessions(), [], 'the Renovate PR merged without an agent or a selection')
+
+    def test_pending_renovate_window_is_bounded_and_not_reset_by_new_heads_or_polls(self):
+        pr = self._original(self.PENDING_CI)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        limit = controller_worker.RENOVATE_CI_WAIT_SECONDS
+        worker.one_iteration()  # the window starts
+        now[0] += limit / 2
+        self.gh.set_head(R, pr, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)])
+        self.gh.set_checks(R, pr, SHA_RENOVATE, self.PENDING_CI)
+        worker.one_iteration()  # a new head and a poll do not extend the window
+        self.assertIsNone(self.checkpoint())
+        now[0] += limit / 2 + 1
+        worker.one_iteration()  # the limit has passed: backlog work proceeds
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+        self.assertEqual(len(self.sessions('selection')), 1)
+
+    def test_ready_renovate_pr_merges_ahead_of_a_pending_one_without_waiting(self):
+        self._original(self.PENDING_CI)
+        ready = self._original(self.GREEN)
+        self._backlog()
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_mergeable_renovate_pr_wins_over_an_earlier_agent_pr(self):
+        self._original(self.FAILED)  # listed first, needs the repair workflow
+        ready = self._original(self.GREEN)
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
+        self.assertEqual((self.sessions(), len(self.merges())), ([], 1))
+
+    def test_unstarted_selection_resumes_as_a_renovate_merge_first(self):
+        ready = self._original(self.GREEN)
+        self._backlog()
+        cdb.seed_checkpoint(self.restart(), {'kind': 'selection', 'number': 0, 'url': f'https://github.com/{R}',
+                                             'phase': 'selection', 'started': 0.0})
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
+        self.assertEqual((self.sessions('selection'), len(self.merges())), ([], 1))
+
+    def test_renovate_routes_separate_a_ci_wait_from_a_time_or_protection_wait(self):
+        self.assertEqual(self._route(self._original(self.PENDING_CI)), 'pending')
+        self.assertEqual(self._route(self._original(self.PENDING)), 'wait', 'stability days is a time gate')
+        blocked = self._original(self.GREEN)
+        self.gh.set_mergeable_state(R, blocked, 'blocked')
+        self.assertEqual(self._route(blocked), 'wait', 'protection with green CI is not a CI wait')
 
     def test_only_the_proven_original_green_candidate_routes_to_merge(self):
         self.assertEqual(self._route(self._original(self.GREEN)), 'merge')

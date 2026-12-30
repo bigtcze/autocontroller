@@ -616,8 +616,13 @@ def linked_issue_pr(repo: str, number: int) -> dict | None:
     return current[0] if current else None
 
 
-def pr_ci_state(repo: str, number: int, required_check: str = "required", *, missing_is_failed=False) -> str:
-    """Inspect real GitHub check results. gh exits 8 while checks are pending."""
+def pr_ci_state(repo: str, number: int, required_check: str = "required", *, missing_is_failed=False,
+                gated_check: str | None = None) -> str:
+    """Inspect real GitHub check results. gh exits 8 while checks are pending.
+
+    `gated_check` names a check that waits on a time gate rather than on CI (Renovate's stability days). When it is
+    the only check still pending and the required check passed, the result is "gated". A failure still wins.
+    """
     rc, out, error = gh_call(["gh", "pr", "checks", str(number), "--repo", repo,
                               "--json", "name,bucket,workflow"], timeout=120)
     if rc not in (0, 1, 8):
@@ -643,6 +648,10 @@ def pr_ci_state(repo: str, number: int, required_check: str = "required", *, mis
     if all(b in ("pass", "skipping") for b in buckets) and all(
             str(r.get("bucket") or "").lower() == "pass" for r in essential):
         return "passed"
+    still_running = [r for r in rows if str(r.get("bucket") or "").lower() not in ("pass", "skipping")]
+    if gated_check and all(str(r.get("bucket") or "").lower() == "pass" for r in essential) and still_running and all(
+            str(r.get("name", "")).lower() == gated_check.lower() for r in still_running):
+        return "gated"
     return "pending"
 
 
