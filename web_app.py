@@ -462,6 +462,28 @@ class RolesOut(_Out):
     restart_hint: str
 
 
+class OperatorSettingsIn(BaseModel):
+    """The OMO operator settings document. Its keys and values are checked by omo_config.validate_operator (the one
+    allow-list): this model only takes a JSON object, so no schema is repeated here."""
+    settings: dict[str, Any]
+
+
+class OperatorSettingsOut(_Out):
+    settings: dict[str, Any] | None
+    present: bool
+    problem: str | None = None
+
+
+class OmoEffectiveOut(_Out):
+    """The effective OMO configuration (omo_effective): per role, the global settings, the version pair and pending."""
+    roles: dict[str, dict[str, Any]] | None
+    globals: dict[str, Any] | None
+    default_model: str | None
+    versions: dict[str, str | None]
+    problem: str | None = None
+    pending: bool | str | None = None
+
+
 class SettingsOut(_Out):
     revision: str
     config: dict[str, Any]
@@ -1225,6 +1247,28 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
                 responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
     def role_delete(role: str, session: Annotated[dict, Depends(_require_csrf)]):
         return _call(mgmt.roles_clear, root, role)
+
+    # ---- OMO operator settings (issue #346): the allow-list is omo_config's; a save is pending until Apply.
+
+    @app.get(f'{API_PREFIX}/omo-settings', dependencies=[Depends(_require_session)], response_model=OperatorSettingsOut,
+             responses={**ERR_UNAUTH})
+    def omo_settings_get():
+        return _call(mgmt.operator_settings_read, root)
+
+    @app.get(f'{API_PREFIX}/omo-effective', dependencies=[Depends(_require_session)], response_model=OmoEffectiveOut,
+             responses={**ERR_UNAUTH})
+    def omo_effective_get():
+        return _call(mgmt.omo_effective, root)
+
+    @app.put(f'{API_PREFIX}/omo-settings', response_model=OperatorSettingsOut,
+             responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_SETTINGS, **ERR_BODY})
+    def omo_settings_put(body: OperatorSettingsIn, session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.operator_settings_put, root, body.settings)
+
+    @app.delete(f'{API_PREFIX}/omo-settings', response_model=OperatorSettingsOut,
+                responses={**ERR_UNAUTH, **ERR_MUTATION, **ERR_BUSY, **ERR_BODY})
+    def omo_settings_reset(session: Annotated[dict, Depends(_require_csrf)]):
+        return _call(mgmt.operator_settings_reset, root)
 
     # ---- model catalog (issue #122): the persisted catalog is read without the runtime; refresh asks the live runtime.
 

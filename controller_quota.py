@@ -191,7 +191,7 @@ def _applied(state_home: Path, rows: dict) -> bool:
         record = managed_runtime.live_server_record(install)
     except managed_runtime.ManagedRuntimeError:
         return False
-    if managed_runtime.roles_digest(rows) != record.get("roles_sha256"):
+    if managed_runtime.served_roles_digest(install, rows) != record.get("roles_sha256"):
         return False
     providers_loaded = managed_runtime.read_json_object(install / "state" / managed_runtime.PROVIDERS_LOADED)
     return managed_runtime.pending_providers(managed_runtime.providers_digest(install), record,

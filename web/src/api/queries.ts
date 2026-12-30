@@ -12,7 +12,7 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
   type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
   type LogsResponse, type MemoryDeletedResponse, type MemoryDetailResponse, type MemoryEdit, type MemoryListResponse,
-  type MemoryStatus } from './client';
+  type MemoryStatus, type OmoEffectiveResponse, type OmoSettingsResponse } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -25,6 +25,8 @@ export const queryKeys = {
   providerConfig: ['provider-config'] as const,
   models: ['models'] as const,
   roles: ['roles'] as const,
+  omoSettings: ['omo-settings'] as const,
+  omoEffective: ['omo-effective'] as const,
   mcp: ['mcp'] as const,
   mcpConfig: ['mcp-config'] as const,
   github: ['github'] as const,
@@ -540,6 +542,58 @@ export function useSaveRole(csrfToken: string | null) {
     onSuccess: (data) => {
       markApplyNeeded(queryClient);
       queryClient.setQueryData<RolesResponse>(queryKeys.roles, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+/** The effective OMO configuration per role, with the saved-but-not-applied state (issue #346). Read-only. */
+export function useOmoEffective() {
+  return useQuery({
+    queryKey: queryKeys.omoEffective,
+    queryFn: ({ signal }) => unwrap<OmoEffectiveResponse>(api.GET('/api/v1/omo-effective', { signal })),
+    retry: false,
+  });
+}
+
+/** The operator settings file: its values, or the reason it is refused (the UI offers reset from there). */
+export function useOmoSettings() {
+  return useQuery({
+    queryKey: queryKeys.omoSettings,
+    queryFn: ({ signal }) => unwrap<OmoSettingsResponse>(api.GET('/api/v1/omo-settings', { signal })),
+    retry: false,
+  });
+}
+
+/** Saves the operator settings (PUT). A save is pending until Apply restarts the runtime. */
+export function useSaveOmoSettings(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: Record<string, unknown>) =>
+      unwrap<OmoSettingsResponse>(api.PUT('/api/v1/omo-settings', {
+        body: { settings },
+        headers: csrfHeaders('PUT', csrfToken),
+      })),
+    onSuccess: (data) => {
+      markApplyNeeded(queryClient);
+      queryClient.setQueryData<OmoSettingsResponse>(queryKeys.omoSettings, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+/** Removes the operator settings file (DELETE): the explicit reset that makes an invalid file startable again. */
+export function useResetOmoSettings(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => unwrap<OmoSettingsResponse>(api.DELETE('/api/v1/omo-settings', {
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+    onSuccess: (data) => {
+      markApplyNeeded(queryClient);
+      queryClient.setQueryData<OmoSettingsResponse>(queryKeys.omoSettings, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
   });

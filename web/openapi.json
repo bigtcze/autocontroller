@@ -1336,6 +1336,97 @@
         "title": "OkOut",
         "type": "object"
       },
+      "OmoEffectiveOut": {
+        "additionalProperties": true,
+        "description": "The effective OMO configuration (omo_effective): per role, the global settings, the version pair and pending.",
+        "properties": {
+          "default_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model"
+          },
+          "globals": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Globals"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roles"
+          },
+          "versions": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": "Versions",
+            "type": "object"
+          }
+        },
+        "required": [
+          "roles",
+          "globals",
+          "default_model",
+          "versions"
+        ],
+        "title": "OmoEffectiveOut",
+        "type": "object"
+      },
       "OnboardingIn": {
         "properties": {
           "add_ruleset": {
@@ -1414,6 +1505,59 @@
           "unit"
         ],
         "title": "OnboardingOut",
+        "type": "object"
+      },
+      "OperatorSettingsIn": {
+        "description": "The OMO operator settings document. Its keys and values are checked by omo_config.validate_operator (the one\nallow-list): this model only takes a JSON object, so no schema is repeated here.",
+        "properties": {
+          "settings": {
+            "additionalProperties": true,
+            "title": "Settings",
+            "type": "object"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "title": "OperatorSettingsIn",
+        "type": "object"
+      },
+      "OperatorSettingsOut": {
+        "additionalProperties": true,
+        "properties": {
+          "present": {
+            "title": "Present",
+            "type": "boolean"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem"
+          },
+          "settings": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Settings"
+          }
+        },
+        "required": [
+          "settings",
+          "present"
+        ],
+        "title": "OperatorSettingsOut",
         "type": "object"
       },
       "PasswordIn": {
@@ -5199,6 +5343,204 @@
           }
         },
         "summary": "Models Refresh Route"
+      }
+    },
+    "/api/v1/omo-effective": {
+      "get": {
+        "operationId": "omo_effective_get_api_v1_omo_effective_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OmoEffectiveOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          }
+        },
+        "summary": "Omo Effective Get"
+      }
+    },
+    "/api/v1/omo-settings": {
+      "delete": {
+        "operationId": "omo_settings_reset_api_v1_omo_settings_delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`conflict`, `busy` or `refused`: the management layer refused the change."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          }
+        },
+        "summary": "Omo Settings Reset"
+      },
+      "get": {
+        "operationId": "omo_settings_get_api_v1_omo_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          }
+        },
+        "summary": "Omo Settings Get"
+      },
+      "put": {
+        "operationId": "omo_settings_put_api_v1_omo_settings_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorSettingsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorSettingsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "No valid session cookie (`unauthenticated`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`conflict`, `busy` or `refused`: the management layer refused the change."
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`json_required`: mutations need application/json."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOut"
+                }
+              }
+            },
+            "description": "`invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`."
+          }
+        },
+        "summary": "Omo Settings Put"
       }
     },
     "/api/v1/onboarding": {

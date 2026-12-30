@@ -195,3 +195,90 @@ describe('AI Agents roles', () => {
     expect(calls.some((c) => c.key === 'PUT /api/v1/roles/orchestrator')).toBe(false);
   });
 });
+
+/** The effective view for a runtime with one operator setting saved: oracle is pinned, the rest use the default. */
+const EFFECTIVE = {
+  roles: {
+    orchestrator: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
+      mcps: null, catalog_warning: null },
+    oracle: { model: 'anthropic/claude-sonnet', variant: 'high', source: 'role', temperature: 0.2, skills: null,
+      mcps: ['ast_grep'], catalog_warning: null },
+    fixer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
+      mcps: ['ast_grep'], catalog_warning: null },
+    designer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
+      mcps: ['ast_grep'], catalog_warning: null },
+    explorer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
+      mcps: ['context7', 'gh_grep', 'ast_grep'], catalog_warning: null },
+  },
+  globals: { disabled_hooks: [], disabled_skills: [], questionTimeoutMs: null },
+  default_model: 'openai/gpt-4o',
+  versions: { opencode: '2.5.1', 'oh-my-opencode-slim': '3.0.9' },
+  problem: null,
+  pending: true,
+};
+
+const OMO_SAVED = { settings: { agents: { oracle: { temperature: 0.2 } } }, present: true, problem: null };
+
+describe('AI Agents OMO settings (issue #346)', () => {
+  it('shows the effective configuration per role, the installed version pair and the saved-but-not-applied notice', async () => {
+    renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'GET /api/v1/omo-effective': () => json(EFFECTIVE),
+      'GET /api/v1/omo-settings': () => json(OMO_SAVED),
+    });
+    const section = await screen.findByRole('region', { name: 'OMO agent settings' });
+    // The effective table loads after the section mounts: wait for its data, not for the section.
+    expect(await within(section).findByText('anthropic/claude-sonnet')).toBeTruthy();
+    // Orchestrator, fixer, designer and explorer use the managed default; oracle is pinned by a role row.
+    expect(within(section).getAllByText('managed default', { exact: false })).toHaveLength(4);
+    expect(within(section).getByText('0.2')).toBeTruthy();
+    expect(within(section).getByText('context7, gh_grep, ast_grep')).toBeTruthy();
+    expect(within(section).getByText(/opencode 2\.5\.1, oh-my-opencode-slim 3\.0\.9/)).toBeTruthy();
+    expect(within(section).getByText(/Saved settings are pending/)).toBeTruthy();
+  });
+
+  it('shows an invalid settings file with its reason and resets it through an explicit DELETE', async () => {
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'GET /api/v1/omo-effective': () => json({ ...EFFECTIVE, roles: null, globals: null, problem: "operator settings key 'x' is not an allowed OMO setting", pending: null }),
+      'GET /api/v1/omo-settings': () => json({ settings: null, present: true, problem: "operator settings key 'x' is not an allowed OMO setting" }),
+      'DELETE /api/v1/omo-settings': () => json({ settings: {}, present: false, problem: null }),
+    });
+    const section = await screen.findByRole('region', { name: 'OMO agent settings' });
+    expect(await within(section).findByText(/stops the runtime from starting/)).toBeTruthy();
+    expect(within(section).getByText(/not an allowed OMO setting/)).toBeTruthy();
+    await userEvent.click(within(section).getByRole('button', { name: 'Reset settings file' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'DELETE /api/v1/omo-settings')).toBe(true));
+    expect(calls.filter((c) => c.key === 'DELETE /api/v1/omo-settings')).toHaveLength(1);
+  });
+
+  it('saves only allow-listed values, and the save is the only write', async () => {
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'GET /api/v1/omo-effective': () => json({ ...EFFECTIVE, pending: false }),
+      'GET /api/v1/omo-settings': () => json({ settings: {}, present: false, problem: null }),
+      'PUT /api/v1/omo-settings': () => json(OMO_SAVED),
+    });
+    const section = await screen.findByRole('region', { name: 'OMO agent settings' });
+    const oracleTemperature = within(section).getAllByRole('textbox', { name: 'Temperature' })[1];
+    await userEvent.type(oracleTemperature, '0.2');
+    await userEvent.click(within(section).getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/omo-settings')).toBe(true));
+    const put = calls.find((c) => c.key === 'PUT /api/v1/omo-settings')!;
+    // mockApi records the request body as its raw JSON text.
+    const body = JSON.parse(String(put.body)) as { settings: Record<string, unknown> };
+    expect(Object.keys(body.settings)).toEqual(['agents']);
+    expect(body.settings.agents).toEqual({ oracle: { temperature: 0.2 } });
+    // Each role carries only the per-role keys the editor offers: never a model, variant, prompt or permission.
+    for (const entry of Object.values(body.settings.agents as Record<string, Record<string, unknown>>)) {
+      expect(Object.keys(entry).every((key) => ['temperature', 'skills', 'mcps'].includes(key))).toBe(true);
+    }
+    expect(calls.some((c) => c.key === 'PUT /api/v1/roles/oracle')).toBe(false);
+  });
+});

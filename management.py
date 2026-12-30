@@ -628,7 +628,7 @@ def roles_digest(install_root: Path) -> str | None:
         rows = storage.read_role_models(storage.role_db_path(os.environ, install_root))
     except Exception:
         return None
-    return managed_runtime.roles_digest(rows)
+    return managed_runtime.served_roles_digest(install_root, rows)
 
 
 def _runtime_record(install_root: Path) -> dict | None:
@@ -4405,6 +4405,204 @@ def roles_clear(install_root: Path, role: str) -> dict:
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
     return roles_list(install_root)
+
+
+# ---------------------------------------------------------------- OMO operator settings (issue #346)
+
+def _operator_path(install_root: Path) -> Path:
+    import managed_runtime
+    import omo_config
+    return managed_runtime.runtime_base(install_root) / omo_config.OPERATOR_FILE
+
+
+def _operator_text(install_root: Path) -> str | None:
+    """The operator settings file as it is on disk: its text, or None when there is no file. Never validated here."""
+    path = _operator_path(install_root)
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise SettingsError('operator settings are not a regular file; reset them to remove it')
+    try:
+        return path.read_text(encoding='utf-8')
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SettingsError('operator settings cannot be read; reset them to replace the file') from exc
+
+
+def _read_operator_checked(install_root: Path) -> dict:
+    """The operator settings the runtime reads (omo_config.read_operator, the one reader), or SettingsError naming why."""
+    import managed_runtime
+    import omo_config
+    try:
+        return omo_config.read_operator(managed_runtime.runtime_base(install_root))
+    except omo_config.OperatorSettingsError as exc:
+        raise SettingsError(str(exc)) from exc
+
+
+def _write_operator(install_root: Path, document: dict | None) -> None:
+    """Replace or remove the operator settings file under the write gates. document None removes it (reset).
+
+    Order, as write_settings and the role gate: lifecycle.lock held refuses, a pending transition refuses, the
+    onboarding lock is taken without waiting (a concurrent save is busy, never a lost update). The document is validated
+    by omo_config before anything is written, so a refused value leaves the file as it was.
+    """
+    import lifecycle
+    import omo_config
+    if document is not None:
+        try:
+            document = omo_config.validate_operator(document)
+        except omo_config.OperatorSettingsError as exc:
+            raise SettingsError(str(exc)) from exc
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
+        raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    _refuse_transition_pending(install_root)
+    path = _operator_path(install_root)
+    try:
+        with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):
+            if document is None:
+                if path.is_symlink() or path.is_file():
+                    path.unlink()
+                return
+            _write_private(path, json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+    except lifecycle.LifecycleError as exc:
+        raise SettingsBusy('onboarding is running; retry later') from exc
+
+
+def operator_settings_read(install_root: Path) -> dict:
+    """GET the operator settings file: its values when valid, and the reason it is refused when it is not.
+
+    `problem` is set when the runtime refuses to start on this file (the reason, as serve would say it); the UI offers
+    an explicit reset from there. Read-only.
+    """
+    try:
+        text = _operator_text(install_root)
+    except SettingsError as exc:
+        return {'settings': None, 'present': True, 'problem': exc.detail}
+    if text is None:
+        return {'settings': {}, 'present': False, 'problem': None}
+    try:
+        settings = _read_operator_checked(install_root)
+    except SettingsError as exc:
+        return {'settings': None, 'present': True, 'problem': exc.detail}
+    return {'settings': settings, 'present': True, 'problem': None}
+
+
+def operator_settings_put(install_root: Path, document) -> dict:
+    """PUT the operator settings: validated by omo_config.validate_operator, then saved. Nothing is written on a refusal.
+
+    A save is pending until Apply restarts the runtime (roles_sha256 folds the file in; see pending_changes).
+    """
+    if not isinstance(document, dict):
+        raise SettingsError('operator settings must be a JSON object')
+    _write_operator(install_root, document)
+    return operator_settings_read(install_root)
+
+
+def operator_settings_reset(install_root: Path) -> dict:
+    """Remove the operator settings file (the explicit reset that makes an invalid file startable again)."""
+    _write_operator(install_root, None)
+    return operator_settings_read(install_root)
+
+
+def omo_effective(install_root: Path) -> dict:
+    """The effective OMO configuration per role, from the one generator (omo_config.generated_doc), plus the global
+    settings and the installed version pair. Read-only, and no secret is in it.
+
+    Each role: its model and variant (the stored row, or the managed default with no variant), where the model came
+    from, temperature, skills, and mcps (`ast_grep` included). `applied` is the operator settings the live runtime was
+    started with when the server record has its digest; `pending` is whether the saved file differs from that (the same
+    rule as pending.roles). An invalid file has no effective view: its reason is returned instead.
+    """
+    import agent_roles
+    import managed_runtime
+    import omo_config
+    import storage
+    try:
+        rows = storage.read_role_models(storage.role_db_path(os.environ, install_root))
+    except Exception:
+        rows = {}
+    default_model = managed_runtime._managed_default_model(install_root)
+    versions = _omo_versions(install_root)
+    catalog = _persisted_catalog(install_root)
+    try:
+        operator = _read_operator_checked(install_root)
+    except SettingsError as exc:
+        return {'roles': None, 'globals': None, 'default_model': default_model, 'versions': versions,
+                'problem': exc.detail, 'pending': None}
+    doc = omo_config.generated_doc(rows, operator, default_model)
+    roles = {}
+    for role in agent_roles.ROLES:
+        entry = doc['agents'][role]
+        row = rows.get(role)
+        if row is not None and row.get('model') is not None:
+            model = {'model': row['model'], 'variant': row.get('variant'), 'source': 'role'}
+        else:
+            model = {'model': default_model, 'variant': None, 'source': 'default' if default_model else 'none'}
+        roles[role] = {**model, 'temperature': entry.get('temperature'), 'skills': entry.get('skills'),
+                       'mcps': entry.get('mcps'),
+                       'catalog_warning': _catalog_warning(catalog, model['model'], model['variant'])}
+    # The operator's global settings, as the runtime will read them (omo_config's keys; the controller's own fixed
+    # enforcement is not an operator choice and is not listed here).
+    globals_ = {'disabled_hooks': operator.get('disabled_hooks', []),
+                'disabled_skills': operator.get('disabled_skills', []),
+                'questionTimeoutMs': operator.get('questionTimeoutMs')}
+    return {'roles': roles, 'globals': globals_, 'default_model': default_model, 'versions': versions,
+            'problem': None, 'pending': _operator_pending(install_root, operator)}
+
+
+def _persisted_catalog(install_root: Path) -> dict:
+    """The persisted model catalog ({(provider, model): metadata}), read-only. Empty when it is missing or unreadable."""
+    import storage
+    try:
+        return storage.read_model_catalog(install_root / 'state' / storage.DB_NAME)
+    except Exception:
+        return {}
+
+
+def _catalog_warning(catalog: dict, model, variant) -> str | None:
+    """A warning when a stored role's model is not in the catalog, or its variant is not one the model lists.
+
+    Never changes the stored role: the warning is shown and the row is kept as it is (the role write gate runs only on
+    a write). None when there is no stored model (the managed default) or the catalog is empty (not yet refreshed).
+    """
+    if model is None or not catalog:
+        return None
+    provider, _, model_id = model.partition('/')
+    entry = catalog.get((provider, model_id))
+    if entry is None:
+        return f'{model} is not in the model catalog; refresh the catalog or pick a known model'
+    if variant is not None and variant not in (entry.get('variants') or []):
+        return f'{model} does not list the reasoning variant {variant!r}; pick a supported one'
+    return None
+
+
+def _omo_versions(install_root: Path) -> dict:
+    """The installed version pair from runtime.lock.json (opencode and oh-my-opencode-slim). Never raises."""
+    import managed_runtime
+    try:
+        lock = managed_runtime.load_lock(install_root)
+    except Exception:
+        return {'opencode': None, 'oh-my-opencode-slim': None}
+    components = lock.get('components') or {}
+    return {name: (components.get(name) or {}).get('version') for name in ('opencode', 'oh-my-opencode-slim')}
+
+
+def _operator_pending(install_root: Path, operator: dict) -> bool | str:
+    """Whether the saved operator settings differ from what the live runtime was started with: True, False, or
+    'unknown' when no digest is recorded (the same rule as pending_changes)."""
+    import managed_runtime
+    record = _runtime_record(install_root)
+    if record is None:
+        return False
+    served = record.get('roles_sha256')
+    if not isinstance(served, str):
+        return 'unknown'
+    rows = {}
+    try:
+        import storage
+        rows = storage.read_role_models(storage.role_db_path(os.environ, install_root))
+    except Exception:
+        return 'unknown'
+    return served != managed_runtime.roles_digest(rows, operator)
 
 
 GITHUB_REQUIRED_SCOPES = frozenset({'repo', 'project', 'workflow'})

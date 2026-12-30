@@ -381,6 +381,22 @@ class RoleModelMatrixTests(_Base):
         self.assertTrue(orchestrator, 'the orchestrator ran')
         self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the setting sends no temperature')
 
+    def test_a_setting_saved_through_the_management_api_reaches_a_new_session_after_restart(self):
+        # Issue #346 (slice 3): the UI and API save through management.operator_settings_put, the same path an operator
+        # uses. The saved file is pending until the runtime restarts; the restarted runtime's new session uses it.
+        import management as mgmt
+        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        root = self.rt.base / 'mgmt-install'
+        root.mkdir(mode=0o700, exist_ok=True)
+        mgmt.operator_settings_put(root, {'agents': {'explorer': {'temperature': 0.7}}})
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'explorer': ('fixture/fixture-alt', 'low')})
+        explorer = self._child_request('explorer', 'MXU1')
+        self.assertEqual(explorer['temperature'], 0.7, 'the saved setting reaches the explorer request of a new session')
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the saved setting sends no temperature')
+
     def test_an_operator_skills_list_reaches_its_role_prompt(self):
         # Issue #346 slice 2: per-role skills from the operator settings are in that role's live system text.
         (self.rt.state / 'omo-settings.json').write_text(

@@ -790,7 +790,8 @@ def check_config_doc(doc, name: str) -> None:
         _fail(f'managed runtime requires update "disable" in {name}')
 
 
-def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None) -> dict:
+def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None,
+                operator: dict | None = None) -> dict:
     """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
 
     role_rows: the role rows the caller already read (serve passes the same rows it digests for roles_sha256).
@@ -820,11 +821,13 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
     _check_config(config_dir)
     rows = role_rows if role_rows is not None else _role_models(base_env, root)
     # OMO's generated config and append files (issue #346): the operator settings, the role rows and the controller's
-    # enforcement. Written at every start, so a hand edit of the managed config dir cannot survive.
+    # enforcement. Written at every start, so a hand edit of the managed config dir cannot survive. serve passes the
+    # operator settings it read once (the same object it digests); None reads the file here.
     omo = _omo_config()
     default_model = _managed_default_model(root)
     try:
-        omo.write(config_dir, rows, omo.read_operator(base), default_model)
+        settings = operator if operator is not None else omo.read_operator(base)
+        omo.write(config_dir, rows, settings, default_model)
     except omo.OperatorSettingsError as exc:
         _fail(f'operator settings refused: {exc}')
     inline = {
@@ -913,11 +916,43 @@ def _role_models(base_env, root: Path) -> dict:
     return storage.read_role_models(db)
 
 
-def roles_digest(rows) -> str | None:
-    """sha256 of the canonical JSON of the role rows the server was started with (None for no rows). Never raises."""
+def operator_now(root: Path = ROOT) -> dict | None:
+    """The operator settings on disk now ({} when there is no file), or None when the file is unreadable or invalid.
+
+    The same reader serve uses (omo_config.read_operator), so the digest and the generated config agree. Never raises.
+    """
+    omo = _omo_config()
+    try:
+        return omo.read_operator(runtime_base(Path(root)))
+    except (omo.OperatorSettingsError, ManagedRuntimeError):
+        return None
+
+
+def roles_digest(rows, operator: dict | None = None) -> str | None:
+    """sha256 of what the server was started with: the role rows and, when there are operator settings, those too.
+
+    None for no rows. With no operator settings the digest is the rows-only digest it always was, so an install with no
+    operator file shows no false pending. `operator` is the settings serve read (an empty or absent dict adds nothing).
+    Never raises.
+    """
     if rows is None:
         return None
-    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    document = {'operator': operator, 'rows': rows} if operator else rows
+    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def served_roles_digest(root: Path, rows) -> str | None:
+    """roles_digest over the rows and the operator file as they are on disk now (the web's and quota's comparison).
+
+    None when there are no rows, or when the operator file is unreadable: a file that cannot be read cannot say what a
+    server would be started with, so the caller reports unknown rather than guessing. Never raises.
+    """
+    if rows is None:
+        return None
+    operator = operator_now(root)
+    if operator is None:
+        return None
+    return roles_digest(rows, operator)
 
 
 def providers_digest(root: Path = ROOT) -> str | None:
@@ -1028,7 +1063,14 @@ def serve(root: Path = ROOT) -> int:
     # NB7: one read of the role rows. The server is configured from these rows and roles_sha256 digests the same rows,
     # so the digest describes what this server was started with. An unreadable database fails here, as before.
     role_rows = _role_models(os.environ, root)
-    env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows)
+    # The operator settings are read once too (issue #346 digest): the same object configures the server and is folded
+    # into roles_sha256, so a saved setting is pending until the runtime restarts (see roles_digest).
+    omo = _omo_config()
+    try:
+        operator = omo.read_operator(base)
+    except omo.OperatorSettingsError as exc:
+        _fail(f'operator settings refused: {exc}')
+    env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows, operator=operator)
     # providers_sha256: the managed opencode.json as it is before the server starts. The server reads it at start and
     # on each reload, so the web service compares this digest with the file now to report pending provider changes.
     providers_sha256 = providers_digest(root)
@@ -1082,7 +1124,7 @@ def serve(root: Path = ROOT) -> int:
                 _fail(f'cannot read the start time of managed server pid {child.pid}')
             # roles_sha256: the role rows this server was started with (the same read as above); the web service
             # compares it with the current database to report pending role changes (issue #119).
-            roles_sha256 = roles_digest(role_rows)
+            roles_sha256 = roles_digest(role_rows, operator)
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useModels, useProviders, useRoles, useSession, useStatus } from '../api/queries';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { RoleSelector, type RoleName } from '../components/RoleSelector';
+import { OmoSettingsSection } from '../components/OmoSettingsSection';
 import { scopedModels } from '../components/modelUtils';
 import { PageHeader } from '../components/PageLayout';
 import classes from '../theme/console.module.css';
@@ -62,6 +63,8 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
           ))}
         </Stack>
       )}
+
+      {rolesPending ? null : <OmoSettingsSection csrfToken={csrfToken} />}
     </Stack>
   );
 }

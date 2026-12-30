@@ -701,6 +701,46 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertNotEqual(digest, mr.roles_digest(changed))
         self.assertIsNone(mr.roles_digest(None))
 
+    def _write_operator(self, text: str):
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.state / oc.OPERATOR_FILE).write_text(text, encoding='utf-8')
+
+    def test_no_operator_file_keeps_the_rows_only_digest_so_an_upgrade_shows_no_pending(self):
+        # Issue #346 digest fold: with no operator settings, roles_sha256 is exactly the value it was before the fold.
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        self.assertFalse((self.state / oc.OPERATOR_FILE).exists())
+        self.assertEqual(mr.served_roles_digest(self.root, rows), mr.roles_digest(rows))
+        self.assertEqual(mr.roles_digest(rows, {}), mr.roles_digest(rows))
+        self.assertEqual(mr.roles_digest(rows, None), mr.roles_digest(rows))
+
+    def test_a_saved_operator_setting_changes_the_digest_and_is_pending_until_restart(self):
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        before = mr.roles_digest(rows)
+        operator = {'agents': {'oracle': {'temperature': 0.2}}}
+        self.assertNotEqual(mr.roles_digest(rows, operator), before)
+        # The file on disk is what the web and quota compare with the digest serve wrote.
+        self._write_operator(json.dumps(operator))
+        self.assertEqual(mr.served_roles_digest(self.root, rows), mr.roles_digest(rows, operator))
+        self.assertNotEqual(mr.served_roles_digest(self.root, rows), before)
+
+    def test_an_unreadable_operator_file_is_unknown_never_a_clean_digest(self):
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        self._write_operator('{"not_allowed": true}')
+        self.assertIsNone(mr.served_roles_digest(self.root, rows))
+        self.assertIsNone(mr.operator_now(self.root))
+
+    def test_serve_refuses_an_invalid_operator_file_before_it_starts_anything(self):
+        self._write_operator('{"agents": {"orchestrator": {"model": "x/y"}}}')
+        rows = {}
+        with mock.patch.object(mr, 'load_lock', return_value={'components': {}}), \
+                mock.patch.object(mr, '_verify_all', return_value=None), \
+                mock.patch.object(mr, '_read_secret', return_value='pw'), \
+                mock.patch.object(mr, '_role_models', return_value=rows), \
+                mock.patch.object(mr.subprocess, 'Popen') as popen:
+            with self.assertRaisesRegex(mr.ManagedRuntimeError, 'operator settings refused'):
+                mr.serve(self.root)
+        popen.assert_not_called()
+
     def test_serve_reads_the_role_rows_once_and_hands_those_rows_to_the_env(self):
         # NB7: serve reads the rows once and passes that same object to managed_env (the agents) and to the digest.
         # Everything before the read and everything after managed_env is stubbed; nothing starts a process.

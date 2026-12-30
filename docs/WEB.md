@@ -279,6 +279,27 @@ A stored model that is no longer in the catalog is shown with a warning and kept
 choose another model. **Use runtime default** removes the role's setting (`DELETE /api/v1/roles/{role}`). Changes take
 effect after Apply, the same as other pending changes. The page sets no default model.
 
+**OMO agent settings (issue #346)** is a section below the roles. It shows the effective configuration of each role, as
+the runtime generates it (`omo_config.generated_doc`, the same generator the runtime writes from): the role's model and
+variant, whether the model is the role's own or the managed default, temperature, skills and MCP servers (the
+controller's `ast_grep` is always listed). Below the table, the installed version pair from `runtime.lock.json`
+(opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks, disabled skills and
+the question timeout) and an editor for the allow-listed values: per-role temperature, skills and MCP servers, and those
+globals. The editor never offers a model, variant, prompt or permission; those stay with the role rows.
+
+- A saved change is pending until Apply restarts the runtime, the same as a role change. The page shows the pending
+  notice while the saved file differs from what the live runtime started with.
+- The server is the only validator (`omo_config.validate_operator`). A refused value is shown with its reason and
+  nothing is written. A refusal is `invalid_settings` (422).
+- A stored role model or variant that is no longer in the catalog is shown with a warning on its row. The stored row is
+  never changed by the warning.
+- An invalid or unreadable `state/runtime/omo-settings.json` stops the runtime from starting. The section shows the
+  reason and hides the editor. **Reset settings file** removes the file (an explicit `DELETE`); then the editor returns
+  and a save writes the new values.
+
+Writes take the same gates as a role write: a version transition pending (`409 busy`), a held `lifecycle.lock` or the
+onboarding lock (`409 busy`), and an atomic private (0600) write, so concurrent saves never leave a partial file.
+
 ### Sessions and session detail
 
 **Sessions** (`/sessions`) lists the agent sessions of the configured projects, read from the AI runtime. Each row shows
@@ -597,6 +618,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
 | Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until` (epoch seconds, integers; `since` is a bound, sent to journalctl only on a batch with no cursor), `older`, `after`, `limit` ≤500; always newest first, with `older` (the oldest row the walk examined, page back) and `newest` (the newest row examined, the `after` cursor for a live tail); `severity` is applied in Python: the `LEVEL` word in the message (`CRITICAL`, `ERROR`, ...) wins, else journald `PRIORITY`, because units write plain stdout (an `ERROR` line is stored at `PRIORITY=6`); it filters over a bounded walk of up to 5 journalctl batches of at least 200 rows, within one 12 s deadline (each journalctl call at most 10 s); if the deadline passes after a good batch the rows read so far are returned with `truncated: true`; `GET troubleshooting` gives its logs section the time left of its 12 s budget (the budget bounds section starts and the journal/runtime calls, not each unit-state read); `available: false` when journalctl is missing, times out before any batch succeeds, or is unreadable) |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
+| OMO agent settings (issue #346) | `GET omo-settings` (the saved operator file, or its `problem`), `PUT omo-settings` (body `{settings}`, validated by `omo_config`; a refusal is 422 `invalid_settings` and writes nothing), `DELETE omo-settings` (explicit reset: removes the file), `GET omo-effective` (per role: model, variant and its source, temperature, skills, mcps; global settings; `versions`; `pending`; no secrets). Writes need CSRF and take the role write gates (409 `busy`). |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |
