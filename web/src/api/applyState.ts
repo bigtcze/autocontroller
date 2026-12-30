@@ -179,7 +179,13 @@ export function useApplyIntent(): ApplyIntent {
   return intent.data;
 }
 
-export type ApplyRecord = { status: 'applying' | 'applied' | 'failed'; message: string; at: string | number };
+export type ApplyRecord = {
+  status: 'applying' | 'applied' | 'failed';
+  message: string;
+  at: string | number;
+  /** The services a finished Apply restarted; absent in other records. */
+  restarted?: unknown[];
+};
 
 /** The apply record of a status snapshot, or null. A record that is not well formed reads as null. */
 export function applyRecord(status: StatusResponse): ApplyRecord | null {
@@ -187,12 +193,12 @@ export function applyRecord(status: StatusResponse): ApplyRecord | null {
   if (typeof record !== 'object' || record === null) {
     return null;
   }
-  const { status: state, message, at } = record as Record<string, unknown>;
+  const { status: state, message, at, restarted } = record as Record<string, unknown>;
   if ((state !== 'applying' && state !== 'applied' && state !== 'failed') || typeof message !== 'string'
     || (typeof at !== 'string' && typeof at !== 'number')) {
     return null;
   }
-  return { status: state, message, at };
+  return { status: state, message, at, restarted: Array.isArray(restarted) ? restarted : undefined };
 }
 
 /** Identity of a record: its `at` changes with every apply. */
@@ -369,6 +375,11 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
   if (controllerUnit !== 'inactive') required.push('controller');
   if (runtimeUnit !== 'inactive') required.push('runtime');
   if (controllerUnit !== 'inactive') required.push('engram');
+  // A finished Apply is waited for only as far as it restarted services (Engram runs under the controller). A stopped
+  // controller is not started by Apply, whatever its unit says. A running unit is a newer Apply than this record.
+  const restarted = applied && !running ? record?.restarted : undefined;
+  const awaited = restarted === undefined ? required
+    : required.filter((service) => restarted.includes(service === 'engram' ? 'controller' : service));
 
   const controller = status.controller as { running?: unknown; health?: unknown };
   const runtime = status.runtime as { live?: unknown; health?: unknown };
@@ -377,12 +388,12 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
     runtime: runtime.live === true && runtime.health === 'healthy',
     engram: engram === 'healthy',
   };
-  const notReady = required.filter((service) => !ready[service]);
+  const notReady = awaited.filter((service) => !ready[service]);
   if (notReady.length === 0) {
     // A restart still running is not readiness: a new restart (its unit runs before its record is written), or an
     // `applying` record with nothing required (the controller and the runtime both inactive). The list is empty, so
     // the bar names no service for it.
-    const restarting = newRestart || (applying && required.length === 0);
+    const restarting = newRestart || (applying && awaited.length === 0);
     return restarting ? { kind: 'starting', notReady } : { kind: 'ready' };
   }
   const observedNotReady = notReady.filter((service) => !(service === 'engram' && engram === 'unknown'));
@@ -392,7 +403,7 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
     return wait === 'pending' ? { kind: 'starting', notReady } : late();
   }
   // applied: a failed required unit or Engram after the apply is a failure.
-  const failedUnits = required.filter((service) => service === 'controller' ? controllerUnit === 'failed'
+  const failedUnits = awaited.filter((service) => service === 'controller' ? controllerUnit === 'failed'
     : service === 'runtime' ? runtimeUnit === 'failed' : engram === 'failed');
   if (failedUnits.length > 0 && wait === 'pending') {
     return { kind: 'failed', notReady: observedNotReady, failed: failedUnits };

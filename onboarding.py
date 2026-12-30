@@ -773,11 +773,13 @@ APPLY_RECORD = 'apply.json'
 APPLY_SCHEMA = 1
 
 
-def _write_apply(state_dir: Path, status: str, message: str, at: float):
+def _write_apply(state_dir: Path, status: str, message: str, at: float, restarted: list[str] | None = None):
     """state/apply.json, atomically, 0600. The web status route reads this record; nothing else writes it."""
     import management
-    text = json.dumps({'schema': APPLY_SCHEMA, 'status': status, 'message': message, 'at': at},
-                      sort_keys=True) + '\n'
+    record = {'schema': APPLY_SCHEMA, 'status': status, 'message': message, 'at': at}
+    if restarted is not None:
+        record['restarted'] = restarted  # the web waits only for these (#288)
+    text = json.dumps(record, sort_keys=True) + '\n'
     management._write_private(state_dir / APPLY_RECORD, text)
 
 
@@ -808,8 +810,8 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
             lifecycle.refuse_while_transition_pending(ROOT, 'apply')
             _write_apply(state_dir, 'applying', 'applying', clock())
             began = True
-            message = _apply_under_lock(health_seconds=health_seconds, sleep=sleep, clock=clock)
-            _write_apply(state_dir, 'applied', message, clock())
+            message, restarted = _apply_under_lock(health_seconds=health_seconds, sleep=sleep, clock=clock)
+            _write_apply(state_dir, 'applied', message, clock(), restarted)
     except BaseException as exc:
         if began:
             try:
@@ -820,15 +822,18 @@ def apply_action(*, yes=False, environ=None, ask=input, clock=time.time, sleep=t
     return message
 
 
-def _apply_under_lock(*, health_seconds, sleep, clock) -> str:
+def _apply_under_lock(*, health_seconds, sleep, clock) -> tuple[str, list[str]]:
+    """The outcome message and the services this apply restarted (controller, runtime)."""
     running = lifecycle.controller_running(ROOT) or lifecycle.controller_lock_held(ROOT)
     if not running:
         runtime = lifecycle.unit_state(lifecycle.RUNTIME_UNIT)
         if runtime['ActiveState'] == 'active':
             if lifecycle.systemctl('restart', unit=lifecycle.RUNTIME_UNIT) != 0:
                 raise lifecycle.LifecycleError('restarting the runtime service failed; nothing else changed')
-            return 'runtime restarted to reload roles; the controller is not running, so config applies at its next start'
-        return 'the controller is not running and the runtime is inactive; config applies at the next start'
+            return ('runtime restarted to reload roles; the controller is not running, so config applies at its next '
+                    'start (`autocontroller start`)'), ['runtime']
+        return ('the controller is not running and the runtime is inactive; config applies at the next start '
+                '(`autocontroller start`)'), []
     reasons = []
     lifecycle._stop_after_drain(ROOT, None, sleep, clock)  # #338: no drain, the controller is stopped at once
     if not lifecycle.verified(ROOT, active=True, health_seconds=health_seconds, sleep=sleep, clock=clock,
@@ -837,7 +842,7 @@ def _apply_under_lock(*, health_seconds, sleep, clock) -> str:
         raise lifecycle.LifecycleError('apply restarted the services but they are not healthy: '
                                        + ('; '.join(reasons) or 'health check failed')
                                        + '; the services were stopped; inspect before retrying')
-    return 'controller stopped, restarted and verified; config and roles applied'
+    return 'controller stopped, restarted and verified; config and roles applied', ['controller', 'runtime']
 
 
 def project_status_action(project, *, doctor=False):

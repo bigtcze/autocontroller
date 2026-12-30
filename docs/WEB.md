@@ -834,7 +834,10 @@ a recent record past that (up to 1 h), and nothing otherwise. The web never deci
 
 - **Starting** (`applying` with the apply unit running or unknown and `pending`; or `applied` with `pending`, until every
   service is ready): the bar names the required services not yet positively ready (the controller, the runtime, Engram).
-  A required unit or Engram reporting `failed` is shown instead of waiting (see **Failed** below).
+  A required unit or Engram reporting `failed` is shown instead of waiting (see **Failed** below). After `applied`, only
+  the services that Apply restarted are required (`restarted` in the record): with a stopped controller it starts neither
+  the controller nor Engram, so the bar shows the recorded outcome instead. A running apply unit that has not written
+  `applying` yet (it waits for the lifecycle lock) has no time limit.
 - **Not ready** (`expired`, or a past-bound record): `Not ready: {{services}}.` names only the services observed not
   ready. It does not say a later problem came from Apply, and it offers **Read status again**, which re-reads status and
   Engram. It yields to a line with its own action: a saved change, a failed or interrupted apply, or no outcome. An apply
@@ -868,8 +871,8 @@ a changed filter, page or session id shows its own loader, never the previous ke
 Expected downtime during a restart: Overview shows **Engram memory is starting after Apply** in place of Engram's
 problems while Engram is starting. Its problems return as the red alert only for a real failure or past the wait. The
 Sessions and session detail pages show "Live updates paused" while the AI runtime is unreachable, and they say so
-rather than an empty list. That notice is accurate during a restart, so it stays. The same check reads the cached
-status only and never fetches, so it is safe before sign-in.
+rather than an empty list. That notice is accurate during a restart, so it stays. The check for whether a restart is
+in progress reads the cached status only and never fetches, so it is safe before sign-in.
 
 A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the
 apply is idle, done or running; on other views, such as an interrupted or failed one, it stays. A 409 `busy` is returned
@@ -890,8 +893,8 @@ the lock free, so Apply can be retried.
   cannot be decided, the controller counts as running.
 - **Controller not running:** no process holds `state/controller.lock`. If the runtime is active it is restarted to
   reload roles; the controller is not started, and config applies at its next start.
-- **Record:** `state/apply.json` (`schema`, `status` = `applying` | `applied` | `failed`, `message`, `at`), 0600, written
-  atomically. `GET status` returns it.
+- **Record:** `state/apply.json` (`schema`, `status` = `applying` | `applied` | `failed`, `message`, `at`; an `applied`
+  record also has `restarted`, the services this Apply restarted), 0600, written atomically. `GET status` returns it.
 
 Tests cover the operation with patched lifecycle calls (running, stopped, failed health, a refused stop) and the HTTP
 launch with a fake `systemd-run` (argv, 409, 503). They do not run against systemd.

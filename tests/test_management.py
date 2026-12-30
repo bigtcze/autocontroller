@@ -1107,11 +1107,13 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertIsInstance(message, str)
         self.assertIn('restarted and verified', message)
         self.assertIn(('verified', True), self.calls)
-        self.assertEqual(_json.loads(self.record.read_text(encoding='utf-8'))['status'], 'applied')
+        record = _json.loads(self.record.read_text(encoding='utf-8'))
+        self.assertEqual((record['status'], record['restarted']), ('applied', ['controller', 'runtime']))
 
     def test_stopped_controller_restarts_only_an_active_runtime(self):
         message = self.run_apply(running=False, runtime_active=True)
         self.assertIn('config applies at its next start', message)
+        self.assertEqual(json.loads(self.record.read_text(encoding='utf-8'))['restarted'], ['runtime'])
         restarts = [c for c in self.calls if c[0] == 'systemctl' and c[1] == ('restart',)]
         self.assertEqual(len(restarts), 1)
         self.assertEqual(restarts[0][2], 'autocontroller-runtime.service')
@@ -1293,8 +1295,9 @@ class ApplyOperationTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.record.stat().st_mode), 0o600)
         import json as _json
         doc = _json.loads(self.record.read_text(encoding='utf-8'))
-        self.assertEqual(set(doc), {'schema', 'status', 'message', 'at'})
+        self.assertEqual(set(doc), {'schema', 'status', 'message', 'at', 'restarted'})
         self.assertEqual(doc['schema'], 1)
+        self.assertEqual(doc['restarted'], [], 'a stopped controller and an inactive runtime: nothing was restarted')
 
 
 

@@ -92,4 +92,20 @@ describe('useRestartWait keeps the waiting line until the falling-edge recheck s
     await act(async () => { answerLate(); });
     await waitFor(() => expect(result.current.data).toBe('rows'));
   });
+
+  it('ends at once, with no extra read, when the failure is no longer a startup one', async () => {
+    const client = new QueryClient();
+    client.setQueryData(['status'], RESTARTING);
+    let rechecks = 0;
+    const { result, rerender } = renderHook(
+      ({ code }: { code: string | null }) => useRestartWait(code, () => { rechecks += 1; }),
+      { wrapper: wrapperFor(client), initialProps: { code: 'runtime_unavailable' as string | null } },
+    );
+    expect(result.current).toBe(true);
+
+    // The read succeeded, or it now fails for an unrelated reason: there is nothing left to wait for.
+    await act(async () => { rerender({ code: null }); });
+    expect(result.current).toBe(false);
+    expect(rechecks).toBe(0);
+  });
 });

@@ -63,9 +63,12 @@ export function useRestartWait(code: string | null, onRetry?: () => Promise<unkn
   const [previous, setPrevious] = useState(waiting);
   const [settling, setSettling] = useState(false);
   // State adjusted during render (not in an effect), so the paint that drops the wait still shows the waiting line.
+  // With no startup code left (the read succeeded, or failed for another reason) there is nothing to settle.
   if (previous !== waiting) {
     setPrevious(waiting);
-    setSettling(previous);
+    setSettling(previous && code !== null);
+  } else if (settling && code === null) {
+    setSettling(false);
   }
   const recheckRef = useRef(onRetry);
   recheckRef.current = onRetry;
@@ -87,7 +90,7 @@ export function useRestartWait(code: string | null, onRetry?: () => Promise<unkn
       current = false;
     };
   }, [settling]);
-  return waiting || settling;
+  return waiting || (settling && code !== null);
 }
 
 /** The startup wait for a read's error: a runtime or memory 503 that clears once the service is ready. */
@@ -102,7 +105,9 @@ export function useStartupWait(error: unknown, onRetry?: () => Promise<unknown> 
  * and re-reads by itself (useStartupWait). Any other error, a failed Apply, or a restart past its bound shows the normal
  * alert, unchanged.
  */
-export function ErrorState({ error, onRetry, title }: { error: unknown; onRetry?: () => void; title?: string }) {
+export function ErrorState({ error, onRetry, title }: {
+  error: unknown; onRetry?: () => Promise<unknown> | void; title?: string;
+}) {
   const { t } = useTranslation();
   const waiting = useStartupWait(error, onRetry);
 
@@ -123,7 +128,7 @@ export function ErrorState({ error, onRetry, title }: { error: unknown; onRetry?
       <Stack gap="xs" align="flex-start">
         <Text size="sm">{errorText(error, t)}</Text>
         {onRetry && (
-          <Button size="xs" variant="default" onClick={onRetry}>
+          <Button size="xs" variant="default" onClick={() => void onRetry()}>
             {t('action.retry')}
           </Button>
         )}

@@ -116,36 +116,23 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   // Services that were not ready after an Apply are ready now, or the wait ended (a recovery, or the record aged out):
   // refresh every query, so the views that were waiting load by themselves, without a Retry or a reload.
   const startup = startupView(snapshot, engramState, intent.settled);
-  // The wait ends in recovery (ready), in a not-ready line, or in a failure: refresh every query, so the views
-  // that were waiting load without a Retry. A new Apply starting is not a recovery, so it does not refresh.
-  // An errored or missing status read is neither a recovery nor the end of a wait.
-  const startupKind = startup.kind;
+  // Refresh every query when a wait ends (in ready, not ready or a failure) and when a not-ready or failed state
+  // clears, so the views that were waiting load without a Retry. A new Apply starting is not a recovery, and an errored
+  // or missing status read is neither.
   const statusKnown = snapshot !== undefined;
-  const wasRestarting = useRef(false);
+  const phase = startup.kind === 'starting' ? 'waiting'
+    : view.kind === 'failed' || startup.kind === 'failed' || startup.kind === 'notReady' ? 'stuck' : 'clear';
+  const lastPhase = useRef<'waiting' | 'stuck' | 'clear'>('clear');
   useEffect(() => {
     if (!statusKnown) {
       return;
     }
-    if (startupKind === 'starting') {
-      wasRestarting.current = true;
-    } else if (wasRestarting.current) {
-      wasRestarting.current = false;
+    const before = lastPhase.current;
+    lastPhase.current = phase;
+    if (before !== phase && (before === 'waiting' || phase === 'clear')) {
       void queryClient.invalidateQueries();
     }
-  }, [statusKnown, startupKind, queryClient]);
-  const failedKind = view.kind === 'failed' ? 'failed' : 'none';
-  const recoveredFromFailure = useRef(false);
-  useEffect(() => {
-    if (!statusKnown) {
-      return;
-    }
-    if (failedKind === 'failed' || startupKind === 'failed' || startupKind === 'notReady') {
-      recoveredFromFailure.current = true;
-    } else if (recoveredFromFailure.current && failedKind === 'none' && startupKind !== 'starting') {
-      recoveredFromFailure.current = false;
-      void queryClient.invalidateQueries();
-    }
-  }, [statusKnown, failedKind, startupKind, queryClient]);
+  }, [statusKnown, phase, queryClient]);
   // The applied record whose services are all ready is latched for this session: it never waits or polls again.
   const settledKey = settledRecordKey(snapshot, engramState);
   useEffect(() => {

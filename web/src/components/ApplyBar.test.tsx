@@ -475,12 +475,10 @@ function restarting(options: {
   wait?: 'pending' | 'expired' | null;
   controller?: Record<string, unknown>;
   runtime?: Record<string, unknown>;
-  drain?: boolean;
 } = {}) {
   return status({
     controller: options.controller ?? { running: false, health: 'unknown', unit: { state: 'activating' } },
     runtime: options.runtime ?? { live: false, health: 'unknown', unit: { state: 'activating' } },
-    drain: { requested: options.drain ?? false },
     apply: {
       record: options.record ?? { status: 'applying', message: 'applying', at: 't1' },
       unit: { state: options.unit ?? 'activating' },
@@ -610,23 +608,8 @@ describe('restart edge cases (#288)', () => {
     renderApp(<App />, '/projects');
     expect(await screen.findByText(/outcome is not recorded/)).toBeTruthy();
     expect(screen.queryByText(/Services are starting/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Apply all pending changes' })).toBeTruthy();
-  });
-
-  it('a killed apply (record applying, unit inactive, services healthy) keeps the interrupted Retry path', async () => {
-    mockApi({
-      ...SIGNED_IN,
-      'GET /api/v1/status': () => json(status({
-        ...HEALTHY_SERVICES,
-        pending: { config: true, roles: false, providers: false },
-        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'inactive' }, wait: 'pending' },
-      })),
-      'GET /api/v1/engram': () => json(HEALTHY_ENGRAM),
-    });
-    renderApp(<App />, '/projects');
-    expect(await screen.findByText(/outcome is not recorded/)).toBeTruthy();
-    expect(screen.queryByText(/Services are starting/)).toBeNull();
     expect(screen.queryByText(/Not ready:/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Apply all pending changes' })).toBeTruthy();
   });
 
   it('a unit that is failed before a new apply starts is not reported as a failure after Apply', async () => {
@@ -726,7 +709,7 @@ describe('restart edge cases: Overview and Engram (#288)', () => {
     expect(screen.queryByText('Engram is starting')).toBeNull();
   });
 
-  it('Overview keeps the red Engram problems alert for a real failure, even during a restart', async () => {
+  it('Overview keeps the red Engram problems alert for a real failure past the wait', async () => {
     mockApi({
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive', wait: 'expired' })),
@@ -943,6 +926,36 @@ describe('an errored status read is not the end of a wait (#288)', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Read status again' }));
     await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/settings').length).toBeGreaterThan(before), { timeout: 8000 });
   }, 20000);
+});
+
+describe('Retry Apply with a stopped controller (#288)', () => {
+  it('shows the recorded outcome, not a start failure of a controller Apply never starts', async () => {
+    const message = 'the controller is not running and the runtime is inactive; config applies at the next start (`autocontroller start`)';
+    let launched = false;
+    const stopped = {
+      controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+      runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+    };
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        ...stopped,
+        pending: { config: !launched, roles: false, providers: false },
+        apply: launched
+          ? { record: { status: 'applied', message, at: 't2', restarted: [] }, unit: { state: 'inactive' }, wait: 'pending' }
+          : { record: { status: 'failed', message: 'not healthy', at: 't1' }, unit: { state: 'inactive' } },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+      'POST /api/v1/apply': () => {
+        launched = true;
+        return json({ started: true, unit: 'autocontroller-apply' });
+      },
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry Apply' }));
+    expect(await screen.findByText(/Applied\. the controller is not running/)).toBeTruthy();
+    expect(screen.queryByText(/failed to start after Apply/)).toBeNull();
+  });
 });
 
 describe('startup failure copy names only the services (#288)', () => {

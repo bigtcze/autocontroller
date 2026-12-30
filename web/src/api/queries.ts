@@ -202,16 +202,16 @@ export function useStatus(options: {
 }
 
 export function useProjects(options: { refetchInterval?: number | false } = {}) {
-  return useHeld(useQuery({
+  return useQuery({
     queryKey: queryKeys.projects,
     queryFn: ({ signal }) => unwrap<ProjectsResponse>(api.GET('/api/v1/projects', { signal })),
     refetchInterval: options.refetchInterval ?? false,
     retry: 1,
-  }), queryKeys.projects);
+  });
 }
 
 /**
- * Engram is not part of the status snapshot, so it always polls: every POLL_MS, or every LIVE_POLL_MS while an Apply
+ * Engram is not part of the status snapshot, so it polls while enabled: every POLL_MS, or every LIVE_POLL_MS while an Apply
  * restart is in progress, so Engram readiness shows promptly after Apply (#288).
  */
 export function useEngram(options: { enabled?: boolean } = {}) {
@@ -468,11 +468,11 @@ export function useDiscoverModels(providerId: string, csrfToken: string | null) 
 // runtime. A catalog write also changes the provider list (model ids), so it refetches both.
 
 export function useModels() {
-  return useHeld(useQuery({
+  return useQuery({
     queryKey: queryKeys.models,
     queryFn: ({ signal }) => unwrap<ModelsResponse>(api.GET('/api/v1/models', { signal })),
     retry: false,
-  }), queryKeys.models);
+  });
 }
 
 export function useRefreshModels(csrfToken: string | null) {
@@ -578,11 +578,11 @@ export function useSaveProviderConfig(csrfToken: string | null) {
 
 /** MCP list: the managed servers with runtime status. A runtime that is down still lists the config (runtime_error). */
 export function useMcp() {
-  return useHeld(useQuery({
+  return useQuery({
     queryKey: queryKeys.mcp,
     queryFn: ({ signal }) => unwrap<McpListResponse>(api.GET('/api/v1/mcp', { signal })),
     retry: false,
-  }), queryKeys.mcp);
+  });
 }
 
 function invalidateMcp(queryClient: QueryClient) {

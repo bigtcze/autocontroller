@@ -437,3 +437,27 @@ describe('settled latch and Engram gate (#288)', () => {
     expect(restartRelevant(pendingAgain, false, null)).toBe(true);
   });
 });
+
+describe('a finished Apply is waited for only as far as it restarted services (#288)', () => {
+  const after = (restarted: string[] | undefined, unit = 'inactive') => status({
+    controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+    runtime: { live: false, health: 'unknown', unit: { state: 'failed' } },
+    apply: {
+      record: { status: 'applied', message: 'the controller is not running and the runtime is inactive; config applies at the next start (`autocontroller start`)', at: 't2', restarted },
+      unit: { state: unit },
+      wait: 'pending',
+    },
+  });
+
+  it('nothing restarted: a failed controller is not a start failure of this Apply', () => {
+    expect(startupView(after([]), 'other')).toEqual({ kind: 'ready' });
+  });
+
+  it('only the runtime restarted: the controller and Engram are not waited for', () => {
+    expect(startupView(after(['runtime']), 'other')).toEqual({ kind: 'failed', notReady: ['runtime'], failed: ['runtime'] });
+  });
+
+  it('an older record does not narrow a newer Apply that is running', () => {
+    expect(startupView(after([], 'activating'), 'other').kind).toBe('starting');
+  });
+});
