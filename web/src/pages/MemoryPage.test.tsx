@@ -380,3 +380,45 @@ describe('a killed apply and an unrelated 503 are not waited for (#288 review A)
     expect(screen.queryByText(/The memory store is starting after Apply/)).toBeNull();
   }, 15000);
 });
+
+describe('a held startup error belongs to its own query key (#288 review B, item 3)', () => {
+  it('after a filter change, the new key loads and shows no error from the previous key', async () => {
+    let filtered = false;
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    memoryRoutes({
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: false }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+      'GET /api/v1/engram': () => json({ state: 'starting', problems: [], notes: [], evidence: 'current' }),
+      'GET /api/v1/status': () => json({
+        version: '1.2.3',
+        controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'activating' } },
+        web: { unit: { state: 'active' } },
+        drain: { requested: false },
+        pending: { config: false, roles: false, providers: false },
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't-key' }, unit: { state: 'activating' }, wait: 'pending' },
+        projects: {},
+      }),
+      'GET /api/v1/memory': async () => {
+        // Only the first (unfiltered) key answers 503; the filtered key's request is held open.
+        if (!filtered) {
+          return apiError(503, 'memory_unavailable');
+        }
+        await slow;
+        return json({ items: [], total: 0, page: 1, page_size: 25 });
+      },
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByText(/The memory store is starting after Apply/, {}, { timeout: 5000 })).toBeTruthy();
+    filtered = true;
+    await pickOption(screen.getByRole('combobox', { name: 'Status' }), 'Confirmed');
+    // The new key is loading: its loader shows, and the previous key's startup error does not.
+    await waitFor(() => expect(screen.queryByText(/The memory store is starting after Apply/)).toBeNull(), { timeout: 5000 });
+    release();
+  }, 20000);
+});

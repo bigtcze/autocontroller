@@ -239,8 +239,9 @@ describe('startupView (#288 review)', () => {
   });
 
   it('a unit that was failed before a new apply starts is not a failure while that apply runs', () => {
+    // A just-written `applying` record is inside its wait (the server reports `pending`), as in the real flow.
     const view = startupView(restart({
-      record: { ...RECENT, status: 'applying' }, unit: 'activating',
+      record: { ...RECENT, status: 'applying' }, unit: 'activating', wait: 'pending',
       controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
     }), 'unknown');
     expect(view.kind).toBe('starting');

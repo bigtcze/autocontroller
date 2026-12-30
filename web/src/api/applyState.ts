@@ -325,15 +325,18 @@ export function engramObservation(query: { isSuccess: boolean; data?: { state: s
 /**
  * Where the services stand after an Apply, from one status snapshot and the Engram observation. Pure.
  *
- * - Only a record this apply wrote can govern it: the record must be `applying` (the apply is in progress), or `applied`
- *   with a recent wait. An old `expired` record under a new running apply does not make it a timeout (`applying` wins).
- * - `ready` needs positive evidence for every required service. A service never observed is not ready, and an
- *   unknown Engram is not ready.
- * - `notReady` lists only services not observed ready. It is never filled with ready services.
- * - `failed` is attributed only once the apply has finished (the record is no longer `applying`): a unit that was
- *   failed before this apply started is not a failure of it. A failed service is shown when the apply is finished.
- * - `timedOut` needs the server's `expired` bound, a not-ready service, and an apply that is not still running.
- * - Anything else during the wait is `starting`, with the not-ready list, and `waitingWork` when a drain is requested.
+ * - The apply's own record governs. `applying` is in progress while its wait is `pending`; past its wait it is over the
+ *   bound (`timedOut`, or `idle` when nothing observed is not ready). An `applied` record governs only inside its wait.
+ * - A running unit whose record is not this apply's (an old record, or none yet) waits only inside the server's window
+ *   (`wait` not null). Past it, the record says nothing about this apply, so it is `idle`.
+ * - `ready` needs positive evidence for every required service. A service never observed is not ready, and an unknown
+ *   Engram is not ready.
+ * - `failed` is attributed only once the apply has finished, when the record is `failed` or a unit reports failed. It
+ *   needs an observed not-ready service. Otherwise the bar's own view decides (`idle`).
+ * - `timedOut` needs an observed not-ready service and a bound: the record's own `expired` wait, or an apply record past
+ *   its wait.
+ * - Anything else during the wait is `starting` (inside a bound), with the not-ready list, and `waitingWork` when a
+ *   drain is requested. A failed record is never `starting`.
  */
 export function startupView(status: StatusResponse | undefined, engram: EngramObservation): StartupView {
   if (status === undefined) {
@@ -374,24 +377,39 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
   if (notReady.length === 0) {
     return { kind: 'ready' };
   }
+  // Only a service actually observed not ready counts: an unanswered Engram read is not one.
+  const observedNotReady = notReady.filter((service) => !(service === 'engram' && engram === 'unknown'));
+  const notReadyOrIdle = (): StartupView => (observedNotReady.length > 0
+    ? { kind: 'timedOut', notReady: observedNotReady } : { kind: 'idle' });
 
-  // A failure is attributable only once the apply has finished: while it runs, a failed unit may be the very thing it
-  // is repairing.
+  // The apply's own `applying` record past its wait is over the bound, whatever the unit says. `expired` is the server's
+  // bound; `null` is the same (past the whole window), so it is not a wait either. Only `pending` keeps waiting.
+  if (record?.status === 'applying' && wait !== 'pending') {
+    return notReadyOrIdle();
+  }
+  // A running unit whose record is not this apply's (an old `applied`/`failed` record), with no wait left, says nothing
+  // about this apply. An `applying` record is this apply's own, so it is not dropped here.
+  if (applying && record?.status !== 'applying' && wait === null) {
+    return { kind: 'idle' };
+  }
   if (!applying) {
-    const failed = required.filter((service) => service === 'controller' ? controllerUnit === 'failed'
+    // A failure is attributed only once the apply has finished: while it runs, a failed unit may be the very thing it
+    // is repairing.
+    const failedUnits = required.filter((service) => service === 'controller' ? controllerUnit === 'failed'
       : service === 'runtime' ? runtimeUnit === 'failed' : engram === 'failed');
-    if (failed.length > 0) {
-      // The recorded message names the cause when the record is `failed`; otherwise say which units report failed.
+    if (record?.status === 'failed' || failedUnits.length > 0) {
+      if (observedNotReady.length === 0) {
+        return { kind: 'idle' };
+      }
+      // The recorded message names the cause when the record is `failed`; otherwise name the units that failed.
       const detail = record?.status === 'failed' && record.message.trim() !== ''
         ? record.message
-        : `Failed: ${failed.join(', ')}.`;
-      return { kind: 'failed', notReady: failed, detail };
+        : `Failed: ${(failedUnits.length > 0 ? failedUnits : observedNotReady).join(', ')}.`;
+      return { kind: 'failed', notReady: observedNotReady, detail };
     }
-  }
-  // Only a service actually observed not ready counts toward a timeout: an unanswered Engram read is not one.
-  const observedNotReady = notReady.filter((service) => !(service === 'engram' && engram === 'unknown'));
-  if (!applying && wait === 'expired') {
-    return observedNotReady.length > 0 ? { kind: 'timedOut', notReady: observedNotReady } : { kind: 'idle' };
+    if (wait === 'expired') {
+      return notReadyOrIdle();
+    }
   }
   const drain = (status.drain as { requested?: unknown } | undefined)?.requested === true;
   return { kind: 'starting', waitingWork: drain && applying, notReady };
@@ -441,7 +459,9 @@ export function useStartupWaiting(code: string | null): boolean {
     if (code === null) {
       return false;
     }
-    const status = queryClient.getQueryData<StatusResponse>(STATUS_KEY);
+    // An errored status read keeps its retained data, which is not current: it counts as unknown, as Engram does.
+    const statusState = queryClient.getQueryState(STATUS_KEY);
+    const status = statusState?.status === 'success' ? queryClient.getQueryData<StatusResponse>(STATUS_KEY) : undefined;
     const engram = queryClient.getQueryState(ENGRAM_KEY);
     const observation: EngramObservation = engram?.status === 'success' && engram.data !== undefined
       ? engramObservation({ isSuccess: true, data: engram.data as { state: string } })

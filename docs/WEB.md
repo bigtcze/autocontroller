@@ -843,9 +843,13 @@ never decides the bound itself.
 - **Still not ready after the last Apply:** the wait expired with a service still not observed ready. The bar names only
   those services and offers **Read status again**. It does not spin indefinitely. The wording says what is known: the
   services were not ready after the last Apply, not that this page's own read timed out.
-- **Failed:** a required unit or Engram reports `failed` once the apply has finished (never while it still runs, since
-  a failed unit may be the one it repairs). The bar names the service and the recorded message, or the failed units when
-  no message is recorded, and offers **Retry Apply**.
+- **Failed:** a failed apply record, or a required unit or Engram that reports `failed`, once the apply has finished
+  (never while it still runs, since a failed unit may be the one it repairs). It is shown only with an observed
+  not-ready service, and it is never a wait. The bar names the service and the recorded message, or the failed units
+  when no message is recorded, and offers **Retry Apply**. A failure with every observed service ready is not shown.
+- **Bounded only:** a `starting` view is always inside a bound: an `applying` or `applied` record inside its `pending`
+  wait, or the apply unit running while the server reports a wait. An `applying` record past its bound (`expired`, or
+  `null` past the server's whole window) is **Still not ready**, not starting.
 - **Interrupted:** a recorded apply whose unit is stopped is an interrupted apply, not a restart. The bar keeps its
   **Retry Apply**, even when the services are healthy.
 - **Unknown Engram:** no answer yet, or only an errored read, is unknown. It neither proves readiness nor reports a
@@ -854,10 +858,17 @@ never decides the bound itself.
 The bar polls Engram only while a restart is relevant (a running apply unit, or a recent record inside its wait). An
 idle page does not read Engram from the bar.
 
-A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` during a restart shows a
-waiting line instead of the error, and re-reads itself every 2 s until the service answers. The line stays on screen
-through each recheck (the Memory list keeps it while the recheck is in flight). Any other error, a failed Apply, or a
-restart past its wait shows the normal error with **Retry**, unchanged.
+A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` shows a waiting line
+instead of the error only when `startupWaiting` says a restart is in progress: the launch is in this tab, the apply
+unit runs inside the server's window, or `startupView` is `starting`. Once every service is observed ready, only
+`runtime_not_ready` waits (the catalog is still loading after the restart). `memory_unavailable` then is a normal error.
+An errored status read counts as unknown, not as the retained snapshot. The page re-reads itself every 2 s while the
+line shows. Any other error, a failed Apply, or a restart past its wait shows the normal error with **Retry**, unchanged.
+
+The waiting line holds across each recheck in the query layer, not per page. A startup 503 of a read keeps its error
+(and `isError`) while the refetch runs, and `isPending` stays false, so the page does not swap to a loader and unmount
+its interval. The hold belongs to one query key: a changed filter, page or session id shows its own loader, never the
+previous key's error. A success or a different error ends the hold, so no stale alert flashes at recovery.
 
 Expected downtime during a restart: Overview shows **Engram memory is starting after Apply** in place of Engram's
 problems while Engram is starting. Its problems return as the red alert only for a real failure or past the wait. The
