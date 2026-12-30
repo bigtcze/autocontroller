@@ -50,7 +50,8 @@ with their real states on a readable older schema, and with state `unknown` on a
 never a 500 and never silently empty.
 Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same.
 Routine states (healthy, idle, stopped) are a dot and text; current work, states that need attention and failures are a
-tinted label with an icon. A value the GUI does not know is shown as the backend sent it.
+tinted label with an icon. A value the GUI does not know is shown as the backend sent it. The current task's phase is
+shown as readable text in the same way, and a UTC time in a project state's detail is shown as the browser's local time.
 **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
 **Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Anchor, Badge, Group, Paper, SimpleGrid, Stack, Table, Text, Title } from '@mantine/core';
+import { Anchor, Group, SimpleGrid, Stack, Table, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import type { TFunction } from 'i18next';
@@ -8,7 +8,8 @@ import type { Dict } from '../api/readers';
 import { useTroubleshooting } from '../api/queries';
 import { asDict, bool, num, text } from '../api/readers';
 import { recoveryResult, retryAttempt, sectionFailed } from '../api/troubleshootingView';
-import { ProjectState, StatusBadge } from '../components/StatusBadge';
+import { ProjectState, StatusBadge, StatusLabel } from '../components/StatusBadge';
+import { PageHeader, Section } from '../components/PageLayout';
 import { Notice } from '../components/Notice';
 import { LoadingState } from '../components/StateViews';
 
@@ -25,17 +26,11 @@ export function TroubleshootingPage() {
 
   return (
     <Stack gap="lg">
-      <Group justify="space-between" align="flex-start">
-        <Stack gap={4}>
-          <Title order={2}>{t('troubleshooting.title')}</Title>
-          <Text size="sm" c="dimmed">{t('troubleshooting.intro')}</Text>
-        </Stack>
-        {doc ? (
-          <Text size="xs" c="dimmed">
-            {t('troubleshooting.generatedAt', { time: new Date(doc.generated_at * 1000).toLocaleTimeString() })}
-          </Text>
-        ) : null}
-      </Group>
+      <PageHeader title={t('troubleshooting.title')} description={t('troubleshooting.intro')} meta={doc ? (
+        <Text size="xs" c="dimmed">
+          {t('troubleshooting.generatedAt', { time: new Date(doc.generated_at * 1000).toLocaleTimeString() })}
+        </Text>
+      ) : null} />
 
       {query.isPending ? <LoadingState /> : null}
       {query.isError ? <Notice tone="error">{t('troubleshooting.sectionFailed')}</Notice> : null}
@@ -47,30 +42,29 @@ export function TroubleshootingPage() {
 
 function Sections({ doc, t }: { doc: TroubleshootingResponse; t: TFunction }) {
   return (
-    <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md">
-      <ControllerSection section={doc.controller} status={doc.status} t={t} />
-      <RuntimeSection section={doc.runtime} t={t} />
-      <WebSection status={doc.status} t={t} />
-      <EngramSection section={doc.engram} t={t} />
-      <ComponentsSection section={doc.components} t={t} />
-      <PendingSection status={doc.status} t={t} />
+    <Stack gap="xl">
+      <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="xl" verticalSpacing="xl">
+        <ControllerSection section={doc.controller} status={doc.status} t={t} />
+        <RuntimeSection section={doc.runtime} t={t} />
+        <WebSection status={doc.status} t={t} />
+        <EngramSection section={doc.engram} t={t} />
+        <ComponentsSection section={doc.components} t={t} />
+        <PendingSection status={doc.status} t={t} />
+      </SimpleGrid>
       <ProjectsSection section={doc.projects} t={t} />
       <LogsSection section={doc.logs} t={t} />
-    </SimpleGrid>
+    </Stack>
   );
 }
 
-/** A panel with a title. A failed section shows its error marker instead of its body. */
+/** A titled part. A failed section shows its error marker instead of its body. */
 function Panel({ title, failed, children }: { title: string; failed: boolean; children: ReactNode }) {
   const { t } = useTranslation();
   return (
-    <Paper withBorder p="md" radius="md">
-      <Group justify="space-between" mb="sm">
-        <Title order={4}>{title}</Title>
-        {failed ? <Badge color="red" variant="light">{t('troubleshooting.sectionFailedMarker')}</Badge> : null}
-      </Group>
+    <Section title={title}
+      meta={failed ? <StatusLabel tone="danger">{t('troubleshooting.sectionFailedMarker')}</StatusLabel> : null}>
       {failed ? <Text size="sm" c="dimmed">{t('troubleshooting.sectionFailed')}</Text> : children}
-    </Paper>
+    </Section>
   );
 }
 
@@ -122,9 +116,9 @@ function RuntimeSection({ section, t }: { section: unknown; t: TFunction }) {
     <Panel title={t('troubleshooting.runtime')} failed={failed}>
       <Stack gap="xs">
         <Group gap="xs" wrap="nowrap">
-          <Badge color={live ? 'green' : 'red'} variant="light">
+          <StatusLabel tone={live ? 'ok' : 'danger'}>
             {live ? t('troubleshooting.live') : t('troubleshooting.unavailable')}
-          </Badge>
+          </StatusLabel>
         </Group>
         <Row label={t('troubleshooting.version')} value={text(runtime?.version)} mono t={t} />
         {!live && runtime ? <Row label={t('troubleshooting.reason')} value={text(runtime.reason)} t={t} /> : null}
@@ -300,7 +294,7 @@ function ProjectsSection({ section, t }: { section: unknown; t: TFunction }) {
                     <Table.Td>
                       {text(row.state) ? <ProjectState value={text(row.state) ?? ''} /> : <Text size="sm">{t('troubleshooting.dataMissing')}</Text>}
                     </Table.Td>
-                    <Table.Td><Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{recoveryText}</Text></Table.Td>
+                    <Table.Td><Text size="sm" c="dimmed" style={{ overflowWrap: 'break-word' }}>{recoveryText}</Text></Table.Td>
                     <Table.Td>
                       {text(row.name) ? (
                         <Anchor component={Link} to={`/projects/${encodeURIComponent(text(row.name) ?? '')}`} size="sm">

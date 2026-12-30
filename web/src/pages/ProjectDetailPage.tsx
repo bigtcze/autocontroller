@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Anchor, Button, Group, Stack, Table, Text, Title } from '@mantine/core';
+import { Anchor, Button, Group, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams } from 'react-router';
 import { errorText } from '../api/errors';
@@ -8,7 +8,9 @@ import { POLL_MS, useBacklog, useDiagnostics, useProjects, useRecovery, useReque
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { ConfirmButton } from '../components/ConfirmButton';
-import { ProjectState } from '../components/StatusBadge';
+import { ProjectState, StatusBadge, StatusLabel } from '../components/StatusBadge';
+import { Fact, Facts, PageHeader, Row, RowList, Section, Timestamp } from '../components/PageLayout';
+import { phaseText } from '../components/ProjectStatus';
 
 type BacklogItem = { number: number; title: string; url: string; status: string; task: unknown };
 
@@ -79,27 +81,26 @@ export function ProjectDetailPage() {
 
   return (
     <Stack gap="lg">
-      <Anchor component={Link} to="/projects" size="sm">{t('project.back')}</Anchor>
-      <Group justify="space-between" align="flex-start">
-        <Stack gap={4}>
-          <Title order={2}>{name}</Title>
+      <PageHeader back={<Anchor component={Link} to="/projects" size="sm">{t('project.back')}</Anchor>} title={name}
+        actions={(
+          <>
+            <Button size="xs" variant="default" onClick={() => setDiagnose(true)} loading={diagnostics.isFetching}>
+              {t('project.diagnose')}
+            </Button>
+            <ConfirmButton label={t('project.recoverButton')} title={t('project.recoverTitle')}
+              body={t('project.recoverBody')} confirmLabel={t('project.recoverConfirm')}
+              cancelLabel={t('project.recoverCancel')} onConfirm={onRecover} loading={requestRecovery.isPending}
+              disabled={recoveryBlocked} color="orange" />
+          </>
+        )} />
+      {projectState !== undefined || recoveryBlocked ? (
+        <Group justify="space-between" align="flex-start" gap="sm">
           {projectState !== undefined ? <ProjectState value={projectState} /> : null}
-        </Stack>
-        <Group gap="xs">
-          <Button size="xs" variant="default" onClick={() => setDiagnose(true)} loading={diagnostics.isFetching}>
-            {t('project.diagnose')}
-          </Button>
-          <ConfirmButton label={t('project.recoverButton')} title={t('project.recoverTitle')}
-            body={t('project.recoverBody')} confirmLabel={t('project.recoverConfirm')}
-            cancelLabel={t('project.recoverCancel')} onConfirm={onRecover} loading={requestRecovery.isPending}
-            disabled={recoveryBlocked} color="orange" />
+          {recoveryBlocked ? <Text size="xs" c="dimmed" ml="auto">{reasons.join(' ')}</Text> : null}
         </Group>
-      </Group>
+      ) : null}
 
       {notice ? <Notice tone={notice.tone}>{notice.text}</Notice> : null}
-      {recoveryBlocked ? (
-        <Text size="sm" c="dimmed">{reasons.join(' ')}</Text>
-      ) : null}
       {pending ? <Notice tone="info">{t('project.recoveryQueued')}</Notice> : null}
       {result ? (
         <Notice tone={result.status === 'failed' ? 'error' : 'ok'}>
@@ -107,44 +108,44 @@ export function ProjectDetailPage() {
         </Notice>
       ) : null}
 
-      {diagnose ? <DiagnosisView name={name} query={diagnostics} /> : null}
+      {diagnose ? <DiagnosisView query={diagnostics} /> : null}
 
-      <Stack gap="sm">
-        <Title order={3}>{t('project.backlog')}</Title>
-        <Text size="sm" c="dimmed">{t('project.backlogIntro')}</Text>
-        {backlog.isPending ? <LoadingState /> : null}
-        {backlog.isError ? (
-          <Stack gap="xs">
-            <Notice tone="error">{errorText(backlog.error, t)}</Notice>
-            <Group><Button size="xs" variant="default" onClick={() => void backlog.refetch()}>{t('action.retry')}</Button></Group>
-          </Stack>
-        ) : null}
-        {backlog.data && backlog.data.items.length === 0 ? <Text size="sm" c="dimmed">{t('project.backlogEmpty')}</Text> : null}
-        {backlog.data && backlog.data.items.length > 0 ? (
-          <Table verticalSpacing="sm">
-            <Table.Tbody>
+      <Section title={t('project.backlog')}>
+        <Stack gap="sm">
+          <Text size="xs" c="dimmed">{t('project.backlogIntro')}</Text>
+          {backlog.isPending ? <LoadingState /> : null}
+          {backlog.isError ? (
+            <Stack gap="xs">
+              <Notice tone="error">{errorText(backlog.error, t)}</Notice>
+              <Group><Button size="xs" variant="default" onClick={() => void backlog.refetch()}>{t('action.retry')}</Button></Group>
+            </Stack>
+          ) : null}
+          {backlog.data && backlog.data.items.length === 0 ? <Text size="sm" c="dimmed">{t('project.backlogEmpty')}</Text> : null}
+          {backlog.data && backlog.data.items.length > 0 ? (
+            <RowList>
               {(backlog.data.items as BacklogItem[]).map((item) => (
-                <Table.Tr key={item.number}>
-                  <Table.Td>
+                <Row key={item.number} main={(
+                  <>
                     {githubUrl(item.url) ? (
                       <Anchor href={githubUrl(item.url)} target="_blank" rel="noopener noreferrer" size="sm">#{item.number}</Anchor>
                     ) : <Text component="span" size="sm">#{item.number}</Text>}{' '}
                     <Text component="span" size="sm">{item.title}</Text>
-                  </Table.Td>
-                  <Table.Td><Text size="sm" c="dimmed">{item.status}</Text></Table.Td>
-                  <Table.Td>{item.task ? <Text size="sm">{t('project.backlogTask')}</Text> : null}</Table.Td>
-                </Table.Tr>
+                  </>
+                )}>
+                  {item.task ? <StatusLabel tone="active">{t('project.backlogTask')}</StatusLabel> : null}
+                  <Text size="sm" c="dimmed">{item.status}</Text>
+                </Row>
               ))}
-            </Table.Tbody>
-          </Table>
-        ) : null}
-      </Stack>
+            </RowList>
+          ) : null}
+        </Stack>
+      </Section>
     </Stack>
   );
 }
 
 /** Friendly diagnosis render: state, task, session, waiting, problems and the next step. Read-only. */
-function DiagnosisView({ name, query }: { name: string; query: ReturnType<typeof useDiagnostics> }) {
+function DiagnosisView({ query }: { query: ReturnType<typeof useDiagnostics> }) {
   const { t } = useTranslation();
   if (query.isPending) {
     return <LoadingState />;
@@ -157,23 +158,37 @@ function DiagnosisView({ name, query }: { name: string; query: ReturnType<typeof
   const task = data.task as Record<string, unknown> | null | undefined;
   const execution = data.execution as Record<string, unknown> | null | undefined;
   const waiting = data.waiting as Record<string, unknown> | undefined;
-  const waits = [
-    waiting?.task_retry ? `${t('project.waitTaskRetry')}: ${String((waiting.task_retry as { until?: unknown }).until ?? '')}` : null,
-    waiting?.worker_backoff ? `${t('project.waitWorkerBackoff')}: ${String((waiting.worker_backoff as { until?: unknown }).until ?? '')}` : null,
-  ].filter((text): text is string => text !== null);
+  const waits = ([['task_retry', t('project.waitTaskRetry')], ['worker_backoff', t('project.waitWorkerBackoff')]] as const)
+    .flatMap(([key, label]) => {
+      const wait = waiting?.[key] as { until?: unknown } | null | undefined;
+      return wait ? [{ key, label, until: String(wait.until ?? '') }] : [];
+    });
 
   return (
-    <Stack gap="sm" aria-label={t('project.diagnosisTitle')}>
-      <Title order={3}>{t('project.diagnosisTitle')}</Title>
-      <Text size="sm" c="dimmed">{t('project.diagnosisNote')}</Text>
-      <Text size="sm"><b>{t('project.state')}:</b> {String(data.state ?? '')}</Text>
-      <Text size="sm"><b>{t('project.task')}:</b> {task ? `#${String(task.number ?? '')} ${String(task.phase ?? '')}` : t('project.noTask')}</Text>
-      <Text size="sm"><b>{t('project.execution')}:</b> {execution ? String(execution.status ?? '') : t('project.noExecution')}</Text>
-      <Text size="sm"><b>{t('project.waiting')}:</b> {waits.length ? waits.join('; ') : t('project.noWaiting')}</Text>
-      <Text size="sm"><b>{t('project.problems')}:</b> {problems.length ? problems.join('; ') : t('project.noProblems')}</Text>
-      <Text size="sm"><b>{t('project.nextStep')}:</b> {String(data.next_step ?? '')}</Text>
-      {data.recovery_request ? <Notice tone="info">{t('project.recoveryQueued')}</Notice> : null}
-      <Text size="xs" c="dimmed">{name}</Text>
-    </Stack>
+    <Section title={t('project.diagnosisTitle')}>
+      <Stack gap="sm">
+        <Text size="xs" c="dimmed">{t('project.diagnosisNote')}</Text>
+        <Facts>
+          <Fact label={t('project.state')}><ProjectState value={String(data.state ?? '')} /></Fact>
+          <Fact label={t('project.task')}>
+            <Text size="sm">{task ? `#${String(task.number ?? '')} ${phaseText(String(task.phase ?? ''), t)}` : t('project.noTask')}</Text>
+          </Fact>
+          <Fact label={t('project.execution')}>
+            {execution?.status ? <StatusBadge kind="execution" value={String(execution.status)} />
+              : <Text size="sm">{t('project.noExecution')}</Text>}
+          </Fact>
+          <Fact label={t('project.waiting')}>
+            {waits.length === 0 ? <Text size="sm">{t('project.noWaiting')}</Text> : waits.map((wait) => (
+              <Text key={wait.key} size="sm">{wait.label}: <Timestamp value={wait.until} /></Text>
+            ))}
+          </Fact>
+        </Facts>
+        <Text size="sm"><b>{t('project.problems')}:</b> {problems.length ? problems.join('; ') : t('project.noProblems')}</Text>
+        <Text size="sm"><b>{t('project.nextStep')}:</b> {String(data.next_step ?? '')}</Text>
+        {(data.recovery_request as { pending?: unknown } | null | undefined)?.pending ? (
+          <Notice tone="info">{t('project.recoveryQueued')}</Notice>
+        ) : null}
+      </Stack>
+    </Section>
   );
 }

@@ -1,4 +1,4 @@
-import { Alert, Anchor, Group, Stack, Text, Title } from '@mantine/core';
+import { Alert, Anchor, Box, Group, Stack, Text, Title } from '@mantine/core';
 import { Notice } from './Notice';
 import { useTranslation } from 'react-i18next';
 import type { Provider, ProviderConnection } from '../api/client';
@@ -6,6 +6,7 @@ import { useDisconnect } from '../api/queries';
 import { errorText } from '../api/errors';
 import { ConfirmButton } from './ConfirmButton';
 import { ConnectOauthPanel } from './ConnectOauthPanel';
+import { StatusLabel } from './StatusBadge';
 import { ProviderMethodForm } from './ProviderMethodForm';
 import { connectionNeedsAuth, envNames, isSupportedMethod, readConnectionStatus, safeHttpUrl } from './providerUtils';
 
@@ -67,7 +68,7 @@ function ConnectionRow({ connection, onDisconnect, disconnecting }: {
   const needsAuth = connectionNeedsAuth(connection);
   const link = safeHttpUrl(status?.url);
   return (
-    <Group justify="space-between" wrap="nowrap" gap="sm" align="flex-start">
+    <Group justify="space-between" wrap="nowrap" gap="sm" align="flex-start" maw="36rem">
       <Stack gap={2}>
         <Text size="sm" fw={500}>
           {isEnv ? t('providers.envConnection') : (connection.label ?? t('providers.credentialConnection'))}
@@ -75,7 +76,7 @@ function ConnectionRow({ connection, onDisconnect, disconnecting }: {
         {!isEnv && connection.method ? <Text size="xs" c="dimmed">{connection.method}</Text> : null}
         {needsAuth ? (
           <Stack gap={2}>
-            <Text size="xs" c="var(--ac-attention)" fw={500}>{t('providers.needsSignIn')}</Text>
+            <Box><StatusLabel tone="attention">{t('providers.needsSignIn')}</StatusLabel></Box>
             {status?.message ? <Text size="xs">{status.message}</Text> : null}
             <Text size="xs" c="dimmed">{t('providers.needsSignInHint')}</Text>
             {link ? (

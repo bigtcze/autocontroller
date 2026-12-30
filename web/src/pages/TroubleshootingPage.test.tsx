@@ -67,7 +67,7 @@ describe('Troubleshooting page', () => {
     renderApp(<TroubleshootingPage />, '/troubleshooting');
     expect(await screen.findByText('Not running')).toBeTruthy();
     // Engram: current state, the cause, and the historical failure with its timestamp (never shown as current).
-    expect(screen.getByText(/Last failure \(historical\).*socket file never appeared.*at 2026-12-18T22:59:00Z/)).toBeTruthy();
+    expect(screen.getByText(/Last failure \(historical\).*socket file never appeared at 2026-12-18T22:59:00Z/)).toBeTruthy();
     expect(screen.getByText('Historical evidence: from an earlier run')).toBeTruthy();
     expect(screen.getByText('Check the Engram unit logs.')).toBeTruthy();
     // The stale probe is marked explicitly.

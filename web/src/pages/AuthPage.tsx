@@ -8,11 +8,15 @@ import { MIN_PASSWORD } from '../api/limits';
 
 /** First-run setup (token + new password) or login. Both are needed before the console is reachable. */
 export function AuthPage({ mode }: { mode: 'setup' | 'login' }) {
+  const { t } = useTranslation();
   return (
     <Center mih="100vh" p="md">
-      <Card withBorder w="100%" maw={420} padding="lg" radius="md">
-        {mode === 'setup' ? <SetupForm /> : <LoginForm />}
-      </Card>
+      <Stack gap="sm" w="100%" maw={420}>
+        <Text fw={600} size="sm" c="dimmed" ta="center">{t('app.name')}</Text>
+        <Card withBorder padding="lg" radius="md">
+          {mode === 'setup' ? <SetupForm /> : <LoginForm />}
+        </Card>
+      </Stack>
     </Center>
   );
 }

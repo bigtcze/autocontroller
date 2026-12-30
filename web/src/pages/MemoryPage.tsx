@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { Anchor, Badge, Button, Drawer, Group, Modal, Pagination, Paper, Select, Stack, Table, Text, TextInput,
+import { Anchor, Button, Drawer, Group, Modal, Pagination, Select, Stack, Table, Text, TextInput,
   Title, UnstyledButton } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
@@ -10,6 +10,9 @@ import { asDict, text } from '../api/readers';
 import { useDeleteMemory, useMemoryDetail, useMemoryList, useSession, useUpdateMemory, type MemoryQuery } from '../api/queries';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice, type NoticeTone } from '../components/Notice';
+import { PageHeader } from '../components/PageLayout';
+import { StatusBadge } from '../components/StatusBadge';
+import classes from '../theme/console.module.css';
 
 const ALL = 'all';
 /** The shared scope id (issue #137). Its records have no proof, and its label is "Shared knowledge". */
@@ -19,7 +22,6 @@ const PAGE_SIZES = [10, 25, 50, 100];
 /** Byte limits the server enforces (memory.py EDIT_LIMITS). Client checks are hints; the server is authoritative. */
 const LIMITS = { title: 120, trigger: 150, lesson: 300, proof: 250 } as const;
 const SEARCH_MAX_BYTES = 200;
-const STATUS_COLOR: Record<string, string> = { candidate: 'yellow', confirmed: 'green', shared: 'blue', retired: 'gray' };
 
 type Editable = keyof typeof LIMITS;
 
@@ -35,6 +37,11 @@ function statusLabel(status: string, t: TFunction): string {
     case 'retired': return t('memory.statusRetired');
     default: return t('memory.statusUnknown');
   }
+}
+
+/** A status this console does not know reads "Unknown", never as a healthy one. */
+function statusCode(status: string): string {
+  return (STATUSES as readonly string[]).includes(status) ? status : 'unknown';
 }
 
 /** The scope's display name: shared knowledge, the repository, "Unknown repository", with "(removed)" for a removed project. */
@@ -138,10 +145,7 @@ export function MemoryPage() {
 
   return (
     <Stack gap="lg">
-      <Stack gap={2}>
-        <Title order={2}>{t('memory.title')}</Title>
-        <Text size="sm" c="dimmed">{t('memory.intro')}</Text>
-      </Stack>
+      <PageHeader title={t('memory.title')} description={t('memory.intro')} />
 
       {notice ? <Notice tone={notice.tone}>{notice.text}</Notice> : null}
 
@@ -172,40 +176,36 @@ export function MemoryPage() {
 
       {items.length > 0 ? (
         <>
-          <Paper withBorder radius="md">
-            <Table.ScrollContainer minWidth={640}>
-              <Table verticalSpacing="sm">
-                <Table.Thead>
-                  <Table.Tr>
-                    <Table.Th>{t('memory.colTitle')}</Table.Th>
-                    <Table.Th>{t('memory.colScope')}</Table.Th>
-                    <Table.Th>{t('memory.colStatus')}</Table.Th>
-                    <Table.Th>{t('memory.colUpdated')}</Table.Th>
-                    <Table.Th>{t('memory.colCreated')}</Table.Th>
+          <Table.ScrollContainer minWidth={640}>
+            <Table verticalSpacing="sm">
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>{t('memory.colTitle')}</Table.Th>
+                  <Table.Th>{t('memory.colScope')}</Table.Th>
+                  <Table.Th>{t('memory.colStatus')}</Table.Th>
+                  <Table.Th>{t('memory.colUpdated')}</Table.Th>
+                  <Table.Th>{t('memory.colCreated')}</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {items.map((item) => (
+                  <Table.Tr key={`${item.scope}/${item.id}`}>
+                    <Table.Td>
+                      <UnstyledButton onClick={() => setSelected({ scope: item.scope, ident: item.id })}>
+                        <Text size="sm" fw={500}>{item.title || t('memory.untitled')}</Text>
+                      </UnstyledButton>
+                    </Table.Td>
+                    <Table.Td><Text size="sm">{scopeText(item.scope, scopes, t)}</Text></Table.Td>
+                    <Table.Td>
+                      <StatusBadge kind="memory" value={statusCode(item.status)} />
+                    </Table.Td>
+                    <Table.Td><Text size="sm">{formatTime(item.updated_at, t('memory.notReported'))}</Text></Table.Td>
+                    <Table.Td><Text size="sm">{formatTime(item.created_at, t('memory.notReported'))}</Text></Table.Td>
                   </Table.Tr>
-                </Table.Thead>
-                <Table.Tbody>
-                  {items.map((item) => (
-                    <Table.Tr key={`${item.scope}/${item.id}`}>
-                      <Table.Td>
-                        <UnstyledButton onClick={() => setSelected({ scope: item.scope, ident: item.id })}>
-                          <Text size="sm" fw={500}>{item.title || t('memory.untitled')}</Text>
-                        </UnstyledButton>
-                      </Table.Td>
-                      <Table.Td><Text size="sm">{scopeText(item.scope, scopes, t)}</Text></Table.Td>
-                      <Table.Td>
-                        <Badge color={STATUS_COLOR[item.status] ?? 'grape'} variant="light">
-                          {statusLabel(item.status, t)}
-                        </Badge>
-                      </Table.Td>
-                      <Table.Td><Text size="sm">{formatTime(item.updated_at, t('memory.notReported'))}</Text></Table.Td>
-                      <Table.Td><Text size="sm">{formatTime(item.created_at, t('memory.notReported'))}</Text></Table.Td>
-                    </Table.Tr>
-                  ))}
-                </Table.Tbody>
-              </Table>
-            </Table.ScrollContainer>
-          </Paper>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
           <Group justify="space-between" align="center" wrap="wrap">
             <Text size="sm" c="dimmed">
               {t('memory.range', { from, to: from + items.length - 1, total })}
@@ -280,7 +280,7 @@ function MemoryReadView({ record, scopeName, csrfToken, onEdit, onDeleted, onRel
         <Text size="sm" c="dimmed">{scopeName}</Text>
       </Stack>
       <Group gap="xs">
-        <Badge color={STATUS_COLOR[record.status] ?? 'grape'} variant="light">{statusLabel(record.status, t)}</Badge>
+        <StatusBadge kind="memory" value={statusCode(record.status)} />
       </Group>
 
       <Labelled label={t('memory.trigger')}><Text size="sm">{record.trigger || notReported}</Text></Labelled>
@@ -467,7 +467,7 @@ function Confirmation({ value }: { value: unknown }) {
     return <Text size="sm">{plainValue(value)}</Text>;
   }
   return (
-    <Paper withBorder p="xs" radius="sm">
+    <div className={classes.surface}>
       <Stack gap={4}>
         <Text size="sm">{t('memory.confTask')}: {plainValue(row.task)}</Text>
         <Text size="sm">{t('memory.confResult')}: {plainValue(row.result)}</Text>
@@ -477,6 +477,6 @@ function Confirmation({ value }: { value: unknown }) {
         </Group>
         <Text size="sm">{t('memory.confReason')}: {plainValue(row.reason)}</Text>
       </Stack>
-    </Paper>
+    </div>
   );
 }

@@ -45,6 +45,10 @@ describe('health and project state badges (issue #322)', () => {
   it('shows the state as a status label and the detail whole beside it', () => {
     renderWith(<ProjectState value="RECOVERY_FAILED until 2026-05-14T09:00:00Z (infra down)" />);
     expect(screen.getByText('Recovery failed')).toBeTruthy();
-    expect(screen.getByText('until 2026-05-14T09:00:00Z (infra down)')).toBeTruthy();
+    // The stamp reads as local time; the stored UTC value stays on the element.
+    const stamp = screen.getByTitle('2026-05-14T09:00:00Z');
+    expect(stamp.getAttribute('datetime')).toBe('2026-05-14T09:00:00Z');
+    expect(stamp.textContent).toBe(new Date('2026-05-14T09:00:00Z').toLocaleString());
+    expect(stamp.parentElement?.textContent).toBe(`until ${stamp.textContent} (infra down)`);
   });
 });

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Badge, Button, Drawer, Group, Paper, Select, Stack, Table, Text, TextInput, Title, UnstyledButton } from '@mantine/core';
+import { Badge, Button, Drawer, Group, Select, Stack, Table, Text, TextInput, UnstyledButton } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
 import { useModels, useProviders, useRefreshModels, useSession, useStatus } from '../api/queries';
@@ -8,6 +8,7 @@ import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { displayValue, formatFlag, formatModalities, lastRefreshedAt, matchesModel, scopedModels } from '../components/modelUtils';
 import { ModelEditor } from '../components/ModelEditor';
+import { PageHeader } from '../components/PageLayout';
 
 /**
  * A refresh that found the runtime down (runtime_unavailable) or reachable but still loading its model list
@@ -58,15 +59,16 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
 
   return (
     <Stack gap="lg">
-      <Group justify="space-between" align="flex-start">
-        <Stack gap={2}>
-          {embedded ? null : <Title order={2}>{t('models.title')}</Title>}
-          <Text size="sm" c="dimmed">{t('models.intro')}</Text>
-        </Stack>
-        <Stack gap={4} align="flex-end">
-          <Group gap="xs">
+      <PageHeader title={embedded ? undefined : t('models.title')} description={t('models.intro')}
+        meta={(
+          <Text size="xs" c="dimmed">
+            {refreshed ? t('models.lastRefreshed', { time: refreshed.toLocaleString() }) : t('models.neverRefreshed')}
+          </Text>
+        )}
+        actions={(
+          <>
             {customProviders.length > 0 ? (
-              <Select aria-label={t('models.addCustom')} placeholder={t('models.addCustom')} w={200} value={null}
+              <Select aria-label={t('models.addCustom')} placeholder={t('models.addCustom')} size="xs" w={180} value={null}
                 data={customProviders.map((p) => ({ value: p.id, label: p.name ?? p.id }))}
                 onChange={(value) => value && setEditing({ provider: value, model: null })} />
             ) : null}
@@ -75,12 +77,8 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
               disabled={pendingMigration}>
               {t('models.refresh')}
             </Button>
-          </Group>
-          <Text size="xs" c="dimmed">
-            {refreshed ? t('models.lastRefreshed', { time: refreshed.toLocaleString() }) : t('models.neverRefreshed')}
-          </Text>
-        </Stack>
-      </Group>
+          </>
+        )} />
 
       {refresh.isSuccess ? <Notice tone="ok">{t('models.refreshed')}</Notice> : null}
       {refresh.isError && runtimeDown(refresh.error) ? <Notice tone="warn">{t('models.refreshUnavailable')}</Notice> : null}
@@ -104,32 +102,30 @@ export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
           </Group>
 
           {visible.length === 0 ? <EmptyState message={t('models.empty')} /> : (
-            <Paper withBorder radius="md">
-              <Table.ScrollContainer minWidth={760}>
-                <Table verticalSpacing="sm">
-                  <Table.Thead>
-                    <Table.Tr>
-                      <Table.Th>{t('models.modelId')}</Table.Th>
-                      <Table.Th>{t('models.context')}</Table.Th>
-                      <Table.Th>{t('models.input')}</Table.Th>
-                      <Table.Th>{t('models.output')}</Table.Th>
-                      <Table.Th>{t('models.tools')}</Table.Th>
-                      <Table.Th>{t('models.temperature')}</Table.Th>
-                      <Table.Th>{t('models.modalities')}</Table.Th>
-                      <Table.Th>{t('models.variants')}</Table.Th>
-                      <Table.Th>{t('models.price')}</Table.Th>
-                      <Table.Th>{t('models.structured')}</Table.Th>
-                    </Table.Tr>
-                  </Table.Thead>
-                  <Table.Tbody>
-                    {visible.map((model) => (
-                      <ModelRow key={`${model.provider}/${model.id}`} model={model} unknown={unknown}
-                        onEdit={model.status === 'custom' ? () => setEditing({ provider: model.provider, model }) : null} />
-                    ))}
-                  </Table.Tbody>
-                </Table>
-              </Table.ScrollContainer>
-            </Paper>
+            <Table.ScrollContainer minWidth={760}>
+              <Table verticalSpacing="sm">
+                <Table.Thead>
+                  <Table.Tr>
+                    <Table.Th>{t('models.modelId')}</Table.Th>
+                    <Table.Th>{t('models.context')}</Table.Th>
+                    <Table.Th>{t('models.input')}</Table.Th>
+                    <Table.Th>{t('models.output')}</Table.Th>
+                    <Table.Th>{t('models.tools')}</Table.Th>
+                    <Table.Th>{t('models.temperature')}</Table.Th>
+                    <Table.Th>{t('models.modalities')}</Table.Th>
+                    <Table.Th>{t('models.variants')}</Table.Th>
+                    <Table.Th>{t('models.price')}</Table.Th>
+                    <Table.Th>{t('models.structured')}</Table.Th>
+                  </Table.Tr>
+                </Table.Thead>
+                <Table.Tbody>
+                  {visible.map((model) => (
+                    <ModelRow key={`${model.provider}/${model.id}`} model={model} unknown={unknown}
+                      onEdit={model.status === 'custom' ? () => setEditing({ provider: model.provider, model }) : null} />
+                  ))}
+                </Table.Tbody>
+              </Table>
+            </Table.ScrollContainer>
           )}
         </>
       ) : null}
@@ -162,7 +158,7 @@ function ModelRow({ model, unknown, onEdit }: { model: CatalogModel; unknown: st
           <Text size="sm" fw={500} ff="monospace">{model.provider}/{model.id}</Text>
         )}
         <Text size="xs" c="dimmed">{model.name}</Text>
-        {model.status === 'custom' ? <Badge size="xs" variant="light">{t('models.custom')}</Badge> : null}
+        {model.status === 'custom' ? <Badge size="xs" color="gray">{t('models.custom')}</Badge> : null}
       </Table.Td>
       <Table.Td><Text size="sm">{displayValue(model.limit.context, unknown)}</Text></Table.Td>
       <Table.Td><Text size="sm">{displayValue(model.limit.input, unknown)}</Text></Table.Td>

@@ -6,36 +6,46 @@ import classes from '../theme/console.module.css';
 
 /**
  * The top of a screen: what it is, and its actions in one predictable place (top right, the primary action last).
- * `meta` is quiet status beside the actions. Parts without content are not rendered.
+ * `back` leads to the parent list and `meta` is quiet status beside the actions. A page embedded in another has no
+ * `title`, so its description takes that place and the actions follow it. Parts without content are not rendered.
  */
-export function PageHeader({ title, description, meta, actions }: {
-  title: ReactNode;
+export function PageHeader({ back, title, description, meta, actions }: {
+  back?: ReactNode;
+  title?: ReactNode;
   description?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
 }) {
+  const intro = description ? (
+    <Text size="sm" c="dimmed" maw="42rem" mt={title ? 4 : 0} flex={title ? undefined : '1 1 16rem'}>{description}</Text>
+  ) : null;
   return (
-    <Box component="header" className={classes.pageHeader}>
+    <Box component="header" className={title ? classes.pageHeader : undefined}>
+      {back ? <Box mb={4}>{back}</Box> : null}
       <Group justify="space-between" gap="sm" mih={32}>
-        <Title order={2}>{title}</Title>
+        {title ? <Title order={2} miw={0} style={{ overflowWrap: 'anywhere' }}>{title}</Title> : intro}
+        {/* At the right edge; on a phone, a wrapped group lines up with the title instead. */}
         {meta || actions ? (
-          <Group gap="sm" ml="auto" justify="flex-end">
+          <Group gap="sm" ml={{ base: 0, xs: 'auto' }}>
             {meta}
             {actions}
           </Group>
         ) : null}
       </Group>
-      {description ? <Text size="sm" c="dimmed" maw="42rem" mt={4}>{description}</Text> : null}
+      {title ? intro : null}
     </Box>
   );
 }
 
 /** A titled part of a screen, set apart by its heading and a divider rather than a box. */
-export function Section({ title, children }: { title: ReactNode; children: ReactNode }) {
+export function Section({ title, meta, children }: { title: ReactNode; meta?: ReactNode; children: ReactNode }) {
   const id = useId();
   return (
     <Box component="section" aria-labelledby={id} miw={0}>
-      <Title order={3} id={id} className={classes.sectionTitle}>{title}</Title>
+      <div className={classes.sectionHeader}>
+        <Title order={3} id={id}>{title}</Title>
+        {meta}
+      </div>
       {children}
     </Box>
   );
@@ -68,6 +78,17 @@ export function Row({ main, children }: { main: ReactNode; children?: ReactNode 
       {children}
     </li>
   );
+}
+
+/** A backend UTC stamp as local time. Anything that does not parse is shown as it is. */
+export function localTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+/** `localTime` as an element that keeps the stored value in `dateTime` and the tooltip. */
+export function Timestamp({ value }: { value: string }) {
+  return <time dateTime={value} title={value}>{localTime(value)}</time>;
 }
 
 /** A long technical value on one line. When it does not fit, a toggle shows all of it, by pointer, touch or keyboard. */

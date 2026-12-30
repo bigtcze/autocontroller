@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Group, Select, Stack, Text } from '@mantine/core';
+import { Button, Group, Select, Stack, Text, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { CatalogModel, RolesResponse } from '../api/client';
 import { errorText } from '../api/errors';
@@ -70,7 +70,7 @@ export function RoleSelector({ role, label, description, stored, catalog, csrfTo
     <Stack gap="sm" component="section" aria-labelledby={`role-${role}`}>
       <Group justify="space-between" align="flex-start">
         <Stack gap={2}>
-          <Text fw={600} id={`role-${role}`}>{label}</Text>
+          <Title order={3} id={`role-${role}`}>{label}</Title>
           <Text size="sm" c="dimmed">{description}</Text>
         </Stack>
         <Text size="xs" c="dimmed">
@@ -80,14 +80,16 @@ export function RoleSelector({ role, label, description, stored, catalog, csrfTo
 
       {unknownStored ? <Notice tone="warn">{t('agents.storedMissing')}</Notice> : null}
 
-      <Select label={t('agents.model')} placeholder={t('agents.modelPlaceholder')} searchable
-        value={model} data={modelOptions(catalog)} onChange={(value) => { setModel(value); setVariant(null); }}
-        nothingFoundMessage={t('models.empty')} />
-
+      <Group gap="sm" align="flex-start">
+        <Select label={t('agents.model')} placeholder={t('agents.modelPlaceholder')} searchable flex="1 1 16rem" maw="28rem"
+          value={model} data={modelOptions(catalog)} onChange={(value) => { setModel(value); setVariant(null); }}
+          nothingFoundMessage={t('models.empty')} />
+        <Select label={t('agents.effort')} value={variant ?? ''} allowDeselect={false} disabled={!selected}
+          flex="0 1 12rem" miw="10rem"
+          data={[{ value: '', label: t('agents.effortDefault') }, ...variants.map((id) => ({ value: id, label: id }))]}
+          onChange={(value) => setVariant(value === null || value === '' ? null : value)} />
+      </Group>
       {selected && variants.length === 0 ? <Text size="xs" c="dimmed">{t('agents.noVariants')}</Text> : null}
-      <Select label={t('agents.effort')} value={variant ?? ''} allowDeselect={false} disabled={!selected}
-        data={[{ value: '', label: t('agents.effortDefault') }, ...variants.map((id) => ({ value: id, label: id }))]}
-        onChange={(value) => setVariant(value === null || value === '' ? null : value)} />
 
       <Group gap="xs">
         <Button size="xs" onClick={saveRole} loading={save.isPending} disabled={model === null || !dirty}>

@@ -1,9 +1,11 @@
-import { Paper, Stack, Text, Title } from '@mantine/core';
+import { Stack } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useModels, useProviders, useRoles, useSession, useStatus } from '../api/queries';
 import { ErrorState, EmptyState, LoadingState } from '../components/StateViews';
 import { RoleSelector, type RoleName } from '../components/RoleSelector';
 import { scopedModels } from '../components/modelUtils';
+import { PageHeader } from '../components/PageLayout';
+import classes from '../theme/console.module.css';
 
 /** The five native agent roles, in the order the controller lists them. */
 const ROLES: RoleName[] = ['orchestrator', 'oracle', 'fixer', 'designer', 'explorer'];
@@ -45,22 +47,21 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
 
   return (
     <Stack gap="lg">
-      <Stack gap={2}>
-        {embedded ? null : <Title order={2}>{t('agents.title')}</Title>}
-        <Text size="sm" c="dimmed">{t('agents.intro')}</Text>
-      </Stack>
+      <PageHeader title={embedded ? undefined : t('agents.title')} description={t('agents.intro')} />
 
       {rolesPending ? <EmptyState message={t('agents.rolesPending')} /> : null}
       {!rolesPending && catalog.length === 0 ? (
         <EmptyState message={pendingMigration ? t('agents.catalogPending') : t('agents.catalogEmpty')} />
       ) : null}
 
-      {rolesPending ? null : ROLES.map((role) => (
-        <Paper key={role} withBorder p="md" radius="md">
-          <RoleSelector role={role} label={t(`agents.roleName.${role}`)} description={t(`agents.roles.${role}`)}
-            stored={roles.data.roles[role] ?? null} catalog={catalog} csrfToken={csrfToken} />
-        </Paper>
-      ))}
+      {rolesPending ? null : (
+        <Stack gap="lg" className={classes.divided}>
+          {ROLES.map((role) => (
+            <RoleSelector key={role} role={role} label={t(`agents.roleName.${role}`)} description={t(`agents.roles.${role}`)}
+              stored={roles.data.roles[role] ?? null} catalog={catalog} csrfToken={csrfToken} />
+          ))}
+        </Stack>
+      )}
     </Stack>
   );
 }

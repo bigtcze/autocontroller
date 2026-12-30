@@ -1,10 +1,20 @@
 import { Anchor, Group, Stack, Text } from '@mantine/core';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import type { ProjectSummary } from '../api/client';
 import { githubUrl } from '../api/githubUrl';
 import { LongValue } from './PageLayout';
 import { ProjectState, StatusBadge } from './StatusBadge';
+
+// The controller's task phases (storage_schema.PHASES_TASK).
+const PHASES = ['selection', 'code', 'repair', 'ci', 'merge', 'postmerge'] as const;
+
+/** A task phase in words; a phase this console does not know is shown as the backend wrote it. */
+export function phaseText(phase: string, t: TFunction): string {
+  const known = PHASES.find((entry) => entry === phase);
+  return known ? t(`projects.phases.${known}`) : phase;
+}
 
 /** The name column of a project row: a link to the project, then its repository. */
 export function ProjectIdentity({ project }: { project: ProjectSummary }) {
@@ -40,7 +50,7 @@ export function ProjectStatus({ project, state }: { project: ProjectSummary; sta
         <Group gap="xs">
           {ticket ? (ticketUrl ? <Anchor href={ticketUrl} {...external}>{ticket}</Anchor> : <Text size="sm">{ticket}</Text>) : null}
           {pr && prUrl ? <Anchor href={prUrl} {...external}>{t('projects.pr', { number: pr })}</Anchor> : null}
-          {task?.phase ? <Text size="xs" c="dimmed">{task.phase}</Text> : null}
+          {task?.phase ? <Text size="xs" c="dimmed">{phaseText(task.phase, t)}</Text> : null}
         </Group>
       ) : null}
       {release?.phase ? (

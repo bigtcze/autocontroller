@@ -3,8 +3,9 @@ import { useTranslation } from 'react-i18next';
 import type { McpServer } from '../api/client';
 import { EmptyState } from './StateViews';
 import { Notice } from './Notice';
-import { StatusBadge } from './StatusBadge';
+import { StatusBadge, StatusLabel } from './StatusBadge';
 import { DEFAULT_SERVERS, statusValue } from './mcpStatus';
+import classes from '../theme/console.module.css';
 
 /**
  * Every configured MCP server: name, type, the Default and Legacy badges, the runtime status with its error, and a
@@ -30,24 +31,20 @@ export function McpServerList({ servers, selectedName, onSelect, onToggle, toggl
           const type = server.entry?.type === 'remote' ? t('mcp.typeRemote') : t('mcp.typeLocal');
           return (
             <Group key={`${server.source}-${server.name}`} gap="xs" wrap="nowrap" align="flex-start"
-              p="xs" style={{ borderRadius: 6, background: server.name === selectedName ? 'var(--mantine-color-default-hover)' : undefined }}>
+              className={classes.choice} data-selected={server.name === selectedName || undefined}>
               <UnstyledButton onClick={() => onSelect(server)} aria-pressed={server.name === selectedName}
                 style={{ flex: 1, minWidth: 0 }}>
-                <Group gap={4} wrap="wrap">
+                <Group gap="xs" wrap="wrap">
                   <Text size="sm" fw={500} ff="monospace">{server.name}</Text>
-                  <Badge color="gray" variant="light" size="sm">{type}</Badge>
+                  <Text size="xs" c="dimmed">{type}</Text>
                   {server.source === 'native' && DEFAULT_SERVERS.has(server.name) ? (
-                    <Badge color="blue" variant="light" size="sm">{t('mcp.defaultBadge')}</Badge>
+                    <Badge color="gray" size="sm">{t('mcp.defaultBadge')}</Badge>
                   ) : null}
                   {server.source === 'legacy' ? <Badge color="gray" variant="outline" size="sm">{t('mcp.legacyBadge')}</Badge> : null}
-                  {disabled ? <Badge color="gray" variant="light" size="sm">{t('mcp.disabledBadge')}</Badge> : null}
                 </Group>
-                <Group gap={4} mt={4}>
-                  {server.status ? (
-                    <StatusBadge kind="mcp" value={statusValue(server.status)} />
-                  ) : (
-                    <Badge color="gray" variant="light" size="sm">{t('status.unknown')}</Badge>
-                  )}
+                <Group gap="sm" mt={4}>
+                  <StatusBadge kind="mcp" value={server.status ? statusValue(server.status) : 'unknown'} />
+                  {disabled ? <StatusLabel tone="idle">{t('mcp.disabledBadge')}</StatusLabel> : null}
                 </Group>
                 {typeof server.status?.error === 'string' && server.status.error !== '' ? (
                   <Text size="xs" c="red" mt={4} style={{ wordBreak: 'break-word' }}>

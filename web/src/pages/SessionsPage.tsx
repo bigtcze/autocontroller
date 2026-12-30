@@ -1,17 +1,18 @@
 import { useState } from 'react';
-import { Anchor, Badge, Button, Group, Select, Stack, Table, Text, Title } from '@mantine/core';
+import { Anchor, Button, Group, Select, Stack, Table, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { ApiError, type SessionView } from '../api/client';
 import { sessionFacts, sessionTokens } from '../api/sessionView';
-import { formatTime, stateLabel } from './sessionFormat';
+import { formatTime, sessionStatus } from './sessionFormat';
 import type { TFunction } from 'i18next';
 import { useProjects, useSessionList } from '../api/queries';
 import { useSessionLive } from '../api/sessionLive';
 import { githubUrl } from '../api/githubUrl';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
-
+import { PageHeader } from '../components/PageLayout';
+import { StatusBadge, StatusLabel } from '../components/StatusBadge';
 
 /** A value the runtime reported, or the translated "not reported" text. Never an invented value. */
 function reported(value: string | number | null | undefined, t: TFunction): string {
@@ -35,15 +36,11 @@ export function SessionsPage() {
 
   return (
     <Stack gap="lg">
-      <Group justify="space-between" align="flex-end">
-        <Stack gap={4}>
-          <Title order={2}>{t('sessions.title')}</Title>
-          <Text size="sm" c="dimmed">{t('sessions.intro')}</Text>
-        </Stack>
-        <Badge color={live === 'live' ? 'green' : live === 'paused' ? 'orange' : 'gray'} variant="light">
+      <PageHeader title={t('sessions.title')} description={t('sessions.intro')} meta={(
+        <StatusLabel tone={live === 'live' ? 'ok' : live === 'paused' ? 'attention' : 'idle'}>
           {live === 'live' ? t('sessions.live') : live === 'paused' ? t('sessions.pausedBadge') : t('status.loading')}
-        </Badge>
-      </Group>
+        </StatusLabel>
+      )} />
 
       {live === 'paused' ? <Notice tone="warn">{t('sessions.paused')}</Notice> : null}
 
@@ -105,7 +102,6 @@ function SessionRow({ session, t, repo }: { session: SessionView; t: TFunction; 
     : t('sessions.modelVariant', { model: facts.modelId, variant: facts.modelVariant });
   const timing = formatTime(facts.created);
   const busySince = formatTime(facts.busy);
-  const outcome = stateLabel(session, t);
   const usage = tokens
     ? t('sessions.tokens', {
       input: reported(tokens.input, t), output: reported(tokens.output, t),
@@ -126,11 +122,7 @@ function SessionRow({ session, t, repo }: { session: SessionView; t: TFunction; 
       </Table.Td>
       <Table.Td><Text size="sm">{reported(session.role, t)}</Text></Table.Td>
       <Table.Td><Text size="sm" ff="monospace">{model ?? t('sessions.notReported')}</Text></Table.Td>
-      <Table.Td>
-        <Group gap="xs">
-          {outcome.active ? <Badge color="blue" variant="light">{outcome.text}</Badge> : <Text size="sm">{outcome.text}</Text>}
-        </Group>
-      </Table.Td>
+      <Table.Td><StatusBadge kind="session" value={sessionStatus(session)} /></Table.Td>
       <Table.Td>
         <Text size="sm">{timing ? t('sessions.created', { time: timing }) : t('sessions.notReported')}</Text>
         {busySince ? <Text size="xs" c="dimmed">{t('sessions.busySince', { time: busySince })}</Text> : null}

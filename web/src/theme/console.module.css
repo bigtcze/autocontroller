@@ -72,9 +72,43 @@
   padding-bottom: var(--mantine-spacing-sm);
   border-bottom: 1px solid var(--ac-divider);
 }
-.sectionTitle {
+.sectionHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem var(--mantine-spacing-sm);
   padding-bottom: 0.375rem;
+  margin-bottom: var(--mantine-spacing-xs);
   border-bottom: 1px solid var(--ac-divider);
+}
+/* A quiet surface that sets one self-contained area apart without a border. */
+.surface {
+  padding: var(--mantine-spacing-md);
+  border-radius: var(--mantine-radius-md);
+  background-color: var(--ac-surface);
+}
+/* Repeated blocks separated by a divider instead of one box each. */
+.divided > * + * { border-top: 1px solid var(--ac-divider); padding-top: var(--mantine-spacing-md); }
+/* The repeated class wins over the Stepper's own minimum height. */
+.compactStep.compactStep { min-height: calc(var(--stepper-icon-size) + 0.875rem); }
+/* A row of a selectable list (providers, MCP servers); the selected one carries the accent bar of the navigation. */
+.choice {
+  padding: 0.5rem 0.625rem;
+  border-radius: var(--mantine-radius-sm);
+  border-inline-start: 2px solid transparent;
+}
+.choice:hover { background-color: var(--ac-hover); }
+.choice[data-selected] { background-color: var(--ac-selected); border-inline-start-color: var(--ac-accent); }
+/* Wide tables scroll sideways; the shadow at an edge says there is more that way. The first two layers move with the
+   content and hide the shadow once that end is reached. */
+.scroll {
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--ac-page) 50%, transparent) left / 2rem 100% no-repeat local,
+    linear-gradient(to left, var(--ac-page) 50%, transparent) right / 2rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--ac-shadow), transparent) left / 0.875rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--ac-shadow), transparent) right / 0.875rem 100% no-repeat scroll;
 }
 .facts {
   display: flex;
@@ -113,7 +147,7 @@
   color: var(--ac-muted);
 }
 .status svg { flex: none; }
-.status[data-raw] { white-space: normal; overflow-wrap: anywhere; }
+.status[data-raw] { min-width: 6rem; white-space: normal; overflow-wrap: anywhere; }
 .status[data-tone='active'], .status[data-tone='attention'], .status[data-tone='danger'] {
   padding: 0 0.5rem 0 0.375rem;
   border-radius: var(--mantine-radius-sm);

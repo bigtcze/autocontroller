@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Divider, Drawer, Grid, Group, Stack, Text, Title, useMantineTheme } from '@mantine/core';
+import { Button, Divider, Drawer, Grid, Stack, Text, Title, useMantineTheme } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
 import { useTranslation } from 'react-i18next';
 import { useMcp, useSaveMcp, useSession } from '../api/queries';
@@ -12,6 +12,7 @@ import { McpServerForm } from '../components/McpServerForm';
 import { McpServerActions } from '../components/McpServerActions';
 import { AdvancedMcpJson } from '../components/AdvancedMcpJson';
 import { toggledEntry } from '../components/mcpForm';
+import { PageHeader } from '../components/PageLayout';
 
 /**
  * MCP Servers: the managed servers with their real runtime status, a per-server enable switch, a friendly add/edit
@@ -74,24 +75,26 @@ export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
     </Stack>
   ) : (
     <Stack gap="xl">
-      <Text c="dimmed" size="sm">{t('mcp.intro')}</Text>
+      <Text c="dimmed" size="sm">{t('mcp.select')}</Text>
       <AdvancedMcpJson csrfToken={csrfToken} />
     </Stack>
   );
 
+  const header = (
+    <PageHeader title={embedded ? undefined : t('mcp.title')} description={t('mcp.intro')} actions={(
+      <>
+        <Button size="xs" variant="default" onClick={() => { void mcp.refetch(); }} loading={mcp.isRefetching}>
+          {t('mcp.refresh')}
+        </Button>
+        <Button size="xs" onClick={() => { setAdding(true); setSelectedName(null); setDrawerOpen(false); }}>
+          {t('mcp.add')}
+        </Button>
+      </>
+    )} />
+  );
+
   const listPane = (
     <Stack gap="md">
-      <Group justify={embedded ? 'flex-end' : 'space-between'}>
-        {embedded ? null : <Title order={2}>{t('mcp.title')}</Title>}
-        <Group gap="xs">
-          <Button size="xs" variant="default" onClick={() => { void mcp.refetch(); }} loading={mcp.isRefetching}>
-            {t('mcp.refresh')}
-          </Button>
-          <Button size="xs" variant="default" onClick={() => { setAdding(true); setSelectedName(null); setDrawerOpen(false); }}>
-            {t('mcp.add')}
-          </Button>
-        </Group>
-      </Group>
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
       {toggleError ? <Notice tone="error">{toggleError}</Notice> : null}
       <McpServerList servers={servers} selectedName={selectedName} runtimeError={mcp.data.runtime_error ?? null}
@@ -104,6 +107,7 @@ export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
   if (narrow) {
     return (
       <Stack gap="md">
+        {header}
         {listPane}
         <Drawer opened={drawerOpen} onClose={() => setDrawerOpen(false)} position="right" size="100%">
           {detail}
@@ -115,9 +119,12 @@ export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
   }
 
   return (
-    <Grid gap="xl">
-      <Grid.Col span={{ base: 12, md: 4 }}>{listPane}</Grid.Col>
-      <Grid.Col span={{ base: 12, md: 8 }}>{detail}</Grid.Col>
-    </Grid>
+    <Stack gap="lg">
+      {header}
+      <Grid gap="xl">
+        <Grid.Col span={{ base: 12, md: 4 }}>{listPane}</Grid.Col>
+        <Grid.Col span={{ base: 12, md: 8 }}>{detail}</Grid.Col>
+      </Grid>
+    </Stack>
   );
 }

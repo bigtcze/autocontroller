@@ -1,5 +1,6 @@
 import {
-  AppShell, Badge, createTheme, Drawer, Modal, MultiSelect, NumberInput, Paper, PasswordInput, Select, Table, TextInput,
+  Alert, AppShell, Badge, createTheme, Drawer, Modal, MultiSelect, NumberInput, Paper, PasswordInput, Select, Table,
+  TextInput,
   type CSSVariablesResolver,
 } from '@mantine/core';
 import classes from './console.module.css';
@@ -35,6 +36,8 @@ export const theme = createTheme({
     dark: ['#c9d1d9', '#b1bac4', '#8b949e', '#6e7681', '#30363d', '#2a313c', '#161b22', '#0d1117', '#010409', '#010409'],
   },
   components: {
+    // Notices stack above the page title, so they stay compact; their text is never shortened.
+    Alert: Alert.extend({ styles: { root: { padding: '0.5rem 0.75rem' } } }),
     AppShell: AppShell.extend({ styles: { root: { '--app-shell-border-color': 'var(--ac-divider)' } } }),
     Badge: Badge.extend({
       defaultProps: { variant: 'light', radius: 'sm' },
@@ -53,6 +56,10 @@ export const theme = createTheme({
         th: { color: 'var(--ac-muted)', fontSize: '0.75rem', fontWeight: 600 },
       },
     }),
+    TableScrollContainer: Table.ScrollContainer.extend({
+      defaultProps: { type: 'native' },
+      classNames: { scrollContainer: classes.scroll },
+    }),
     TextInput: TextInput.extend(field),
   },
 });
@@ -62,9 +69,10 @@ export const theme = createTheme({
 const scheme = (values: {
   chrome: string; surface: string; hover: string; selected: string; divider: string; muted: string; accent: string;
   placeholder: string; ok: string; active: string; activeBg: string; attention: string; attentionBg: string;
-  danger: string; dangerBg: string;
+  danger: string; dangerBg: string; shadow: string;
 }) => ({
   '--ac-chrome': values.chrome,
+  '--ac-page': 'var(--mantine-color-body)',
   '--ac-surface': values.surface,
   '--ac-hover': values.hover,
   '--ac-selected': values.selected,
@@ -78,6 +86,7 @@ const scheme = (values: {
   '--ac-attention-bg': values.attentionBg,
   '--ac-danger': values.danger,
   '--ac-danger-bg': values.dangerBg,
+  '--ac-shadow': values.shadow,
   '--mantine-color-dimmed': values.muted,
   '--mantine-color-placeholder': values.placeholder,
   '--mantine-color-red-text': values.danger,
@@ -114,7 +123,7 @@ export const cssVariablesResolver: CSSVariablesResolver = () => ({
       chrome: '#f6f7f9', surface: '#f6f7f9', hover: '#eceef1', selected: '#e4edfb', divider: '#e5e7ea',
       muted: '#57606a', accent: '#2f6fbf', placeholder: '#68717c', ok: '#1f7a3a',
       active: '#1b579e', activeBg: '#e3effd', attention: '#7a4f00', attentionBg: '#fcefc7', danger: '#b42318',
-      dangerBg: '#fde5e2',
+      dangerBg: '#fde5e2', shadow: 'rgb(0 0 0 / 0.16)',
     }),
   },
   dark: {
@@ -123,7 +132,7 @@ export const cssVariablesResolver: CSSVariablesResolver = () => ({
       chrome: '#090c10', surface: '#131820', hover: '#151a22', selected: '#172236', divider: '#21272f',
       muted: '#8b949e', accent: '#58a6ff', placeholder: '#848d97', ok: '#56c271',
       active: '#8cc2ff', activeBg: '#132a4a', attention: '#e8b14a', attentionBg: '#33270c', danger: '#ff8a80',
-      dangerBg: '#3d1a18',
+      dangerBg: '#3d1a18', shadow: 'rgb(255 255 255 / 0.18)',
     }),
   },
 });

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Anchor, Badge, Group, Paper, Stack, Stepper, Text, Title, useMantineTheme } from '@mantine/core';
+import { Anchor, Group, Stack, Stepper, Text, useMantineTheme } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
@@ -8,6 +8,9 @@ import { ErrorState, LoadingState } from '../components/StateViews';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import { OnboardingForm } from '../components/OnboardingForm';
 import { Notice } from '../components/Notice';
+import { PageHeader, Section } from '../components/PageLayout';
+import { StatusLabel, type Tone } from '../components/StatusBadge';
+import classes from '../theme/console.module.css';
 import { isOfferedProvider, scopedModels } from '../components/modelUtils';
 import { SETUP_STEPS, blockingSteps, firstIncompleteStep, isStepDone, type SetupFacts, type SetupStep } from '../components/setupSteps';
 import { ProvidersPage } from './ProvidersPage';
@@ -22,7 +25,7 @@ import { McpServersPage } from './McpServersPage';
 export function SetupWizardPage() {
   const { t } = useTranslation();
   const theme = useMantineTheme();
-  const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.sm})`);
+  const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.md})`);
   const session = useSession();
   const csrfToken = session.data?.csrf_token ?? null;
   const github = useGithub();
@@ -77,30 +80,24 @@ export function SetupWizardPage() {
     }
     return t('setupWizard.toDo');
   };
+  const stepTone: Tone = active !== 'mcp' && isStepDone(active, facts) ? 'ok'
+    : pendingMigration && (active === 'models' || active === 'agents') ? 'attention' : 'idle';
 
   return (
     <Stack gap="lg">
-      <Stack gap={2}>
-        <Title order={2}>{t('setupWizard.title')}</Title>
-        <Text size="sm" c="dimmed">{t('setupWizard.intro')}</Text>
-      </Stack>
+      <PageHeader title={t('setupWizard.title')} description={t('setupWizard.intro')} />
 
       <Stepper active={SETUP_STEPS.indexOf(active)} onStepClick={(index) => setPicked(SETUP_STEPS[index] ?? null)}
-        orientation={narrow ? 'vertical' : 'horizontal'} allowNextStepsSelect>
+        orientation={narrow ? 'vertical' : 'horizontal'} size="xs" allowNextStepsSelect
+        // A short vertical list on a phone or tablet, so the step itself starts on the first screen.
+        iconSize={narrow ? 26 : undefined} classNames={narrow ? { step: classes.compactStep } : undefined}>
         {SETUP_STEPS.map((step) => (
           <Stepper.Step key={step} label={labels[step]} description={stepStatus(step)} />
         ))}
       </Stepper>
 
-      <Paper withBorder p="md" radius="md">
+      <Section title={labels[active]} meta={<StatusLabel tone={stepTone}>{stepStatus(active)}</StatusLabel>}>
         <Stack gap="md">
-          <Group justify="space-between" align="center">
-            <Title order={3}>{labels[active]}</Title>
-            <Badge variant="light" color={active !== 'mcp' && isStepDone(active, facts) ? 'green' : 'gray'}>
-              {stepStatus(active)}
-            </Badge>
-          </Group>
-
           {active === 'github' ? <GithubConnectPanel csrfToken={csrfToken} /> : null}
           {active === 'providers' ? <ProvidersPage embedded /> : null}
           {active === 'models' ? <ModelsPage embedded /> : null}
@@ -138,7 +135,7 @@ export function SetupWizardPage() {
             </Stack>
           ) : null}
         </Stack>
-      </Paper>
+      </Section>
     </Stack>
   );
 }

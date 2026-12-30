@@ -38,7 +38,7 @@ const DIAGNOSTICS = {
   project: { name: 'example-project', repo: 'example-owner/example-repo', enabled: true },
   state: 'RUNNING', task: { number: 7, phase: 'implement' }, execution: null,
   waiting: { task_retry: null, worker_backoff: null }, problems: [], next_step: 'Wait for the running session.',
-  recovery_request: null,
+  recovery_request: { pending: false, request: null, latest_result: null },
 };
 
 const IDLE_RECOVERY = { project: 'example-project', pending: null, pending_problem: null, result: null };
@@ -167,8 +167,25 @@ describe('project detail: recovery and diagnosis', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Diagnose' }));
 
     expect(await screen.findByText('Wait for the running session.')).toBeTruthy();
+    // The backend always sends a recovery_request object; only a pending one is announced.
+    expect(screen.queryByText(/recovery request is waiting/)).toBeNull();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(calls.some((call) => call.key.startsWith('POST'))).toBe(false);
+  });
+
+  it('shows a known task phase as text and announces a pending recovery request', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/projects/example-project/diagnostics': () => json({
+        ...DIAGNOSTICS, task: { number: 7, phase: 'ci' },
+        recovery_request: { pending: true, request: null, latest_result: null },
+      }),
+    }));
+    renderDetail();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Diagnose' }));
+
+    expect(await screen.findByText(/recovery request is waiting/)).toBeTruthy();
+    expect(screen.getByText('#7 CI checks')).toBeTruthy();
   });
 });
 
@@ -288,7 +305,7 @@ describe('releases', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: 'example-project' }));
 
-    expect(await screen.findByText('v1.3.0')).toBeTruthy();
+    expect(await screen.findByRole('link', { name: 'v1.3.0' })).toBeTruthy();
     expect(screen.getByText('Latest release').parentElement?.textContent).toBe('Latest release: v1.3.0');
   });
 });

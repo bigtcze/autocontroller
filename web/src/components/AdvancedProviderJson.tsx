@@ -56,7 +56,7 @@ export function AdvancedProviderJson({ csrfToken }: { csrfToken: string | null }
   };
 
   return (
-    <Accordion variant="contained" onChange={(value) => setOpen(value === 'advanced')}>
+    <Accordion onChange={(value) => setOpen(value === 'advanced')}>
       <Accordion.Item value="advanced">
         <Accordion.Control>{t('providers.advanced')}</Accordion.Control>
         <Accordion.Panel>

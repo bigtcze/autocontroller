@@ -88,7 +88,7 @@ describe('Sessions list', () => {
     ]));
     renderApp(<SessionsPage />, '/sessions');
     expect(await screen.findByText('Active')).toBeTruthy();
-    expect(screen.getByText('succeeded')).toBeTruthy();
+    expect(screen.getByText('Succeeded')).toBeTruthy();
   });
 
   it('shows only the ticket on the list; the PR is on the detail page, not in the list', async () => {
