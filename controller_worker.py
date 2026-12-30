@@ -72,7 +72,7 @@ class ProjectWorker:
         self.release=controller_release.ReleaseCoordinator(self.state,self.facts,self.decision,self.workflow,self.ticket,self.publication)
         self.park_poll=controller_activation.PARK_POLL_SECONDS
         self.interval=int(global_cfg.get("poll_seconds",300))
-        self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan during a quota block (issue #230)
+        self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan in a quota block (#230) or a paused selection (#340)
         # Issue #340: set by run_renovate when a due PR waits for CI; the in-memory window that holds backlog selection.
         self._renovate_pending=False
         self._renovate_wait_deadline: float | None=None  # monotonic; not persisted, so a restart starts a new window
@@ -175,8 +175,6 @@ class ProjectWorker:
                 return True
         if agent_row is None:
             return False
-        # An agent task can run for hours. The CI window it interrupts is over, so the next gap starts a fresh one (issue #340).
-        self._renovate_wait_deadline=None
         self._cycle("renovate", int(agent_row["number"]), agent_row["html_url"], None)
         return True
 
@@ -818,11 +816,16 @@ class ProjectWorker:
                       and i["number"]!=self.ticket.coordinator_number()
                       and float(self.state.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
                       and f"issue:{i['number']}" not in parked]
-            # Issue #340: an unstarted selection resumes as a merge-only Renovate pass first. It replaces the
-            # selection checkpoint (no agent, so no collision with the owned selection) and waits for nothing.
-            if (not observed and "decision" not in checkpoint and self.checkout.checkout_neutral()
-                    and self.run_renovate(controller_github.renovate_prs(self.state.repo), ai_allowed=False)):
-                return self.next_cycle_delay()
+            # Issue #340: an unstarted selection resumes as a merge-only Renovate pass first. It replaces the selection
+            # checkpoint and waits for nothing. A paused selection retries every 15 s, so the scan is paced by
+            # _renovate_scan_after. A pass that is not due waits instead of selecting, so no Issue starts before a
+            # ready Renovate PR has been seen.
+            if not observed and "decision" not in checkpoint and self.checkout.checkout_neutral():
+                if time.monotonic()<self._renovate_scan_after:
+                    return max(5,min(self.interval,self._renovate_scan_after-time.monotonic()))
+                self._renovate_scan_after=time.monotonic()+self.interval
+                if self.run_renovate(controller_github.renovate_prs(self.state.repo), ai_allowed=False):
+                    return self.next_cycle_delay()
             self.selection.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
             return controller_base.QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
@@ -917,8 +920,8 @@ class ProjectWorker:
     def renovate_ci_hold(self) -> float | None:
         """Seconds to hold backlog selection for a pending Renovate PR, or None when selection may proceed (issue #340).
 
-        The window starts at the first hold and is not reset by merges, new heads, polls or a PR that disappears and
-        returns. The caller clears it when selection proceeds or when there is no backlog to hold.
+        The window starts at the first hold and is not reset by merges, new heads, polls, agent work or a PR that
+        disappears and returns. The caller clears it when selection proceeds or when there is no backlog to hold.
         """
         if not self._renovate_pending:
             return None

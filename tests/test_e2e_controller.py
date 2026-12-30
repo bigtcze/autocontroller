@@ -1405,11 +1405,16 @@ class RenovateDeterministicMergeTests(E2EBase):
         return self.gh.add_issue(R, title='Feature', body='x', project='example-owner/1', status='Backlog')
 
     def _clock(self) -> list:
-        """A fake monotonic clock for the CI hold window (issue #340). Advance it with `now[0] += seconds`."""
+        """A fake clock for the CI hold window and the retry gates (issue #340). Advance it with `now[0] += seconds`.
+
+        `time.monotonic` drives the hold window; `time.time` (retry deadlines, `until`) runs on the same timeline.
+        """
         now = [1000.0]
-        patcher = unittest.mock.patch.object(ew.ctl.time, 'monotonic', lambda: now[0])
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        epoch = 1_800_000_000.0
+        for name, read in (('monotonic', lambda: now[0]), ('time', lambda: now[0] + epoch)):
+            patcher = unittest.mock.patch.object(ew.ctl.time, name, read)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         return now
 
     def test_pending_renovate_ci_holds_the_backlog_then_merges_when_green(self):
@@ -1473,19 +1478,53 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertEqual((self.sessions('selection'), len(self.merges())), ([], 1))
         self.assertNotIn('selection:0', cdb.read_retries(self.restart()), 'the replaced selection leaves no retry behind (#340)')
 
-    def test_agent_renovate_task_ends_the_hold_window_so_the_next_gap_waits_again(self):
-        pr = self._original(self.PENDING_CI)
+    def test_paused_selection_does_not_rescan_renovate_prs_on_every_pass(self):
+        # Issue #340 (review): a paused selection keeps its checkpoint and retries every 15 s. The merge-only Renovate
+        # scan in that resume path must be paced, or each pass lists every PR and reads its state again.
+        self._original(self.PENDING)  # a stability-days wait: no hold, so the selection path runs
         self._backlog()
+        self._clock()
+        worker = self.world.worker('alpha')
+        cdb.seed_checkpoint(worker, {'kind': 'selection', 'number': 0, 'url': f'https://github.com/{R}',
+                                     'phase': 'selection', 'started': 0.0})
+        real = controller_github.renovate_prs
+        with unittest.mock.patch.object(controller_worker.controller_github, 'renovate_prs', side_effect=real) as scan, \
+                unittest.mock.patch.object(controller_state.WorkerState, 'roles_unassigned_reason',
+                                           return_value='no role is assigned'):
+            worker.one_iteration()
+            worker.one_iteration()  # the same fake instant: the scan is not due again
+        self.assertEqual(scan.call_count, 1, 'an immediate second pass must not rescan the Renovate PRs')
+        self.assertEqual(self.checkpoint()['kind'], 'selection', 'the paused selection keeps its checkpoint')
+
+    def test_repeatedly_deferred_agent_pr_cannot_starve_the_backlog_past_the_window(self):
+        # Issue #340 (review): a permanently pending PR and a failed PR whose agent defers for 20 minutes at a time must
+        # not keep re-arming the CI window. The backlog Issue has to be selected within one window of the first hold.
+        self._original(self.PENDING_CI)
+        failed = self._original(self.FAILED)
+        issue = self._backlog()
+        # The first script is the failed PR's agent turn (it defers); the second is the backlog selection.
+        self.world.script('alpha', [{'output': 'fixing'}, {'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
         worker = self.world.worker('alpha')
         now = self._clock()
-        worker.one_iteration()  # the window starts at t=0
-        self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
-        self.gh.set_mergeable_state(R, pr, 'behind')  # an agent route, so the PR takes the agent path
-        now[0] += controller_worker.RENOVATE_CI_WAIT_SECONDS + 1  # expired, then an agent task starts
-        self.world.script('alpha', [{'output': 'fixing'}])
-        worker.run_renovate([self.gh.pr(R, pr)], ai_allowed=True)
-        self.assertIsNone(worker._renovate_wait_deadline, 'the agent task ended the expired window')
-        self.assertEqual(len(self.sessions('code')), 1)
+        limit = controller_worker.RENOVATE_CI_WAIT_SECONDS
+        deferral = 1200
+        start = now[0]
+        selected_at = None
+        for _ in range(limit // 60 + 10):  # enough passes to cover the window and a little margin
+            cycled = len(self.sessions('code'))
+            worker.one_iteration()
+            if self.sessions('selection'):
+                selected_at = now[0] - start  # backlog selection has started
+                break
+            if len(self.sessions('code')) > cycled:
+                # The agent turn deferred: hand the checkpoint off and keep the deferral for 20 minutes (as defer_task does).
+                self.restart().state.finish_checkpoint('agent-exit-handoff')
+                cdb.seed_retry(worker, f'renovate:{failed}',
+                               {'failures': 1, 'until': ew.ctl.time.time() + deferral, 'reason': 'deferred: vendor'})
+            now[0] += 60
+        self.assertIsNotNone(selected_at, 'the backlog was starved by the deferring agent PR')
+        self.assertLessEqual(selected_at, limit + deferral,
+                             'the backlog waits at most one bounded window plus one deferral')
 
     def test_renovate_routes_separate_a_ci_wait_from_a_time_or_protection_wait(self):
         self.assertEqual(self._route(self._original(self.PENDING_CI)), 'pending')
