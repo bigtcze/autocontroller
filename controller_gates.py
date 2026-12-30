@@ -25,6 +25,8 @@ RENOVATE_REQUEUED = "renovate-requeued"
 
 # Renovate's own configuration PRs (onboarding, config migration) are not dependency updates.
 RENOVATE_CONFIG_BRANCHES = ("configure", "migrate-config")
+# Renovate's time gate (stability days): a pending check that waits for days, not for CI.
+RENOVATE_STABILITY_CHECK = "renovate/stability-days"
 
 
 class Gates:
@@ -481,10 +483,12 @@ class Gates:
             self.state.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}", min_seconds=600)
 
     def renovate_route(self, number: int, pr: dict) -> str:
-        """Where an open Renovate PR goes, decided from GitHub alone (issue #230): "merge", "wait" or "agent".
+        """Where an open Renovate PR goes, decided from GitHub alone (issue #230).
 
-        Only the original dependency candidate, a ready PR with exactly the one commit the Renovate App created and no
-        earlier agent task, may merge or wait without an agent. Everything else keeps the normal review workflow.
+        "merge", "agent", or a wait: "pending" (CI running, or GitHub has not computed the merge state yet) or "wait"
+        (a stability period, or repository protection with green CI). Only the original dependency candidate, a ready PR
+        with exactly the one commit the Renovate App created and no earlier agent task, may merge or wait without an
+        agent. Everything else keeps the normal review workflow.
         """
         history = self.state.db.load_latest_finished_checkpoint(self.state.name, "renovate", number)
         head = pr.get("head") or {}
@@ -499,17 +503,25 @@ class Gates:
         if not re.fullmatch(r"[a-f0-9]{40}", sha) or not releases.original_renovate_commit(
                 controller_github.gh_api_pages(f"repos/{self.state.repo}/pulls/{number}/commits?per_page=100"), sha):
             return "agent"
-        ci = controller_github.pr_ci_state(self.state.repo, number, self.state.cfg.get("required_check", "required"))
+        ci = controller_github.pr_ci_state(self.state.repo, number, self.state.cfg.get("required_check", "required"),
+                                           gated_check=RENOVATE_STABILITY_CHECK)
         if ci == "failed" or (ci == "passed" and controller_github.branch_divergence(pr)):
             return "agent"
         state = controller_github.mergeable_state(pr)
         if ci == "passed" and state in controller_github.MERGE_PERMITTED_STATES:
             return "merge"
-        self.state.notice(f"renovate-wait:{number}", f"Renovate PR #{number} waits without AI: " + (
-            "checks are pending or the required check is missing" if ci != "passed"
-            else "repository protection does not permit the merge yet" if state == "blocked"
-            else "GitHub has not confirmed that it can be merged"), warning=False)
-        return "wait"
+        # "pending" is CI still running (or not reported yet) or a merge state GitHub has not computed. "wait" is a
+        # PR that is held by a time gate (stability days) or by repository protection with green CI: waiting for it
+        # does not help the backlog, so the scheduler does not hold work for it.
+        if (ci == "passed" and state == "blocked") or ci == "gated":
+            route = "wait"
+            reason = "a stability period" if ci == "gated" else "repository protection does not permit the merge yet"
+        else:
+            route = "pending"
+            reason = ("checks are pending or the required check is missing" if ci != "passed"
+                      else "GitHub has not confirmed that it can be merged")
+        self.state.notice(f"renovate-wait:{number}", f"Renovate PR #{number} waits without AI: {reason}", warning=False)
+        return route
 
     @staticmethod
     def ai_free_renovate(kind: str, number: int, checkpoint: dict) -> bool:

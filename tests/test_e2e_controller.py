@@ -1329,6 +1329,7 @@ class RenovateDeterministicMergeTests(E2EBase):
 
     GREEN = [{'name': 'required', 'bucket': 'pass'}, {'name': 'renovate/stability-days', 'bucket': 'pass'}]
     PENDING = [{'name': 'required', 'bucket': 'pass'}, {'name': 'renovate/stability-days', 'bucket': 'pending'}]
+    PENDING_CI = [{'name': 'required', 'bucket': 'pending'}]  # CI still running: the backlog holds briefly (issue #340)
     FAILED = [{'name': 'required', 'bucket': 'fail'}]
 
     def setUp(self):
@@ -1399,6 +1400,138 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
         self.drive('alpha', 1)
         self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def _backlog(self) -> int:
+        return self.gh.add_issue(R, title='Feature', body='x', project='example-owner/1', status='Backlog')
+
+    def _clock(self) -> list:
+        """A fake clock for the CI hold window and the retry gates (issue #340). Advance it with `now[0] += seconds`.
+
+        `time.monotonic` drives the hold window; `time.time` (retry deadlines, `until`) runs on the same timeline.
+        """
+        now = [1000.0]
+        epoch = 1_800_000_000.0
+        for name, read in (('monotonic', lambda: now[0]), ('time', lambda: now[0] + epoch)):
+            patcher = unittest.mock.patch.object(ew.ctl.time, name, read)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return now
+
+    def test_pending_renovate_ci_holds_the_backlog_then_merges_when_green(self):
+        pr = self._original(None)  # the required check has not been reported yet
+        self._backlog()
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        delay = worker.one_iteration()
+        self.assertIsNone(self.checkpoint(), 'no Issue is selected while the Renovate CI runs')
+        self.assertEqual(self.sessions(), [])
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, controller_worker.RENOVATE_CI_WAIT_SECONDS)
+        now[0] += 60
+        self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
+        worker.one_iteration()
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (pr, 'postmerge'))
+        self.assertEqual(len(self.merges()), 1)
+        self.assertEqual(self.sessions(), [], 'the Renovate PR merged without an agent or a selection')
+
+    def test_pending_renovate_window_is_bounded_and_not_reset_by_new_heads_or_polls(self):
+        pr = self._original(self.PENDING_CI)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        limit = controller_worker.RENOVATE_CI_WAIT_SECONDS
+        worker.one_iteration()  # the window starts
+        now[0] += limit / 2
+        self.gh.set_head(R, pr, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)])
+        self.gh.set_checks(R, pr, SHA_RENOVATE, self.PENDING_CI)
+        worker.one_iteration()  # a new head and a poll do not extend the window
+        self.assertIsNone(self.checkpoint())
+        now[0] += limit / 2 + 1
+        worker.one_iteration()  # the limit has passed: backlog work proceeds
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+        self.assertEqual(len(self.sessions('selection')), 1)
+
+    def test_ready_renovate_pr_merges_ahead_of_a_pending_one_without_waiting(self):
+        self._original(self.PENDING_CI)
+        ready = self._original(self.GREEN)
+        self._backlog()
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_mergeable_renovate_pr_wins_over_an_earlier_agent_pr(self):
+        self._original(self.FAILED)  # listed first, needs the repair workflow
+        ready = self._original(self.GREEN)
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
+        self.assertEqual((self.sessions(), len(self.merges())), ([], 1))
+
+    def test_unstarted_selection_resumes_as_a_renovate_merge_first(self):
+        ready = self._original(self.GREEN)
+        self._backlog()
+        cdb.seed_checkpoint(self.restart(), {'kind': 'selection', 'number': 0, 'url': f'https://github.com/{R}',
+                                             'phase': 'selection', 'started': 0.0})
+        cdb.seed_retry(self.restart(), 'selection:0', {'failures': 1, 'until': 0, 'reason': 'orchestrator selection exited 1'})
+        self.drive('alpha', 1)
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
+        self.assertEqual((self.sessions('selection'), len(self.merges())), ([], 1))
+        self.assertNotIn('selection:0', cdb.read_retries(self.restart()), 'the replaced selection leaves no retry behind (#340)')
+
+    def test_paused_selection_does_not_rescan_renovate_prs_on_every_pass(self):
+        # Issue #340 (review): a paused selection keeps its checkpoint and retries every 15 s. The merge-only Renovate
+        # scan in that resume path must be paced, or each pass lists every PR and reads its state again.
+        self._original(self.PENDING)  # a stability-days wait: no hold, so the selection path runs
+        self._backlog()
+        self._clock()
+        worker = self.world.worker('alpha')
+        cdb.seed_checkpoint(worker, {'kind': 'selection', 'number': 0, 'url': f'https://github.com/{R}',
+                                     'phase': 'selection', 'started': 0.0})
+        real = controller_github.renovate_prs
+        with unittest.mock.patch.object(controller_worker.controller_github, 'renovate_prs', side_effect=real) as scan, \
+                unittest.mock.patch.object(controller_state.WorkerState, 'roles_unassigned_reason',
+                                           return_value='no role is assigned'):
+            worker.one_iteration()
+            worker.one_iteration()  # the same fake instant: the scan is not due again
+        self.assertEqual(scan.call_count, 1, 'an immediate second pass must not rescan the Renovate PRs')
+        self.assertEqual(self.checkpoint()['kind'], 'selection', 'the paused selection keeps its checkpoint')
+
+    def test_repeatedly_deferred_agent_pr_cannot_starve_the_backlog_past_the_window(self):
+        # Issue #340 (review): a permanently pending PR and a failed PR whose agent defers for 20 minutes at a time must
+        # not keep re-arming the CI window. The backlog Issue has to be selected within one window of the first hold.
+        self._original(self.PENDING_CI)
+        failed = self._original(self.FAILED)
+        issue = self._backlog()
+        # The first script is the failed PR's agent turn (it defers); the second is the backlog selection.
+        self.world.script('alpha', [{'output': 'fixing'}, {'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        limit = controller_worker.RENOVATE_CI_WAIT_SECONDS
+        deferral = 1200
+        start = now[0]
+        selected_at = None
+        for _ in range(limit // 60 + 10):  # enough passes to cover the window and a little margin
+            cycled = len(self.sessions('code'))
+            worker.one_iteration()
+            if self.sessions('selection'):
+                selected_at = now[0] - start  # backlog selection has started
+                break
+            if len(self.sessions('code')) > cycled:
+                # The agent turn deferred: hand the checkpoint off and keep the deferral for 20 minutes (as defer_task does).
+                self.restart().state.finish_checkpoint('agent-exit-handoff')
+                cdb.seed_retry(worker, f'renovate:{failed}',
+                               {'failures': 1, 'until': ew.ctl.time.time() + deferral, 'reason': 'deferred: vendor'})
+            now[0] += 60
+        self.assertIsNotNone(selected_at, 'the backlog was starved by the deferring agent PR')
+        self.assertLessEqual(selected_at, limit + deferral,
+                             'the backlog waits at most one bounded window plus one deferral')
+
+    def test_renovate_routes_separate_a_ci_wait_from_a_time_or_protection_wait(self):
+        self.assertEqual(self._route(self._original(self.PENDING_CI)), 'pending')
+        self.assertEqual(self._route(self._original(self.PENDING)), 'wait', 'stability days is a time gate')
+        blocked = self._original(self.GREEN)
+        self.gh.set_mergeable_state(R, blocked, 'blocked')
+        self.assertEqual(self._route(blocked), 'wait', 'protection with green CI is not a CI wait')
 
     def test_only_the_proven_original_green_candidate_routes_to_merge(self):
         self.assertEqual(self._route(self._original(self.GREEN)), 'merge')

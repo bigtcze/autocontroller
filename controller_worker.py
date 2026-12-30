@@ -33,6 +33,9 @@ import controller_standard
 import controller_release_publication
 import controller_release
 
+# Longest pause for a pending Renovate PR's CI before backlog selection proceeds (issue #340). Measured from the first
+# hold; merges, new heads and polls do not extend it. A restart of the controller starts a new window.
+RENOVATE_CI_WAIT_SECONDS = 30 * 60
 # Checkpoint phases that never start an agent session. While the shared quota is blocked an existing
 # checkpoint in these phases still reconciles (respecting its retry gate). code, repair and selection never do.
 QUOTA_RECONCILED_PHASES = ("ci", "merge", "postmerge")
@@ -69,7 +72,10 @@ class ProjectWorker:
         self.release=controller_release.ReleaseCoordinator(self.state,self.facts,self.decision,self.workflow,self.ticket,self.publication)
         self.park_poll=controller_activation.PARK_POLL_SECONDS
         self.interval=int(global_cfg.get("poll_seconds",300))
-        self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan during a quota block (issue #230)
+        self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan in a quota block (#230) or a paused selection (#340)
+        # Issue #340: set by run_renovate when a due PR waits for CI; the in-memory window that holds backlog selection.
+        self._renovate_pending=False
+        self._renovate_wait_deadline: float | None=None  # monotonic; not persisted, so a restart starts a new window
         # Set only while this worker is idle because of a drain request (never inside an iteration).
         self.parked=threading.Event()
         # Set once validate() has succeeded in this process: the worker is initialized for readiness.
@@ -134,11 +140,15 @@ class ProjectWorker:
         return True
 
     def run_renovate(self, prs: list[dict], *, ai_allowed: bool = True) -> bool:
-        """Cycle the first due Renovate PR that has work now. A waiting PR never takes task ownership.
+        """Cycle the Renovate PR that has work now, merge-ready PRs first. A waiting PR never takes task ownership.
 
-        Without `ai_allowed` a PR that needs an agent is skipped, so it cannot hold the project during a quota block.
+        A merge-ready PR is taken whatever its list position, and a PR still pending CI does not hide it. An agent PR
+        is cycled only when no PR is mergeable. Without `ai_allowed` such a PR is skipped, so it cannot hold the
+        project during a quota block. `_renovate_pending` records whether a due PR is still waiting for CI.
         """
+        self._renovate_pending = False
         retries, parked = self.state.retry_map(), self.state.parked_keys()
+        agent_row: dict | None = None
         for row in prs:
             number = int(row["number"])
             key = f"renovate:{number}"
@@ -146,18 +156,27 @@ class ProjectWorker:
                 continue
             pr = controller_github.pr_data(self.state.repo, number)
             route = self.gates.renovate_route(number, pr)
-            if route == "wait" or (route == "agent" and not ai_allowed):
-                continue
-            if route == "merge":
+            if route == "pending":
+                self._renovate_pending = True
+            elif route == "agent" and ai_allowed and agent_row is None:
+                agent_row = row
+            elif route == "merge":
                 # The merge phase re-reads and re-checks everything; this checkpoint only makes the merge recoverable.
                 with self.state.db.write() as tx:
                     tx.clear_recovery(self.state.name)
+                    # Issue #340: a merge that replaces an unstarted selection retires its retry too. Nothing else would
+                    # clear it, and a stale "selection is retrying" blocks releases while the backlog stays empty.
+                    if (self.state.db.load_checkpoint(self.state.name) or {}).get("kind") == "selection":
+                        tx.clear_retry(self.state.name, "selection", 0)
                     tx.save_checkpoint(self.state.name, {
                         "kind": "renovate", "number": number, "url": row["html_url"], "phase": "merge",
                         "started": time.time(), "pr_number": number, "ready_sha": pr["head"]["sha"]})
-            self._cycle("renovate", number, row["html_url"], None)
-            return True
-        return False
+                self._cycle("renovate", number, row["html_url"], None)
+                return True
+        if agent_row is None:
+            return False
+        self._cycle("renovate", int(agent_row["number"]), agent_row["html_url"], None)
+        return True
 
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self.execution.memory_gate()
@@ -797,6 +816,16 @@ class ProjectWorker:
                       and i["number"]!=self.ticket.coordinator_number()
                       and float(self.state.retry_map().get(f"issue:{i['number']}",{}).get("until",0))<=time.time()
                       and f"issue:{i['number']}" not in parked]
+            # Issue #340: an unstarted selection resumes as a merge-only Renovate pass first. It replaces the selection
+            # checkpoint and waits for nothing. A paused selection retries every 15 s, so the scan is paced by
+            # _renovate_scan_after. A pass that is not due waits instead of selecting, so no Issue starts before a
+            # ready Renovate PR has been seen.
+            if not observed and "decision" not in checkpoint and self.checkout.checkout_neutral():
+                if time.monotonic()<self._renovate_scan_after:
+                    return max(5,min(self.interval,self._renovate_scan_after-time.monotonic()))
+                self._renovate_scan_after=time.monotonic()+self.interval
+                if self.run_renovate(controller_github.renovate_prs(self.state.repo), ai_allowed=False):
+                    return self.next_cycle_delay()
             self.selection.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
             return controller_base.QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
@@ -872,8 +901,14 @@ class ProjectWorker:
                         self.selection.set_selector_idle(merged,float(idle["review_after"]))
                     self.state.notice("triage-idle","backlog unchanged after orchestrator no-action decision; polling GitHub only",warning=False)
                     return self.idle_poll_seconds()
+            # Issue #340: a pending Renovate PR gets a bounded window to finish CI before the next backlog Issue starts.
+            hold=self.renovate_ci_hold()
+            if hold is not None:
+                return hold
+            self._renovate_wait_deadline=None
             self.selection.select_next_issue(eligible)
             return self.next_cycle_delay()
+        self._renovate_wait_deadline=None  # no backlog to hold: the window is over (issue #340)
         if release_ran:
             delay=self.release.release_poll_delay(release_before)
             if delay is not None:
@@ -881,6 +916,24 @@ class ProjectWorker:
         seconds=self.idle_poll_seconds()
         self.state.notice("idle",f"idle, polling every {seconds}s",warning=False)
         return seconds
+
+    def renovate_ci_hold(self) -> float | None:
+        """Seconds to hold backlog selection for a pending Renovate PR, or None when selection may proceed (issue #340).
+
+        The window starts at the first hold and is not reset by merges, new heads, polls, agent work or a PR that
+        disappears and returns. The caller clears it when selection proceeds or when there is no backlog to hold.
+        """
+        if not self._renovate_pending:
+            return None
+        now=time.monotonic()
+        if self._renovate_wait_deadline is None:
+            self._renovate_wait_deadline=now+RENOVATE_CI_WAIT_SECONDS
+        left=self._renovate_wait_deadline-now
+        if left<=0:
+            self.state.notice("renovate-ci-timeout","Renovate CI still pending after the wait limit; backlog selection proceeds",warning=False)
+            return None
+        self.state.notice("renovate-ci-hold","Renovate PR CI pending; holding backlog selection briefly",warning=False)
+        return min(left,max(30,int(self.state.global_cfg.get("ci_poll_seconds",90))))
 
     def idle_poll_seconds(self) -> int:
         """The idle poll interval plus this project's deterministic offset (see idle_poll_offset)."""
