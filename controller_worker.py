@@ -164,6 +164,10 @@ class ProjectWorker:
                 # The merge phase re-reads and re-checks everything; this checkpoint only makes the merge recoverable.
                 with self.state.db.write() as tx:
                     tx.clear_recovery(self.state.name)
+                    # Issue #340: a merge that replaces an unstarted selection retires its retry too. Nothing else would
+                    # clear it, and a stale "selection is retrying" blocks releases while the backlog stays empty.
+                    if (self.state.db.load_checkpoint(self.state.name) or {}).get("kind") == "selection":
+                        tx.clear_retry(self.state.name, "selection", 0)
                     tx.save_checkpoint(self.state.name, {
                         "kind": "renovate", "number": number, "url": row["html_url"], "phase": "merge",
                         "started": time.time(), "pr_number": number, "ready_sha": pr["head"]["sha"]})
@@ -171,6 +175,8 @@ class ProjectWorker:
                 return True
         if agent_row is None:
             return False
+        # An agent task can run for hours. The CI window it interrupts is over, so the next gap starts a fresh one (issue #340).
+        self._renovate_wait_deadline=None
         self._cycle("renovate", int(agent_row["number"]), agent_row["html_url"], None)
         return True
 
@@ -915,14 +921,13 @@ class ProjectWorker:
         returns. The caller clears it when selection proceeds or when there is no backlog to hold.
         """
         if not self._renovate_pending:
-            return None  # the caller proceeds, which consumes the window (see one_iteration)
+            return None
         now=time.monotonic()
         if self._renovate_wait_deadline is None:
             self._renovate_wait_deadline=now+RENOVATE_CI_WAIT_SECONDS
         left=self._renovate_wait_deadline-now
         if left<=0:
             self.state.notice("renovate-ci-timeout","Renovate CI still pending after the wait limit; backlog selection proceeds",warning=False)
-            self._renovate_wait_deadline=None
             return None
         self.state.notice("renovate-ci-hold","Renovate PR CI pending; holding backlog selection briefly",warning=False)
         return min(left,max(30,int(self.state.global_cfg.get("ci_poll_seconds",90))))

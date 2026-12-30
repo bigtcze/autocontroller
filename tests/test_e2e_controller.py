@@ -1467,9 +1467,25 @@ class RenovateDeterministicMergeTests(E2EBase):
         self._backlog()
         cdb.seed_checkpoint(self.restart(), {'kind': 'selection', 'number': 0, 'url': f'https://github.com/{R}',
                                              'phase': 'selection', 'started': 0.0})
+        cdb.seed_retry(self.restart(), 'selection:0', {'failures': 1, 'until': 0, 'reason': 'orchestrator selection exited 1'})
         self.drive('alpha', 1)
         self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (ready, 'postmerge'))
         self.assertEqual((self.sessions('selection'), len(self.merges())), ([], 1))
+        self.assertNotIn('selection:0', cdb.read_retries(self.restart()), 'the replaced selection leaves no retry behind (#340)')
+
+    def test_agent_renovate_task_ends_the_hold_window_so_the_next_gap_waits_again(self):
+        pr = self._original(self.PENDING_CI)
+        self._backlog()
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # the window starts at t=0
+        self.gh.set_checks(R, pr, RENOVATE_HEAD, self.GREEN)
+        self.gh.set_mergeable_state(R, pr, 'behind')  # an agent route, so the PR takes the agent path
+        now[0] += controller_worker.RENOVATE_CI_WAIT_SECONDS + 1  # expired, then an agent task starts
+        self.world.script('alpha', [{'output': 'fixing'}])
+        worker.run_renovate([self.gh.pr(R, pr)], ai_allowed=True)
+        self.assertIsNone(worker._renovate_wait_deadline, 'the agent task ended the expired window')
+        self.assertEqual(len(self.sessions('code')), 1)
 
     def test_renovate_routes_separate_a_ci_wait_from_a_time_or_protection_wait(self):
         self.assertEqual(self._route(self._original(self.PENDING_CI)), 'pending')
