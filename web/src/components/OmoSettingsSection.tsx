@@ -1,10 +1,11 @@
 import { useState } from 'react';
-import { Button, Group, Stack, Table, Text, TextInput, Title, Textarea } from '@mantine/core';
+import { Button, Group, Stack, Table, Text, TextInput, Title, Textarea, VisuallyHidden } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import type { OmoEffectiveResponse, OmoRoleRow, OmoSettingsResponse } from '../api/client';
 import { errorText } from '../api/errors';
 import { useOmoEffective, useOmoSettings, useResetOmoSettings, useSaveOmoSettings } from '../api/queries';
 import { Notice } from './Notice';
+import classes from '../theme/console.module.css';
 
 /** The one role name list the server sends; the editor only shows the per-role fields it allows (omo_config). */
 const ROLE_ORDER = ['orchestrator', 'oracle', 'fixer', 'designer', 'explorer'] as const;
@@ -14,6 +15,9 @@ const QUESTION_TIMEOUT_MIN_MS = 60000;
 const QUESTION_TIMEOUT_MAX_MS = 2147483647;
 const TEMPERATURE_MIN = 0;
 const TEMPERATURE_MAX = 2;
+
+/** Hints go under their input, so the inputs of one row stay level. */
+const HINT_BELOW: ('label' | 'input' | 'description' | 'error')[] = ['label', 'input', 'description', 'error'];
 
 /** Comma-separated text to a list, or undefined when empty. The server validates every value (omo_config). */
 function listOf(text: string): string[] | undefined {
@@ -196,8 +200,8 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
       {view?.notice ? <Notice tone="warn">{view.notice}</Notice> : null}
 
       {view?.roles ? (
-        <div style={{ overflowX: 'auto' }}>
-          <Table striped withTableBorder withColumnBorders fz="sm" miw="36rem">
+        <Table.ScrollContainer minWidth={800}>
+          <Table striped withTableBorder withColumnBorders fz="sm">
             <Table.Thead>
               <Table.Tr>
                 <Table.Th>{t('omo.role')}</Table.Th>
@@ -231,7 +235,7 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
               })}
             </Table.Tbody>
           </Table>
-        </div>
+        </Table.ScrollContainer>
       ) : null}
 
       {view ? (
@@ -244,31 +248,40 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
       ) : null}
 
       {invalid ? null : (
-        <Stack gap="sm">
-          <Text fw={600} size="sm">{t('omo.editTitle')}</Text>
-          {ROLE_ORDER.map((role) => {
-            const draft = draftFor(role);
-            return (
-              <Group key={role} gap="sm" align="flex-start" grow>
-                <Text size="sm" w="6.5rem" pt="xs">{t(`agents.roleName.${role}`)}</Text>
-                <TextInput label={t('omo.temperature')} value={draft.temperature} inputMode="decimal" disabled={busy}
-                  onChange={(event) => setDraft(role, 'temperature', event.currentTarget.value)} />
-                <TextInput label={t('omo.skills')} value={draft.skills} disabled={busy}
-                  onChange={(event) => setDraft(role, 'skills', event.currentTarget.value)} />
-                <TextInput label={t('omo.mcps')} value={draft.mcps} description={t('omo.mcpsHint')} disabled={busy}
-                  onChange={(event) => setDraft(role, 'mcps', event.currentTarget.value)} />
-              </Group>
-            );
-          })}
-          <Group gap="sm" align="flex-start" grow>
-            <Textarea label={t('omo.disabledHooks')} value={hooks ?? ((settings.disabled_hooks as string[] | undefined) ?? []).join(', ')}
-              autosize minRows={1} disabled={busy} onChange={(event) => setHooks(event.currentTarget.value)} />
-            <Textarea label={t('omo.disabledSkills')} value={skills ?? ((settings.disabled_skills as string[] | undefined) ?? []).join(', ')}
-              autosize minRows={1} disabled={busy} onChange={(event) => setSkills(event.currentTarget.value)} />
-            <TextInput label={t('omo.questionTimeout')} value={questionTimeout ?? String(settings.questionTimeoutMs ?? '')}
-              inputMode="numeric" description={t('omo.questionTimeoutHint')} disabled={busy}
-              onChange={(event) => setQuestionTimeout(event.currentTarget.value)} />
-          </Group>
+        <Stack gap="md">
+          <Stack gap={2}>
+            <Title order={4}>{t('omo.editTitle')}</Title>
+            <Text size="xs" c="dimmed">{t('omo.mcps')}: {t('omo.mcpsHint')}</Text>
+          </Stack>
+          <Stack gap="md" className={classes.divided}>
+            {ROLE_ORDER.map((role) => {
+              const draft = draftFor(role);
+              return (
+                <Stack key={role} gap={4} role="group" aria-labelledby={`omo-edit-${role}`}>
+                  <Title order={5} size="h4" c="dimmed" id={`omo-edit-${role}`}>{t(`agents.roleName.${role}`)}</Title>
+                  <Group gap="sm" align="flex-start">
+                    <TextInput label={t('omo.temperature')} w="7rem" value={draft.temperature} inputMode="decimal" disabled={busy}
+                      onChange={(event) => setDraft(role, 'temperature', event.currentTarget.value)} />
+                    <TextInput label={t('omo.skills')} flex="1 1 16rem" value={draft.skills} disabled={busy}
+                      onChange={(event) => setDraft(role, 'skills', event.currentTarget.value)} />
+                    {/* The hint is shown once above; each field still carries it for screen readers. */}
+                    <TextInput label={t('omo.mcps')} flex="1 1 16rem" value={draft.mcps} inputWrapperOrder={HINT_BELOW}
+                      description={<VisuallyHidden component="span">{t('omo.mcpsHint')}</VisuallyHidden>} disabled={busy}
+                      onChange={(event) => setDraft(role, 'mcps', event.currentTarget.value)} />
+                  </Group>
+                </Stack>
+              );
+            })}
+            <Group gap="sm" align="flex-start">
+              <Textarea label={t('omo.disabledHooks')} flex="1 1 14rem" value={hooks ?? ((settings.disabled_hooks as string[] | undefined) ?? []).join(', ')}
+                autosize minRows={1} disabled={busy} onChange={(event) => setHooks(event.currentTarget.value)} />
+              <Textarea label={t('omo.disabledSkills')} flex="1 1 14rem" value={skills ?? ((settings.disabled_skills as string[] | undefined) ?? []).join(', ')}
+                autosize minRows={1} disabled={busy} onChange={(event) => setSkills(event.currentTarget.value)} />
+              <TextInput label={t('omo.questionTimeout')} flex="1 1 14rem" value={questionTimeout ?? String(settings.questionTimeoutMs ?? '')}
+                inputMode="numeric" description={t('omo.questionTimeoutHint')} inputWrapperOrder={HINT_BELOW} disabled={busy}
+                onChange={(event) => setQuestionTimeout(event.currentTarget.value)} />
+            </Group>
+          </Stack>
           <Group gap="xs">
             <Button size="xs" onClick={saveAll} loading={save.isPending} disabled={busy}>{t('omo.save')}</Button>
           </Group>

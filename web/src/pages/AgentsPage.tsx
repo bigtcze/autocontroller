@@ -61,10 +61,9 @@ export function AgentsPage({ embedded = false }: { embedded?: boolean }) {
             <RoleSelector key={role} role={role} label={t(`agents.roleName.${role}`)} description={t(`agents.roles.${role}`)}
               stored={roles.data.roles[role] ?? null} catalog={catalog} csrfToken={csrfToken} />
           ))}
+          <OmoSettingsSection csrfToken={csrfToken} />
         </Stack>
       )}
-
-      {rolesPending ? null : <OmoSettingsSection csrfToken={csrfToken} />}
     </Stack>
   );
 }

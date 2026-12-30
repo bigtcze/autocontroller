@@ -268,8 +268,10 @@ describe('AI Agents OMO settings (issue #346)', () => {
     });
     const section = await screen.findByRole('region', { name: 'OMO agent settings' });
     await within(section).findByRole('button', { name: 'Save settings' });
-    const oracleTemperature = within(section).getAllByRole('textbox', { name: 'Temperature' })[1];
-    await userEvent.type(oracleTemperature, '0.2');
+    // Each role's fields are a named group, so the repeated field labels say which role they edit.
+    const oracle = within(section).getByRole('group', { name: 'Oracle' });
+    expect(within(oracle).getByRole('textbox', { name: 'MCP servers', description: /Comma-separated/ })).toBeTruthy();
+    await userEvent.type(within(oracle).getByRole('textbox', { name: 'Temperature' }), '0.2');
     await userEvent.click(within(section).getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/omo-settings')).toBe(true));
     const put = calls.find((c) => c.key === 'PUT /api/v1/omo-settings')!;
