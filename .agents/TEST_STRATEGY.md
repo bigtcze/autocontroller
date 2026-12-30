@@ -21,6 +21,12 @@ Git config, removes GitHub/provider tokens, and puts failing shims for `gh`,
 `opencode`, `systemctl`, `systemd-run`, `loginctl`, `sudo`, `curl` and `engram` first on
 `PATH`, so an accidental real call fails loudly instead of touching services.
 
+Direct runs (`python3 -m unittest`, no runner shims) are protected by `tests/isolation.py` (issue #339): it removes
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` and refuses any `subprocess.Popen` of `systemctl`, `systemd-run` or
+`loginctl` whose resolved program is outside the temporary directory, before it runs. Test doubles and shims live there
+and still run. A fixture that mocks `subprocess.run` bypasses the audit hook, so each such fixture still stubs the
+service call itself (`tests/test_lifecycle_update.Base` does for the controller, web and daemon-reload calls).
+
 ## Layers
 
 - **Unit / policy**: pure functions (`release_policy`, `bootstrap_policy`,

@@ -6,6 +6,7 @@ it against the lock, installs it with the staged tree's managed_runtime.py under
 the service. Every refusal must leave the install exactly as it was. Fake archives only: no network, no real gh, no
 real OpenCode or Engram bytes.
 """
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ import lifecycle_release  # noqa: E402
 import lifecycle_service  # noqa: E402
 import managed_runtime  # noqa: E402
 import release_fixture as rf  # noqa: E402
-from test_lifecycle_update import Base, World, program_state, fake_start_ticks  # noqa: E402
+from test_lifecycle_update import Base, World, program_state  # noqa: E402
 
 OC_ASSET = rf.LOCK_ASSETS['opencode'][0]
 EG_ASSET = rf.LOCK_ASSETS['engram'][0]
@@ -37,19 +38,8 @@ class RuntimeWorld(World):
 
 
 class RuntimeBase(Base):
-    def setUp(self):
-        self.world = RuntimeWorld()
-        self.addCleanup(self.world.cleanup)
-        self.service = self.world.service
-        # Read by lifecycle_service's own functions: patch the owner, restore the same owner.
-        saved = {n: getattr(lifecycle_service, n) for n in ('service_active', 'unit_state', 'stop_service',
-                                                            'start_service', 'process_start_ticks')}
-        self.addCleanup(lambda: [setattr(lifecycle_service, n, v) for n, v in saved.items()])
-        lifecycle_service.service_active = self.service.is_active
-        lifecycle_service.unit_state = self.world.transient_aware_unit_state  # transient units read inactive
-        lifecycle_service.stop_service = self.service.stop
-        lifecycle_service.start_service = self.service.start
-        lifecycle_service.process_start_ticks = fake_start_ticks
+    # Base.setUp supplies every stub (service, web unit, daemon-reload, enable), so no fixture reaches systemctl.
+    world_class = RuntimeWorld
 
     def update(self, **kw):
         kw.setdefault('runtime_download', self.no_download)
@@ -228,6 +218,36 @@ class PackageGarbageCollectionTest(RuntimeBase):
         (self.world.install / 'rollback' / 'previous' / 'runtime.lock.json').write_text('{not json')
         lifecycle_release.prune_runtime_packages(self.world.install)
         self.assertTrue(stale.is_dir(), 'no package is removed while the rollback lock cannot be read')
+
+
+SERVICE_CONTROL = ('systemctl', 'systemd-run', 'loginctl')
+
+
+class ServiceControlTest(RuntimeBase):
+    """#339: with the web unit installed, a successful update and a rollback send no service-control command.
+
+    The web restart runs `systemctl --user try-restart` through subprocess.run. The test refuses every service-control
+    command before it runs and records it. The record is checked at the end, so a refusal that the caller turns into a
+    warning (the web restart does) cannot pass silently. No systemctl binary is needed.
+    """
+
+    def test_successful_update_then_rollback_with_the_web_unit_sends_no_service_command(self):
+        self.assertTrue((self.world.install / lifecycle_service.WEB_UNIT).is_file(), 'the install has the web unit')
+        sent = []
+        real_run = subprocess.run
+
+        def intercept(argv, *args, **kwargs):
+            if Path(str(argv[0])).name in SERVICE_CONTROL:
+                sent.append(list(argv))
+                raise PermissionError(f'test refused a service-control command: {argv}')
+            return real_run(argv, *args, **kwargs)
+        subprocess.run = intercept
+        self.addCleanup(setattr, subprocess, 'run', real_run)
+        self.update()
+        self.assertEqual(self.world.tag(), 'v1.1.0')
+        self.rollback()
+        self.assertEqual(self.world.tag(), 'v1.0.0')
+        self.assertEqual(sent, [], 'a service-control command reached subprocess')
 
 
 class RuntimePinValidationTest(unittest.TestCase):

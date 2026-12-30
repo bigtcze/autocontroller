@@ -197,6 +197,49 @@ class DirectRunIsolationTests(SentinelInstallation):
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
+class ServiceControlGuardTests(unittest.TestCase):
+    """Issue #339: the service-control guard in isolation.py, checked with no real service-control program anywhere.
+
+    Every refused call names a path that does not exist, so a guard that is broken still runs nothing: the call fails
+    with FileNotFoundError, which is a failure of this test, not a run of systemctl. The temp-dir double is the only
+    program that executes, and it is a script this test wrote.
+    """
+
+    NONEXISTENT = "/nonexistent-ac339"
+
+    def test_bus_variables_are_stripped_from_the_process(self):
+        self.assertNotIn("XDG_RUNTIME_DIR", os.environ)
+        self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", os.environ)
+
+    def test_a_service_control_path_outside_the_temp_dir_is_refused_before_it_runs(self):
+        with self.assertRaises(isolation.ServiceControlRefused):
+            subprocess.run([f"{self.NONEXISTENT}/systemctl", "--user", "show"], capture_output=True)
+
+    def test_an_unresolved_program_name_is_refused_too(self):
+        env = {"PATH": self.NONEXISTENT}
+        with self.assertRaises(isolation.ServiceControlRefused):
+            subprocess.run(["systemctl", "--user", "show"], env=env, capture_output=True)
+
+    def test_a_symlink_in_the_temp_dir_is_refused_by_its_real_path(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ac-339-link-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        link = tmp / "systemd-run"
+        os.symlink(f"{self.NONEXISTENT}/systemd-run", link)
+        with self.assertRaises(isolation.ServiceControlRefused):
+            subprocess.run([str(link)], capture_output=True)
+
+    def test_a_temp_dir_double_on_path_still_runs(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ac-339-double-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        double = tmp / "loginctl"
+        double.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+        double.chmod(0o700)
+        result = subprocess.run(
+            ["loginctl", "list-users"], env={"PATH": str(tmp)}, capture_output=True, text=True, check=False
+        )
+        self.assertEqual(result.returncode, 7, "the temp-dir double must run (the offline shims rely on this)")
+
+
 class ManagedShellIsolationTests(SentinelInstallation):
     def test_a_tool_command_in_the_managed_shell_runs_the_probe_without_the_inherited_runtime(self):
         result = subprocess.run(
