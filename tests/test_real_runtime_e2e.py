@@ -1173,6 +1173,47 @@ class ServerEnvironmentTests(_Base):
         self.rt.assert_fixture_paths_only(self)
 
 
+class ReadOnlyCodeModeTests(_Base):
+    """Issue #346 item 3: oracle's `execute` cannot reach a write-capable host tool, and the read-only host tool still
+    works. Each write call is the real "Unknown tool" result from the pinned server, not catalog text."""
+
+    # (the call as written in execute, and the exact name the pinned server reports as unknown)
+    WRITE_CALLS = {
+        'worktree_create': ('return await tools.opencode.worktree_create({ name: "hw-probe" });',
+                            "opencode.worktree_create"),
+        'worktree_remove': ('return await tools.opencode.worktree_remove({ directory: "/nonexistent-hw" });',
+                            "opencode.worktree_remove"),
+        'session_move': ('return await tools.opencode.session.move({ directory: "/tmp" });',
+                         "opencode.session.move"),
+    }
+
+    def _oracle_tool_result(self, code):
+        """Run one oracle turn that calls execute with `code` and return the tool result the model received."""
+        self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'RO-117'}},
+                               {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'execute', 'args': {'code': code}}, {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'RO', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests('You are Oracle')
+        self.rt.assert_fixture_paths_only(self)
+        messages = requests[-1]['body']['messages'] if requests else []
+        return next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
+
+    def test_oracle_execute_cannot_reach_a_write_capable_host_tool_and_creates_no_worktree(self):
+        self.rt.start()
+        for name, (code, unknown) in self.WRITE_CALLS.items():
+            content = self._oracle_tool_result(code)
+            self.assertIn(f"Unknown tool '{unknown}'", content,
+                          f'{name}: the write-capable host tool is not callable from oracle execute')
+        worktrees = rr.git(['worktree', 'list', '--porcelain'], self.rt.repo).stdout
+        self.assertNotIn('hw-probe', worktrees, 'no worktree was created by the refused call')
+
+    def test_oracle_execute_still_lists_worktrees_read_only(self):
+        self.rt.start()
+        content = self._oracle_tool_result('return await tools.opencode.worktree_list();')
+        self.assertIn('worktrees', content, 'the read-only host tool still answers oracle')
+
+
 class OmoTreeGateTests(unittest.TestCase):
     """Issue #346 item 7: a missing or tampered oh-my-opencode-slim tree, or an inactive plugin, fails closed before any
     paid run. The OMO tree is copied into the temp install root (default_state=True), so the checkout's runtime/ is
