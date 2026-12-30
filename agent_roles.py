@@ -56,12 +56,22 @@ ORACLE_OUTCOME_CONTRACT = (
     'Write no other verdict line or token.'
 )
 
+# The checkout restriction (issue #346 item 5). The work prompt states it for the orchestrator; the fixer and designer,
+# which write files, carry it in their append.
+CHECKOUT_RULE = (
+    'Work only in this existing checkout. Do not clone, create git worktrees, or modify any other project. '
+    'No controller/runtime edits.'
+)
+
 # Test-failure diagnostics (issue #344), only where OMO's own prompts are silent. OMO already requires exact commands,
 # exit statuses and inspecting failures before repairs; this adds the rest.
 TEST_DIAGNOSTICS = (
     'Test diagnostics: reuse captured output from a saved log instead of rerunning a check; isolate the smallest failing '
     'test and iterate there; rerun a check only for a changed input, invalid evidence or a transient failure, and say why. '
-    'Never drop a required check or the independent review.'
+    'Never drop a required check or the independent review. Save expensive output once to a private `mktemp` log, capture '
+    'the real exit status before any filtering, and keep sensitive output local. After a timeout, inspect the partial output '
+    'before retrying. Report every genuine finding, including minor and pre-existing ones, and keep unrelated fixes separate. '
+    'Keep diagnostics proportional to the risk.'
 )
 
 # The controller's role-level text, written as OMO's `<role>_append.md` (the append is added after OMO's own prompt).
@@ -70,23 +80,25 @@ APPEND_PROMPTS = {
     'orchestrator': (
         'Controller rules (they override OMO defaults where they differ): '
         'final independent review is an `oracle` session started fresh after the last commit; its brief carries the '
-        'outcome contract verbatim: ' + ORACLE_OUTCOME_CONTRACT + ' '
+        'final-review output contract from the task prompt verbatim. '
         'Oracle decides review scope; you never write a review verdict yourself. ' + SHARED_HOST_RULE + ' '
         'Include the shared-host rule explicitly in every subagent assignment, including retries and reviews. '
+        'When you delegate validation, state its scope and the results already available for that candidate. '
         + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'fixer': (
-        'Controller rules: implement only the assigned scope and its relevant tests. ' + SHARED_HOST_RULE + ' '
-        + TEST_DIAGNOSTICS + ' '
+        'Controller rules: implement only the assigned scope and its relevant tests. ' + CHECKOUT_RULE + ' '
+        + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' '
         + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'oracle': (
-        'Controller rules: you are read-only; you have no edit or shell tool, so inspect with read, glob, grep and '
-        'ast_grep_search only. ' + AGENTS_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
+        'Controller rules: you are read-only and have no edit tool. Your shell allows only the exact read-only git commands '
+        '`git diff`, `git status` and `git rev-parse HEAD^{tree}`, and any other command is refused; inspect with read, glob, '
+        'grep, ast_grep_search and those commands. ' + AGENTS_RULE + ' ' + SHELL_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
     ),
     'designer': (
         'Controller rules: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel). '
-        + SHARED_HOST_RULE + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
+        + CHECKOUT_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'explorer': (
         'Controller rules: you are read-only and have no edit or shell tool; report findings with file and line evidence. '
@@ -99,6 +111,18 @@ APPEND_PROMPTS = {
 # model or variant: OMO applies its own inheritance (see docs/RUNTIME.md), and the runtime default applies.
 _MODEL_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+')
 _VARIANT_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
+
+
+def split_default_model(ref: str) -> tuple[str, str | None]:
+    """A managed default `provider/model` or `provider/model#variant` as (model, variant), split as OpenCode splits it.
+
+    The `#variant` form is the one the managed config may carry (docs/RUNTIME.md): the variant is the default's own.
+    Raises ValueError for a value that is not that form.
+    """
+    model, sep, variant = ref.partition('#')
+    if not _MODEL_RE.fullmatch(model) or (sep and not _VARIANT_RE.fullmatch(variant)):
+        raise ValueError(f'invalid managed default model: {ref!r}')
+    return model, (variant if sep else None)
 
 
 def unassigned_roles(role_models: dict, managed_doc: dict) -> list[str]:
@@ -136,10 +160,7 @@ def expected_roles(role_models: dict, default_model: str | None = None) -> dict:
             want['model'] = model
             want['variant'] = variant
         elif default_model is not None:
-            if not _MODEL_RE.fullmatch(default_model):
-                raise ValueError(f'invalid managed default model: {default_model!r}')
-            want['model'] = default_model
-            want['variant'] = None
+            want['model'], want['variant'] = split_default_model(default_model)
         expected[role] = want
     return expected
 

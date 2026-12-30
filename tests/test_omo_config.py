@@ -131,14 +131,19 @@ class GeneratedDocTests(unittest.TestCase):
                     self.assertEqual(oc.ROLE_PERMISSIONS[role][tool], 'deny')
         self.assertNotIn('edit', oc.ROLE_PERMISSIONS['fixer'], 'the fixer keeps its edit tools')
 
-    def test_oracle_and_explorer_deny_shell_and_host_effects(self):
-        # Live (issue #346): a shell write from oracle changed no file while shell was offered; the host tools below
-        # are the write-capable names the read-only roles could otherwise reach through `*: allow`.
-        for role in ('oracle', 'explorer'):
-            for tool in ('shell', 'automation_create', 'opencode_worktree_remove', 'opencode_session_move',
-                         'generate_image'):
+    def test_explorer_denies_shell_and_oracle_gets_only_the_read_only_git_rules(self):
+        # Live (issue #346): the host tools below are the write-capable names the read-only roles could otherwise reach
+        # through `*: allow`. Oracle's shell is a rule map (OpenCode 2.5.1 matches it per command): deny first, then
+        # exact read-only git lines only. tests/test_real_runtime_e2e.py OracleShellTests proves the pinned behavior.
+        for tool in ('automation_create', 'opencode_worktree_remove', 'opencode_session_move', 'generate_image'):
+            for role in ('oracle', 'explorer'):
                 with self.subTest(role=role, tool=tool):
                     self.assertEqual(oc.ROLE_PERMISSIONS[role][tool], 'deny')
+        self.assertEqual(oc.ROLE_PERMISSIONS['explorer']['shell'], 'deny')
+        self.assertEqual(oc.ROLE_PERMISSIONS['oracle']['shell'], oc._ORACLE_SHELL)
+        self.assertEqual(oc._ORACLE_SHELL['*'], 'deny')
+        self.assertEqual({k for k, v in oc._ORACLE_SHELL.items() if v == 'allow'},
+                         {'git diff', 'git status', 'git rev-parse HEAD^{tree}'})
         self.assertEqual(oc.ROLE_PERMISSIONS['fixer'].get('shell', 'allow'), 'allow', 'the fixer keeps shell')
 
     def test_every_subagent_may_use_the_controller_structural_search(self):

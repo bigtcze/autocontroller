@@ -873,8 +873,10 @@ class ManagedEnvTests(unittest.TestCase):
     def test_refuses_plugins_and_non_disabled_update_in_managed_config(self):
         config = self.state / 'config'
         config.mkdir(parents=True, mode=0o700)
+        # Issue #346 item 1: a managed default that is not `provider/model[#variant]` is refused here, not at launch.
         for body in ('{"plugins": ["left-pad"]}', '{"plugin": ["x"]}', '{"update": "auto"}',
-                     '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}'):
+                     '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}',
+                     '{"model": "no-slash"}', '{"model": "example-provider/default#"}', '{"model": "a/b#high bad"}'):
             with self.subTest(body=body):
                 (config / 'opencode.json').write_text(body, encoding='utf-8')
                 with self.assertRaises(mr.ManagedRuntimeError):

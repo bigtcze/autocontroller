@@ -1153,6 +1153,13 @@ class OperatorSettingsTests(unittest.TestCase):
                                                    'temperature': 0.3, 'skills': None,
                                                    'mcps': ['exa', 'ast_grep'], 'catalog_warning': None})
         self.assertEqual(view['roles']['fixer']['source'], 'none', 'no row and no managed default')
+        # Issue #346 item 1: a managed default `provider/model#variant` shows the split model and variant, as OpenCode splits it.
+        config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({'model': 'example-provider/default#high'}), encoding='utf-8')
+        self.assertEqual(mgmt.omo_effective(self.root)['roles']['fixer'],
+                         {'model': 'example-provider/default', 'variant': 'high', 'source': 'default',
+                          'temperature': None, 'skills': None, 'mcps': ['ast_grep'], 'catalog_warning': None})
         self.assertEqual(view['globals']['disabled_skills'], ['x'])
         self.assertIsNone(view['problem'])
         self.assertIs(view['pending'], False, 'no runtime record: nothing is pending against a live server')

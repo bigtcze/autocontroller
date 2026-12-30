@@ -42,6 +42,17 @@ class ExpectedRolesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ar.expected_roles({}, 'no-slash-default')
 
+    def test_a_hash_variant_managed_default_splits_into_model_and_variant(self):
+        # Issue #346 item 1: the managed config accepts `provider/model#variant` (docs/RUNTIME.md). OpenCode splits it,
+        # so the verifier expects the model and the default's own variant, and a bad variant is refused, not crashed.
+        expected = ar.expected_roles({'explorer': {'model': 'openai/mini', 'variant': 'low'}}, 'example-provider/default#high')
+        self.assertEqual((expected['fixer']['model'], expected['fixer']['variant']), ('example-provider/default', 'high'))
+        self.assertEqual(expected['explorer']['variant'], 'low')
+        self.assertEqual(ar.split_default_model('example-provider/default'), ('example-provider/default', None))
+        for bad in ('example-provider/default#', 'example-provider/default#a b', 'no-slash#high', '#high'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ar.expected_roles({}, bad)
+
     def test_database_rows_set_model_and_variant_only_for_their_role(self):
         expected = expected_for({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'},
                                  'fixer': {'model': 'openai/gpt-5-mini', 'variant': None}})
@@ -78,17 +89,40 @@ class ExpectedRolesTests(unittest.TestCase):
         for role in ('oracle', 'explorer'):
             self.assertNotIn('mktemp', ar.APPEND_PROMPTS[role], role)
 
-    def test_only_roles_with_a_shell_tool_are_told_about_the_background_timeout(self):
-        # Issue #314: the controller plugin drops a background `timeout`. Live tool lists: oracle and explorer have no shell.
-        for role in ('orchestrator', 'fixer', 'designer'):
-            self.assertIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
-        for role in ('oracle', 'explorer'):
-            self.assertNotIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
-            self.assertNotIn('shell', ar.APPEND_PROMPTS[role].lower().replace('shell tool', ''), role)
+    def test_the_checkout_restriction_reaches_every_writing_role_and_the_work_prompt(self):
+        # Issue #346 item 5: fixer and designer write files, so they carry the checkout rule in their own append.
+        for role in ('fixer', 'designer'):
+            self.assertIn(ar.CHECKOUT_RULE, ar.APPEND_PROMPTS[role], role)
+        self.assertNotIn('worktree', ar.APPEND_PROMPTS['explorer'].lower())
 
-    def test_the_oracle_append_carries_the_outcome_contract_verbatim(self):
+    def test_test_diagnostics_reach_every_role_that_runs_checks_and_only_adds_what_omo_does_not_state(self):
+        # Issue #346 item 3: the roles that run checks (fixer, designer, and the orchestrator that delegates them) carry
+        # the controller's diagnostics; the wording is the gap OMO's prompts do not state.
+        for role in ('orchestrator', 'fixer', 'designer'):
+            self.assertIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS[role], role)
+        for phrase in ('real exit status', 'sensitive output local', 'partial output', 'minor and pre-existing',
+                       'proportional'):
+            self.assertIn(phrase, ar.TEST_DIAGNOSTICS, phrase)
+        # Only the orchestrator delegates, so only its append states the delegated validation scope and results.
+        self.assertIn('When you delegate validation, state its scope and the results already available',
+                      ar.APPEND_PROMPTS['orchestrator'])
+        self.assertNotIn('delegate validation', ar.TEST_DIAGNOSTICS)
+        self.assertNotIn('delegate validation', ar.APPEND_PROMPTS['fixer'])
+        for role in ('oracle', 'explorer'):
+            self.assertNotIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS[role], role)
+
+    def test_only_roles_with_a_shell_tool_are_told_about_the_background_timeout(self):
+        # Issue #314: the controller plugin drops a background `timeout`. Live tool lists: oracle has only the read-only
+        # git shell (issue #346 item 2) and explorer has no shell.
+        for role in ('orchestrator', 'fixer', 'designer', 'oracle'):
+            self.assertIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
+        self.assertNotIn(ar.SHELL_RULE, ar.APPEND_PROMPTS['explorer'])
+        self.assertNotIn('shell', ar.APPEND_PROMPTS['explorer'].lower().replace('shell tool', ''))
+
+    def test_the_oracle_append_carries_the_outcome_contract_verbatim_and_the_orchestrator_does_not_repeat_it(self):
+        # Issue #344/#346 item 4: the orchestrator's contract reaches it once, in the work prompt (its final-review brief).
         self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['oracle'])
-        self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['orchestrator'])
+        self.assertNotIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['orchestrator'])
 
     def test_invalid_stored_values_are_refused(self):
         with self.assertRaises(ValueError):

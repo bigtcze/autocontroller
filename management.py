@@ -4535,8 +4535,11 @@ def omo_effective(install_root: Path) -> dict:
         row = rows.get(role)
         if row is not None and row.get('model') is not None:
             model = {'model': row['model'], 'variant': row.get('variant'), 'source': 'role'}
+        elif default_model:
+            default_ref, default_variant = agent_roles.split_default_model(default_model)
+            model = {'model': default_ref, 'variant': default_variant, 'source': 'default'}
         else:
-            model = {'model': default_model, 'variant': None, 'source': 'default' if default_model else 'none'}
+            model = {'model': None, 'variant': None, 'source': 'none'}
         roles[role] = {**model, 'temperature': entry.get('temperature'), 'skills': entry.get('skills'),
                        'mcps': entry.get('mcps'),
                        'catalog_warning': _catalog_warning(catalog, model['model'], model['variant'])}

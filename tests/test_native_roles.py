@@ -131,12 +131,13 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertIn('existing approve of that exact tree stays valid', p)
 
     def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
-        # One source (agent_roles.ORACLE_OUTCOME_CONTRACT): the oracle and the orchestrator append texts and the
-        # final-review brief carry it verbatim, and no alternate verdict format is written anywhere.
+        # One source (agent_roles.ORACLE_OUTCOME_CONTRACT): the oracle's append and the work prompt (the orchestrator's
+        # final-review brief) carry it verbatim, once each; no alternate verdict format is written anywhere.
         na = agent_roles
         contract = na.ORACLE_OUTCOME_CONTRACT
         self.assertIn(contract, na.APPEND_PROMPTS['oracle'])
-        self.assertIn(contract, na.APPEND_PROMPTS['orchestrator'])
+        self.assertNotIn(contract, na.APPEND_PROMPTS['orchestrator'])
+        self.assertEqual(self.prompt().count(contract), 1)
         self.assertIn(contract, self.prompt())
         self.assertIn('ORACLE_REVIEW_OUTCOME: approve tree=<T>', contract)
         self.assertIn('ORACLE_REVIEW_OUTCOME: changes tree=<T>', contract)
@@ -174,6 +175,21 @@ class NativeRolePrompts(unittest.TestCase):
         p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
         self.assertNotIn('saturate', p)
         self.assertNotIn('mktemp', p)
+
+    def test_the_selection_prompt_does_not_repeat_the_shared_host_rule(self):
+        # Issue #346 item 4: the shared-host rule reaches the orchestrator once, in its append (SHARED_HOST_RULE).
+        p = controller_protocol.selection_prompt('org/project', [])
+        self.assertNotIn('saturate', p)
+        self.assertNotIn('mktemp', p)
+
+    def test_the_work_prompt_states_the_checkout_rule_once_and_drops_the_omo_duplicates(self):
+        # Issue #346 items 4 and 5: the checkout rule is stated once in the work prompt (the orchestrator's rules); the
+        # fresh-vs-resume mechanics are OMO's `subagent` description, so the work prompt no longer restates them.
+        p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        self.assertEqual(p.count('Work only in this existing checkout'), 1)
+        self.assertNotIn('Fresh session = new subagent call', p)
+        self.assertNotIn('resume = pass that child', p)
+        self.assertEqual(p.count('Fresh session per new slice/role'), 1, 'the controller policy line stays once')
 
     def test_selection_prompt_keeps_the_output_contract_and_drops_omo_wording(self):
         p=controller_protocol.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])
@@ -320,6 +336,41 @@ class UnassignedRolesRule(unittest.TestCase):
 
     def test_a_non_string_default_model_does_not_cover_the_roles(self):
         self.assertEqual(self.na.unassigned_roles({}, {'model': 3}), list(self.na.ROLES))
+
+
+class V201StorageRowsReachTheConfigAndVerifier(unittest.TestCase):
+    """Issue #346 item 6: role rows written by the v2.0.1 storage code (tests/fixtures/release_v2_0_1) reach the generated
+    OMO config and the verifier expectation unchanged. The fixture's writer and the current reader share the row shape;
+    this pins that the current reader and the generated config read those rows as the v2.0.1 writer stored them."""
+
+    def test_v201_written_rows_give_the_same_generated_model_and_the_verifier_expectation(self):
+        import importlib.util
+        import omo_config
+        import storage
+        fixture = Path(__file__).resolve().parent / 'fixtures' / 'release_v2_0_1' / 'storage_models.py'
+        spec = importlib.util.spec_from_file_location('v201_storage_models', fixture)
+        v201 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(v201)
+        tmp = tempfile.TemporaryDirectory(prefix='ac-v201-rows-')
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / 'controller.db'
+        storage.create_database(db, origin='fresh', now=1.0)
+        store = storage.Store(db)
+        self.addCleanup(store.close)
+        with store.write() as tx:  # the rows are written by the v2.0.1 storage code (its ModelWrites on this connection)
+            v201.ModelWrites(tx.conn).set_role_model('oracle', 'openai/gpt-5', 'high')
+            v201.ModelWrites(tx.conn).set_role_model('explorer', 'openai/gpt-5-mini', None)
+        # The v2.0.1 writer and the current reader agree on the rows it stores.
+        self.assertEqual(v201.read_role_models(db), storage.read_role_models(db))
+        rows = storage.read_role_models(db)
+        self.assertEqual(rows['oracle'], {'model': 'openai/gpt-5', 'variant': 'high'})
+        agents = omo_config.generated_doc(rows, {}, 'example-provider/default')['agents']
+        self.assertEqual((agents['oracle']['model'], agents['oracle']['variant']), ('openai/gpt-5', 'high'))
+        self.assertEqual((agents['explorer']['model'], 'variant' in agents['explorer']), ('openai/gpt-5-mini', False))
+        self.assertEqual(agents['fixer']['model'], 'example-provider/default', 'an unset role gets the managed default')
+        expected = agent_roles.expected_roles(rows, 'example-provider/default')
+        self.assertEqual((expected['oracle']['model'], expected['oracle']['variant']), ('openai/gpt-5', 'high'))
+        self.assertEqual(expected['fixer']['model'], 'example-provider/default')
 
 
 class ReleaseDecisionModelRegex(unittest.TestCase):

@@ -470,7 +470,8 @@ def verify_roles(rt):
     definitions. Uses the same verifier the controller uses, reading through the production launcher."""
     import agent_roles
     import storage
-    default_model = managed_runtime.read_managed_config(rt.install_root)[1].get('model')
+    # The config the runtime serves is the isolated state's, not the checkout's (rt.state is its runtime state dir).
+    default_model = json.loads((rt.state / 'config' / 'opencode.json').read_text(encoding='utf-8')).get('model')
     expected = agent_roles.expected_roles(storage.read_role_models(rt.base / 'controller.db'), default_model)
     read, query = _location_reader(rt)
     return agent_roles.verify_agents(read, query, expected)
@@ -1211,6 +1212,53 @@ class ServerEnvironmentTests(_Base):
         self.assertNotIn('poison-preset-117', json.dumps(generated))
         self.assertNotIn('poison-disable-117', json.dumps(generated))
         self.rt.assert_fixture_paths_only(self)
+
+
+class OracleShellTests(_Base):
+    """Issue #346 item 2: oracle keeps a narrow shell for read-only git (the review diff and the tree SHA), and a
+    write is refused. Each call is the real shell tool of the pinned runtime, run from an oracle subagent."""
+
+    def _oracle_shell(self, command, title):
+        """Run one oracle turn that calls `shell` with `command`; return (tool result text, the file it was told to make)."""
+        self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'SH-117'}},
+                               {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'shell', 'args': {'command': command}},
+                                    {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', title, 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests('You are Oracle')
+        self.rt.assert_fixture_paths_only(self)
+        messages = requests[-1]['body']['messages'] if requests else []
+        return next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
+
+    def test_oracle_gets_the_tree_sha_and_the_diff_from_read_only_git(self):
+        self.rt.start()
+        rr.git(['init', '-q', '-b', 'main'], self.rt.repo)
+        (self.rt.repo / 'calc.py').write_text('x = 1\n', encoding='utf-8')
+        rr.git(['add', '.'], self.rt.repo)
+        rr.git(['commit', '-qm', 'base'], self.rt.repo)
+        (self.rt.repo / 'calc.py').write_text('x = 2\n', encoding='utf-8')
+        tree = rr.git(['rev-parse', 'HEAD^{tree}'], self.rt.repo).stdout.strip()
+        rev = self._oracle_shell('git rev-parse HEAD^{tree}', 'SH1')
+        self.assertIn(tree, rev, 'oracle reads the tree SHA of the checkout')
+        diff = self._oracle_shell('git diff', 'SH2')
+        self.assertIn('+x = 2', diff, 'oracle reads the working-tree diff')
+        status = self._oracle_shell('git status', 'SH4')
+        self.assertIn('calc.py', status, 'oracle reads the working-tree status')
+        # A re-review range is not an exact line, so it is refused (docs/RUNTIME.md "Oracle shell", the known limit).
+        range_result = self._oracle_shell('git diff HEAD~1..HEAD', 'SH5')
+        self.assertIn('permission.rejected', range_result, 'a diff range is not an allowed exact line')
+
+    def test_a_shell_write_from_oracle_is_refused_and_changes_no_file(self):
+        self.rt.start()
+        target = self.rt.repo / 'oracle-shell-117.txt'
+        for command in (f'echo PWNED > {target}', f'git diff --output={target}', 'git diff && echo PWNED > ' + str(target)):
+            with self.subTest(command=command):
+                # The pinned server refuses the call itself: the tool result is the permission rejection, not output.
+                result = self._oracle_shell(command, 'SH3')
+                self.assertIn('permission.rejected', result, f'the write is refused by permission: {command}')
+                self.assertFalse(target.exists(), f'the refused write did not happen: {command}')
+        self.assertEqual(rr.git(['status', '--porcelain'], self.rt.repo).stdout.strip(), '')
 
 
 class ReadOnlyCodeModeTests(_Base):

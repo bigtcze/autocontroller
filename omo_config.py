@@ -66,12 +66,17 @@ _READ_ONLY = {'edit': 'deny', 'write': 'deny', 'patch': 'deny', 'apply_patch': '
               'automation_resume': 'deny', 'opencode_worktree_create': 'deny', 'opencode_worktree_remove': 'deny',
               'opencode_session_move': 'deny', 'opencode_session_rename': 'deny', 'opencode_session_interrupt': 'deny',
               'generate_image': 'deny', 'generate_video': 'deny'}
+# Oracle's shell (issue #346): on the pinned OpenCode 2.5.1, the last matching `shell` rule wins, and a rule with a
+# trailing `*` matches across shell operators (`git diff *` allowed `git diff --output=F` and `git diff && echo x > F`).
+# So only exact command lines are allowed, after `'*': 'deny'`. These are the read-only git commands oracle needs (the
+# review diff and the tree SHA). Not a sandbox: see docs/RUNTIME.md "Oracle shell".
+_ORACLE_SHELL = {'*': 'deny', 'git diff': 'allow', 'git status': 'allow', 'git rev-parse HEAD^{tree}': 'allow'}
 ROLE_PERMISSIONS = {
     'orchestrator': {'subagent': {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow', 'designer': 'allow',
                                   'explorer': 'allow'},
                      'task_status': 'allow', 'task_cancel': 'allow'},
     'fixer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
-    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'ast_grep_search': 'allow'},
+    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': _ORACLE_SHELL, 'ast_grep_search': 'allow'},
     'designer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
     'explorer': {**_SUBAGENT_DENY, **_READ_ONLY, 'ast_grep_search': 'allow'},
 }
@@ -91,14 +96,6 @@ def _is_string_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
 
 
-# The allow-list of OMO keys an operator may set (slice 3 edits these). Each entry validates one value; the rest of the
-# OMO schema is refused by name. Why these keys:
-#   disabled_hooks    switches off OMO's own runtime hooks by name (the enum is OMO's schema).
-#   disabled_skills   OMO skill names to hide from every agent.
-#   questionTimeoutMs bounded auto-answer for OMO's question tool, so an unattended run cannot block forever (0 is off).
-# Not allowed: anything that sets models or variants (role rows own them), per-agent prompts or permissions (the
-# controller owns roles), MCP and tool lists the controller enforces, marketplace, companion, autoUpdate, presets,
-# multiplexer, tmux, webfetch and fallback (retries spend model quota without the controller's accounting).
 def _valid_temperature(value: Any) -> bool:
     # OMO's schema: a number from 0 to 2 (not a bool).
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 2
@@ -197,7 +194,10 @@ def generated_doc(role_rows: dict, operator: dict, default_model: str | None = N
             if row.get('variant') is not None:
                 entry['variant'] = row['variant']
         elif default_model is not None:
-            entry['model'] = default_model
+            # `provider/model#variant` is split as OpenCode splits it, so the generated role and the verifier agree.
+            entry['model'], variant = agent_roles.split_default_model(default_model)
+            if variant is not None:
+                entry['variant'] = variant
         options = operator_agents.get(role, {})
         for key in ('temperature', 'skills'):
             if key in options:

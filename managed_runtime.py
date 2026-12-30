@@ -788,6 +788,11 @@ def check_config_doc(doc, name: str) -> None:
                   '(see docs/RUNTIME.md "Upgrading from a hand-edited mcp.ast_grep entry")')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
+    if doc.get('model') is not None:
+        try:
+            _agent_roles().split_default_model(doc['model'])
+        except (TypeError, ValueError):
+            _fail(f'managed runtime refuses a default model that is not provider/model[#variant] in {name}')
 
 
 def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None,
