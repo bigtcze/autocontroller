@@ -1143,6 +1143,20 @@ class OperatorSettingsTests(unittest.TestCase):
         self._save({'disabled_skills': ['x']})
         self.assertIsNone(mgmt.operator_settings_read(self.root)['problem'])
 
+    def test_an_invalid_managed_default_model_is_a_problem_not_a_server_error(self):
+        # The managed config is edited after the runtime started (or by hand): a default without `provider/model` form
+        # is refused by the runtime at serve time. The view must report that as its problem (no roles, no path, no
+        # echo of the value), not raise ValueError out of the effective view (an unmapped 500).
+        config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({'model': 'no-slash'}), encoding='utf-8')
+        view = mgmt.omo_effective(self.root)
+        self.assertIsNone(view['roles'])
+        self.assertIn('managed default model', view['problem'])
+        self.assertNotIn('no-slash', view['problem'])
+        self.assertNotIn(str(self.root), view['problem'])
+        self.assertIsNone(view['notice'])
+
     def test_an_unreadable_controller_database_is_a_problem_not_a_view_of_empty_rows(self):
         # Issue #346 item 7: a database the controller cannot read must not show every role as the managed default. A file
         # that is not a SQLite database is the deterministic fault (no load, no timing).

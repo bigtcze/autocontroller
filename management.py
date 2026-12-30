@@ -4596,6 +4596,13 @@ def omo_effective(install_root: Path) -> dict:
     except (SettingsError, ProviderError) as exc:
         return _omo_view_problem(versions, exc.detail)
     default_model = managed_runtime._managed_default_model(install_root)
+    if default_model is not None:
+        try:
+            default_ref, default_variant = agent_roles.split_default_model(default_model)
+        except ValueError:
+            # The runtime refuses to start on this value (managed_runtime._check_config), with the same fixed reason. The
+            # value itself is not echoed: it is operator-edited text, and the reason is what the operator must fix.
+            return _omo_view_problem(versions, 'the managed default model is not provider/model[#variant]; fix opencode.json')
     doc = omo_config.generated_doc(rows, operator, default_model)
     notes = omo_config.mcp_warnings(operator, configured, doc['agents'])
     roles = {}
@@ -4605,7 +4612,6 @@ def omo_effective(install_root: Path) -> dict:
         if row is not None and row.get('model') is not None:
             model = {'model': row['model'], 'variant': row.get('variant'), 'source': 'role'}
         elif default_model:
-            default_ref, default_variant = agent_roles.split_default_model(default_model)
             model = {'model': default_ref, 'variant': default_variant, 'source': 'default'}
         else:
             model = {'model': None, 'variant': None, 'source': 'none'}
