@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
 import {
   adoptRunningApply, applyView, clearCoveredSave, engramObservation, establishCover, latchSettled, recordKey,
-  restartRelevant, settleApply, settledRecordKey, startupView, useApplyIntent,
+  restartPending, restartRelevant, settleApply, settledRecordKey, startupView, useApplyIntent, type StartupService,
 } from '../api/applyState';
 import { LIVE_POLL_MS, POLL_MS, useApply, useEngram, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
@@ -53,8 +53,9 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too. Poll
   // cadence follows it (not the launch flag), so a failed or no-outcome apply does not fast-poll forever.
   const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
+  // The status polls fast only while the restart is pending; an expired wait goes back to the normal cadence (item 7).
   const status = useStatus({
-    refetchInterval: (data) => (restartRelevant(data, launching, intent.settled) ? LIVE_POLL_MS : POLL_MS),
+    refetchInterval: (data) => (restartPending(data, launching) ? LIVE_POLL_MS : POLL_MS),
   });
   // Engram is read only while a restart is relevant (see restartRelevant), so an idle page does not read it from here.
   const engram = useEngram({ enabled: restartRelevant(status.data, launching, intent.settled) });
@@ -115,16 +116,28 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
   // Services that were not ready after an Apply are ready now, or the wait ended (a recovery, or the record aged out):
   // refresh every query, so the views that were waiting load by themselves, without a Retry or a reload.
   const startup = startupView(snapshot, engramState, intent.settled);
-  const waiting = startup.kind === 'starting';
-  const wasWaiting = useRef(false);
+  // Item 3: the wait ends in recovery (ready), in a not-ready line, or in a failure: refresh every query, so the views
+  // that were waiting load without a Retry. A new Apply starting is not a recovery, so it does not refresh.
+  const startupKind = startup.kind;
+  const wasRestarting = useRef(false);
   useEffect(() => {
-    if (waiting) {
-      wasWaiting.current = true;
-    } else if (wasWaiting.current) {
-      wasWaiting.current = false;
+    if (startupKind === 'starting') {
+      wasRestarting.current = true;
+    } else if (wasRestarting.current) {
+      wasRestarting.current = false;
       void queryClient.invalidateQueries();
     }
-  }, [waiting, queryClient]);
+  }, [startupKind, queryClient]);
+  const failedKind = view.kind === 'failed' ? 'failed' : 'none';
+  const recoveredFromFailure = useRef(false);
+  useEffect(() => {
+    if (failedKind === 'failed' || startupKind === 'failed' || startupKind === 'notReady') {
+      recoveredFromFailure.current = true;
+    } else if (recoveredFromFailure.current && failedKind === 'none' && startupKind !== 'starting') {
+      recoveredFromFailure.current = false;
+      void queryClient.invalidateQueries();
+    }
+  }, [failedKind, startupKind, queryClient]);
   // The applied record whose services are all ready is latched for this session: it never waits or polls again.
   const settledKey = settledRecordKey(snapshot, engramState);
   useEffect(() => {
@@ -157,22 +170,30 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
     apply.mutate({ baseline: recordKey(snapshot), seq: intent.seq });
   };
 
+  const serviceNames = (services: StartupService[]) => services.map((service) => t(`apply.service.${service}`)).join(', ');
   const names = startup.kind === 'starting' || startup.kind === 'notReady' || startup.kind === 'failed'
-    ? startup.notReady.map((service) => t(`apply.service.${service}`)).join(', ') : '';
+    ? serviceNames(startup.notReady) : '';
   // The one line, in priority order: an unreadable status, the restart phases (a failed service, services still
   // starting, services not ready once the wait ended), then this tab's own apply state, then the saved-change prompt.
   let shown: Shown | null = null;
+  // The own-action lines of this tab's apply: they keep their Retry or Apply button over a not-ready line.
+  const ownAction = view.kind === 'needed' || view.kind === 'failed' || view.kind === 'noOutcome' || view.kind === 'interrupted';
   if (status.isError) {
     shown = { tone: 'warn', text: t('apply.unknown'), action: 'reread' };
+  } else if (busy && startup.kind !== 'starting') {
+    // Item 2: a launch in flight or a running apply unit outranks a startup failure, so Retry is not shown as ignored
+    // while the apply is still running. A waiting line (below) keeps its own names.
+    shown = { tone: 'info', text: t('apply.running'), action: null };
   } else if (startup.kind === 'failed') {
-    shown = { tone: 'error', text: t('apply.startFailed', { services: names, detail: startup.detail }), action: 'apply', label: t('apply.retry') };
-  } else if (startup.kind === 'starting') {
+    shown = { tone: 'error', text: t('apply.startFailed', { services: names }), action: 'apply', label: t('apply.retry') };
+  } else if (startup.kind === 'starting' && startup.notReady.length > 0) {
+    // Item 6: an empty list is not a waiting line (it names nothing); the running line covers the unit instead.
     shown = { tone: 'info', text: t('apply.starting', { services: names }), action: null };
-  } else if (startup.kind === 'notReady' && view.kind !== 'needed') {
-    // Neutral: it does not say the Apply caused the problem. A saved change still offers Apply (below).
-    shown = { tone: 'warn', text: t('apply.notReady', { services: names }), action: 'reread' };
   } else if (busy) {
     shown = { tone: 'info', text: t('apply.running'), action: null };
+  } else if (startup.kind === 'notReady' && !ownAction) {
+    // Neutral: it does not say the Apply caused the problem. An own-action line keeps its button (below).
+    shown = { tone: 'warn', text: t('apply.notReady', { services: names }), action: 'reread' };
   } else if (view.kind === 'needed') {
     shown = { tone: 'warn', text: t('apply.needed'), action: 'apply', label: t('apply.button') };
   } else if (view.kind === 'failed') {

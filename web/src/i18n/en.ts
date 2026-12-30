@@ -550,7 +550,7 @@ export const en = {
     reread: 'Read status again',
     starting: 'Services are starting after Apply: {{services}}. Pages update by themselves when they are ready.',
     notReady: 'Not ready: {{services}}. Check the Troubleshooting page for the cause, then read status again.',
-    startFailed: 'A required service failed to start after Apply: {{services}}. {{detail}} Check the Troubleshooting page and the logs, fix the cause, then retry Apply.',
+    startFailed: 'A required service failed to start after Apply: {{services}}. Check the Troubleshooting page and the logs, fix the cause, then retry Apply.',
     service: {
       controller: 'the controller',
       runtime: 'the AI runtime',

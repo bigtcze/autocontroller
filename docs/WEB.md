@@ -834,19 +834,24 @@ a recent record past that (up to 1 h), and nothing otherwise. The web never deci
 
 - **Starting** (`applying` with the apply unit running or unknown and `pending`; or `applied` with `pending`, until every
   service is ready): the bar names the required services not yet positively ready (the controller, the runtime, Engram).
-  A failed `applied` record, or a required unit or Engram reporting `failed`, is shown instead of waiting.
+  A required unit or Engram reporting `failed` is shown instead of waiting (see **Failed** below).
 - **Not ready** (`expired`, or a past-bound record): `Not ready: {{services}}.` names only the services observed not
   ready. It does not say a later problem came from Apply, and it offers **Read status again**, which re-reads status and
   Engram. When a saved change still needs Apply, the line is skipped and Apply is offered.
 - **Ready:** once every required service is ready, the record is latched as settled for this session. A settled record
-  never shows starting, failed or not ready again, and it stops the Engram poll. Ready also refreshes every query, so the
-  views that waited load without a reload.
-- **Failed:** a failed apply record shows its message and **Retry Apply** (the Apply bar only; views treat it as idle).
-- **Interrupted:** a recorded apply whose unit is stopped shows its interrupted line and **Retry Apply**.
+  never shows starting, failed or not ready again, and it stops the Engram poll.
+- **Recovery:** when a wait ends in ready, not ready or a failure, every query refreshes, so the views that waited load
+  without a reload. A new Apply starting does not refresh by itself.
+- **Failed:** a failed required service names the services that failed and offers **Retry Apply**. A failed apply record
+  shows its message and **Retry Apply** in the Apply bar only; the views treat a `failed` record as idle. A running apply
+  unit outranks this line, so a Retry in progress is not shown as ignored.
+- **Interrupted:** a recorded apply whose unit is stopped shows its interrupted line and **Apply all pending changes**.
 - **Unknown Engram:** no answer, or an errored read, neither proves readiness nor reports a timeout.
 
-The bar polls status every 2 s, and Engram too, while a restart is relevant: a launch in this tab, a running apply unit,
-or an `applying`/`applied` record with a non-null wait that is not settled. Otherwise it uses the normal 15 s cadence.
+The bar polls status every 2 s only while a restart is pending: a launch in this tab, a running apply unit, or an
+`applying`/`applied` record whose wait is `pending`. Once the wait is `expired`, status uses the normal 15 s cadence.
+Engram is read while a restart is relevant: the same cases, plus an `expired` `applied` record that is not yet settled.
+A settled record does not read Engram.
 
 A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` shows a waiting line
 instead of the error only while a restart is in progress: a launch in this tab, a starting view, or (after every service

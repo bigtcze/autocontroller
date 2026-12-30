@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { StatusResponse } from './client';
 import { QueryClient } from '@tanstack/react-query';
 import {
-  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, recordKey, restartRelevant, settledRecordKey, startupView, startupWaiting, APPLY_INTENT_KEY,
+  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, recordKey, restartPending, restartRelevant, settledRecordKey, startupView, startupWaiting, APPLY_INTENT_KEY,
   STAMP_KEY, type ApplyIntent, type EngramObservation, type StartupView,
 } from './applyState';
 
@@ -219,6 +219,17 @@ function restart(options: {
 const RECENT = { status: 'applied', message: 'Applied 2 changes.', at: 't-now' } as const;
 
 describe('startupView (#288 review)', () => {
+  it('applying with controller and runtime both inactive is a restart in progress, not ready (item 6)', () => {
+    // Nothing is required, so no service is awaited. That is not readiness: the restart is still running. The list is
+    // empty, so the bar must not print a "starting: " line naming nothing.
+    const view = startupView(restart({
+      record: { ...RECENT, status: 'applying' }, unit: 'activating', wait: 'pending',
+      controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+      runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+    }), 'unknown');
+    expect(view).toEqual({ kind: 'starting', notReady: [] });
+  });
+
   it('a finished, healthy restart is ready: nothing is listed as starting', () => {
     expect(startupView(restart({ record: RECENT, wait: 'pending' }), 'healthy')).toEqual({ kind: 'ready' });
   });
@@ -256,12 +267,13 @@ describe('startupView (#288 review)', () => {
     expect(view).toEqual({ kind: 'idle' });
   });
 
-  it('an old expired record under a new running apply is a not-ready line, never a wait', () => {
+  it('an old expired record under a new running apply is a wait (item 2: the new restart is in progress)', () => {
+    // The unit runs before its `applying` record is written, so the older record's `expired` wait does not apply.
     const view = startupView(restart({
       record: RECENT, unit: 'activating', wait: 'expired',
       controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
     }), 'unknown');
-    expect(view.kind).toBe('notReady');
+    expect(view.kind).toBe('starting');
   });
 
   it('stopped services (controller and runtime inactive) are never awaited', () => {
@@ -387,6 +399,15 @@ describe('settled latch and Engram gate (#288 review, rules 4 and 5)', () => {
     const key = settledRecordKey(status({ apply: APPLIED_OLD }), HEALTHY_ENGRAM);
     expect(restartRelevant(status({ apply: APPLIED_OLD }), false, key)).toBe(false);
     expect(restartRelevant(status({ apply: APPLIED_OLD }), false, null)).toBe(true);
+  });
+
+  it('an expired wait returns the status to the normal cadence, while Engram stays on (item 7)', () => {
+    const expired = status({ apply: { record: { status: 'applied', message: 'a', at: 't' }, unit: { state: 'inactive' }, wait: 'expired' } });
+    expect(restartPending(expired, false)).toBe(false);
+    expect(restartRelevant(expired, false, null)).toBe(true);
+    const pending = status({ apply: { record: { status: 'applied', message: 'a', at: 't' }, unit: { state: 'inactive' }, wait: 'pending' } });
+    expect(restartPending(pending, false)).toBe(true);
+    expect(restartPending(undefined, true)).toBe(true);
   });
 
   it('a recovery after an expired record re-reads Engram: the gate follows the record, not a cached unknown (rule 5)', () => {

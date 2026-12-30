@@ -3,7 +3,7 @@ import { Alert, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { engramObservation, startupView } from '../api/applyState';
+import { engramObservation, useStartupView } from '../api/applyState';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { Fact, Facts, localTime, PageHeader, Row, RowList, Section } from '../components/PageLayout';
 import { ProjectIdentity, ProjectStatus } from '../components/ProjectStatus';
@@ -51,7 +51,7 @@ export function OverviewPage() {
   const engramData = engram.isError ? undefined : engram.data;
   const runtimeData = runtime.isError ? undefined : runtime.data;
   // During an Apply restart, Engram still starting (not failed, not past the bound) is a waiting line (#288).
-  const startup = startupView(snapshot, engramObservation(engram));
+  const startup = useStartupView(snapshot, engramObservation(engram));
   const engramWaiting = startup.kind === 'starting' && startup.notReady.includes('engram');
 
   // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;

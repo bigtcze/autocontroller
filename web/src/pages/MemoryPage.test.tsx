@@ -467,3 +467,110 @@ describe('a startup hold with placeholder rows (#288 review, rule 8)', () => {
     release();
   }, 20000);
 });
+
+describe('Apply restart sequence on the Memory page never shows a red alert (#288 re-review)', () => {
+  /** One server snapshot per step of the reproduction; the Apply POST moves the fake server to its first step. */
+  type Step = {
+    status: Record<string, unknown>;
+    engram: Record<string, unknown>;
+    memory: 'ok' | 'starting' | 'slow-starting';
+  };
+  const UP = { live: true, health: 'healthy', unit: { state: 'active' } };
+  const DOWN = { live: false, health: 'unknown', unit: { state: 'inactive' } };
+  const STATUS_BASE = {
+    version: '1.2.3',
+    web: { unit: { state: 'active' } },
+    drain: { requested: false },
+    pending: { config: true, roles: false, providers: false },
+    projects: {},
+  };
+  const status = (controller: Record<string, unknown>, runtime: Record<string, unknown>, apply: Record<string, unknown>) =>
+    ({ ...STATUS_BASE, controller, runtime, apply });
+  const RUNNING = { running: true, health: 'healthy', unit: { state: 'active' } };
+  const STOPPED = { running: false, health: 'unknown', unit: { state: 'inactive' } };
+  const STARTING_ENGRAM = { state: 'starting', problems: ['Engram is starting.'], notes: [], evidence: 'current' };
+  const HEALTHY_ENGRAM = { state: 'healthy', problems: [], notes: [], evidence: 'current' };
+  const OLD_APPLIED = { record: { status: 'applied', message: 'Applied 1 change.', at: 't-old' }, unit: { state: 'inactive' }, wait: 'expired' };
+
+  it.each([
+    ['an old applied record past its wait', OLD_APPLIED],
+    ['no record yet', { record: null, unit: { state: 'inactive' }, wait: null }],
+  ])('from %s: no step shows a role=alert and the rows load after the restart', async (_label, oldApply) => {
+    // The fake server's state, moved by the Apply POST and by each status step below.
+    let step = 0;
+    let memoryReads = 0;
+    let releaseMemory: () => void = () => undefined;
+    const memoryGate = new Promise<void>((resolve) => { releaseMemory = resolve; });
+    const steps: Step[] = [
+      // 1. The apply unit runs with the OLD record: the bar's running line; not an alert. (Before the click the unit is
+      // inactive with the old record, so Apply is offered; see `before` below.)
+      { status: status(STOPPED, DOWN, { record: oldApply.record, unit: { state: 'activating' }, wait: oldApply.wait }), engram: STARTING_ENGRAM, memory: 'starting' },
+      // 2. A new `applying` record, units inactive: the apply has begun but nothing is up yet.
+      { status: status(STOPPED, DOWN, { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' }), engram: STARTING_ENGRAM, memory: 'starting' },
+      // 3. Services active but not ready (the controller is up, the runtime is not live yet).
+      { status: status(RUNNING, DOWN, { record: { status: 'applying', message: 'applying', at: 't2' }, unit: { state: 'activating' }, wait: 'pending' }), engram: STARTING_ENGRAM, memory: 'starting' },
+      // 4. `applied` with Engram still starting: the wait is pending, so the starting line.
+      { status: status(RUNNING, UP, { record: { status: 'applied', message: 'Applied 1 change.', at: 't3' }, unit: { state: 'inactive' }, wait: 'pending' }), engram: STARTING_ENGRAM, memory: 'starting' },
+      // 5. Engram healthy, the Memory response still held: the page keeps its waiting line, not an alert.
+      { status: status(RUNNING, UP, { record: { status: 'applied', message: 'Applied 1 change.', at: 't3' }, unit: { state: 'inactive' }, wait: 'pending' }), engram: HEALTHY_ENGRAM, memory: 'slow-starting' },
+      // 6. The Memory response is served: the rows show.
+      { status: status(RUNNING, UP, { record: { status: 'applied', message: 'Applied 1 change.', at: 't3' }, unit: { state: 'inactive' }, wait: 'pending' }), engram: HEALTHY_ENGRAM, memory: 'ok' },
+    ];
+    const current = () => steps[Math.min(step, steps.length - 1)];
+    const memoryOk = () => json({ items: [{ id: 1, scope: REPO, repo: 'example-owner/example-repo', title: 'Record 1', status: 'confirmed', created_at: '2026-12-18T10:00:00Z', updated_at: '2026-12-19T10:00:00Z', revision: 1 }], total: 1, page: 1, page_size: 25, scopes: SCOPES });
+    const atRest = status(RUNNING, UP, { record: oldApply.record, unit: { state: 'inactive' }, wait: oldApply.wait });
+    // Before Apply (step 0 of the page) the store is healthy, so the page loads normally.
+    const before = () => (step === 0 ? 'ok' : current().memory);
+
+    const { calls } = memoryRoutes({
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+      'GET /api/v1/status': () => json(step === 0 ? atRest : current().status),
+      'GET /api/v1/engram': () => json(step === 0 ? HEALTHY_ENGRAM : current().engram),
+      'POST /api/v1/apply': () => {
+        step = 1;
+        return json({ accepted: true }, 202);
+      },
+      'GET /api/v1/memory': async () => {
+        memoryReads += 1;
+        if (before() === 'ok') {
+          return memoryOk();
+        }
+        if (before() === 'slow-starting') {
+          await memoryGate;
+          // The held read answers with the store's state at the time it is served, not the state it started with.
+          return before() === 'ok' ? memoryOk() : apiError(503, 'memory_unavailable');
+        }
+        return apiError(503, 'memory_unavailable');
+      },
+    });
+    // The bar and the Memory page both render; the alert set is checked at each step.
+    renderApp(<App />, '/memory');
+
+    // A red error alert is the flash the issue describes. A warn prompt (orange, announced as an alert) is allowed: it
+    // is the saved-change prompt, not an error. Mantine sets the colour in --alert-bg.
+    const redAlerts = () => screen.queryAllByRole('alert').filter((node) => node.getAttribute('style')?.includes('red-light'));
+    const noAlert = () => expect(redAlerts()).toEqual([]);
+    // Step 0: the page loads with the old state; the bar is idle or running, never an alert.
+    await waitFor(() => expect(calls.some((call) => call.key === 'GET /api/v1/status')).toBe(true));
+    noAlert();
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply all pending changes' }));
+    // Each step: give the page a poll or two to read the new snapshot, then check for any alert.
+    for (let index = 1; index < steps.length; index += 1) {
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 2300)); });
+      // Name the step in the failure, so a red alert says which state of the reproduction showed it.
+      expect({ step: index - 1, red: redAlerts().length }).toEqual({ step: index - 1, red: 0 });
+      step = index;
+    }
+    // The held Memory response is served after Engram is healthy: the rows show, with no alert before or after.
+    releaseMemory();
+    expect(await screen.findByText('Record 1', {}, { timeout: 8000 })).toBeTruthy();
+    noAlert();
+    expect(memoryReads).toBeGreaterThan(1);
+  }, 60000);
+});

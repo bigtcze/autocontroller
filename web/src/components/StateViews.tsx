@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Center, Loader, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { ApiError } from '../api/client';
@@ -58,7 +58,36 @@ export function useRecheckWhile(active: boolean, recheck?: () => Promise<unknown
 export function useRestartWait(code: string | null, onRetry?: () => Promise<unknown> | void): boolean {
   const waiting = useStartupWaiting(code);
   useRecheckWhile(waiting, onRetry);
-  return waiting;
+  // When the wait ends (the services report ready), the page still holds the old 503 until one more read answers. That
+  // read runs at once, and the waiting line stays until it settles, so the page never flashes its error in between.
+  const [settling, setSettling] = useState(false);
+  // Set in render on the falling edge, so the same paint that drops the wait still shows the waiting line.
+  const wasWaiting = useRef(false);
+  const fell = wasWaiting.current && !waiting;
+  wasWaiting.current = waiting;
+  const recheckRef = useRef(onRetry);
+  recheckRef.current = onRetry;
+  // The settle is not cancelled when `fell` flips back on the next render: only an unmount stops the state update.
+  const mounted = useRef(true);
+  useEffect(() => {
+    // Set again on every mount: StrictMode runs mount, unmount and mount again in development.
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!fell) {
+      return;
+    }
+    setSettling(true);
+    void Promise.resolve(recheckRef.current?.()).finally(() => {
+      if (mounted.current) {
+        setSettling(false);
+      }
+    });
+  }, [fell]);
+  return waiting || fell || settling;
 }
 
 /** The startup wait for a read's error: a runtime or memory 503 that clears once the service is ready. */

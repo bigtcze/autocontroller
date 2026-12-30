@@ -655,8 +655,8 @@ describe('restart review fixes (#288)', () => {
     });
     renderApp(<App />, '/projects');
     // The unit is running, so this is a waiting line for the services, never the timeout for the old record.
-    expect(await screen.findByText(/Not ready: the controller/)).toBeTruthy();
-    expect(screen.queryByText(/starting after Apply/)).toBeNull();
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(screen.queryByText(/Not ready:/)).toBeNull();
   });
 
   it('an Engram read that has not answered yet neither proves readiness nor shows a timeout', async () => {
@@ -806,5 +806,132 @@ describe('restart rules (#288 review): bar, Engram and recheck', () => {
     renderApp(<App />, '/projects');
     expect(await screen.findByText(/The controller did not start/)).toBeTruthy();
     expect(screen.queryByText(/starting after Apply/)).toBeNull();
+  });
+});
+
+describe('restart rules (#288 re-review): running, no outcome, nothing required', () => {
+  it('a running apply unit with an older record is a restart in progress: the waiting line, not a startup failure (item 2)', async () => {
+    // Retry Apply launched a new restart: the unit runs, but its `applying` record is not written yet. The old record
+    // (a failed services start) must not show as the failure: the running restart is what the operator sees.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'activating' } },
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't-old' }, unit: { state: 'activating' }, wait: 'pending' },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(screen.queryByText(/failed to start after Apply/)).toBeNull();
+  });
+
+  it('noOutcome keeps its Retry Apply button even when services are not ready (item 4)', async () => {
+    // This tab's Apply was accepted, but no record ever changed, and the services are down. The own-action line (noOutcome)
+    // keeps its Retry button; the not-ready line must not take its place.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        pending: { config: true, roles: false, providers: false },
+        controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+        apply: { record: APPLIED_OLD, unit: { state: 'inactive' }, wait: 'expired' },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+      'POST /api/v1/apply': () => json({ accepted: true }, 202),
+    });
+    renderApp(<App />, '/projects');
+    await userEvent.click(await screen.findByRole('button', { name: APPLY }));
+    expect(await screen.findByText(/did not record an outcome/)).toBeTruthy();
+    expect(screen.queryByText(/Not ready:/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry Apply' })).toBeTruthy();
+  });
+
+  it('applying with controller and runtime both inactive is not ready: no empty "starting" list (item 6)', async () => {
+    // Nothing is required (both inactive) while the restart's record is applying: the bar must not say the services are
+    // ready, and must not print an empty waiting list.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({
+        controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+        unit: 'activating',
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Applying all pending changes/)).toBeTruthy();
+    expect(screen.queryByText(/starting after Apply:\s*\./)).toBeNull();
+  });
+});
+
+describe('late recovery refreshes every query (#288 item 3)', () => {
+  it('a wait that ended in not-ready refreshes the views when the services recover, with no Retry', async () => {
+    // The wait expired with the runtime still down: the not-ready line shows. When the services recover later, the views
+    // that gave up must load again by themselves.
+    let recovered = false;
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(recovered
+        ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'expired' } })
+        : status({
+          controller: { running: false, health: 'unknown', unit: { state: 'active' } },
+          runtime: { live: false, health: 'unknown', unit: { state: 'active' } },
+          apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'expired' },
+        })),
+      'GET /api/v1/engram': () => json(recovered ? HEALTHY_ENGRAM : STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Not ready:/)).toBeTruthy();
+    const before = calls.filter((c) => c.key === 'GET /api/v1/projects').length;
+
+    // Once the wait has expired the status polls at the normal cadence (POLL_MS, item 7), so the recovery is read on the
+    // next poll: the wait must cover one full POLL_MS.
+    recovered = true;
+    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(before), { timeout: 18000 });
+  }, 25000);
+  it('a wait that ended in a startup failure refreshes the views when the failed service recovers, with no Retry', async () => {
+    // A required unit failed after the Apply: the failure line shows. When the unit recovers, the views that gave up must
+    // load again by themselves (the wait's end, not only a restart's start, refreshes).
+    let recovered = false;
+    const { calls } = mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(recovered
+        ? status({ apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'expired' } })
+        : status({
+          controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+          runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+          apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' },
+        })),
+      'GET /api/v1/engram': () => json(recovered ? HEALTHY_ENGRAM : STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/failed to start after Apply/)).toBeTruthy();
+    const before = calls.filter((c) => c.key === 'GET /api/v1/projects').length;
+
+    recovered = true;
+    await waitFor(() => expect(calls.filter((c) => c.key === 'GET /api/v1/projects').length).toBeGreaterThan(before), { timeout: 18000 });
+  }, 25000);
+});
+
+describe('startup failure copy names only the services (#288 item 8)', () => {
+  it('a failed required unit is named once, with no hard-coded English "Failed:" detail', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({
+        controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+        record: { status: 'applied', message: 'Applied 1 change.', at: 't2' },
+        unit: 'inactive',
+        wait: 'pending',
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    // The apply unit has stopped (the real post-failure state): the failure line shows, and a running unit would not.
+    expect(await screen.findByText(/A required service failed to start after Apply: the controller\./)).toBeTruthy();
+    expect(screen.queryByText(/Failed: /)).toBeNull();
+    expect(screen.queryByText(/controller, the controller/)).toBeNull();
   });
 });
