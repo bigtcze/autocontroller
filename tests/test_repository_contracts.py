@@ -1064,5 +1064,29 @@ class V1_1_1FixtureContractTests(unittest.TestCase):
             self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v1.1.1')
 
 
+class V2_0_1FixtureContractTests(unittest.TestCase):
+    """tests/fixtures/release_v2_0_1 must be the v2.0.1 updater, byte for byte (#346 correction E).
+
+    The fixture holds exactly the v2.0.1 modules the compat ops import (see its README). The list is explicit, so a
+    module that an op starts to need fails here until it is added with its tag bytes.
+    """
+    FILES = ('github_api.py', 'lifecycle_base.py', 'lifecycle_program.py', 'lifecycle_release.py',
+             'release_artifacts.py', 'release_policy.py', 'storage.py', 'storage_connection.py',
+             'storage_executions.py', 'storage_import.py', 'storage_models.py', 'storage_projects.py',
+             'storage_quota.py', 'storage_releases.py', 'storage_schema.py', 'storage_tasks.py',
+             'storage_transaction.py')
+
+    def test_v2_0_1_updater_fixture_matches_the_tag(self):
+        probe = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', '--verify', '-q', 'v2.0.1^{commit}'],
+                               capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest('tag v2.0.1 is not available in this clone; the fixture cannot be verified')
+        fixture = ROOT / 'tests' / 'fixtures' / 'release_v2_0_1'
+        self.assertEqual(sorted(p.name for p in fixture.glob('*.py')), sorted(self.FILES))
+        for name in self.FILES:
+            proc = subprocess.run(['git', '-C', str(ROOT), 'show', f'v2.0.1:{name}'], capture_output=True, check=True)
+            self.assertEqual((fixture / name).read_bytes(), proc.stdout, f'{name} differs from v2.0.1')
+
+
 if __name__ == '__main__':
     unittest.main()

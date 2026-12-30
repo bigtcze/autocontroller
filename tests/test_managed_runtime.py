@@ -193,6 +193,18 @@ class LockValidationTests(unittest.TestCase):
         self._refused(lambda lock: lock['components']['opencode'].update(archive_size=0), 'positive')
         self._refused(lambda lock: lock['components']['engram'].update(binary_size=True), 'positive')
 
+    def test_an_npm_tree_must_come_from_the_official_registry_tarball(self):
+        # Correction E: an npm tree is refused from any URL but the official npm tarball for its own name and version.
+        omo = 'oh-my-opencode-slim'
+        self._refused(lambda lock: lock['components'][omo].update(
+            url=f'https://github.com/{omo}/{omo}/releases/download/v3.0.9/{omo}-3.0.9.tgz'), 'url')
+        self._refused(lambda lock: lock['components'][omo].update(
+            url=f'https://registry.npmjs.org.example.invalid/{omo}/-/{omo}-3.0.9.tgz'), 'url')
+        self._refused(lambda lock: lock['components'][omo].update(
+            url=f'https://registry.npmjs.org/{omo}/-/other-3.0.9.tgz'), 'url')
+        # An asset name that is not the pinned version's tarball fails the same official-tarball check.
+        self._refused(lambda lock: lock['components'][omo].update(asset=f'{omo}-3.0.8.tgz'), 'official npm tarball')
+
     def test_refuses_non_github_or_mismatched_urls(self):
         self._refused(lambda lock: lock['components']['opencode'].update(
             url='http://github.com/example-owner/opencode/releases/download/v2.5.1/' + OC_ASSET), 'url')
@@ -417,6 +429,25 @@ class TreeVerificationTests(unittest.TestCase):
 
     def test_a_symlink_member_in_a_tree_archive_is_refused(self):
         self._tree_archive_case(_tgz(links=[('package/dist/index.js', '/etc/passwd')]), 'not a regular file')
+
+    def test_an_installed_member_over_the_member_limit_refuses_the_archive(self):
+        # Correction E: MAX_MEMBER_BYTES is enforced on every installed npm member, before its bytes are written.
+        with mock.patch.object(mr, 'MAX_MEMBER_BYTES', 8):
+            self._tree_archive_case(_tgz([('package/dist/index.js', b'0123456789')]), 'too large')
+
+    def test_a_tree_over_the_tree_limit_refuses_the_archive(self):
+        # Correction E: MAX_TREE_BYTES caps the sum of the installed files, so many small members can still be refused.
+        members = [(f'package/dist/f{i}.js', b'x' * 10) for i in range(4)]
+        with mock.patch.object(mr, 'MAX_TREE_BYTES', 25):
+            self._tree_archive_case(_tgz(members), 'size limit')
+
+    def test_a_member_outside_the_run_time_files_is_not_counted_against_the_tree_limit(self):
+        # Only the files _tree_wanted keeps are written, so only they count; a large file the tree does not install is skipped.
+        members = [('package/README.md', b'x' * 1000), ('package/package.json', b'{}')]
+        with mock.patch.object(mr, 'MAX_TREE_BYTES', 25):
+            dest = Path(tempfile.mkdtemp(dir=self.base))
+            mr._extract_tree('oh-my-opencode-slim', _tgz(members), dest)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), ['package.json'])
 
 
 class BinaryVerificationTests(unittest.TestCase):

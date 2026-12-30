@@ -34,21 +34,68 @@ def main(argv: list[str]) -> int:
         _report({'verified': True, 'files': sorted(files)})
         return 0
     if op == 'stage':
-        import lifecycle as lc
+        # v1.x: verify_extracted and program_set live in lifecycle. v2.0.1 moved verify_extracted to lifecycle_release
+        # and program_set to lifecycle_program; the stage op follows whichever layout the fixture carries.
+        if (fixture / 'lifecycle_release.py').is_file():
+            # v2.0.1 layout: import only the modules these functions live in (not the lifecycle package root).
+            import lifecycle_base
+            import lifecycle_program
+            import lifecycle_release
+            verify_extracted, program_set = lifecycle_release.verify_extracted, lifecycle_program.program_set
+            refusal = lifecycle_base.LifecycleError
+        else:
+            import lifecycle as lc
+            verify_extracted, program_set = lc.verify_extracted, lc.program_set
+            refusal = lc.LifecycleError
         try:
             files = ra.verify(dist, tag, commit)
             with tempfile.TemporaryDirectory(prefix='old-stage-') as tmp:
                 src = Path(tmp) / 'src'
                 archive = dist / ra.ARCHIVE_NAME.format(tag=tag)
                 ra.safe_extract(archive, src)
-                lc.verify_extracted(src, tag, commit)
-                program = lc.program_set(src)
+                verify_extracted(src, tag, commit)
+                program = program_set(src)
             known = set(ra.GENERATED_FILES) | set(ra.EXECUTABLE_PROGRAM_FILES) | set(ra.DATA_PROGRAM_FILES)
             _report({'verified': True, 'program_set_ok': True, 'program_dirs': list(program['dirs']),
                      'archive_members': sorted(files),
                      'unknown_to_old_code': sorted(n for n in files if n not in known)})
-        except (ra.ArtifactError, lc.LifecycleError) as exc:
+        except (ra.ArtifactError, refusal) as exc:
             _report({'refused': str(exc)})
+        return 0
+    if op == 'runtime-install':
+        # v2.0.1 install_runtime_packages: the staged release's pins are read, each archive is fetched as a release
+        # asset (the release's own files in <dist>, with the GitHub digest the v2.0.1 fetch checks), and the staged
+        # managed_runtime.py installs them under <target>/runtime. Any download outside the release is a test failure.
+        import hashlib
+        import lifecycle_release as lr
+        target = Path(argv[5])
+        src = dist / 'src'
+        lock = json.loads((src / 'runtime.lock.json').read_text(encoding='utf-8'))
+        assets = [{'name': c['asset'], 'digest': 'sha256:' + hashlib.sha256((dist / c['asset']).read_bytes()).hexdigest()}
+                  for c in lock['components'].values()]
+
+        class ReleaseGitHub:
+            def download(self, repo, tag, name, into):
+                (Path(into) / name).write_bytes((dist / name).read_bytes())
+
+        def no_network(url, size):
+            raise AssertionError(f'unexpected network access: {url}')
+
+        stage = {'src': src, 'dist': dist, 'tag': tag, 'release': {'assets': assets}}
+        try:
+            lr.install_runtime_packages(target, stage, 'example-owner/autocontroller', gh=ReleaseGitHub(),
+                                        download=no_network)
+            _report({'installed': True})
+        except lr.lifecycle_base.LifecycleError as exc:
+            _report({'refused': str(exc)})
+        return 0
+    if op == 'prune':
+        # v2.0.1 prune_runtime_packages after a committed transition: <dist> is the install root, holding the active
+        # runtime.lock.json and, for a rollback, rollback/previous/runtime.lock.json.
+        import lifecycle_release as lr
+        lr.prune_runtime_packages(dist)
+        runtime = dist / 'runtime'
+        _report({'remaining': sorted(p.name for p in runtime.iterdir()) if runtime.is_dir() else []})
         return 0
     raise SystemExit(f'unknown op {op!r}')
 

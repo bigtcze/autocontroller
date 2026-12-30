@@ -58,13 +58,16 @@ def build_release(repo, tag: str, commit: str, out, scratch: Path, marker: str =
 
 
 def _tar_gz(member: str, body: bytes) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
-        info = tarfile.TarInfo(member)
-        info.size = len(body)
-        info.mode = 0o755
-        tar.addfile(info, io.BytesIO(body))
-    return buf.getvalue()
+    # Byte-stable: a fixed mtime on the member and the gzip header, so the lock's digest does not depend on the clock.
+    raw = io.BytesIO()
+    with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tar:
+            info = tarfile.TarInfo(member)
+            info.size = len(body)
+            info.mode = 0o755
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(body))
+    return raw.getvalue()
 
 
 def _zip(member: str, body: bytes) -> bytes:
@@ -86,15 +89,17 @@ def license_bytes(name: str) -> bytes:
 
 
 def _tgz_files(files: dict[str, bytes]) -> bytes:
-    """A tar.gz of regular files under the npm `package/` prefix (the layout of an npm tarball)."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
-        for rel, body in sorted(files.items()):
-            info = tarfile.TarInfo(f'package/{rel}')
-            info.size = len(body)
-            info.mode = 0o644
-            tar.addfile(info, io.BytesIO(body))
-    return buf.getvalue()
+    """A tar.gz of regular files under the npm `package/` prefix (the layout of an npm tarball). Byte-stable."""
+    raw = io.BytesIO()
+    with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tar:
+            for rel, body in sorted(files.items()):
+                info = tarfile.TarInfo(f'package/{rel}')
+                info.size = len(body)
+                info.mode = 0o644
+                info.mtime = 0
+                tar.addfile(info, io.BytesIO(body))
+    return raw.getvalue()
 
 
 def tree_parts(name: str, text: str = '') -> tuple[dict[str, bytes], dict[str, bytes]]:
