@@ -2,7 +2,7 @@ import { ActionIcon, Alert, AppShell, Box, Group, Menu, NavLink, ScrollArea, Seg
   useMantineColorScheme, VisuallyHidden } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type Ref } from 'react';
 import {
   Activity, Bot, Boxes, Brain, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
   PanelLeftClose, PanelLeftOpen, Rocket, ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
@@ -52,6 +52,24 @@ export function AppLayout() {
   const location = useLocation();
   const [mobileOpened, mobileHandlers] = useDisclosure();
   const [desktopOpened, desktopHandlers] = useDisclosure(true);
+  const phoneToggle = useRef<HTMLButtonElement>(null);
+  // Escape closes the phone menu and returns focus to its toggle. An open header menu or dialog takes Escape itself.
+  const closeMobile = mobileHandlers.close;
+  useEffect(() => {
+    if (!mobileOpened) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      const inPopup = event.target instanceof Element
+        && event.target.closest('[role="menu"], [role="dialog"], [aria-haspopup][aria-expanded="true"]') !== null;
+      if (event.key === 'Escape' && !inPopup) {
+        closeMobile();
+        phoneToggle.current?.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpened, closeMobile]);
   const session = useSession();
   const logout = useLogout(session.data?.csrf_token ?? null);
   // #301: the status poll runs on every view, so the notice clears on its own once the controller has migrated.
@@ -86,7 +104,7 @@ export function AppLayout() {
         <Group h="100%" px="sm" justify="space-between" wrap="nowrap">
           <Group gap="xs" wrap="nowrap">
             <Box hiddenFrom="sm">
-              <SidebarToggle opened={mobileOpened} onToggle={mobileHandlers.toggle} />
+              <SidebarToggle ref={phoneToggle} opened={mobileOpened} onToggle={mobileHandlers.toggle} />
             </Box>
             <Box visibleFrom="sm">
               <SidebarToggle opened={desktopOpened} onToggle={desktopHandlers.toggle} />
@@ -144,12 +162,12 @@ export function AppLayout() {
 }
 
 /** Shows or hides the sidebar. The icon and the accessible name say what pressing it does. */
-function SidebarToggle({ opened, onToggle }: { opened: boolean; onToggle: () => void }) {
+function SidebarToggle({ opened, onToggle, ref }: { opened: boolean; onToggle: () => void; ref?: Ref<HTMLButtonElement> }) {
   const { t } = useTranslation();
   const label = opened ? t('nav.hideSidebar') : t('nav.showSidebar');
   const Icon = opened ? PanelLeftClose : PanelLeftOpen;
   return (
-    <ActionIcon variant="subtle" color="gray" size="lg" onClick={onToggle} aria-label={label} title={label}
+    <ActionIcon ref={ref} variant="subtle" color="gray" size="lg" onClick={onToggle} aria-label={label} title={label}
       aria-expanded={opened} aria-controls={NAV_ID}>
       <Icon size={18} aria-hidden="true" />
     </ActionIcon>
@@ -219,7 +237,7 @@ function AccountMenu({ onSignOut, signingOut }: { onSignOut: () => void; signing
           {t('action.changePassword')}
         </Menu.Item>
         <Menu.Divider />
-        <Menu.Item color="red" leftSection={<LogOut size={14} aria-hidden="true" />} onClick={onSignOut}>
+        <Menu.Item c="var(--ac-danger)" leftSection={<LogOut size={14} aria-hidden="true" />} onClick={onSignOut}>
           {t('action.signOut')}
         </Menu.Item>
       </Menu.Dropdown>

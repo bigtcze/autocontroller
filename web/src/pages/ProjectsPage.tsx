@@ -8,8 +8,8 @@ import { failureNotice } from '../api/failureNotice';
 import { POLL_MS, useGithub, useProjects, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
-import { LongValue, PageHeader, Row, RowList } from '../components/PageLayout';
-import { ProjectStatus } from '../components/ProjectStatus';
+import { PageHeader, Row, RowList } from '../components/PageLayout';
+import { ProjectIdentity, ProjectStatus } from '../components/ProjectStatus';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import { OnboardingForm } from '../components/OnboardingForm';
 
@@ -89,14 +89,7 @@ function ProjectRow({ project, disabled, onToggle }: { project: ProjectSummary; 
   const { t } = useTranslation();
   const detail = `/projects/${encodeURIComponent(project.name)}`;
   return (
-    <Row main={(
-      <Stack gap={0}>
-        <Anchor component={Link} to={detail} size="sm" fw={600} c="var(--mantine-color-text)">{project.name}</Anchor>
-        <Text size="xs" c="dimmed" ff="monospace" component="div">
-          <LongValue>{project.repo || t('overview.noRepo')}</LongValue>
-        </Text>
-      </Stack>
-    )}>
+    <Row main={<ProjectIdentity project={project} />}>
       <ProjectStatus project={project} state={project.state} />
       <Group gap="sm" wrap="nowrap" ml="auto" w={{ sm: '10rem' }} justify="flex-end">
         <Button size="xs" variant="default" disabled={disabled} onClick={onToggle}>

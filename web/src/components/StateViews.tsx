@@ -20,10 +20,10 @@ export function EmptyState({ message }: { message: string }) {
 }
 
 /** Error with a retry action. Shows the translated, actionable message for the failure. */
-export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
+export function ErrorState({ error, onRetry, title }: { error: unknown; onRetry?: () => void; title?: string }) {
   const { t } = useTranslation();
   return (
-    <Alert color="red" variant="light" title={t('error.title')} role="alert">
+    <Alert color="red" variant="light" title={title ?? t('error.title')} role="alert">
       <Stack gap="xs" align="flex-start">
         <Text size="sm">{errorText(error, t)}</Text>
         {onRetry && (

@@ -75,7 +75,7 @@ function ConnectionRow({ connection, onDisconnect, disconnecting }: {
         {!isEnv && connection.method ? <Text size="xs" c="dimmed">{connection.method}</Text> : null}
         {needsAuth ? (
           <Stack gap={2}>
-            <Text size="xs" c="yellow.9" fw={500}>{t('providers.needsSignIn')}</Text>
+            <Text size="xs" c="var(--ac-attention)" fw={500}>{t('providers.needsSignIn')}</Text>
             {status?.message ? <Text size="xs">{status.message}</Text> : null}
             <Text size="xs" c="dimmed">{t('providers.needsSignInHint')}</Text>
             {link ? (

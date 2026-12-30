@@ -206,6 +206,9 @@ describe('overview and navigation', () => {
     // Each card shows its own error. The retained runtime version is gone. The controller and runtime health badges
     // are still Healthy from the status snapshot, which did not fail; only the Engram badge (its own query) is gone.
     expect(await screen.findAllByRole('button', { name: /retry/i })).not.toHaveLength(0);
+    for (const retry of screen.getAllByRole('button', { name: /retry/i })) {
+      expect(retry.closest('dl')).toBeNull();
+    }
     expect(screen.queryByText('2.5.1')).toBeNull();
     expect(screen.queryAllByText('Healthy')).toHaveLength(2);
   });
@@ -220,8 +223,10 @@ describe('overview and navigation', () => {
     renderApp(<App />);
     expect(await screen.findByText('Unhealthy')).toBeTruthy();
     expect(screen.queryByText('Active')).toBeTruthy(); // the controller and web units are active; the runtime shows health
-    expect(await screen.findByText(/The runtime restarted automatically at 2026-12-29T01:00:00Z \(2 restart\(s\) recorded\)/))
-      .toBeTruthy();
+    const at = new Date('2026-12-29T01:00:00Z').toLocaleString();
+    const notice = await screen.findByText(`The runtime restarted automatically at ${at} (2 restart(s) recorded).`, { exact: false });
+    // Messages sit beside the system facts, not inside one, so they never widen or reorder them.
+    expect(notice.closest('dl')).toBeNull();
   });
 
   it('offers Finish setup on Overview only while no project is configured', async () => {

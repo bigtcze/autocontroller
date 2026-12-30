@@ -42,7 +42,7 @@ describe('health and project state badges (issue #322)', () => {
     expect(screen.getByText('something-new')).toBeTruthy();
   });
 
-  it('keeps the state code as a badge and shows the detail whole beside it', () => {
+  it('shows the state as a status label and the detail whole beside it', () => {
     renderWith(<ProjectState value="RECOVERY_FAILED until 2026-05-14T09:00:00Z (infra down)" />);
     expect(screen.getByText('Recovery failed')).toBeTruthy();
     expect(screen.getByText('until 2026-05-14T09:00:00Z (infra down)')).toBeTruthy();

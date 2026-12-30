@@ -228,7 +228,7 @@ function ToolView({ part, t }: { part: Part; t: TFunction }) {
         {typeof part.error === 'string' && part.error !== '' ? (
           <>
             <Text size="xs" c="red">{t('sessions.toolError')}</Text>
-            <Code block color="red" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{part.error}</Code>
+            <Code block bg="var(--ac-danger-bg)" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{part.error}</Code>
           </>
         ) : null}
       </Stack>

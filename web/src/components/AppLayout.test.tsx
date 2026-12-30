@@ -154,4 +154,23 @@ describe('AppLayout sidebar toggle', () => {
     await userEvent.click(screen.getByRole('link', { name: 'Overview' }));
     expect(phone.getAttribute('aria-expanded')).toBe('false');
   });
+
+  it('closes the phone menu on Escape and returns focus to its toggle, unless an open header menu takes the key', async () => {
+    mockApi({ 'GET /api/v1/session': () => json(SESSION), 'GET /api/v1/status': () => json(STATUS('normal')) });
+    renderApp(shell(), '/');
+    await screen.findByRole('button', { name: 'Hide navigation' });
+    const phone = screen.getAllByRole('button', { name: 'Show navigation', hidden: true })[0];
+    act(() => phone.click());
+    await userEvent.click(screen.getByRole('button', { name: 'Account' }));
+    (await screen.findByRole('menuitem', { name: 'Sign out' })).focus();
+    await userEvent.keyboard('{Escape}');
+    expect(phone.getAttribute('aria-expanded')).toBe('true');
+
+    // jsdom is wide, so the phone toggle is hidden and cannot hold focus: the focus request is what is checked.
+    const focus = vi.spyOn(phone, 'focus');
+    screen.getByRole('link', { name: 'Overview' }).focus();
+    await userEvent.keyboard('{Escape}');
+    expect(phone.getAttribute('aria-expanded')).toBe('false');
+    expect(focus).toHaveBeenCalled();
+  });
 });

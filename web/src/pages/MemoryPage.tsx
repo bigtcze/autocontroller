@@ -153,12 +153,12 @@ export function MemoryPage() {
         <Select label={t('memory.pageSize')} data={PAGE_SIZES.map((n) => ({ value: String(n), label: String(n) }))}
           value={String(pageSize)} allowDeselect={false} w={110}
           onChange={(value) => { setPageSize(Number(value ?? 25)); setPage(1); }} />
-        <form onSubmit={submitSearch}>
+        <form onSubmit={submitSearch} style={{ maxWidth: '100%' }}>
           <Group align="flex-end" gap="xs" wrap="nowrap">
-            <TextInput label={t('memory.search')} value={search} w={260}
+            <TextInput label={t('memory.search')} value={search} w={260} miw={0}
               error={searchTooLong ? t('memory.searchTooLong') : undefined}
               onChange={(event) => { setSearch(event.currentTarget.value); setSearchTooLong(false); }} />
-            <Button type="submit" variant="default">{t('memory.searchSubmit')}</Button>
+            <Button type="submit" variant="default" flex="none">{t('memory.searchSubmit')}</Button>
           </Group>
         </form>
       </Group>

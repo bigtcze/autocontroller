@@ -85,8 +85,9 @@ const scheme = (values: {
   '--mantine-color-green-text': values.ok,
   '--mantine-color-yellow-text': values.attention,
   '--mantine-color-orange-text': values.attention,
-  // Warning notices (Notice tone="warn") use the same amber as attention badges.
+  // Warning and error notices use the same tints as attention and failure badges.
   '--mantine-color-orange-light': values.attentionBg,
+  '--mantine-color-red-light': values.dangerBg,
 });
 
 // White button text needs darker fills than Mantine's shade 6.
@@ -107,6 +108,8 @@ export const cssVariablesResolver: CSSVariablesResolver = () => ({
     '--mantine-color-yellow-light-color': '#7a4f00',
     '--mantine-color-orange-light-color': '#8f3900',
     '--mantine-color-red-light-color': '#b42318',
+    // Outline badge text; Mantine's gray shade is too faint on white.
+    '--mantine-color-gray-outline': '#57606a',
     ...scheme({
       chrome: '#f6f7f9', surface: '#f6f7f9', hover: '#eceef1', selected: '#e4edfb', divider: '#e5e7ea',
       muted: '#57606a', accent: '#2f6fbf', placeholder: '#68717c', ok: '#1f7a3a',

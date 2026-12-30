@@ -15,8 +15,9 @@ keyboard-accessible sidebar, grouped by task: Work (Overview, Projects, Sessions
 Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, Troubleshooting). Light, dark and system
 colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. Controller and runtime show a health badge (`Healthy`, `Unhealthy`
-or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise. The runtime entry warns when it
-restarted automatically in the last 24 hours, as a separate notice. **AI Providers** lists the runtime's providers (connected
+or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise. Messages sit below
+these entries: a notice when the runtime restarted automatically in the last 24 hours (time in the browser's locale),
+Engram problems, and read errors with Retry. On phones, Escape closes the navigation menu. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering. Overview, Projects and

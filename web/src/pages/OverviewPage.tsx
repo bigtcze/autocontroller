@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Anchor, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/core';
+import { Alert, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
-import { Fact, Facts, LongValue, PageHeader, Row, RowList, Section } from '../components/PageLayout';
-import { ProjectStatus } from '../components/ProjectStatus';
+import { Fact, Facts, PageHeader, Row, RowList, Section } from '../components/PageLayout';
+import { ProjectIdentity, ProjectStatus } from '../components/ProjectStatus';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { StatusBadge } from '../components/StatusBadge';
 import type { ProjectSummary, StatusResponse } from '../api/client';
@@ -25,6 +25,12 @@ function isStatusResponse(value: unknown): value is StatusResponse {
  */
 function projectState(status: StatusResponse | undefined, project: ProjectSummary): string {
   return status?.projects[project.name] ?? project.state;
+}
+
+/** A backend timestamp in the user's locale; a value that does not parse is shown as it is. */
+function localTime(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
 /**
@@ -79,6 +85,8 @@ export function OverviewPage() {
   };
 
   const loader = <Loader size="xs" role="status" aria-label={t('status.loading')} />;
+  const unavailable = <Text size="sm" c="dimmed">{t('overview.unavailable')}</Text>;
+  const restart = snapshot?.runtime.last_restart;
 
   return (
     <Stack gap="xl">
@@ -112,15 +120,7 @@ export function OverviewPage() {
         {projectRows && projectRows.projects.length > 0 ? (
           <RowList>
             {projectRows.projects.map((project) => (
-              <Row key={project.name} main={(
-                <Stack gap={0}>
-                  <Anchor component={Link} to={`/projects/${encodeURIComponent(project.name)}`} size="sm" fw={600}
-                    c="var(--mantine-color-text)">{project.name}</Anchor>
-                  <Text size="xs" c="dimmed" ff="monospace" component="div">
-                    <LongValue>{project.repo ?? t('overview.noRepo')}</LongValue>
-                  </Text>
-                </Stack>
-              )}>
+              <Row key={project.name} main={<ProjectIdentity project={project} />}>
                 <ProjectStatus project={project} state={projectState(snapshot, project)} />
               </Row>
             ))}
@@ -129,7 +129,8 @@ export function OverviewPage() {
       </Section>
 
       <Section title={t('overview.system')}>
-        <Box mt="sm">
+        {/* Messages follow the facts, so a problem never widens or reorders them. */}
+        <Stack gap="sm" mt="sm">
           <Facts>
             {snapshot ? (
               <>
@@ -138,14 +139,6 @@ export function OverviewPage() {
                 </Fact>
                 <Fact label={t('overview.runtime')}>
                   <UnitHealth unit={snapshot.runtime.unit} health={snapshot.runtime.health} />
-                  {snapshot.runtime.last_restart ? (
-                    <Text size="xs" c="var(--ac-attention)" maw="18rem">
-                      {t('overview.restartNotice', {
-                        time: snapshot.runtime.last_restart.at,
-                        count: snapshot.runtime.last_restart.restarts,
-                      })}
-                    </Text>
-                  ) : null}
                 </Fact>
                 <Fact label={t('overview.web')}>
                   <StatusBadge kind="unit" value={snapshot.web.unit.state} />
@@ -154,15 +147,8 @@ export function OverviewPage() {
             ) : null}
             <Fact label={t('overview.engram')}>
               {engram.isPending ? loader : null}
-              {engram.isError ? <ErrorState error={engram.error} onRetry={() => void engram.refetch()} /> : null}
-              {engramData ? (
-                <>
-                  <StatusBadge kind="engram" value={engramData.state} />
-                  {engramData.problems.map((problem) => (
-                    <Text key={problem} size="sm" c="var(--ac-danger)" maw="24rem">{problem}</Text>
-                  ))}
-                </>
-              ) : null}
+              {engram.isError ? unavailable : null}
+              {engramData ? <StatusBadge kind="engram" value={engramData.state} /> : null}
             </Fact>
             {snapshot ? (
               <Fact label={t('overview.version')}>
@@ -171,11 +157,27 @@ export function OverviewPage() {
             ) : null}
             <Fact label={t('overview.runtimeVersion')}>
               {runtime.isPending ? loader : null}
-              {runtime.isError ? <ErrorState error={runtime.error} onRetry={() => void runtime.refetch()} /> : null}
+              {runtime.isError ? unavailable : null}
               {runtimeData ? <Text size="sm" ff="monospace">{runtimeData.version}</Text> : null}
             </Fact>
           </Facts>
-        </Box>
+          {restart ? (
+            <Alert color="orange" variant="light" role="status">
+              {t('overview.restartNotice', { time: localTime(restart.at), count: restart.restarts })}
+            </Alert>
+          ) : null}
+          {engramData && engramData.problems.length > 0 ? (
+            <Alert color="red" variant="light" role="status" title={t('overview.engram')}>
+              {engramData.problems.map((problem) => <Text key={problem} size="sm">{problem}</Text>)}
+            </Alert>
+          ) : null}
+          {engram.isError ? (
+            <ErrorState title={t('overview.engram')} error={engram.error} onRetry={() => void engram.refetch()} />
+          ) : null}
+          {runtime.isError ? (
+            <ErrorState title={t('overview.runtimeVersion')} error={runtime.error} onRetry={() => void runtime.refetch()} />
+          ) : null}
+        </Stack>
       </Section>
     </Stack>
   );

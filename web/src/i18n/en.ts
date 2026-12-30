@@ -117,6 +117,7 @@ export const en = {
     version: 'Version',
     system: 'System',
     runtimeVersion: 'Runtime version',
+    unavailable: 'Unavailable',
     noProjects: 'No projects are configured.',
     finishSetupTitle: 'Finish setup',
     finishSetupBody: 'Connect GitHub, choose your AI providers and models, and add your first project to start autonomous work.',

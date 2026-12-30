@@ -1,8 +1,25 @@
 import { Anchor, Group, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router';
 import type { ProjectSummary } from '../api/client';
 import { githubUrl } from '../api/githubUrl';
+import { LongValue } from './PageLayout';
 import { ProjectState, StatusBadge } from './StatusBadge';
+
+/** The name column of a project row: a link to the project, then its repository. */
+export function ProjectIdentity({ project }: { project: ProjectSummary }) {
+  const { t } = useTranslation();
+  return (
+    <Stack gap={0}>
+      <Anchor component={Link} to={`/projects/${encodeURIComponent(project.name)}`} size="sm" fw={600}>
+        {project.name}
+      </Anchor>
+      <Text size="xs" c="dimmed" ff="monospace" component="div">
+        <LongValue>{project.repo || t('overview.noRepo')}</LongValue>
+      </Text>
+    </Stack>
+  );
+}
 
 /**
  * The status column of a project row: its state, then the ticket and pull request being worked on and a pending

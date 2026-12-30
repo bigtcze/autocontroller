@@ -5,10 +5,17 @@
   outline-offset: 2px;
 }
 
+/* Mantine marks a focused field with a 1px border colour only, faint in dark; match the 2px ring of other controls.
+   An invalid field keeps its error border. */
+:global(.mantine-Input-input):focus-within:not([aria-invalid='true']) {
+  border-color: var(--ac-accent);
+  outline: 1px solid var(--ac-accent);
+}
+
 /* A short value does not stretch across a wide screen. Textareas and JSON editors are not limited. */
 .field { max-width: 28rem; }
 
-.page { max-width: 80rem; }
+.page { max-width: 80rem; margin-inline: auto; }
 
 .header, .navbar { background-color: var(--ac-chrome); }
 
