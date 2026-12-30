@@ -202,6 +202,13 @@ class NativeAgentTests(_Base):
         decision = [r for r in requests if 'decide' in json.dumps(r['body'].get('messages') or [])]
         self.assertTrue(decision, 'the decision agent reached the model')
         self.assertTrue(all(not r['body'].get('tools') for r in decision), 'a deny-all decision agent offers no tools')
+        # Issue #346 item 5: OMO must not inject into the controller's decision agent. Its system text carries no OMO
+        # role prompt, and the OMO orchestrator's marker is absent from it.
+        for r in decision:
+            system = '\n'.join(str(m.get('content', '')) for m in r['body'].get('messages') or []
+                               if m.get('role') == 'system')
+            self.assertNotIn(OMO_ORCHESTRATOR_MARKER, system, 'no OMO orchestrator prompt reaches the decision agent')
+            self.assertNotIn('phase-reminder', system, 'no OMO hook text reaches the decision agent')
         self.rt.assert_fixture_paths_only(self)
 
     def test_b_orchestrator_request_carries_its_model_and_reasoning_effort(self):
@@ -236,6 +243,28 @@ class NativeAgentTests(_Base):
         results = json.dumps([m.get('content') for m in final if m.get('role') == 'tool'])
         self.assertIn('background', results, 'the parent receives the background-spawn result')
         self.assertIn('<background-result', json.dumps(final), 'the completed child is delivered back')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_orchestrator_continues_on_the_subagent_session_id_from_its_background_result(self):
+        # Issue #346 item 5: subagent returns a sessionID; the child's completion arrives as a <background-result> with
+        # that same sessionID, and the orchestrator's continuation carries the child's answer.
+        self.rt.set_roles(self.ROLE_ROWS)
+        self.rt.start()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'probe', 'prompt': 'FIXER-CONT-117'}},
+            {'text': 'ORCH-WAITING'},
+            {'text': 'ORCH-CONTINUED'})
+        self.rt.fixture.script_lane('You are Fixer', {'text': 'FIXER-CHILD-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'CONT', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        spawn_results = [m.get('content', '') for m in orchestrator[1]['body']['messages'] if m.get('role') == 'tool']
+        session = re.search(r'sessionID: (ses_\w+)', json.dumps(spawn_results))
+        self.assertIsNotNone(session, f'the spawn returns a sessionID: {spawn_results}')
+        continuation = json.dumps(orchestrator[-1]['body']['messages'])
+        self.assertIn(f'<background-result kind=\\"subagent\\" sessionID=\\"{session.group(1)}\\" state=\\"completed\\"',
+                      continuation, 'the completion is delivered on the same sessionID')
+        self.assertIn('FIXER-CHILD-DONE', continuation, 'the continuation carries the child answer')
         self.rt.assert_fixture_paths_only(self)
 
     def test_c_subagent_to_a_non_role_agent_is_rejected(self):
@@ -312,6 +341,75 @@ class NativeAgentTests(_Base):
         self.assertEqual(child[0]['body']['model'], 'fixture', 'the managed default model, not a DB row')
         self.assertNotIn('reasoning_effort', child[0]['body'])
         self.assertEqual(verify_roles(self.rt), [], 'unset roles still verify against the derived definitions')
+
+
+class RoleModelMatrixTests(_Base):
+    """Issue #346 item 2: the model and variant each role's request carries, from the DB rows and the managed default.
+    Each case delegates to one role through the orchestrator and reads the role's own agent request."""
+
+    def _child_request(self, role, title):
+        self.rt.start()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': role, 'description': 'probe', 'prompt': f'{role.upper()}-MATRIX-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane(f'You are {role.capitalize()}', {'text': f'{role.upper()}-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', title, 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests(f'You are {role.capitalize()}')
+        self.assertGreaterEqual(len(requests), 1, f'{role} ran its own request')
+        self.rt.assert_fixture_paths_only(self)
+        return requests[0]['body']
+
+    def test_an_unset_fixer_takes_the_explorers_model_per_omo_and_no_variant(self):
+        # OMO 3.0.9 (server/index.js getModelForAgent): a fixer with no model override takes the explorer's model. The
+        # explorer's variant is NOT copied (OMO copies a variant only from an array-form model, which the generator never
+        # writes), so the fixer's request carries no reasoning_effort. The explorer row itself is unchanged.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'),
+                           'explorer': ('fixture/fixture-alt', 'low')})
+        fixer = self._child_request('fixer', 'MX1')
+        self.assertEqual(fixer['model'], 'fixture-alt', 'OMO: the unset fixer inherits the explorer model')
+        self.assertNotIn('reasoning_effort', fixer, 'the explorer variant is not copied to the fixer')
+
+    def test_an_operator_temperature_reaches_only_its_role_request(self):
+        # Issue #346 slice 2: a per-role temperature from the operator settings is sent on that role's model request.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'explorer': {'temperature': 0.2}}}), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'explorer': ('fixture/fixture-alt', 'low')})
+        explorer = self._child_request('explorer', 'MXT1')
+        self.assertEqual(explorer['temperature'], 0.2)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertTrue(orchestrator, 'the orchestrator ran')
+        self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the setting sends no temperature')
+
+    def test_an_operator_skills_list_reaches_its_role_prompt(self):
+        # Issue #346 slice 2: per-role skills from the operator settings are in that role's live system text.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'fixer': {'skills': ['simplify']}}}), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        fixer = self._child_request('fixer', 'MXS1')
+        self.assertIn('simplify', json.dumps(fixer['messages']), 'the fixer prompt names its operator skill')
+
+    def test_an_explorer_row_with_a_variant_applies_to_the_explorer(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'),
+                           'explorer': ('fixture/fixture-alt', 'low')})
+        explorer = self._child_request('explorer', 'MX1B')
+        self.assertEqual(explorer['model'], 'fixture-alt')
+        self.assertEqual(explorer['reasoning_effort'], 'low')
+
+    def test_a_row_without_a_variant_does_not_inherit_another_roles_variant(self):
+        # The orchestrator has a variant; fixer's row has none. The fixer must send no reasoning_effort at all.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'fixer': ('fixture/fixture', None)})
+        fixer = self._child_request('fixer', 'MX2')
+        self.assertEqual(fixer['model'], 'fixture')
+        self.assertNotIn('reasoning_effort', fixer, 'no variant is inherited from the orchestrator')
+
+    def test_an_unset_role_uses_the_managed_default_model_with_no_variant(self):
+        # Only the orchestrator has a row (with a variant). The unset oracle falls back to the managed default and
+        # carries no variant of the orchestrator's.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        oracle = self._child_request('oracle', 'MX3')
+        self.assertEqual(oracle['model'], 'fixture', 'the managed default model')
+        self.assertNotIn('reasoning_effort', oracle, 'no variant from another role')
 
 
 def _location_reader(rt):
@@ -999,6 +1097,10 @@ class ProbeRequestTests(_Base):
         body = probes[0]['body']
         self.assertFalse(body.get('tools'), 'the deny-all probe offers the model no tools')
         self.assertEqual(body['messages'][-1]['role'], 'user', 'the request does not end with an assistant prefill')
+        # Issue #346 item 5: with OMO loaded, no OMO role prompt or hook text reaches the quota probe.
+        system = '\n'.join(str(m.get('content', '')) for m in body['messages'] if m.get('role') == 'system')
+        self.assertNotIn(OMO_ORCHESTRATOR_MARKER, system, 'no OMO orchestrator prompt reaches the probe')
+        self.assertNotIn('phase-reminder', system, 'no OMO hook text reaches the probe')
         self.assertIn(opencode_probe.PROBE_TEXT, json.dumps(body['messages'][-1]))
         self.assertEqual(observation, {'state': 'terminal', 'outcome': 'succeeded', 'response_model': 'fixture',
                                        'response_provider': 'fixture', 'response_variant': 'default',
@@ -1040,6 +1142,35 @@ class ServerEnvironmentTests(_Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         seen = (self.rt.repo / 'seen-env.txt').read_text(encoding='utf-8').strip()
         self.assertEqual(seen, 'unset|unset|ok', 'credentials are absent from tool commands; markers are not')
+
+    OMO_ENV = {'OH_MY_OPENCODE_SLIM_PRESET': 'poison-preset-117', 'OH_MY_OPENCODE_SLIM_DISABLE': 'poison-disable-117'}
+
+    def test_inherited_omo_environment_variables_never_reach_the_server_or_tools(self):
+        # Issue #346 item 6: OMO reads these variables itself. The controller's settings file and generated config are
+        # the only sources of OMO state, so an inherited value must not reach the server or the tool environment.
+        self.rt.env.update(self.OMO_ENV)
+        info = self.rt.start()
+        with open(f'/proc/{info["pid"]}/environ', 'rb') as handle:
+            server_env = handle.read().split(b'\0')
+        for name, value in self.OMO_ENV.items():
+            self.assertFalse(any(e.startswith(f'{name}='.encode()) for e in server_env), f'{name} in server env')
+            self.assertFalse(any(value.encode() in e for e in server_env), f'{value} in server env')
+        # Tool commands restore every dropped caller variable as `AUTOCONTROLLER_TOOL_ORIG_<NAME>` (documented in
+        # managed_runtime.py), so the value is present there only in that restore form. It is never an unprefixed
+        # variable the server could read, and OMO reads none of it: that is what item 6 requires.
+        tool_env = (self.rt.state / 'tool-env').read_text(encoding='utf-8')
+        for name in self.OMO_ENV:
+            self.assertNotIn(f'\n{name}=', f'\n{tool_env}', f'{name} is not an unprefixed tool-env assignment')
+        # The inherited preset must not change OMO: the orchestrator is still the one the generated config describes.
+        self.rt.fixture.script({'text': 'OK'})
+        self.rt.fixture.script_lane('You are', {'text': 'OK'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'OMO-ENV', 'hi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = json.loads((self.rt.state / 'config' / 'oh-my-opencode-slim.json').read_text(encoding='utf-8'))
+        self.assertNotIn('preset', generated, 'the generated OMO config names no preset from the environment')
+        self.assertNotIn('poison-preset-117', json.dumps(generated))
+        self.assertNotIn('poison-disable-117', json.dumps(generated))
+        self.rt.assert_fixture_paths_only(self)
 
 
 class DefaultStateTests(unittest.TestCase):
