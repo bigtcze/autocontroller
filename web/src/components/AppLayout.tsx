@@ -1,11 +1,11 @@
-import { ActionIcon, Alert, AppShell, Box, Burger, Group, Menu, NavLink, ScrollArea, SegmentedControl, Text,
-  useMantineColorScheme } from '@mantine/core';
+import { ActionIcon, Alert, AppShell, Box, Group, Menu, NavLink, ScrollArea, SegmentedControl, Stack, Text,
+  useMantineColorScheme, VisuallyHidden } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type Ref } from 'react';
 import {
   Activity, Bot, Boxes, Brain, Cable, Cpu, FolderKanban, KeyRound, LayoutDashboard, LogOut, Monitor, Moon, Package,
-  Rocket, ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
+  PanelLeftClose, PanelLeftOpen, Rocket, ScrollText, Settings, Stethoscope, Sun, UserRound, type LucideIcon,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation } from 'react-router';
@@ -13,33 +13,63 @@ import { errorText } from '../api/errors';
 import { POLL_MS, useLogout, useSession, useStatus } from '../api/queries';
 import { ApplyBarHost } from './ApplyBar';
 import { Notice } from './Notice';
+import classes from '../theme/console.module.css';
 
 type NavItem = { path: string; labelKey: 'nav.overview' | 'nav.setup' | 'nav.projects' | 'nav.sessions' | 'nav.aiAgents' |
   'nav.aiProviders' | 'nav.models' | 'nav.mcpServers' | 'nav.logs' | 'nav.memory' | 'nav.troubleshooting' |
   'nav.releases' | 'nav.settings'; icon: LucideIcon };
+type NavGroup = { labelKey: 'nav.groupWork' | 'nav.groupConfiguration' | 'nav.groupDiagnostics'; items: NavItem[] };
 
-// The thirteen sections of the console, in order. Every entry has its own page; Setup can always be reopened.
-export const NAV_ITEMS: NavItem[] = [
-  { path: '/', labelKey: 'nav.overview', icon: LayoutDashboard },
-  { path: '/setup', labelKey: 'nav.setup', icon: Rocket },
-  { path: '/projects', labelKey: 'nav.projects', icon: FolderKanban },
-  { path: '/sessions', labelKey: 'nav.sessions', icon: Activity },
-  { path: '/ai-agents', labelKey: 'nav.aiAgents', icon: Bot },
-  { path: '/ai-providers', labelKey: 'nav.aiProviders', icon: Cable },
-  { path: '/models', labelKey: 'nav.models', icon: Cpu },
-  { path: '/mcp-servers', labelKey: 'nav.mcpServers', icon: Boxes },
-  { path: '/logs', labelKey: 'nav.logs', icon: ScrollText },
-  { path: '/memory', labelKey: 'nav.memory', icon: Brain },
-  { path: '/troubleshooting', labelKey: 'nav.troubleshooting', icon: Stethoscope },
-  { path: '/releases', labelKey: 'nav.releases', icon: Package },
-  { path: '/settings', labelKey: 'nav.settings', icon: Settings },
+// The sections of the console, grouped by operator task. Every entry has its own page; Setup can always be reopened.
+const NAV_GROUPS: NavGroup[] = [
+  { labelKey: 'nav.groupWork', items: [
+    { path: '/', labelKey: 'nav.overview', icon: LayoutDashboard },
+    { path: '/projects', labelKey: 'nav.projects', icon: FolderKanban },
+    { path: '/sessions', labelKey: 'nav.sessions', icon: Activity },
+    { path: '/releases', labelKey: 'nav.releases', icon: Package },
+  ] },
+  { labelKey: 'nav.groupConfiguration', items: [
+    { path: '/ai-agents', labelKey: 'nav.aiAgents', icon: Bot },
+    { path: '/ai-providers', labelKey: 'nav.aiProviders', icon: Cable },
+    { path: '/models', labelKey: 'nav.models', icon: Cpu },
+    { path: '/mcp-servers', labelKey: 'nav.mcpServers', icon: Boxes },
+    { path: '/settings', labelKey: 'nav.settings', icon: Settings },
+    { path: '/setup', labelKey: 'nav.setup', icon: Rocket },
+  ] },
+  { labelKey: 'nav.groupDiagnostics', items: [
+    { path: '/logs', labelKey: 'nav.logs', icon: ScrollText },
+    { path: '/memory', labelKey: 'nav.memory', icon: Brain },
+    { path: '/troubleshooting', labelKey: 'nav.troubleshooting', icon: Stethoscope },
+  ] },
 ];
+
+export const NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap((group) => group.items);
+
+const NAV_ID = 'console-navigation';
 
 export function AppLayout() {
   const { t } = useTranslation();
   const location = useLocation();
   const [mobileOpened, mobileHandlers] = useDisclosure();
   const [desktopOpened, desktopHandlers] = useDisclosure(true);
+  const phoneToggle = useRef<HTMLButtonElement>(null);
+  // Escape closes the phone menu and returns focus to its toggle. An open header menu or dialog takes Escape itself.
+  const closeMobile = mobileHandlers.close;
+  useEffect(() => {
+    if (!mobileOpened) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      const inPopup = event.target instanceof Element
+        && event.target.closest('[role="menu"], [role="dialog"], [aria-haspopup][aria-expanded="true"]') !== null;
+      if (event.key === 'Escape' && !inPopup) {
+        closeMobile();
+        phoneToggle.current?.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [mobileOpened, closeMobile]);
   const session = useSession();
   const logout = useLogout(session.data?.csrf_token ?? null);
   // #301: the status poll runs on every view, so the notice clears on its own once the controller has migrated.
@@ -67,16 +97,18 @@ export function AppLayout() {
   return (
     <AppShell
       header={{ height: 52 }}
-      navbar={{ width: 232, breakpoint: 'sm', collapsed: { mobile: !mobileOpened, desktop: !desktopOpened } }}
-      padding="md"
+      navbar={{ width: 224, breakpoint: 'sm', collapsed: { mobile: !mobileOpened, desktop: !desktopOpened } }}
+      padding={{ base: 'md', sm: 'xl' }}
     >
-      <AppShell.Header>
-        <Group h="100%" px="md" justify="space-between" wrap="nowrap">
+      <AppShell.Header className={classes.header}>
+        <Group h="100%" px="sm" justify="space-between" wrap="nowrap">
           <Group gap="xs" wrap="nowrap">
-            <Burger opened={mobileOpened} onClick={mobileHandlers.toggle} hiddenFrom="sm" size="sm"
-              aria-label={t('nav.toggleSidebar')} />
-            <Burger opened={desktopOpened} onClick={desktopHandlers.toggle} visibleFrom="sm" size="sm"
-              aria-label={t('nav.toggleSidebar')} />
+            <Box hiddenFrom="sm">
+              <SidebarToggle ref={phoneToggle} opened={mobileOpened} onToggle={mobileHandlers.toggle} />
+            </Box>
+            <Box visibleFrom="sm">
+              <SidebarToggle opened={desktopOpened} onToggle={desktopHandlers.toggle} />
+            </Box>
             <Text fw={600} size="sm">{t('app.name')}</Text>
           </Group>
           <Group gap="xs" wrap="nowrap">
@@ -86,30 +118,59 @@ export function AppLayout() {
         </Group>
       </AppShell.Header>
 
-      <AppShell.Navbar aria-label={t('nav.sidebarLabel')}>
+      <AppShell.Navbar id={NAV_ID} aria-label={t('nav.sidebarLabel')} className={classes.navbar}
+        data-mobile-hidden={!mobileOpened || undefined} data-desktop-hidden={!desktopOpened || undefined}>
         <ScrollArea p="xs">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = item.path === '/' ? location.pathname === '/' : location.pathname.startsWith(item.path);
-            return (
-              <NavLink key={item.path} component={Link} to={item.path} label={t(item.labelKey)} active={active}
-                leftSection={<Icon size={16} aria-hidden="true" />} onClick={mobileHandlers.close} />
-            );
-          })}
+          <Stack gap="md" pt={4}>
+            {NAV_GROUPS.map((group) => (
+              <div key={group.labelKey} role="group" aria-labelledby={`${NAV_ID}-${group.labelKey}`}>
+                <Text component="div" id={`${NAV_ID}-${group.labelKey}`} className={classes.navHeading}>
+                  {t(group.labelKey)}
+                </Text>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const exact = location.pathname === item.path;
+                  const active = exact || (item.path !== '/' && location.pathname.startsWith(`${item.path}/`));
+                  // A detail page keeps its section marked, but only the section's own page is the current page.
+                  return (
+                    <NavLink key={item.path} component={Link} to={item.path} label={t(item.labelKey)} active={active}
+                      aria-current={exact ? 'page' : active ? 'true' : undefined} className={classes.navLink}
+                      classNames={{ section: classes.navSection }}
+                      leftSection={<Icon size={15} aria-hidden="true" />} onClick={mobileHandlers.close} />
+                  );
+                })}
+              </div>
+            ))}
+          </Stack>
         </ScrollArea>
       </AppShell.Navbar>
 
       <AppShell.Main>
-        {logout.isError ? (
-          <Alert color="red" variant="light" role="alert" mb="md">{errorText(logout.error, t)}</Alert>
-        ) : null}
-        {migrationFailed ? <Box mb="md"><Notice tone="error">{t('app.migrationFailed')}</Notice></Box> : null}
-        {pendingMigration && !migrationFailed ? <Box mb="md"><Notice tone="warn">{t('app.pendingMigration')}</Notice></Box> : null}
-        <ApplyBarHost>
-          <Outlet />
-        </ApplyBarHost>
+        <div className={classes.page}>
+          {logout.isError ? (
+            <Alert color="red" variant="light" role="alert" mb="md">{errorText(logout.error, t)}</Alert>
+          ) : null}
+          {migrationFailed ? <Box mb="md"><Notice tone="error">{t('app.migrationFailed')}</Notice></Box> : null}
+          {pendingMigration && !migrationFailed ? <Box mb="md"><Notice tone="warn">{t('app.pendingMigration')}</Notice></Box> : null}
+          <ApplyBarHost>
+            <Outlet />
+          </ApplyBarHost>
+        </div>
       </AppShell.Main>
     </AppShell>
+  );
+}
+
+/** Shows or hides the sidebar. The icon and the accessible name say what pressing it does. */
+function SidebarToggle({ opened, onToggle, ref }: { opened: boolean; onToggle: () => void; ref?: Ref<HTMLButtonElement> }) {
+  const { t } = useTranslation();
+  const label = opened ? t('nav.hideSidebar') : t('nav.showSidebar');
+  const Icon = opened ? PanelLeftClose : PanelLeftOpen;
+  return (
+    <ActionIcon ref={ref} variant="subtle" color="gray" size="lg" onClick={onToggle} aria-label={label} title={label}
+      aria-expanded={opened} aria-controls={NAV_ID}>
+      <Icon size={18} aria-hidden="true" />
+    </ActionIcon>
   );
 }
 
@@ -129,12 +190,20 @@ function ThemeSwitch() {
   return (
     <>
       <Box visibleFrom="sm">
-        <SegmentedControl size="xs" aria-label={t('theme.label')} value={colorScheme} onChange={choose}
-          data={options.map((option) => ({ value: option.value, label: option.label }))} />
+        <SegmentedControl size="xs" bg="var(--ac-hover)" aria-label={t('theme.label')} value={colorScheme} onChange={choose}
+          data={options.map((option) => ({
+            value: option.value,
+            label: (
+              <Box component="span" display="flex" py={3} title={option.label}>
+                <option.icon size={14} aria-hidden="true" />
+                <VisuallyHidden>{option.label}</VisuallyHidden>
+              </Box>
+            ),
+          }))} />
       </Box>
       <Menu position="bottom-end" withinPortal>
         <Menu.Target>
-          <ActionIcon variant="default" size="lg" hiddenFrom="sm" aria-label={t('theme.label')}>
+          <ActionIcon variant="subtle" color="gray" size="lg" hiddenFrom="sm" aria-label={t('theme.label')}>
             <Current size={16} aria-hidden="true" />
           </ActionIcon>
         </Menu.Target>
@@ -159,7 +228,7 @@ function AccountMenu({ onSignOut, signingOut }: { onSignOut: () => void; signing
   return (
     <Menu position="bottom-end" withinPortal>
       <Menu.Target>
-        <ActionIcon variant="default" size="lg" aria-label={t('action.account')} loading={signingOut}>
+        <ActionIcon variant="subtle" color="gray" size="lg" aria-label={t('action.account')} loading={signingOut}>
           <UserRound size={16} aria-hidden="true" />
         </ActionIcon>
       </Menu.Target>
@@ -168,7 +237,7 @@ function AccountMenu({ onSignOut, signingOut }: { onSignOut: () => void; signing
           {t('action.changePassword')}
         </Menu.Item>
         <Menu.Divider />
-        <Menu.Item color="red" leftSection={<LogOut size={14} aria-hidden="true" />} onClick={onSignOut}>
+        <Menu.Item c="var(--ac-danger)" leftSection={<LogOut size={14} aria-hidden="true" />} onClick={onSignOut}>
           {t('action.signOut')}
         </Menu.Item>
       </Menu.Dropdown>

@@ -1,0 +1,188 @@
+/* Only what the theme cannot express. Colours are the --ac-* variables from theme.ts, one set per colour scheme. */
+.focus:focus-visible,
+:global(a:focus-visible) {
+  outline: 2px solid var(--ac-accent);
+  outline-offset: 2px;
+}
+
+/* Mantine marks a focused field with a 1px border colour only, faint in dark; match the 2px ring of other controls.
+   An invalid field keeps its error border. */
+:global(.mantine-Input-input):focus-within:not([aria-invalid='true']) {
+  border-color: var(--ac-accent);
+  outline: 1px solid var(--ac-accent);
+}
+
+/* A short value does not stretch across a wide screen. Textareas and JSON editors are not limited. */
+.field { max-width: 28rem; }
+
+.page { max-width: 80rem; margin-inline: auto; }
+
+.header, .navbar { background-color: var(--ac-chrome); }
+
+/* AppShell only moves a collapsed sidebar off screen; hide it too, so Tab does not reach it. */
+.navbar { transition-property: transform, top, height, visibility; }
+@media (min-width: 48em) {
+  .navbar[data-desktop-hidden] { visibility: hidden; }
+}
+@media (max-width: 47.99em) {
+  .navbar[data-mobile-hidden] { visibility: hidden; }
+}
+
+.navHeading {
+  color: var(--ac-muted);
+  font-size: var(--mantine-font-size-xs);
+  font-weight: 600;
+  padding: 0 0.625rem 0.25rem;
+}
+
+/* The repeated class wins over NavLink's own colour-scheme hover and active rules. */
+.navLink.navLink {
+  position: relative;
+  min-height: 2.5rem;
+  gap: 0.625rem;
+  padding: 0.25rem 0.625rem;
+  margin-bottom: 1px;
+  border-radius: var(--mantine-radius-sm);
+  color: var(--ac-muted);
+}
+@media (min-width: 48em) {
+  .navLink.navLink { min-height: 1.875rem; }
+}
+.navLink.navLink:focus-visible { outline-offset: -2px; }
+.navLink.navLink:hover { background-color: var(--ac-hover); color: var(--mantine-color-text); }
+.navLink.navLink[data-active] {
+  background-color: var(--ac-selected);
+  color: var(--mantine-color-text);
+  font-weight: 600;
+}
+/* The accent bar keeps the current page clear where the tint is faint. */
+.navLink.navLink[data-active]::before {
+  content: '';
+  position: absolute;
+  inset-block: 0.375rem;
+  inset-inline-start: 0;
+  width: 2px;
+  border-radius: 2px;
+  background-color: var(--ac-accent);
+}
+.navSection { margin-inline-end: 0; }
+
+/* Page patterns (components/PageLayout.tsx). */
+.pageHeader {
+  padding-bottom: var(--mantine-spacing-sm);
+  border-bottom: 1px solid var(--ac-divider);
+}
+.sectionHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem var(--mantine-spacing-sm);
+  padding-bottom: 0.375rem;
+  margin-bottom: var(--mantine-spacing-xs);
+  border-bottom: 1px solid var(--ac-divider);
+}
+/* A quiet surface that sets one self-contained area apart without a border. */
+.surface {
+  padding: var(--mantine-spacing-md);
+  border-radius: var(--mantine-radius-md);
+  background-color: var(--ac-surface);
+}
+/* Repeated blocks separated by a divider instead of one box each. */
+.divided > * + * { border-top: 1px solid var(--ac-divider); padding-top: var(--mantine-spacing-md); }
+/* The repeated class wins over the Stepper's own minimum height. */
+.compactStep.compactStep { min-height: calc(var(--stepper-icon-size) + 0.875rem); }
+/* A row of a selectable list (providers, MCP servers); the selected one carries the accent bar of the navigation. */
+.choice {
+  padding: 0.5rem 0.625rem;
+  border-radius: var(--mantine-radius-sm);
+  border-inline-start: 2px solid transparent;
+}
+.choice:hover { background-color: var(--ac-hover); }
+.choice[data-selected] { background-color: var(--ac-selected); border-inline-start-color: var(--ac-accent); }
+/* Wide tables scroll sideways; the shadow at an edge says there is more that way. The first two layers move with the
+   content and hide the shadow once that end is reached. */
+.scroll {
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--ac-page) 50%, transparent) left / 2rem 100% no-repeat local,
+    linear-gradient(to left, var(--ac-page) 50%, transparent) right / 2rem 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--ac-shadow), transparent) left / 0.875rem 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--ac-shadow), transparent) right / 0.875rem 100% no-repeat scroll;
+}
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--mantine-spacing-md) 3rem;
+  margin: 0;
+  padding: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  border-radius: var(--mantine-radius-md);
+  background-color: var(--ac-surface);
+}
+.fact dt { color: var(--ac-muted); font-size: var(--mantine-font-size-xs); }
+.fact dd { margin: 0.25rem 0 0; }
+
+.list { list-style: none; margin: 0; padding: 0; }
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem var(--mantine-spacing-md);
+  min-height: 2.75rem;
+  padding: 0.375rem 0.5rem;
+  border-bottom: 1px solid var(--ac-divider);
+}
+.row:last-child { border-bottom: 0; }
+.row:hover { background-color: var(--ac-hover); }
+.rowMain { flex: 1 1 12rem; min-width: 0; }
+
+/* StatusBadge: routine states are a dot and text; current work, attention and failure get a tinted label. */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 0.8125rem;
+  line-height: 1.375rem;
+  white-space: nowrap;
+  color: var(--ac-muted);
+}
+.status svg { flex: none; }
+.status[data-raw] { min-width: 6rem; white-space: normal; overflow-wrap: anywhere; }
+.status[data-tone='active'], .status[data-tone='attention'], .status[data-tone='danger'] {
+  padding: 0 0.5rem 0 0.375rem;
+  border-radius: var(--mantine-radius-sm);
+  font-weight: 600;
+}
+.status[data-tone='active'] { background-color: var(--ac-active-bg); color: var(--ac-active); }
+.status[data-tone='attention'] { background-color: var(--ac-attention-bg); color: var(--ac-attention); }
+.status[data-tone='danger'] { background-color: var(--ac-danger-bg); color: var(--ac-danger); }
+/* A filled dot is healthy, a hollow one idle, stopped or unknown. */
+.dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+}
+.status[data-tone='ok'] .dot { border: 0; background-color: var(--ac-ok); }
+
+/* LongValue: one line, with the rest behind a toggle only when it does not fit. */
+.longValue { display: flex; align-items: flex-start; gap: 0.25rem; min-width: 0; }
+.longText { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.longText[data-open] { white-space: normal; overflow-wrap: anywhere; }
+.longToggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin-block: -0.1875rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--mantine-radius-sm);
+  background: none;
+  color: var(--ac-muted);
+  cursor: pointer;
+}
+.longToggle[aria-expanded='true'] svg { transform: rotate(180deg); }

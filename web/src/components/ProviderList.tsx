@@ -4,6 +4,8 @@ import { useTranslation } from 'react-i18next';
 import type { Provider } from '../api/client';
 import { isConnected, matchesQuery, needsSignIn, sortProviders } from './providerUtils';
 import { EmptyState } from './StateViews';
+import { StatusLabel } from './StatusBadge';
+import classes from '../theme/console.module.css';
 
 /**
  * Searchable provider list, connected and configured providers first. Each row is a button, so the list is keyboard
@@ -33,17 +35,17 @@ export function ProviderList({ providers, selectedId, onSelect }: {
       <Stack gap={4} role="group" aria-label={t('providers.list')}>
         {visible.map((provider) => (
           <UnstyledButton key={provider.id} onClick={() => onSelect(provider.id)}
-            aria-pressed={provider.id === selectedId} p="xs"
-            style={{ borderRadius: 6, background: provider.id === selectedId ? 'var(--mantine-color-default-hover)' : undefined }}>
-            <Group justify="space-between" wrap="nowrap" gap="xs">
+            aria-pressed={provider.id === selectedId} className={`${classes.choice} ${classes.focus}`}
+            data-selected={provider.id === selectedId || undefined}>
+            <Group justify="space-between" gap="xs">
               <Text size="sm" fw={500} lineClamp={1}>{provider.name ?? provider.id}</Text>
-              <Group gap={4} wrap="nowrap">
-                {isConnected(provider) ? <Badge color="green" variant="light" size="sm">{t('providers.connected')}</Badge> : null}
-                {needsSignIn(provider) ? <Badge color="yellow" variant="light" size="sm">{t('providers.needsSignIn')}</Badge> : null}
+              <Group gap="xs" wrap="nowrap">
+                {isConnected(provider) ? <StatusLabel tone="ok">{t('providers.connected')}</StatusLabel> : null}
+                {needsSignIn(provider) ? <StatusLabel tone="attention">{t('providers.needsSignIn')}</StatusLabel> : null}
                 {!isConnected(provider) && !needsSignIn(provider) && provider.configured ? (
-                  <Badge color="blue" variant="light" size="sm">{t('providers.configured')}</Badge>
+                  <StatusLabel tone="idle">{t('providers.configured')}</StatusLabel>
                 ) : null}
-                {provider.custom ? <Badge color="gray" variant="light" size="sm">{t('providers.custom')}</Badge> : null}
+                {provider.custom ? <Badge color="gray" size="sm">{t('providers.custom')}</Badge> : null}
               </Group>
             </Group>
             <Text size="xs" c="dimmed" ff="monospace" lineClamp={1}>{provider.id}</Text>

@@ -67,7 +67,8 @@ describe('Troubleshooting page', () => {
     renderApp(<TroubleshootingPage />, '/troubleshooting');
     expect(await screen.findByText('Not running')).toBeTruthy();
     // Engram: current state, the cause, and the historical failure with its timestamp (never shown as current).
-    expect(screen.getByText(/Last failure \(historical\).*socket file never appeared.*at 2026-12-18T22:59:00Z/)).toBeTruthy();
+    expect(screen.getByText(/Last failure \(historical\)/).textContent)
+      .toContain(`socket file never appeared at ${new Date('2026-12-18T22:59:00Z').toLocaleString()}`);
     expect(screen.getByText('Historical evidence: from an earlier run')).toBeTruthy();
     expect(screen.getByText('Check the Engram unit logs.')).toBeTruthy();
     // The stale probe is marked explicitly.
@@ -110,7 +111,8 @@ describe('Troubleshooting page', () => {
       } }],
     })));
     renderApp(<TroubleshootingPage />, '/troubleshooting');
-    expect(await screen.findByText(/Pending · Last result: failed at 2026-12-19T10:00:00Z: worker did not start/)).toBeTruthy();
+    expect((await screen.findByText(/Pending · Last result: failed at/)).textContent)
+      .toContain(`failed at ${new Date('2026-12-19T10:00:00Z').toLocaleString()}: worker did not start`);
   });
 
   it('marks the pending panel as failed when the status section failed', async () => {

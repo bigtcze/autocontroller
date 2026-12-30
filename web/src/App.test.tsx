@@ -206,6 +206,9 @@ describe('overview and navigation', () => {
     // Each card shows its own error. The retained runtime version is gone. The controller and runtime health badges
     // are still Healthy from the status snapshot, which did not fail; only the Engram badge (its own query) is gone.
     expect(await screen.findAllByRole('button', { name: /retry/i })).not.toHaveLength(0);
+    for (const retry of screen.getAllByRole('button', { name: /retry/i })) {
+      expect(retry.closest('dl')).toBeNull();
+    }
     expect(screen.queryByText('2.5.1')).toBeNull();
     expect(screen.queryAllByText('Healthy')).toHaveLength(2);
   });
@@ -220,8 +223,10 @@ describe('overview and navigation', () => {
     renderApp(<App />);
     expect(await screen.findByText('Unhealthy')).toBeTruthy();
     expect(screen.queryByText('Active')).toBeTruthy(); // the controller and web units are active; the runtime shows health
-    expect(await screen.findByText(/The runtime restarted automatically at 2026-12-29T01:00:00Z \(2 restart\(s\) recorded\)/))
-      .toBeTruthy();
+    const at = new Date('2026-12-29T01:00:00Z').toLocaleString();
+    const notice = await screen.findByText(`The runtime restarted automatically at ${at} (2 restart(s) recorded).`, { exact: false });
+    // Messages sit beside the system facts, not inside one, so they never widen or reorder them.
+    expect(notice.closest('dl')).toBeNull();
   });
 
   it('offers Finish setup on Overview only while no project is configured', async () => {
@@ -283,15 +288,21 @@ describe('overview and navigation', () => {
     expect(screen.queryByText('Not available yet')).toBeNull();
   });
 
-  it('exposes all thirteen navigation entries, Setup and Memory included, with accessible names', async () => {
-    mockApi(SIGNED_IN);
-    renderApp(<App />);
+  it('exposes all thirteen navigation entries, grouped by task, and marks only the current page', async () => {
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }) });
+    renderApp(<App />, '/projects');
     const nav = await screen.findByRole('navigation', { name: /main navigation/i });
-    const names = within(nav).getAllByRole('link').map((link) => link.textContent);
-    expect(names).toEqual([
-      'Overview', 'Setup', 'Projects', 'Sessions', 'AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Logs',
-      'Memory', 'Troubleshooting', 'Releases', 'Settings',
-    ]);
+    const names = (group: string) => within(within(nav).getByRole('group', { name: group })).getAllByRole('link')
+      .map((link) => link.textContent);
+    expect(names('Work')).toEqual(['Overview', 'Projects', 'Sessions', 'Releases']);
+    expect(names('Configuration')).toEqual(['AI Agents', 'AI Providers', 'Models', 'MCP Servers', 'Settings', 'Setup']);
+    expect(names('Diagnostics')).toEqual(['Logs', 'Memory', 'Troubleshooting']);
+    expect(within(nav).getAllByRole('link')).toHaveLength(13);
+    const current = () => within(nav).getAllByRole('link').filter((link) => link.getAttribute('aria-current') === 'page')
+      .map((link) => link.textContent);
+    expect(current()).toEqual(['Projects']);
+    await userEvent.click(within(nav).getByRole('link', { name: 'Overview' }));
+    expect(current()).toEqual(['Overview']);
   });
 
   it('reaches the password change page from the account menu', async () => {

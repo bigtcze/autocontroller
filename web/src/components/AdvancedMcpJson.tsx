@@ -54,7 +54,7 @@ export function AdvancedMcpJson({ csrfToken }: { csrfToken: string | null }) {
   };
 
   return (
-    <Accordion variant="contained" onChange={(value) => setOpen(value === 'advanced')}>
+    <Accordion onChange={(value) => setOpen(value === 'advanced')}>
       <Accordion.Item value="advanced">
         <Accordion.Control>{t('mcp.advancedTitle')}</Accordion.Control>
         <Accordion.Panel>

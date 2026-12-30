@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { Accordion, Button, Group, NumberInput, Select, Stack, Switch, Text, TextInput, Title } from '@mantine/core';
+import { Accordion, Button, Group, NumberInput, Select, Stack, Switch, Text, TextInput } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useQueryClient } from '@tanstack/react-query';
 import { failureNotice } from '../api/failureNotice';
 import { useReplaceSettings, usePatchSettings, useSession, useSettings } from '../api/queries';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
+import { PageHeader } from '../components/PageLayout';
 import { JsonEditor } from '../components/JsonEditor';
 import { GithubConnectPanel } from '../components/GithubConnectPanel';
 import type { JsonSchema } from '../components/jsonSchema';
@@ -39,9 +40,8 @@ export function SettingsPage() {
 
   return (
     <Stack gap="lg">
-      <Title order={2}>{t('settings.title')}</Title>
-      <Text size="sm" c="dimmed">{t('settings.intro')}</Text>
-      <Accordion variant="contained" defaultValue="general">
+      <PageHeader title={t('settings.title')} description={t('settings.intro')} />
+      <Accordion defaultValue="general" maw="56rem">
         <Accordion.Item value="github">
           <Accordion.Control>{t('github.title')}</Accordion.Control>
           <Accordion.Panel>

@@ -1,11 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { Badge, Button, Checkbox, Code, Group, MultiSelect, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
+import { Button, Checkbox, Code, Group, MultiSelect, Select, Stack, Table, Text, TextInput } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { useLogFollow, useLogPages, useProjects, type LogQuery } from '../api/queries';
 import { asDict, text } from '../api/readers';
 import type { LogsResponse } from '../api/client';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
+import { PageHeader } from '../components/PageLayout';
+import { StatusLabel } from '../components/StatusBadge';
 
 /** Follow-live interval: a modest poll for entries newer than the newest one shown. */
 export const FOLLOW_MS = 4_000;
@@ -294,10 +296,7 @@ export function LogsPage({ bufferMax = BUFFER_MAX }: { bufferMax?: number }) {
 
   return (
     <Stack gap="lg">
-      <Stack gap={4}>
-        <Title order={2}>{t('logs.title')}</Title>
-        <Text size="sm" c="dimmed">{t('logs.intro')}</Text>
-      </Stack>
+      <PageHeader title={t('logs.title')} description={t('logs.intro')} />
 
       <Stack gap="sm">
         <Group align="flex-end" wrap="wrap">
@@ -343,7 +342,7 @@ export function LogsPage({ bufferMax = BUFFER_MAX }: { bufferMax?: number }) {
             }}
           />
           {follow ? <Text size="xs" c="dimmed">{t('logs.followHint')}</Text> : null}
-          {newer.length > 0 ? <Badge variant="light">{t('logs.newEntries', { count: newer.length })}</Badge> : null}
+          {newer.length > 0 ? <StatusLabel tone="active">{t('logs.newEntries', { count: newer.length })}</StatusLabel> : null}
         </Group>
         {follower.isError && follow ? <Notice tone="warn">{t('logs.followFailed')}</Notice> : null}
       </Stack>

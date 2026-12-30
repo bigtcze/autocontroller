@@ -1,4 +1,5 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -130,5 +131,46 @@ describe('AppLayout pending migration notice', () => {
     expect(within(alert).getByText(/Logs page/)).toBeTruthy();
     expect(within(alert).getByText(/journalctl --user -u autocontroller.service/)).toBeTruthy();
     expect(screen.queryByText(/database upgrade is pending/i)).toBeNull();
+  });
+});
+
+describe('AppLayout sidebar toggle', () => {
+  it('names what pressing it does and reports the state, for the phone and the wide-screen control', async () => {
+    mockApi({ 'GET /api/v1/session': () => json(SESSION), 'GET /api/v1/status': () => json(STATUS('normal')) });
+    renderApp(shell(), '/');
+    // jsdom is wider than the breakpoint: the wide-screen control is the visible one, and the phone one is hidden.
+    const wide = await screen.findByRole('button', { name: 'Hide navigation' });
+    expect(wide.getAttribute('aria-expanded')).toBe('true');
+    await userEvent.click(wide);
+    expect(wide.getAttribute('aria-expanded')).toBe('false');
+    expect(wide.getAttribute('aria-label')).toBe('Show navigation');
+
+    const phone = screen.getAllByRole('button', { name: 'Show navigation', hidden: true }).find((button) => button !== wide)!;
+    expect(phone.getAttribute('aria-expanded')).toBe('false');
+    // The stylesheet hides the phone control at this width, so it is clicked directly rather than through the pointer.
+    act(() => phone.click());
+    expect(phone.getAttribute('aria-label')).toBe('Hide navigation');
+    // Following a link closes the phone menu again.
+    await userEvent.click(screen.getByRole('link', { name: 'Overview' }));
+    expect(phone.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('closes the phone menu on Escape and returns focus to its toggle, unless an open header menu takes the key', async () => {
+    mockApi({ 'GET /api/v1/session': () => json(SESSION), 'GET /api/v1/status': () => json(STATUS('normal')) });
+    renderApp(shell(), '/');
+    await screen.findByRole('button', { name: 'Hide navigation' });
+    const phone = screen.getAllByRole('button', { name: 'Show navigation', hidden: true })[0];
+    act(() => phone.click());
+    await userEvent.click(screen.getByRole('button', { name: 'Account' }));
+    (await screen.findByRole('menuitem', { name: 'Sign out' })).focus();
+    await userEvent.keyboard('{Escape}');
+    expect(phone.getAttribute('aria-expanded')).toBe('true');
+
+    // jsdom is wide, so the phone toggle is hidden and cannot hold focus: the focus request is what is checked.
+    const focus = vi.spyOn(phone, 'focus');
+    screen.getByRole('link', { name: 'Overview' }).focus();
+    await userEvent.keyboard('{Escape}');
+    expect(phone.getAttribute('aria-expanded')).toBe('false');
+    expect(focus).toHaveBeenCalled();
   });
 });

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Anchor, Badge, Button, Checkbox, Group, Modal, Stack, Text, Title } from '@mantine/core';
+import { Anchor, Button, Checkbox, Group, Modal, Stack, Text } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
@@ -15,17 +15,11 @@ import {
 } from '../api/updatesView';
 import { ErrorState, LoadingState } from './StateViews';
 import { Notice } from './Notice';
+import { Fact, Facts, Section, localTime } from './PageLayout';
+import { StatusBadge } from './StatusBadge';
 
 /** The launch this page started: the record seen before it, and the time of the last status read before the 202. */
 type Launch = { before: ProgressRecord | null; since: number };
-
-const STATE_LABEL = {
-  running: 'autocontroller.progressRunning',
-  completed: 'autocontroller.progressCompleted',
-  failed: 'autocontroller.progressFailed',
-  interrupted: 'autocontroller.progressInterrupted',
-  unknown: 'autocontroller.progressUnknown',
-} as const;
 
 /**
  * The launch error the user sees. A 409 carries its reason from the server (a refused launch names what to fix), so
@@ -87,106 +81,109 @@ export function AutoControllerPanel({ csrfToken }: { csrfToken: string | null })
   }
 
   return (
-    <Stack gap="sm" p="md" style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 8 }}>
-      <Title order={3}>{t('autocontroller.title')}</Title>
-      <Text size="sm" c="dimmed">{t('autocontroller.intro')}</Text>
-      {status.isError ? <Notice tone="warn">{t('autocontroller.pollingLost')}</Notice> : null}
+    <Section title={t('autocontroller.title')}>
+      <Stack gap="sm">
+        <Text size="sm" c="dimmed">{t('autocontroller.intro')}</Text>
+        {status.isError ? <Notice tone="warn">{t('autocontroller.pollingLost')}</Notice> : null}
 
-      <Text size="sm">
-        <b>{t('autocontroller.installed')}</b>: {installedTag ?? t('autocontroller.notInstalled')}
-      </Text>
+        <Facts>
+          <Fact label={t('autocontroller.installed')}>
+            <Text size="sm" ff={installedTag ? 'monospace' : undefined}>{installedTag ?? t('autocontroller.notInstalled')}</Text>
+          </Fact>
+          <Fact label={t('autocontroller.rollbackCandidate')}>
+            <Text size="sm" ff={rollback.available ? 'monospace' : undefined}>
+              {rollback.available ? rollback.tag ?? '' : t('autocontroller.rollbackNone')}
+            </Text>
+            <Text size="xs" c="dimmed">
+              {status.data?.rollback && (status.data.rollback as { state_copy?: boolean }).state_copy
+                ? t('autocontroller.stateCopy')
+                : t('autocontroller.noStateCopy')}
+            </Text>
+          </Fact>
+        </Facts>
 
-      {kind === 'loading' && !available.isError ? <Text size="sm" c="dimmed">{t('autocontroller.checking')}</Text> : null}
-      {kind === 'unavailable' ? (
-        <Notice tone="warn">
-          {t('autocontroller.couldNotCheck', { reason: available.data?.reason ?? errorText(available.error, t) })}
-        </Notice>
-      ) : null}
-      {available.isError && !available.data ? (
-        <Notice tone="warn">{t('autocontroller.couldNotCheck', { reason: errorText(available.error, t) })}</Notice>
-      ) : null}
-      {kind === 'current' && release === null && available.data?.available ? (
-        <Text size="sm">{t('autocontroller.upToDate', { tag: String((available.data.available as AvailableRelease).tag) })}</Text>
-      ) : null}
-      {kind === 'unknown' ? (
-        <Notice tone="warn">
-          {t('autocontroller.unknownNewer', { tag: String((available.data?.available as AvailableRelease | undefined)?.tag ?? '') })}
-        </Notice>
-      ) : null}
-      {release ? <AvailableDetails release={release} /> : null}
-
-      <Group gap="sm">
-        {release ? (
-          <Button size="xs" disabled={disabled} onClick={() => setPendingUpdate(release.tag)}>
-            {t('autocontroller.update', { tag: release.tag })}
-          </Button>
+        {kind === 'loading' && !available.isError ? <Text size="sm" c="dimmed">{t('autocontroller.checking')}</Text> : null}
+        {kind === 'unavailable' ? (
+          <Notice tone="warn">
+            {t('autocontroller.couldNotCheck', { reason: available.data?.reason ?? errorText(available.error, t) })}
+          </Notice>
         ) : null}
-        <Button size="xs" variant="default" color="red" disabled={disabled || !rollback.available}
-          onClick={() => { setRestoreState(false); setRollbackOpen(true); }}>
-          {t('autocontroller.rollback')}
-        </Button>
-      </Group>
-      <Text size="sm">
-        {rollback.available
-          ? `${t('autocontroller.rollbackCandidate')}: ${rollback.tag ?? ''}`
-          : t('autocontroller.rollbackNone')}
-      </Text>
-      <Text size="sm" c="dimmed">
-        {status.data?.rollback && (status.data.rollback as { state_copy?: boolean }).state_copy
-          ? t('autocontroller.stateCopy')
-          : t('autocontroller.noStateCopy')}
-      </Text>
-      {disabled && !inFlight ? <Text size="sm" c="dimmed">{t('autocontroller.unavailableAction')}</Text> : null}
-      {startUpdate.isError ? <Notice tone="error">{launchErrorText(startUpdate.error, t)}</Notice> : null}
-      {startRollback.isError ? <Notice tone="error">{launchErrorText(startRollback.error, t)}</Notice> : null}
-      {outcome === 'waiting' ? <Notice tone="info">{t('autocontroller.started')}</Notice> : null}
+        {available.isError && !available.data ? (
+          <Notice tone="warn">{t('autocontroller.couldNotCheck', { reason: errorText(available.error, t) })}</Notice>
+        ) : null}
+        {kind === 'current' && release === null && available.data?.available ? (
+          <Text size="sm">{t('autocontroller.upToDate', { tag: String((available.data.available as AvailableRelease).tag) })}</Text>
+        ) : null}
+        {kind === 'unknown' ? (
+          <Notice tone="warn">
+            {t('autocontroller.unknownNewer', { tag: String((available.data?.available as AvailableRelease | undefined)?.tag ?? '') })}
+          </Notice>
+        ) : null}
+        {release ? <AvailableDetails release={release} /> : null}
 
-      <ProgressView status={status.data} outcome={outcome} />
-
-      <Modal opened={pendingUpdate !== null} onClose={() => setPendingUpdate(null)} centered
-        title={t('autocontroller.updateTitle', { tag: pendingUpdate ?? '' })}>
-        <Stack gap="md">
-          <Text size="sm">{t('autocontroller.updateBody', { tag: pendingUpdate ?? '' })}</Text>
-          <Group justify="flex-end">
-            <Button variant="default" onClick={() => setPendingUpdate(null)}>{t('autocontroller.cancel')}</Button>
-            <Button onClick={() => {
-              // The dialog's tag is captured when it opened: a refetch of the latest release cannot change it.
-              const tag = pendingUpdate;
-              setPendingUpdate(null);
-              if (tag === null) {
-                return;
-              }
-              startUpdate.mutate(tag, { onSuccess: () => void afterLaunch(before) });
-            }}>
-              {t('autocontroller.confirm')}
+        <Group gap="sm">
+          {release ? (
+            <Button size="xs" disabled={disabled} onClick={() => setPendingUpdate(release.tag)}>
+              {t('autocontroller.update', { tag: release.tag })}
             </Button>
-          </Group>
-        </Stack>
-      </Modal>
+          ) : null}
+          <Button size="xs" variant="default" color="red" disabled={disabled || !rollback.available}
+            onClick={() => { setRestoreState(false); setRollbackOpen(true); }}>
+            {t('autocontroller.rollback')}
+          </Button>
+        </Group>
+        {disabled && !inFlight ? <Text size="sm" c="dimmed">{t('autocontroller.unavailableAction')}</Text> : null}
+        {startUpdate.isError ? <Notice tone="error">{launchErrorText(startUpdate.error, t)}</Notice> : null}
+        {startRollback.isError ? <Notice tone="error">{launchErrorText(startRollback.error, t)}</Notice> : null}
+        {outcome === 'waiting' ? <Notice tone="info">{t('autocontroller.started')}</Notice> : null}
 
-      <Modal opened={rollbackOpen} onClose={() => setRollbackOpen(false)} centered title={t('autocontroller.rollbackTitle')}>
-        <Stack gap="md">
-          <Text size="sm">{t('autocontroller.rollbackBody', { tag: rollback.tag ?? '' })}</Text>
-          {rollback.webUnitAbsent ? (
-            <Notice tone="warn">{t('autocontroller.rollbackWebUnitWarning', { tag: rollback.tag ?? '' })}</Notice>
-          ) : null}
-          {rollback.restoreStatePossible ? (
-            <Checkbox checked={restoreState} onChange={(event) => setRestoreState(event.currentTarget.checked)}
-              label={t('autocontroller.restoreState')} description={t('autocontroller.restoreStateHelp')} />
-          ) : null}
-          <Group justify="flex-end">
-            <Button variant="default" onClick={() => setRollbackOpen(false)}>{t('autocontroller.cancel')}</Button>
-            <Button color="red" onClick={() => {
-              setRollbackOpen(false);
-              // restore_state is sent only when the server offers it and the user chose it in this dialog.
-              startRollback.mutate(rollback.restoreStatePossible && restoreState, { onSuccess: () => void afterLaunch(before) });
-            }}>
-              {t('autocontroller.confirm')}
-            </Button>
-          </Group>
-        </Stack>
-      </Modal>
-    </Stack>
+        <ProgressView status={status.data} outcome={outcome} />
+
+        <Modal opened={pendingUpdate !== null} onClose={() => setPendingUpdate(null)} centered
+          title={t('autocontroller.updateTitle', { tag: pendingUpdate ?? '' })}>
+          <Stack gap="md">
+            <Text size="sm">{t('autocontroller.updateBody', { tag: pendingUpdate ?? '' })}</Text>
+            <Group justify="flex-end">
+              <Button variant="default" onClick={() => setPendingUpdate(null)}>{t('autocontroller.cancel')}</Button>
+              <Button onClick={() => {
+                // The dialog's tag is captured when it opened: a refetch of the latest release cannot change it.
+                const tag = pendingUpdate;
+                setPendingUpdate(null);
+                if (tag === null) {
+                  return;
+                }
+                startUpdate.mutate(tag, { onSuccess: () => void afterLaunch(before) });
+              }}>
+                {t('autocontroller.confirm')}
+              </Button>
+            </Group>
+          </Stack>
+        </Modal>
+
+        <Modal opened={rollbackOpen} onClose={() => setRollbackOpen(false)} centered title={t('autocontroller.rollbackTitle')}>
+          <Stack gap="md">
+            <Text size="sm">{t('autocontroller.rollbackBody', { tag: rollback.tag ?? '' })}</Text>
+            {rollback.webUnitAbsent ? (
+              <Notice tone="warn">{t('autocontroller.rollbackWebUnitWarning', { tag: rollback.tag ?? '' })}</Notice>
+            ) : null}
+            {rollback.restoreStatePossible ? (
+              <Checkbox checked={restoreState} onChange={(event) => setRestoreState(event.currentTarget.checked)}
+                label={t('autocontroller.restoreState')} description={t('autocontroller.restoreStateHelp')} />
+            ) : null}
+            <Group justify="flex-end">
+              <Button variant="default" onClick={() => setRollbackOpen(false)}>{t('autocontroller.cancel')}</Button>
+              <Button color="red" onClick={() => {
+                setRollbackOpen(false);
+                // restore_state is sent only when the server offers it and the user chose it in this dialog.
+                startRollback.mutate(rollback.restoreStatePossible && restoreState, { onSuccess: () => void afterLaunch(before) });
+              }}>
+                {t('autocontroller.confirm')}
+              </Button>
+            </Group>
+          </Stack>
+        </Modal>
+      </Stack>
+    </Section>
   );
 }
 
@@ -197,11 +194,11 @@ function AvailableDetails({ release }: { release: AvailableRelease }) {
   return (
     <Stack gap="xs">
       <Text size="sm">{t('autocontroller.newer', { tag: release.tag })}</Text>
-      {release.published_at ? <Text size="sm" c="dimmed">{t('autocontroller.publishedAt', { time: release.published_at })}</Text> : null}
+      {release.published_at ? <Text size="sm" c="dimmed">{t('autocontroller.publishedAt', { time: localTime(release.published_at) })}</Text> : null}
       {url ? <Anchor href={url} target="_blank" rel="noopener noreferrer" size="sm">{t('autocontroller.openRelease')}</Anchor> : null}
       <Text size="sm" fw={600}>{t('autocontroller.notes')}</Text>
       {release.notes ? (
-        <Text component="pre" size="sm" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{release.notes}</Text>
+        <Text component="pre" size="sm" maw="48rem" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{release.notes}</Text>
       ) : <Text size="sm" c="dimmed">{t('autocontroller.noNotes')}</Text>}
     </Stack>
   );
@@ -221,7 +218,7 @@ function ProgressView({ status, outcome }: { status: UpdatesStatusResponse | und
     return <Notice tone="warn">{t('autocontroller.progressGone')}</Notice>;
   }
   if (outcome === 'waiting') {
-    return <Badge variant="light" color="blue">{t('autocontroller.progressRunning')}</Badge>;
+    return <StatusBadge kind="progress" value="running" />;
   }
   const state = progressState(record);
   return (
@@ -229,11 +226,12 @@ function ProgressView({ status, outcome }: { status: UpdatesStatusResponse | und
       <Text size="sm" fw={600}>{t('autocontroller.progress')}</Text>
       {state === null ? <Text size="sm" c="dimmed">{t('autocontroller.progressNone')}</Text> : (
         <>
-          <Text size="sm">
-            {t('autocontroller.action')}: {record?.action === 'rollback' ? t('autocontroller.actionRollback') : t('autocontroller.actionUpdate')}
-            {' · '}
-            {t(STATE_LABEL[state])}
-          </Text>
+          <Group gap="sm">
+            <Text size="sm">
+              {t('autocontroller.action')}: {record?.action === 'rollback' ? t('autocontroller.actionRollback') : t('autocontroller.actionUpdate')}
+            </Text>
+            <StatusBadge kind="progress" value={state} />
+          </Group>
           {record?.from || record?.to ? (
             <Text size="sm">{t('autocontroller.from')}: {record?.from ?? ''} · {t('autocontroller.to')}: {record?.to ?? ''}</Text>
           ) : null}

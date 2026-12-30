@@ -44,8 +44,8 @@ const projects: Schemas['ProjectOut'][] = [
   { name: 'docs-site', repo: 'example-owner/docs-site', state: 'DUE', enabled: true },
   { name: 'legacy-importer', repo: 'example-owner/legacy-importer', state: 'DISABLED', enabled: false },
 ];
-// WAITING is left out of the picture: its real text ("WAITING until <Z> (<reason>)") truncates in the badge at 1280 px
-// ("WAITING UNTIL 2026-…"), so it does not read in the README. The state is still written by the controller.
+// WAITING is not in this fixture, although the controller writes it: the Overview images are compared pixel for pixel
+// and show only these rows, so a row is added together with regenerated images.
 
 const status: Schemas['StatusOut'] = {
   version: '2.0.0',

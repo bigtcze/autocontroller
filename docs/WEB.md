@@ -11,10 +11,13 @@ thin client over it.
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
 login and first-run setup screen, a password change, and an authenticated shell with thirteen sections in a collapsible,
-keyboard-accessible sidebar. Light, dark and system colour schemes are available. **Overview** shows real controller,
+keyboard-accessible sidebar, grouped by task: Work (Overview, Projects, Sessions, Releases), Configuration (AI Agents, AI
+Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, Troubleshooting). Light, dark and system
+colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API. Controller and runtime show a health badge (`Healthy`, `Unhealthy`
-or `Unknown`; only Healthy is green) once the unit is active, and the unit state otherwise. The runtime card warns when it
-restarted automatically in the last 24 hours, as a separate notice. **AI Providers** lists the runtime's providers (connected
+or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise. Messages sit below
+these entries: a notice when the runtime restarted automatically in the last 24 hours (time in the browser's locale),
+Engram problems, and read errors with Retry. On phones, Escape closes the navigation menu. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering. Overview, Projects and
@@ -41,11 +44,15 @@ state alone does not show that. It names the Logs page and `journalctl --user -u
 
 When the database leaves `pending_migration` (the controller's activation migrated it), the console refetches every
 loaded view once, so no page stays empty or unknown until a reload. The activation restarts the runtime, so the
-runtime-backed reads that can answer 503 while it starts (the provider list and the Overview runtime card) poll every
+runtime-backed reads that can answer 503 while it starts (the provider list and the Overview runtime version) poll every
 15 seconds while they answer `runtime_unavailable` or `runtime_not_ready`, and stop on the first success. The project list lists the configured projects:
 with their real states on a readable older schema, and with state `unknown` on a schema the readers cannot read. It is
 never a 500 and never silently empty.
-Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same. **Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
+Project states use one shared badge with its detail, so Overview, Projects, Project detail and Troubleshooting read the same.
+Routine states (healthy, idle, stopped) are a dot and text; current work, states that need attention and failures are a
+tinted label with an icon. A value the GUI does not know is shown as the backend sent it. The current task's phase is
+shown as readable text in the same way, and a UTC time in a project state's detail is shown as the browser's local time.
+**Models**, **AI Agents**, **MCP Servers**, **Projects**, **Project detail**,
 **Releases** and **Settings** are described below. **Sessions**, **Logs**, **Memory** and **Troubleshooting** are described in their own sections below; no data is invented. Ordinary users never see raw JSON, package names or CLI syntax. The reusable schema-validated
 JSON editor is a component for later settings screens.
 

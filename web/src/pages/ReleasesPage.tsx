@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Anchor, Badge, Button, CopyButton, Group, Stack, Table, Text, Title } from '@mantine/core';
+import { Anchor, Button, CopyButton, Group, Stack, Table, Text, Title } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { errorText } from '../api/errors';
@@ -8,6 +8,9 @@ import { useGithubReleases, useReleases, useSession } from '../api/queries';
 import { AutoControllerPanel } from '../components/AutoControllerPanel';
 import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
+import { Fact, Facts, LongValue, PageHeader, Section, Timestamp } from '../components/PageLayout';
+import { StatusBadge, StatusLabel } from '../components/StatusBadge';
+import classes from '../theme/console.module.css';
 
 // The contract leaves these objects open, so the fields the page reads are named here (a view, not an API DTO).
 type Release = {
@@ -36,6 +39,7 @@ const TYPE_LABEL = {
   MAINTENANCE: 'releases.typeMaintenance',
   HOTFIX: 'releases.typeHotfix',
   FEATURE: 'releases.typeFeature',
+  NO_RELEASE: 'releases.typeNone',
 } as const;
 
 /**
@@ -47,10 +51,12 @@ export function ReleasesPage() {
   const { t } = useTranslation();
   const session = useSession();
   return (
-    <Stack gap="md">
-      <Title order={2}>{t('releases.title')}</Title>
+    <Stack gap="xl">
+      <PageHeader title={t('releases.title')} />
       <AutoControllerPanel csrfToken={session.data?.csrf_token ?? null} />
-      <ProjectReleases />
+      <Section title={t('releases.projects')}>
+        <ProjectReleases />
+      </Section>
     </Stack>
   );
 }
@@ -75,20 +81,29 @@ function ProjectReleases() {
       <Text size="sm" c="dimmed">{t('releases.intro')}</Text>
       {!releases.data.available ? <Notice tone="warn">{t(releaseUnavailableKey(releases.data.database))}</Notice> : null}
       {pending.length === 0 ? <Text c="dimmed" size="sm">{t('releases.empty')}</Text> : null}
-      {pending.map((row) => (
-        <Stack key={row.project} gap="sm" p="md" style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 8 }}>
-          <Group justify="space-between">
-            <Anchor component={Link} to={`/projects/${encodeURIComponent(row.project)}`} fw={600}>{row.project}</Anchor>
-            <Badge variant="light" color={row.release_enabled ? 'green' : 'gray'}>
-              {row.release_enabled ? t('releases.enabled') : t('releases.releaseOff')}
-            </Badge>
-          </Group>
-          <ReleaseDetails row={row} release={row.release ?? EMPTY_RELEASE} />
+      {pending.length > 0 ? (
+        <Stack gap="xl" className={classes.divided}>
+          {pending.map((row) => (
+            <Stack key={row.project} gap="sm">
+              <Group justify="space-between">
+                <Anchor component={Link} to={`/projects/${encodeURIComponent(row.project)}`} fw={600}>{row.project}</Anchor>
+                <StatusLabel tone={row.release_enabled ? 'ok' : 'idle'}>
+                  {row.release_enabled ? t('releases.enabled') : t('releases.releaseOff')}
+                </StatusLabel>
+              </Group>
+              <ReleaseDetails row={row} release={row.release ?? EMPTY_RELEASE} />
+            </Stack>
+          ))}
         </Stack>
-      ))}
+      ) : null}
       <PreviousReleases rows={rows} />
     </Stack>
   );
+}
+
+/** The label of a release type or decision code, or null for a code this console does not know. */
+function typeKey(code: string) {
+  return Object.hasOwn(TYPE_LABEL, code) ? TYPE_LABEL[code as keyof typeof TYPE_LABEL] : null;
 }
 
 const EMPTY_RELEASE: Release = { version_scope: [], notes: '', approval: null };
@@ -96,36 +111,60 @@ const EMPTY_RELEASE: Release = { version_scope: [], notes: '', approval: null };
 function ReleaseDetails({ row, release }: { row: ReleaseRow; release: Release }) {
   const { t } = useTranslation();
   const repo = row.repo ?? '';
-  const typeLabel = release.type && release.type in TYPE_LABEL ? t(TYPE_LABEL[release.type as keyof typeof TYPE_LABEL]) : t('releases.typeNone');
+  const typeLabel = t(typeKey(release.type ?? '') ?? 'releases.typeNone');
+  const decisionKey = typeKey(row.decision ?? '');
   const qualificationRun = release.qualification?.run_id;
   const coordinatorUrl = release.number ? githubUrl(`https://github.com/${repo}/issues/${release.number}`) : undefined;
   const runUrl = qualificationRun ? githubUrl(`https://github.com/${repo}/actions/runs/${qualificationRun}`) : undefined;
   return (
     <Stack gap="xs">
-      <Text size="sm"><b>{typeLabel}</b>{' · '}{t('releases.phase')}: {String(release.phase ?? '')}</Text>
-      <Text size="sm">{t('releases.decision', { decision: row.decision ?? '' })}</Text>
-      {release.number ? (
-        coordinatorUrl ? (
-          <Anchor href={coordinatorUrl} target="_blank" rel="noopener noreferrer" size="sm">
-            {t('releases.coordinator', { number: release.number })}
-          </Anchor>
-        ) : <Text size="sm">{t('releases.coordinator', { number: release.number })}</Text>
+      <Group gap="sm">
+        <Text size="sm" fw={600}>{typeLabel}</Text>
+        {release.phase ? (
+          <Group gap={4}>
+            <Text size="sm" c="dimmed">{t('releases.phase')}:</Text>
+            <StatusBadge kind="release" value={String(release.phase)} />
+          </Group>
+        ) : null}
+      </Group>
+      {row.decision ? (
+        <Text size="sm">{t('releases.decision', { decision: decisionKey ? t(decisionKey) : row.decision })}</Text>
       ) : null}
-      {release.tag ? <Text size="sm">{t('releases.tag')}: {String(release.tag)}</Text> : null}
-      {release.candidate ? <Text size="sm">{t('releases.candidate')}: {String(release.candidate)}</Text> : null}
-      {release.baseline ? <Text size="sm">{t('releases.baseline')}: {String(release.baseline)}</Text> : null}
-      {runUrl ? (
-        <Anchor href={runUrl} target="_blank" rel="noopener noreferrer" size="sm">{t('releases.qualification')}</Anchor>
+      {release.tag || release.candidate || release.baseline || release.version_scope.length ? (
+        <Facts>
+          {release.tag ? <Fact label={t('releases.tag')}><Text size="sm" ff="monospace">{String(release.tag)}</Text></Fact> : null}
+          {([['releases.candidate', release.candidate], ['releases.baseline', release.baseline]] as const).map(([label, value]) => (
+            value ? (
+              <Fact key={label} label={t(label)}>
+                <Text component="div" size="sm" ff="monospace" maw="16rem"><LongValue>{String(value)}</LongValue></Text>
+              </Fact>
+            ) : null
+          ))}
+          {release.version_scope.length ? (
+            <Fact label={t('releases.versionScope')}><Text size="sm">{release.version_scope.join(', ')}</Text></Fact>
+          ) : null}
+        </Facts>
       ) : null}
-      {release.version_scope.length ? (
-        <Text size="sm">{t('releases.versionScope')}: {release.version_scope.join(', ')}</Text>
+      {release.number || runUrl ? (
+        <Group gap="md">
+          {release.number ? (
+            coordinatorUrl ? (
+              <Anchor href={coordinatorUrl} target="_blank" rel="noopener noreferrer" size="sm">
+                {t('releases.coordinator', { number: release.number })}
+              </Anchor>
+            ) : <Text size="sm">{t('releases.coordinator', { number: release.number })}</Text>
+          ) : null}
+          {runUrl ? (
+            <Anchor href={runUrl} target="_blank" rel="noopener noreferrer" size="sm">{t('releases.qualification')}</Anchor>
+          ) : null}
+        </Group>
       ) : null}
       <Text size="sm" fw={600}>{t('releases.notes')}</Text>
       {release.notes ? (
-        <Text component="pre" size="sm" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{release.notes}</Text>
+        <Text component="pre" size="sm" maw="48rem" style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{release.notes}</Text>
       ) : <Text size="sm" c="dimmed">{t('releases.noNotes')}</Text>}
       {release.approval ? (
-        <Stack gap="xs" p="sm" style={{ background: 'var(--mantine-color-default-hover)', borderRadius: 6 }}>
+        <Stack gap="xs" maw="48rem" className={classes.surface}>
           <Text size="sm" fw={600}>{t('releases.approval')}</Text>
           <Text size="sm">{t('releases.approvalIntro')}</Text>
           <Text ff="monospace" size="sm" style={{ wordBreak: 'break-all' }}>{release.approval.phrase}</Text>
@@ -162,7 +201,7 @@ function PreviousReleases({ rows }: { rows: ReleaseRow[] }) {
   }
   return (
     <Stack gap="sm">
-      <Title order={3}>{t('releases.previous')}</Title>
+      <Title order={4}>{t('releases.previous')}</Title>
       <Group gap="xs">
         {rows.map((row) => (
           <Button key={row.project} size="xs" variant={selected?.project === row.project ? 'filled' : 'default'}
@@ -177,7 +216,7 @@ function PreviousReleases({ rows }: { rows: ReleaseRow[] }) {
       {history.data && historyItems.length === 0 ? <Text size="sm" c="dimmed">{t('releases.noPrevious')}</Text> : null}
       {latest ? <Text size="sm"><b>{t('releases.latest')}</b>: {latest.tag}</Text> : null}
       {historyItems.length > 0 ? (
-        <Table verticalSpacing="xs">
+        <Table verticalSpacing="xs" maw="40rem">
           <Table.Tbody>
             {historyItems.map((item) => {
               const tag = item.tag ?? '';
@@ -189,10 +228,10 @@ function PreviousReleases({ rows }: { rows: ReleaseRow[] }) {
                       <Anchor href={tagUrl} target="_blank" rel="noopener noreferrer" size="sm">{tag}</Anchor>
                     ) : <Text size="sm">{tag}</Text>}
                   </Table.Td>
-                  <Table.Td><Text size="sm">{item.published_at ?? ''}</Text></Table.Td>
+                  <Table.Td><Text size="sm">{item.published_at ? <Timestamp value={item.published_at} /> : null}</Text></Table.Td>
                   <Table.Td>
-                    {item.draft ? <Badge variant="light" color="gray">{t('releases.draft')}</Badge> : null}{' '}
-                    {item.prerelease ? <Badge variant="light" color="yellow">{t('releases.prerelease')}</Badge> : null}
+                    {item.draft ? <StatusLabel tone="idle">{t('releases.draft')}</StatusLabel> : null}{' '}
+                    {item.prerelease ? <StatusLabel tone="attention">{t('releases.prerelease')}</StatusLabel> : null}
                   </Table.Td>
                 </Table.Tr>
               );

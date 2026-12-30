@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Button, Divider, Drawer, Grid, Group, Stack, Text, Title, useMantineTheme } from '@mantine/core';
+import { Button, Divider, Drawer, Grid, Stack, Text, useMantineTheme } from '@mantine/core';
 import { useMediaQuery } from '@mantine/hooks';
 import { useTranslation } from 'react-i18next';
 import { useSession, useProviders } from '../api/queries';
@@ -9,6 +9,7 @@ import { ProviderConnectionPanel } from '../components/ProviderConnectionPanel';
 import { CustomProviderForm } from '../components/ProviderConfigForm';
 import { AdvancedProviderJson } from '../components/AdvancedProviderJson';
 import { ApplyBar, useApplyCover } from '../components/ApplyBar';
+import { PageHeader } from '../components/PageLayout';
 
 /**
  * AI Providers: the runtime's provider catalog with connection state, connect actions and the custom provider form.
@@ -51,28 +52,29 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
       <AdvancedProviderJson csrfToken={csrfToken} />
     </Stack>
   ) : (
-    <Text c="dimmed" size="sm">{t('providers.intro')}</Text>
+    <Text c="dimmed" size="sm">{t('providers.select')}</Text>
+  );
+
+  const header = (
+    <PageHeader title={embedded ? undefined : t('providers.title')} description={t('providers.intro')} actions={(
+      <Button size="xs" variant="default" onClick={() => { setAdding(true); setSelectedId(null); setDrawerOpen(false); }}>
+        {t('providers.customTitle')}
+      </Button>
+    )} />
   );
 
   const listPane = (
-    <Stack gap="md">
-      <Group justify={embedded ? 'flex-end' : 'space-between'}>
-        {embedded ? null : <Title order={2}>{t('providers.title')}</Title>}
-        <Button size="xs" variant="default" onClick={() => { setAdding(true); setSelectedId(null); setDrawerOpen(false); }}>
-          {t('providers.customTitle')}
-        </Button>
-      </Group>
-      <ProviderList providers={list} selectedId={selectedId} onSelect={(id) => {
-        setSelectedId(id);
-        setAdding(false);
-        setDrawerOpen(false);
-      }} />
-    </Stack>
+    <ProviderList providers={list} selectedId={selectedId} onSelect={(id) => {
+      setSelectedId(id);
+      setAdding(false);
+      setDrawerOpen(false);
+    }} />
   );
 
   if (narrow) {
     return (
       <Stack gap="md">
+        {header}
         {listPane}
         <Drawer opened={drawerOpen} onClose={() => setDrawerOpen(false)} position="right" size="100%">
           {/* The full-screen drawer covers the layout bar, so its own Apply bar is the one Apply control on screen.
@@ -89,9 +91,12 @@ export function ProvidersPage({ embedded = false }: { embedded?: boolean }) {
   }
 
   return (
-    <Grid gap="xl">
-      <Grid.Col span={{ base: 12, md: 4 }}>{listPane}</Grid.Col>
-      <Grid.Col span={{ base: 12, md: 8 }}>{detail}</Grid.Col>
-    </Grid>
+    <Stack gap="lg">
+      {header}
+      <Grid gap="xl">
+        <Grid.Col span={{ base: 12, md: 4 }}>{listPane}</Grid.Col>
+        <Grid.Col span={{ base: 12, md: 8 }}>{detail}</Grid.Col>
+      </Grid>
+    </Stack>
   );
 }
