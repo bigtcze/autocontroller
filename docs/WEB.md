@@ -840,14 +840,29 @@ never decides the bound itself.
   The bar names the services still starting. Engram and the status poll every 2 s while this lasts.
 - **Ready:** once every required service is ready, the bar refreshes all queries, so the views that waited load without
   a Retry or a reload.
-- **Timed out:** the wait expired with a service still not ready. The bar names the services and offers
-  **Read status again**. It does not spin indefinitely.
-- **Failed:** a required unit or Engram reports `failed` during the wait. It is shown at once, with the service and the
-  recorded failure, and **Retry Apply**.
+- **Still not ready after the last Apply:** the wait expired with a service still not observed ready. The bar names only
+  those services and offers **Read status again**. It does not spin indefinitely. The wording says what is known: the
+  services were not ready after the last Apply, not that this page's own read timed out.
+- **Failed:** a required unit or Engram reports `failed` once the apply has finished (never while it still runs, since
+  a failed unit may be the one it repairs). The bar names the service and the recorded message, or the failed units when
+  no message is recorded, and offers **Retry Apply**.
+- **Interrupted:** a recorded apply whose unit is stopped is an interrupted apply, not a restart. The bar keeps its
+  **Retry Apply**, even when the services are healthy.
+- **Unknown Engram:** no answer yet, or only an errored read, is unknown. It neither proves readiness nor reports a
+  timeout. A value kept from before an errored read is not current.
+
+The bar polls Engram only while a restart is relevant (a running apply unit, or a recent record inside its wait). An
+idle page does not read Engram from the bar.
 
 A page whose read answers 503 `runtime_unavailable`, `runtime_not_ready` or `memory_unavailable` during a restart shows a
-waiting line instead of the error, and re-reads itself every 2 s until the service answers. Any other error, a failed
-Apply, or a restart past its wait shows the normal error with **Retry**, unchanged. The same check reads the cached
+waiting line instead of the error, and re-reads itself every 2 s until the service answers. The line stays on screen
+through each recheck (the Memory list keeps it while the recheck is in flight). Any other error, a failed Apply, or a
+restart past its wait shows the normal error with **Retry**, unchanged.
+
+Expected downtime during a restart: Overview shows **Engram memory is starting after Apply** in place of Engram's
+problems while Engram is starting. Its problems return as the red alert only for a real failure or past the wait. The
+Sessions and session detail pages show "Live updates paused" while the AI runtime is unreachable, and they say so
+rather than an empty list. That notice is accurate during a restart, so it stays. The same check reads the cached
 status only and never fetches, so it is safe before sign-in.
 
 A refused launch (409, 503) shows the error and re-reads status. The error is cleared as soon as a status read shows the

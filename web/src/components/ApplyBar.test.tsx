@@ -491,6 +491,11 @@ function restarting(options: {
 
 const STARTING_ENGRAM = { state: 'starting', problems: [], notes: [], evidence: 'current' };
 const HEALTHY_ENGRAM = { state: 'healthy', problems: [], notes: [], evidence: 'current' };
+/** Controller and runtime observed ready (the services a finished, healthy restart reports). */
+const HEALTHY_SERVICES = {
+  controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+  runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
+};
 
 describe('restart after Apply (#288)', () => {
   it('shows a persistent progress line after a reload, from the server snapshot alone', async () => {
@@ -526,7 +531,7 @@ describe('restart after Apply (#288)', () => {
       'GET /api/v1/engram': () => json(STARTING_ENGRAM),
     });
     renderApp(<App />, '/projects');
-    expect(await screen.findByText(/Services did not become ready in time: the controller, the AI runtime, Engram memory/)).toBeTruthy();
+    expect(await screen.findByText(/Still not ready after the last Apply: the controller, the AI runtime, Engram memory/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Read status again' })).toBeTruthy();
   });
 
@@ -592,5 +597,156 @@ describe('restart after Apply (#288)', () => {
     expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
     expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
     expect(screen.queryByText(/loads by itself when it is ready/)).toBeNull();
+  });
+});
+
+/** Regression evidence for the #288 review: each test fails on the commit it was written against (0b1d479). */
+describe('restart review fixes (#288)', () => {
+  it('a finished, healthy restart whose record is still applying is not "starting" with every service listed', async () => {
+    // Every required service reads ready, but the record still says applying: nothing is starting, so no line lists them.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        ...HEALTHY_SERVICES,
+        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'inactive' }, wait: 'pending' },
+      })),
+      'GET /api/v1/engram': () => json(HEALTHY_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/outcome is not recorded/)).toBeTruthy();
+    expect(screen.queryByText(/Services are starting/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Apply all pending changes' })).toBeTruthy();
+  });
+
+  it('a killed apply (record applying, unit inactive, services healthy) keeps the interrupted Retry path', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        ...HEALTHY_SERVICES,
+        pending: { config: true, roles: false, providers: false },
+        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'inactive' }, wait: 'pending' },
+      })),
+      'GET /api/v1/engram': () => json(HEALTHY_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/outcome is not recorded/)).toBeTruthy();
+    expect(screen.queryByText(/Services are starting/)).toBeNull();
+    expect(screen.queryByText(/did not become ready/)).toBeNull();
+  });
+
+  it('a unit that is failed before a new apply starts is not reported as a failure after Apply', async () => {
+    // The operator applies to repair an already failed controller: the new apply is applying, the old unit is failed.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({
+        controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(screen.queryByText(/failed to start after Apply/)).toBeNull();
+  });
+
+  it('a new apply running with an old expired record shows the waiting line and fast-polls, not a timeout', async () => {
+    // The record is from an earlier apply (`expired`), and this new apply's unit is running with no record yet.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't-old' }, unit: { state: 'activating' }, wait: 'expired' },
+      })),
+      'GET /api/v1/engram': () => json(STARTING_ENGRAM),
+    });
+    renderApp(<App />, '/projects');
+    // The unit is running, so this is a waiting line for the services, never the timeout for the old record.
+    expect(await screen.findByText(/Services are starting after Apply/)).toBeTruthy();
+    expect(screen.queryByText(/Still not ready after the last Apply/)).toBeNull();
+  });
+
+  it('an Engram read that has not answered yet neither proves readiness nor shows a timeout', async () => {
+    // The services are healthy, but the Engram read never answers: no Engram state is known. The bar must not say
+    // Engram is ready, and must not say it did not become ready (that would be a claim with no observed state).
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({
+        ...HEALTHY_SERVICES,
+        record: { status: 'applied', message: 'Applied 1 change.', at: 't2' },
+        unit: 'inactive',
+        wait: 'expired',
+      })),
+      'GET /api/v1/engram': () => new Promise<Response>(() => undefined),
+    });
+    renderApp(<App />, '/projects');
+    // The bar renders nothing until the status snapshot is in. Wait for the snapshot-driven line, then assert that no
+    // readiness or timeout claim is made about services whose Engram state was never observed.
+    await waitFor(() => expect(lastQueryClient()?.getQueryData(['status'])).toBeDefined(), { timeout: 5000 });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+    expect(screen.queryByText(/Services did not become ready in time/)).toBeNull();
+    expect(screen.queryByText(/Services are ready/)).toBeNull();
+  });
+
+  it('a retained healthy Engram value after an errored read is not readiness', async () => {
+    let engramOk = true;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive' })),
+      'GET /api/v1/engram': () => (engramOk ? json(HEALTHY_ENGRAM) : apiError(500, 'internal')),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Services are starting after Apply|did not become ready/, {}, { timeout: 5000 })).toBeTruthy();
+    engramOk = false;
+    await act(async () => {
+      await lastQueryClient()?.refetchQueries({ queryKey: ['engram'] });
+    });
+    // The errored read is unknown: the waiting line is not replaced by a readiness claim.
+    expect(screen.queryByText(/Services are ready/)).toBeNull();
+    expect(screen.getByText(/Services are starting after Apply|did not become ready/)).toBeTruthy();
+  });
+
+  it('a failed apply record names its recorded message', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status({
+        apply: { record: { status: 'failed', message: 'Engram did not start: port 7777 is in use.', at: 't2' }, unit: { state: 'inactive' } },
+        pending: { config: true, roles: false, providers: false },
+      })),
+    });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByText(/Engram did not start: port 7777 is in use\./)).toBeTruthy();
+  });
+});
+
+describe('restart review fixes: Overview and Engram (#288)', () => {
+  it('Overview shows a waiting line, not the red Engram alert, while Engram is still starting after Apply', async () => {
+    // Engram reports its problems while it starts: during the restart those are the expected downtime, not a failure.
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive' })),
+      'GET /api/v1/engram': () => json({ state: 'starting', problems: ['Engram is starting'], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    expect(await screen.findByText(/Engram memory is starting after Apply/)).toBeTruthy();
+    expect(screen.queryByText('Engram is starting')).toBeNull();
+  });
+
+  it('Overview keeps the red Engram problems alert for a real failure, even during a restart', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting({ record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: 'inactive', wait: 'expired' })),
+      'GET /api/v1/engram': () => json({ state: 'failed', problems: ['Engram did not start: port 7777 is in use.'], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    expect(await screen.findByText('Engram did not start: port 7777 is in use.')).toBeTruthy();
+    expect(screen.queryByText(/Engram memory is starting after Apply/)).toBeNull();
+  });
+
+  it('the bar does not read Engram on a page while no restart is relevant', async () => {
+    // Item 5: an idle system must not poll Engram from the bar. Overview reads it on its own, so the check is on the bar.
+    const { calls } = mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status()) });
+    renderApp(<App />, '/projects');
+    expect(await screen.findByRole('heading', { name: 'Projects' })).toBeTruthy();
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    expect(calls.filter((c) => c.key === 'GET /api/v1/engram')).toHaveLength(0);
   });
 });

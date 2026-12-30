@@ -56,6 +56,28 @@ export function useStartupWait(error: unknown, onRetry?: () => void): boolean {
 }
 
 /**
+ * The error a query should keep showing. TanStack resets an errored query with no data to pending (error null) for
+ * each refetch, so a recheck would drop a startup wait to a bare loader and unmount its recheck. While the query
+ * refetches, the last startup error is held; any other error shows as is.
+ */
+export function useStartupError(query: {
+  error: unknown; isError: boolean; isFetching: boolean; data: unknown;
+}): unknown {
+  const kept = useRef<unknown>(null);
+  if (query.isError) {
+    kept.current = query.error instanceof ApiError && STARTUP_CODES.has(query.error.code) ? query.error : null;
+    return query.error;
+  }
+  // `isFetching`, not `isRefetching`: a refetch of an errored query with no data resets to pending, which makes
+  // isRefetching false for the whole request. Only a fetch with no data to show holds the wait.
+  if (query.isFetching && query.data === undefined) {
+    return kept.current;
+  }
+  kept.current = null;
+  return null;
+}
+
+/**
  * Error with a retry action. Shows the translated, actionable message for the failure.
  *
  * While an Apply restarts the services, a startup failure (runtime or memory not ready yet) shows a waiting message

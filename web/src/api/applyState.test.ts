@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type { StatusResponse } from './client';
 import { QueryClient } from '@tanstack/react-query';
 import {
-  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, APPLY_INTENT_KEY, STAMP_KEY,
-  type ApplyIntent,
+  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, startupView, APPLY_INTENT_KEY,
+  STAMP_KEY, type ApplyIntent,
 } from './applyState';
 
 const IDLE: ApplyIntent = { awaiting: false, seq: 0, cover: undefined, launched: false, baseline: null };
@@ -197,5 +197,78 @@ describe('applyView', () => {
     expect(applyView(status({ pending: { config: false, roles: false, providers: true } }), launched).kind).toBe('noOutcome');
     expect(applyView(status({ apply: { record: { status: 'applying', message: '', at: 'x' }, unit: { state: 'inactive' } } }), IDLE).kind)
       .toBe('interrupted');
+  });
+});
+
+/** A snapshot with the services as given, the apply record and unit, and the server's wait (#288 review). */
+function restart(options: {
+  record?: { status: 'applying' | 'applied' | 'failed'; message: string; at: string } | null;
+  unit?: string;
+  wait?: 'pending' | 'expired' | null;
+  controller?: Record<string, unknown>;
+  runtime?: Record<string, unknown>;
+}): StatusResponse {
+  const healthy = { running: true, health: 'healthy', unit: { state: 'active' } };
+  return status({
+    controller: options.controller ?? healthy,
+    runtime: options.runtime ?? { live: true, health: 'healthy', unit: { state: 'active' } },
+    apply: { record: options.record ?? null, unit: { state: options.unit ?? 'inactive' }, wait: options.wait ?? null },
+  });
+}
+
+const RECENT = { status: 'applied', message: 'Applied 2 changes.', at: 't-now' } as const;
+
+describe('startupView (#288 review)', () => {
+  it('a finished, healthy restart is ready: nothing is listed as starting', () => {
+    expect(startupView(restart({ record: RECENT, wait: 'pending' }), 'healthy')).toEqual({ kind: 'ready' });
+  });
+
+  it('a killed apply (record applying, unit stopped, services healthy) is idle, so the bar keeps its interrupted Retry', () => {
+    expect(startupView(restart({ record: { ...RECENT, status: 'applying' }, wait: 'pending' }), 'healthy')).toEqual({ kind: 'idle' });
+  });
+
+  it('an unanswered Engram read is never a timeout, even after the wait expired', () => {
+    expect(startupView(restart({ record: RECENT, wait: 'expired' }), 'unknown')).toEqual({ kind: 'idle' });
+  });
+
+  it('a timeout names only the services observed not ready', () => {
+    const view = startupView(restart({
+      record: RECENT, wait: 'expired', controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+    }), 'healthy');
+    expect(view).toEqual({ kind: 'timedOut', notReady: ['controller'] });
+  });
+
+  it('a unit that was failed before a new apply starts is not a failure while that apply runs', () => {
+    const view = startupView(restart({
+      record: { ...RECENT, status: 'applying' }, unit: 'activating',
+      controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+    }), 'unknown');
+    expect(view.kind).toBe('starting');
+    expect(view.kind === 'starting' && view.notReady).toContain('controller');
+  });
+
+  it('a failed unit after the apply finished is a failure, with the recorded message as its detail', () => {
+    const view = startupView(restart({
+      record: { status: 'failed', message: 'The controller did not start.', at: 't2' },
+      controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+    }), 'healthy');
+    expect(view).toEqual({ kind: 'failed', notReady: ['controller'], detail: 'The controller did not start.' });
+  });
+
+  it('an old expired record under a new running apply is not a timeout', () => {
+    const view = startupView(restart({
+      record: RECENT, unit: 'activating', wait: 'expired',
+      controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+    }), 'unknown');
+    expect(view.kind).toBe('starting');
+  });
+
+  it('stopped services (controller and runtime inactive) are never awaited', () => {
+    const view = startupView(restart({
+      record: RECENT, wait: 'pending',
+      controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+      runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+    }), 'healthy');
+    expect(view).toEqual({ kind: 'ready' });
   });
 });

@@ -285,7 +285,9 @@ export function restartingNow(status: StatusResponse | undefined, launching: boo
     return false;
   }
   const wait = applyWait(status);
-  if (RUNNING_UNIT_STATES.has(applyUnitState(status)) && wait !== 'expired') {
+  // A running apply unit is a restart in progress, even when the record is an older one (its own record is written
+  // later). Only a record past the server's whole window (wait null) stops it, so a stuck unit cannot hold the wait.
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status)) && wait !== null) {
     return true;
   }
   const state = applyRecord(status)?.status;
@@ -298,20 +300,58 @@ export type StartupView =
   | { kind: 'idle' }
   | { kind: 'starting'; waitingWork: boolean; notReady: StartupService[] }
   | { kind: 'timedOut'; notReady: StartupService[] }
-  | { kind: 'failed'; notReady: StartupService[] }
+  | { kind: 'failed'; notReady: StartupService[]; detail: string }
   | { kind: 'ready' };
 
 /**
- * Where the services stand after an Apply, from one status snapshot and the Engram state. Only a recent apply record
- * (`apply.wait` set) counts. Required: the controller unless its unit is inactive, the runtime unless its unit is
- * inactive, and Engram whenever the controller is required. Ready needs positive evidence for each one. A required
- * unit or Engram that failed is shown at once; otherwise a service still not ready is "starting" until the wait expires,
- * then "timed out". `waitingWork` is true only when the status reports a drain while the apply runs.
+ * Engram's state as the bar may use it: `unknown` when the read has not answered, or the last read failed (a retained
+ * value from before the failure is not current). Only a current answer can prove readiness or failure.
  */
-export function startupView(status: StatusResponse | undefined, engram: string | undefined): StartupView {
+export type EngramObservation = 'healthy' | 'failed' | 'other' | 'unknown';
+
+/**
+ * The Engram observation of a query: only a current answer counts. No answer yet, or a failed read (its retained data is
+ * not current), is `unknown`. Shared by the Apply bar and the Overview, so both judge Engram the same way.
+ */
+export function engramObservation(query: { isSuccess: boolean; data?: { state: string } }): EngramObservation {
+  if (!query.isSuccess || query.data === undefined) {
+    return 'unknown';
+  }
+  return query.data.state === 'healthy' ? 'healthy' : query.data.state === 'failed' ? 'failed' : 'other';
+}
+
+/**
+ * Where the services stand after an Apply, from one status snapshot and the Engram observation. Pure.
+ *
+ * - Only a record this apply wrote can govern it: the record must be `applying` (the apply is in progress), or `applied`
+ *   with a recent wait. An old `expired` record under a new running apply does not make it a timeout (`applying` wins).
+ * - `ready` needs positive evidence for every required service. A service never observed is not ready, and an
+ *   unknown Engram is not ready.
+ * - `notReady` lists only services not observed ready. It is never filled with ready services.
+ * - `failed` is attributed only once the apply has finished (the record is no longer `applying`): a unit that was
+ *   failed before this apply started is not a failure of it. A failed service is shown when the apply is finished.
+ * - `timedOut` needs the server's `expired` bound, a not-ready service, and an apply that is not still running.
+ * - Anything else during the wait is `starting`, with the not-ready list, and `waitingWork` when a drain is requested.
+ */
+export function startupView(status: StatusResponse | undefined, engram: EngramObservation): StartupView {
   if (status === undefined) {
     return { kind: 'idle' };
   }
+  const record = applyRecord(status);
+  const wait = applyWait(status);
+  const unit = applyUnitState(status);
+  // An apply is in progress when its unit runs (a new apply whose record is not written yet: an older record must not
+  // govern it), or its record says applying and the unit cannot be read.
+  const applying = RUNNING_UNIT_STATES.has(unit) || (record?.status === 'applying' && unit === 'unknown');
+  // A recorded `applying` with the unit stopped is an interrupted apply: the bar's own view keeps its Retry.
+  if (record?.status === 'applying' && !applying) {
+    return { kind: 'idle' };
+  }
+  // Otherwise only a failed record, or an `applied` one inside its wait, governs the services.
+  if (!applying && record?.status !== 'failed' && !(record?.status === 'applied' && wait !== null)) {
+    return { kind: 'idle' };
+  }
+
   const controllerUnit = unitOf(status.controller);
   const runtimeUnit = unitOf(status.runtime);
   const controllerRequired = controllerUnit !== 'inactive';
@@ -328,26 +368,31 @@ export function startupView(status: StatusResponse | undefined, engram: string |
     engram: engram === 'healthy',
   };
   const notReady = required.filter((service) => !ready[service]);
-  // A failure is shown at once, but only for a restart that is still in its wait window: an old failed unit with no
-  // recent record is not an Apply failure, so an idle system never shows one.
-  if (applyWait(status) === null) {
-    return { kind: 'idle' };
-  }
-  const failed = required.filter((service) => service === 'controller' ? controllerUnit === 'failed'
-    : service === 'runtime' ? runtimeUnit === 'failed' : engram === 'failed');
-  if (failed.length > 0) {
-    return { kind: 'failed', notReady: failed };
-  }
-  const applying = applyRecord(status)?.status === 'applying';
-  // Nothing is ready while the apply still runs: a controller stopped mid-apply reads inactive and must not drop out.
-  if (!applying && notReady.length === 0) {
+  // Nothing is starting when every observed service is ready: the bar's own view (Apply, interrupted, done) decides.
+  if (notReady.length === 0) {
     return { kind: 'ready' };
   }
-  if (applyWait(status) === 'expired') {
-    return { kind: 'timedOut', notReady: notReady.length > 0 ? notReady : required };
+
+  // A failure is attributable only once the apply has finished: while it runs, a failed unit may be the very thing it
+  // is repairing.
+  if (!applying) {
+    const failed = required.filter((service) => service === 'controller' ? controllerUnit === 'failed'
+      : service === 'runtime' ? runtimeUnit === 'failed' : engram === 'failed');
+    if (failed.length > 0) {
+      // The recorded message names the cause when the record is `failed`; otherwise say which units report failed.
+      const detail = record?.status === 'failed' && record.message.trim() !== ''
+        ? record.message
+        : `Failed: ${failed.join(', ')}.`;
+      return { kind: 'failed', notReady: failed, detail };
+    }
+  }
+  // Only a service actually observed not ready counts toward a timeout: an unanswered Engram read is not one.
+  const observedNotReady = notReady.filter((service) => !(service === 'engram' && engram === 'unknown'));
+  if (!applying && wait === 'expired') {
+    return observedNotReady.length > 0 ? { kind: 'timedOut', notReady: observedNotReady } : { kind: 'idle' };
   }
   const drain = (status.drain as { requested?: unknown } | undefined)?.requested === true;
-  return { kind: 'starting', waitingWork: drain && applying, notReady: notReady.length > 0 ? notReady : required };
+  return { kind: 'starting', waitingWork: drain && applying, notReady };
 }
 
 /**

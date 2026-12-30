@@ -8,7 +8,7 @@ import { errorText } from '../api/errors';
 import { githubUrl } from '../api/githubUrl';
 import { asDict, text } from '../api/readers';
 import { useDeleteMemory, useMemoryDetail, useMemoryList, useSession, useUpdateMemory, type MemoryQuery } from '../api/queries';
-import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
+import { EmptyState, ErrorState, LoadingState, useStartupError } from '../components/StateViews';
 import { Notice, type NoticeTone } from '../components/Notice';
 import { localTime, PageHeader } from '../components/PageLayout';
 import { StatusBadge, statusLabel } from '../components/StatusBadge';
@@ -101,6 +101,8 @@ export function MemoryPage() {
   const list = useMemoryList(query);
   // An errored list shows only its error: TanStack keeps the last page's rows, and their status badges would stay green.
   const listData = list.isError ? undefined : list.data;
+  // A startup wait keeps its waiting line through the recheck (see useStartupError).
+  const listError = useStartupError(list);
   const scopes = listData?.scopes ?? [];
   const total = listData?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -156,8 +158,8 @@ export function MemoryPage() {
         </form>
       </Group>
 
-      {list.isPending && !listData ? <LoadingState /> : null}
-      {list.isError ? <ErrorState error={list.error} onRetry={() => void list.refetch()} /> : null}
+      {list.isPending && !listData && !listError ? <LoadingState /> : null}
+      {listError ? <ErrorState error={listError} onRetry={() => void list.refetch()} /> : null}
 
       {listData && items.length === 0 ? (
         <EmptyState message={filtersActive ? t('memory.noMatches') : t('memory.empty')} />

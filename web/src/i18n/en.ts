@@ -550,8 +550,8 @@ export const en = {
     reread: 'Read status again',
     waitingWork: 'Apply is waiting for running work to finish before it restarts the services. This can take a while.',
     starting: 'Services are starting after Apply: {{services}}. Pages update by themselves when they are ready.',
-    timedOut: 'Services did not become ready in time: {{services}}. Check the Troubleshooting page for the cause, then read status again.',
-    startFailed: 'A required service failed to start after Apply: {{services}}. Check the Troubleshooting page and the logs, fix the cause, then retry Apply.',
+    timedOut: 'Still not ready after the last Apply: {{services}}. Check the Troubleshooting page for the cause, then read status again.',
+    startFailed: 'A required service failed to start after Apply: {{services}}. {{detail}} Check the Troubleshooting page and the logs, fix the cause, then retry Apply.',
     service: {
       controller: 'the controller',
       runtime: 'the AI runtime',
@@ -559,6 +559,7 @@ export const en = {
     },
   },
   restart: {
+    engramStarting: 'Engram memory is starting after Apply. Its problems are expected until it is ready, and this view updates by itself.',
     runtimeStarting: 'The AI runtime is starting after Apply. This view loads by itself when it is ready.',
     memoryStarting: 'The memory store is starting after Apply. This view loads by itself when it is ready.',
   },

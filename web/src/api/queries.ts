@@ -164,11 +164,12 @@ export function useProjects(options: { refetchInterval?: number | false } = {}) 
  * Engram is not part of the status snapshot, so it always polls: every POLL_MS, or every LIVE_POLL_MS while an Apply
  * restart is in progress, so Engram readiness shows promptly after Apply (#288).
  */
-export function useEngram() {
+export function useEngram(options: { enabled?: boolean } = {}) {
   const queryClient = useQueryClient();
   return useQuery({
     queryKey: queryKeys.engram,
     queryFn: ({ signal }) => unwrap<EngramResponse>(api.GET('/api/v1/engram', { signal })),
+    enabled: options.enabled ?? true,
     refetchInterval: () => (restartingNow(queryClient.getQueryData<StatusResponse>(queryKeys.status),
       queryClient.isMutating({ mutationKey: ['apply'] }) > 0) ? LIVE_POLL_MS : POLL_MS),
     retry: 1,

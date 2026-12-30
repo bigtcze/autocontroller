@@ -4,8 +4,8 @@ import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { errorText } from '../api/errors';
 import {
-  adoptRunningApply, applyView, clearCoveredSave, establishCover, recordKey, restartingNow, settleApply,
-  startupView, useApplyIntent, type StartupView,
+  adoptRunningApply, applyView, clearCoveredSave, engramObservation, establishCover, recordKey, restartingNow,
+  settleApply, startupView, useApplyIntent, type StartupView,
 } from '../api/applyState';
 import { LIVE_POLL_MS, POLL_MS, useApply, useEngram, useSession, useStatus } from '../api/queries';
 import { Notice, type NoticeTone } from './Notice';
@@ -38,6 +38,7 @@ export function useApplyCover(covered: boolean) {
 type Action = 'apply' | 'reread' | null;
 type Shown = { tone: NoticeTone; text: string; action: Action; label?: string };
 
+
 /**
  * The one Apply action for the whole console. It applies ALL pending changes (config, roles, providers) by stopping the
  * controller at once, with no drain, and shows progress and the actual outcome from the status snapshot. Nothing about success is latched from
@@ -55,7 +56,13 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
     refetchInterval: (data) => (data !== undefined ? (restartingNow(data, intent.launched) ? LIVE_POLL_MS : POLL_MS)
       : intent.launched ? LIVE_POLL_MS : POLL_MS),
   });
-  const engram = useEngram();
+  // Engram is read here only while an apply's restart is relevant: the bar asks for it when the status says a restart
+  // governs the bar (the status poll decides; a page's own Engram reads are unaffected).
+  // Relevant while a restart is in progress or a recent record still governs the view: the same test startupView uses
+  // (its `idle` means no restart to wait for). Engram is not read from the bar otherwise.
+  const restartRelevant = restartingNow(status.data, intent.launched)
+    || startupView(status.data, 'unknown').kind !== 'idle';
+  const engram = useEngram({ enabled: restartRelevant });
   const apply = useApply(csrfToken);
   const resetApply = apply.reset;
   // The pending state is shared through the mutation cache, so a surface that mounts during an apply shows it too.
@@ -64,6 +71,9 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
 
   const snapshot = status.isError ? undefined : status.data;
   const view = applyView(snapshot, intent);
+  // Engram is judged only from a current answer. A read that has not answered, or that failed (its retained data is not
+  // current), is unknown: `isSuccess` is false in both cases.
+  const engramState = engramObservation(engram);
   const doneMessage = view.kind === 'done' ? view.message : null;
 
   // An apply this session did not launch (a reload, the CLI, or another tab) is in progress: adopt it, so its outcome
@@ -111,7 +121,7 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
 
   // Services that were not ready after an Apply are ready now, or the wait ended (a recovery, or the record aged out):
   // refresh every query, so the views that were waiting load by themselves, without a Retry or a reload.
-  const startup = startupView(snapshot, engram.data?.state);
+  const startup = startupView(snapshot, engramState);
   const waiting = startup.kind === 'starting' || startup.kind === 'timedOut';
   const wasWaiting = useRef(false);
   useEffect(() => {
@@ -149,19 +159,31 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
 
   const services = (view: StartupView) => (view.kind === 'starting' || view.kind === 'timedOut' || view.kind === 'failed')
     ? view.notReady.map((service) => t(`apply.service.${service}`)).join(', ') : '';
-  // The restart phases come first: a recorded apply that is still running, or services not yet ready, say what they wait for.
-  const shown: Shown | null = status.isError ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }
-    : startup.kind === 'failed' ? { tone: 'error', text: t('apply.startFailed', { services: services(startup) }), action: 'apply', label: t('apply.retry') }
-      : startup.kind === 'timedOut' ? { tone: 'warn', text: t('apply.timedOut', { services: services(startup) }), action: 'reread' }
-        : startup.kind === 'starting' ? { tone: 'info', text: startup.waitingWork ? t('apply.waitingWork')
-          : t('apply.starting', { services: services(startup) }), action: null }
-          : busy ? { tone: 'info', text: t('apply.running'), action: null }
-      : view.kind === 'needed' ? { tone: 'warn', text: t('apply.needed'), action: 'apply', label: t('apply.button') }
-        : view.kind === 'failed' ? { tone: 'error', text: t('apply.failed', { detail: view.message }), action: 'apply', label: t('apply.retry') }
-          : view.kind === 'noOutcome' ? { tone: 'warn', text: t('apply.noOutcome'), action: 'apply', label: t('apply.retry') }
-            : view.kind === 'interrupted' ? { tone: 'warn', text: t('apply.interrupted'), action: 'apply', label: t('apply.button') }
-              : view.kind === 'unknown' ? { tone: 'warn', text: t('apply.unknown'), action: 'reread' }
-                : null;
+  // The one line, in priority order: an unreadable status, the restart phases (a failed or timed-out service, a service
+  // still starting), then this tab's own apply state, then the saved-change prompt.
+  const names = services(startup);
+  let shown: Shown | null = null;
+  if (status.isError) {
+    shown = { tone: 'warn', text: t('apply.unknown'), action: 'reread' };
+  } else if (startup.kind === 'failed') {
+    shown = { tone: 'error', text: t('apply.startFailed', { services: names, detail: startup.detail }), action: 'apply', label: t('apply.retry') };
+  } else if (startup.kind === 'timedOut') {
+    shown = { tone: 'warn', text: t('apply.timedOut', { services: names }), action: 'reread' };
+  } else if (startup.kind === 'starting') {
+    shown = { tone: 'info', text: startup.waitingWork ? t('apply.waitingWork') : t('apply.starting', { services: names }), action: null };
+  } else if (busy) {
+    shown = { tone: 'info', text: t('apply.running'), action: null };
+  } else if (view.kind === 'needed') {
+    shown = { tone: 'warn', text: t('apply.needed'), action: 'apply', label: t('apply.button') };
+  } else if (view.kind === 'failed') {
+    shown = { tone: 'error', text: t('apply.failed', { detail: view.message }), action: 'apply', label: t('apply.retry') };
+  } else if (view.kind === 'noOutcome') {
+    shown = { tone: 'warn', text: t('apply.noOutcome'), action: 'apply', label: t('apply.retry') };
+  } else if (view.kind === 'interrupted') {
+    shown = { tone: 'warn', text: t('apply.interrupted'), action: 'apply', label: t('apply.button') };
+  } else if (view.kind === 'unknown') {
+    shown = { tone: 'warn', text: t('apply.unknown'), action: 'reread' };
+  }
 
   if (shown === null && outcome === null && !apply.isError) {
     return null;

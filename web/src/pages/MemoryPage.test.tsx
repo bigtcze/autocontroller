@@ -40,7 +40,7 @@ function detail(overrides: Record<string, unknown> = {}) {
  * Routes for the page. The list handler answers the page named by the last list request's URL, so a test can check
  * that a page change reaches the server. Every request is recorded in `calls`.
  */
-function memoryRoutes(extra: Record<string, () => Response> = {}) {
+function memoryRoutes(extra: Record<string, () => Response | Promise<Response>> = {}) {
   const mock = mockApi({
     'GET /api/v1/session': () => json(SESSION),
     'GET /api/v1/memory': () => {
@@ -258,4 +258,47 @@ describe('Memory page', () => {
     expect(screen.getByRole('heading', { name: 'Memory' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Status' })).toBeTruthy();
   });
+});
+
+describe('startup wait holds through a slow recheck (#288)', () => {
+  it('keeps the waiting line, not a loader, while a recheck of the startup 503 is in flight', async () => {
+    // Engram starts: the memory store answers 503. Each recheck is slow; the waiting line must stay through it.
+    let reads = 0;
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    memoryRoutes({
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: false }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+      'GET /api/v1/engram': () => json({ state: 'starting', problems: [], notes: [], evidence: 'current' }),
+      'GET /api/v1/status': () => json({
+        version: '1.2.3',
+        controller: { running: false, health: 'unknown', unit: { state: 'activating' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'activating' } },
+        web: { unit: { state: 'active' } },
+        drain: { requested: false },
+        pending: { config: false, roles: false, providers: false },
+        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+        projects: {},
+      }),
+      'GET /api/v1/memory': async () => {
+        reads += 1;
+        if (reads > 1) {
+          // A slow recheck: the request is in flight while the test looks at the screen.
+          await slow;
+        }
+        return apiError(503, 'memory_unavailable');
+      },
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByText(/The memory store is starting after Apply/, {}, { timeout: 5000 })).toBeTruthy();
+    // The recheck fires every LIVE_POLL_MS; wait for the second read, which is now in flight.
+    await waitFor(() => expect(reads).toBeGreaterThan(1), { timeout: 8000 });
+    expect(screen.getByText(/The memory store is starting after Apply/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    release();
+  }, 20000);
 });
