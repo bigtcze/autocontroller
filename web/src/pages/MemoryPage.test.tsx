@@ -302,3 +302,81 @@ describe('startup wait holds through a slow recheck (#288)', () => {
     release();
   }, 20000);
 });
+
+describe('a real failure is not waited for (#288 review A)', () => {
+  it('after applied, with Engram failed, the Memory page shows the normal error, not a waiting line', async () => {
+    // The apply finished (applied, inside its window) but Engram failed: a real failure, so no wait.
+    memoryRoutes({
+      'GET /api/v1/setup': () => json({ required: false }),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+      'GET /api/v1/providers': () => json({ providers: [] }),
+      'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+      'GET /api/v1/roles': () => json({ roles: {} }),
+      'GET /api/v1/engram': () => json({ state: 'failed', problems: ['Engram did not start.'], notes: [], evidence: 'current' }),
+      'GET /api/v1/status': () => json({
+        version: '1.2.3',
+        controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+        runtime: { live: false, health: 'unknown', unit: { state: 'failed' } },
+        web: { unit: { state: 'active' } },
+        drain: { requested: false },
+        pending: { config: false, roles: false, providers: false },
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't-now' }, unit: { state: 'inactive' }, wait: 'pending' },
+        projects: {},
+      }),
+      'GET /api/v1/memory': () => apiError(503, 'runtime_unavailable'),
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/is starting after Apply/)).toBeNull();
+  }, 15000);
+});
+
+describe('a killed apply and an unrelated 503 are not waited for (#288 review A)', () => {
+  const READY_STATUS = {
+    version: '1.2.3',
+    controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+    runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
+    web: { unit: { state: 'active' } },
+    drain: { requested: false },
+    pending: { config: false, roles: false, providers: false },
+    projects: {},
+  };
+  const COMMON = {
+    'GET /api/v1/setup': () => json({ required: false }),
+    'GET /api/v1/projects': () => json({ projects: [] }),
+    'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
+    'GET /api/v1/providers': () => json({ providers: [] }),
+    'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
+    'GET /api/v1/roles': () => json({ roles: {} }),
+    'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
+  };
+
+  it('a killed apply (record applying, unit inactive, services healthy) shows the normal error, not starting', async () => {
+    memoryRoutes({
+      ...COMMON,
+      'GET /api/v1/status': () => json({
+        ...READY_STATUS,
+        apply: { record: { status: 'applying', message: 'applying', at: 't-killed' }, unit: { state: 'inactive' }, wait: 'pending' },
+      }),
+      'GET /api/v1/memory': () => apiError(503, 'memory_unavailable'),
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/is starting after Apply/)).toBeNull();
+  }, 15000);
+
+  it('after ready, an unrelated memory_unavailable within 5 minutes is a normal error, not startup', async () => {
+    memoryRoutes({
+      ...COMMON,
+      'GET /api/v1/status': () => json({
+        ...READY_STATUS,
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't-recent' }, unit: { state: 'inactive' }, wait: 'pending' },
+      }),
+      'GET /api/v1/memory': () => apiError(503, 'memory_unavailable'),
+    });
+    renderApp(<App />, '/memory');
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.queryByText(/The memory store is starting after Apply/)).toBeNull();
+  }, 15000);
+});

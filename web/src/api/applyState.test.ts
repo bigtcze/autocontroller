@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { StatusResponse } from './client';
 import { QueryClient } from '@tanstack/react-query';
 import {
-  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, startupView, APPLY_INTENT_KEY,
+  acceptApply, applyView, clearCoveredSave, currentSaveSeq, establishCover, markApplyNeeded, startupView, startupWaiting, APPLY_INTENT_KEY,
   STAMP_KEY, type ApplyIntent,
 } from './applyState';
 
@@ -270,5 +270,50 @@ describe('startupView (#288 review)', () => {
       runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
     }), 'healthy');
     expect(view).toEqual({ kind: 'ready' });
+  });
+});
+
+describe('startupWaiting: what the views wait for (#288 review A)', () => {
+  const HEALTHY = { running: true, health: 'healthy', unit: { state: 'active' } };
+  const RUNTIME_OK = { live: true, health: 'healthy', unit: { state: 'active' } };
+
+  it('after applied, a failed Engram is a real failure: views do not wait (not "starting")', () => {
+    const snap = restart({ record: RECENT, wait: 'pending' });
+    expect(startupWaiting(snap, 'failed', false, 'memory_unavailable')).toBe(false);
+    expect(startupWaiting(snap, 'failed', false, 'runtime_unavailable')).toBe(false);
+  });
+
+  it('after applied, a failed runtime unit is a real failure: views do not wait', () => {
+    const snap = restart({ record: RECENT, wait: 'pending', runtime: { live: false, health: 'unknown', unit: { state: 'failed' } } });
+    expect(startupWaiting(snap, 'unknown', false, 'runtime_unavailable')).toBe(false);
+  });
+
+  it('a killed apply (record applying, unit inactive) does not make views wait for ten minutes', () => {
+    const snap = restart({ record: { ...RECENT, status: 'applying' }, wait: 'pending', controller: { running: false, health: 'unknown', unit: { state: 'inactive' } }, runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } } });
+    expect(startupWaiting(snap, 'unknown', false, 'runtime_unavailable')).toBe(false);
+  });
+
+  it('once every service is observed ready, an unrelated memory_unavailable is a normal error, even within 5 minutes', () => {
+    const snap = restart({ record: RECENT, wait: 'pending', controller: HEALTHY, runtime: RUNTIME_OK });
+    expect(startupWaiting(snap, 'healthy', false, 'memory_unavailable')).toBe(false);
+  });
+
+  it('after ready, runtime_not_ready (catalog still loading after the restart) keeps waiting', () => {
+    const snap = restart({ record: RECENT, wait: 'pending', controller: HEALTHY, runtime: RUNTIME_OK });
+    expect(startupWaiting(snap, 'healthy', false, 'runtime_not_ready')).toBe(true);
+  });
+
+  it('while the apply unit runs, a startup failure waits', () => {
+    const snap = restart({ record: RECENT, unit: 'activating', wait: 'pending', controller: { running: false, health: 'unknown', unit: { state: 'activating' } } });
+    expect(startupWaiting(snap, 'unknown', false, 'runtime_unavailable')).toBe(true);
+  });
+
+  it('launching here waits, even before any status arrives', () => {
+    expect(startupWaiting(undefined, 'unknown', true, 'runtime_unavailable')).toBe(true);
+  });
+
+  it('a timeout is a normal error, not a wait', () => {
+    const snap = restart({ record: RECENT, wait: 'expired', controller: { running: false, health: 'unknown', unit: { state: 'activating' } } });
+    expect(startupWaiting(snap, 'unknown', false, 'runtime_unavailable')).toBe(false);
   });
 });

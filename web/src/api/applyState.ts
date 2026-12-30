@@ -4,6 +4,8 @@ import type { StatusResponse } from './client';
 
 /** The status query key (same as queryKeys.status in queries.ts; kept here to avoid an import cycle). */
 const STATUS_KEY = ['status'] as const;
+/** The Engram query key (same as queryKeys.engram in queries.ts; kept here to avoid an import cycle). */
+const ENGRAM_KEY = ['engram'] as const;
 
 /**
  * Apply intent of this signed-in session, held in the QueryClient cache (in memory; sign-out drops it). Two concerns,
@@ -396,17 +398,56 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
 }
 
 /**
- * True while an Apply restart is in progress, from the cached status alone (never fetches; ErrorState is also shown
- * before sign-in). Re-renders when the status or the Apply launch changes.
+ * Whether a startup-class read failure (a 503 from a service) is an Apply restart the view should wait for, rather
+ * than a normal error. Pure, and read from the cached status only: it never fetches.
+ *
+ * - Launching here, or the apply unit running: the restart is in progress, so any startup failure waits.
+ * - Otherwise the services' own view decides: `starting` waits. `ready` waits only for `runtime_not_ready` (the catalog
+ *   is still loading after the restart). Everything else is a normal error: `failed`, `timedOut`, `idle`, and
+ *   `memory_unavailable` once every service is observed ready (it is unrelated to the restart).
+ * `engram` is the cached Engram observation; `unknown` is never ready and never a timeout.
  */
-export function useRestartingNow(): boolean {
+export function startupWaiting(
+  status: StatusResponse | undefined,
+  engram: EngramObservation,
+  launching: boolean,
+  code: string,
+): boolean {
+  if (launching) {
+    return true;
+  }
+  if (status === undefined) {
+    return false;
+  }
+  if (RUNNING_UNIT_STATES.has(applyUnitState(status)) && applyWait(status) !== null) {
+    return true;
+  }
+  const view = startupView(status, engram);
+  if (view.kind === 'starting') {
+    return true;
+  }
+  return view.kind === 'ready' && code === 'runtime_not_ready';
+}
+
+/**
+ * The views' startup wait for a read failing with `code` (null when the failure is not a startup code). Reads the
+ * cached status and Engram only, so it never fetches and is safe before sign-in.
+ */
+export function useStartupWaiting(code: string | null): boolean {
   const queryClient = useQueryClient();
   const launching = useIsMutating({ mutationKey: ['apply'] }) > 0;
-  // A read-only subscription to the cache: no query is created, so nothing can write to the shared status key. The
-  // snapshot is a boolean, so a component re-renders only when the restart state changes, not on every status poll.
   const subscribe = useCallback((notify: () => void) => queryClient.getQueryCache().subscribe(notify), [queryClient]);
-  return useSyncExternalStore(subscribe, () => restartingNow(
-    queryClient.getQueryData<StatusResponse>(STATUS_KEY), launching));
+  return useSyncExternalStore(subscribe, () => {
+    if (code === null) {
+      return false;
+    }
+    const status = queryClient.getQueryData<StatusResponse>(STATUS_KEY);
+    const engram = queryClient.getQueryState(ENGRAM_KEY);
+    const observation: EngramObservation = engram?.status === 'success' && engram.data !== undefined
+      ? engramObservation({ isSuccess: true, data: engram.data as { state: string } })
+      : 'unknown';
+    return startupWaiting(status, observation, launching, code);
+  });
 }
 
 /** A service's systemd unit state from its status section, or 'unknown' when it could not be read. */

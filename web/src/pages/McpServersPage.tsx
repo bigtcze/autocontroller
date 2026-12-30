@@ -33,7 +33,7 @@ export function McpServersPage({ embedded = false }: { embedded?: boolean }) {
   const narrow = useMediaQuery(`(max-width: ${theme.breakpoints.sm})`);
   const [drawerOpen, setDrawerOpen] = useState(false);
   // A runtime_error in a 200 answer during an Apply restart re-reads by itself until the runtime answers.
-  const runtimeWaiting = useRestartWait(Boolean(mcp.data?.runtime_error), () => void mcp.refetch());
+  const runtimeWaiting = useRestartWait(mcp.data?.runtime_error ? 'runtime_unavailable' : null, () => void mcp.refetch());
 
   if (mcp.isPending) {
     return <LoadingState />;

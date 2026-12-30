@@ -38,7 +38,6 @@ export function useApplyCover(covered: boolean) {
 type Action = 'apply' | 'reread' | null;
 type Shown = { tone: NoticeTone; text: string; action: Action; label?: string };
 
-
 /**
  * The one Apply action for the whole console. It applies ALL pending changes (config, roles, providers) by stopping the
  * controller at once, with no drain, and shows progress and the actual outcome from the status snapshot. Nothing about success is latched from
@@ -56,10 +55,8 @@ export function ApplyBar({ stickyTop = 52 }: { stickyTop?: number }) {
     refetchInterval: (data) => (data !== undefined ? (restartingNow(data, intent.launched) ? LIVE_POLL_MS : POLL_MS)
       : intent.launched ? LIVE_POLL_MS : POLL_MS),
   });
-  // Engram is read here only while an apply's restart is relevant: the bar asks for it when the status says a restart
-  // governs the bar (the status poll decides; a page's own Engram reads are unaffected).
-  // Relevant while a restart is in progress or a recent record still governs the view: the same test startupView uses
-  // (its `idle` means no restart to wait for). Engram is not read from the bar otherwise.
+  // Engram is read here only while a restart is relevant: in progress, or a recent record still governs the view (the
+  // same test startupView uses, whose `idle` means nothing to wait for). A page's own Engram reads are unaffected.
   const restartRelevant = restartingNow(status.data, intent.launched)
     || startupView(status.data, 'unknown').kind !== 'idle';
   const engram = useEngram({ enabled: restartRelevant });

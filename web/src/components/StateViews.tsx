@@ -3,11 +3,8 @@ import { Alert, Button, Center, Loader, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { ApiError } from '../api/client';
 import { errorText } from '../api/errors';
-import { useRestartingNow } from '../api/applyState';
-import { LIVE_POLL_MS } from '../api/queries';
-
-/** The runtime-backed and memory reads an Apply restart makes answer 503 until the service is ready. */
-export const STARTUP_CODES = new Set(['runtime_unavailable', 'runtime_not_ready', 'memory_unavailable']);
+import { useStartupWaiting } from '../api/applyState';
+import { LIVE_POLL_MS, STARTUP_CODES } from '../api/queries';
 
 export function LoadingState() {
   const { t } = useTranslation();
@@ -40,41 +37,19 @@ export function useRecheckWhile(active: boolean, recheck?: () => void) {
 }
 
 /**
- * True while an Apply restart makes a startup failure a wait: `startupFailure` (the caller's read failed because a
- * service is not ready yet) during a restart. While it is true, `onRetry` runs every LIVE_POLL_MS. Otherwise false, and
- * the caller shows its normal error.
+ * True while a startup failure with `code` is an Apply restart the view should wait for (see startupWaiting). `code`
+ * is null when the failure is not a startup code. While it is true, `onRetry` runs every LIVE_POLL_MS. Otherwise false,
+ * and the caller shows its normal error.
  */
-export function useRestartWait(startupFailure: boolean, onRetry?: () => void): boolean {
-  const waiting = useRestartingNow() && startupFailure;
+export function useRestartWait(code: string | null, onRetry?: () => void): boolean {
+  const waiting = useStartupWaiting(code);
   useRecheckWhile(waiting, onRetry);
   return waiting;
 }
 
 /** The startup wait for a read's error: a runtime or memory 503 that clears once the service is ready. */
 export function useStartupWait(error: unknown, onRetry?: () => void): boolean {
-  return useRestartWait(error instanceof ApiError && STARTUP_CODES.has(error.code), onRetry);
-}
-
-/**
- * The error a query should keep showing. TanStack resets an errored query with no data to pending (error null) for
- * each refetch, so a recheck would drop a startup wait to a bare loader and unmount its recheck. While the query
- * refetches, the last startup error is held; any other error shows as is.
- */
-export function useStartupError(query: {
-  error: unknown; isError: boolean; isFetching: boolean; data: unknown;
-}): unknown {
-  const kept = useRef<unknown>(null);
-  if (query.isError) {
-    kept.current = query.error instanceof ApiError && STARTUP_CODES.has(query.error.code) ? query.error : null;
-    return query.error;
-  }
-  // `isFetching`, not `isRefetching`: a refetch of an errored query with no data resets to pending, which makes
-  // isRefetching false for the whole request. Only a fetch with no data to show holds the wait.
-  if (query.isFetching && query.data === undefined) {
-    return kept.current;
-  }
-  kept.current = null;
-  return null;
+  return useRestartWait(error instanceof ApiError && STARTUP_CODES.has(error.code) ? error.code : null, onRetry);
 }
 
 /**

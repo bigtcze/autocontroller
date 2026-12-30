@@ -495,3 +495,51 @@ describe('OAuth poll failure and expiry', () => {
     expect(await screen.findByText('The sign-in expired. Start again.')).toBeTruthy();
   });
 });
+
+describe('startup wait holds through a slow recheck on another page (#288 review B)', () => {
+  it('keeps the waiting line, not a loader, while a recheck of the runtime 503 is in flight', async () => {
+    // The apply unit runs: the runtime is starting after Apply, so its 503 is a wait. Each recheck is slow.
+    let reads = 0;
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    renderProviders({
+      'GET /api/v1/status': () => json({
+        ...STATUS,
+        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+      }),
+      'GET /api/v1/providers': async () => {
+        reads += 1;
+        if (reads > 1) {
+          // A slow recheck: the request is in flight while the test looks at the screen.
+          await slow;
+        }
+        return apiError(503, 'runtime_unavailable');
+      },
+    });
+    expect(await screen.findByText(/The AI runtime is starting after Apply/, {}, { timeout: 5000 })).toBeTruthy();
+    // Wait for the recheck to start (the interval fires every LIVE_POLL_MS): the second read is now in flight.
+    await waitFor(() => expect(reads).toBeGreaterThan(1), { timeout: 8000 });
+    expect(screen.getByText(/The AI runtime is starting after Apply/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    release();
+  }, 20000);
+});
+
+describe('a held startup error never flashes as an alert at recovery (#288 review B)', () => {
+  it('after the runtime answers, the list shows and no alert appears from the held error', async () => {
+    let online = false;
+    renderProviders({
+      'GET /api/v1/status': () => json({
+        ...STATUS,
+        apply: { record: { status: 'applying', message: 'applying', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+      }),
+      'GET /api/v1/providers': () => (online ? json({ providers: [GROQ] }) : apiError(503, 'runtime_unavailable')),
+    });
+    expect(await screen.findByText(/The AI runtime is starting after Apply/, {}, { timeout: 5000 })).toBeTruthy();
+    online = true;
+    // The next recheck answers: the list appears, and at no point is the held error shown as a red alert.
+    expect(await screen.findByRole('group', { name: 'Providers' }, { timeout: 8000 })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/The AI runtime is starting after Apply/)).toBeNull();
+  }, 20000);
+});

@@ -767,7 +767,6 @@ def status(install_root: Path, now: float | None = None, probe_deadline: float |
         'web': {'unit': _unit_summary(unit_state(UNIT_WEB))},
         'drain': {'requested': (install_root / 'state' / 'drain.request').exists()},
         'pending': pending,
-        # A failed apply records its raw failure text, so the record is redacted at this read boundary.
         'apply': {'record': apply_record, 'unit': _unit_summary(units['apply']),
                   'wait': _apply_wait(apply_record, now)},
         'projects': summary,
