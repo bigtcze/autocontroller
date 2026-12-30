@@ -16,7 +16,7 @@ import threading
 import unittest
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import managed_runtime  # noqa: E402
-import native_agents  # noqa: E402
+import agent_roles  # noqa: E402
 import controller_db as cdb
 from pathlib import Path
 from unittest import mock
@@ -471,7 +471,7 @@ class NativeRoleDispatchTests(unittest.TestCase):
             store.close()
 
     def test_unassigned_roles_pause_paid_work_with_a_reason_and_one_notice(self):
-        self.assign(native_agents.ROLES[:4])  # explorer has no model
+        self.assign(agent_roles.ROLES[:4])  # explorer has no model
         reason = self.worker.state.roles_unassigned_reason()
         self.assertEqual(reason, "native roles without a model: explorer")
         message = self.notices()["roles-unassigned"]["message"]
@@ -539,20 +539,20 @@ class NativeRoleDispatchTests(unittest.TestCase):
         self.assertIsNotNone(self.worker.state.roles_unassigned_reason())
         # Paused: no retry is counted, so no backoff entry exists to wait out.
         self.assertEqual(self.worker.state.retry_map(), {}, "the pause counts no retry")
-        self.assign(native_agents.ROLES)
+        self.assign(agent_roles.ROLES)
         self.assertIsNone(self.worker.state.roles_unassigned_reason())
         self.assertFalse(self.worker.execution.wrapper_failed(), "a fully assigned project is not deferred by roles")
         self.assertTrue(self.worker.state.project_retry_due("issue:12"), "no backoff holds the run after assignment")
 
     def test_an_unreadable_managed_config_pauses_paid_work_and_names_the_cause(self):
-        self.assign(native_agents.ROLES)
+        self.assign(agent_roles.ROLES)
         self.managed.write_text("{not json", encoding="utf-8")
         reason = self.worker.state.roles_unassigned_reason()
         self.assertIsNotNone(reason)
         self.assertIn("native roles cannot be checked", reason)
 
     def test_a_schema_one_database_pauses_paid_work(self):
-        self.assign(native_agents.ROLES)
+        self.assign(agent_roles.ROLES)
         conn = sqlite3.connect(self.state / storage.DB_NAME)
         try:
             conn.execute("DROP TABLE role_models")

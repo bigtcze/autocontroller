@@ -1,83 +1,97 @@
-"""Derived native-agent definitions and the effective-agent verifier (issue #118). Offline: no server."""
+"""The controller's agent-role contract (issue #346): role names, the expected live resolution, and the verifier.
+
+The five roles are defined by oh-my-opencode-slim (OMO), not by the controller. These tests prove the controller
+checks what OMO resolves (mode, the stored model and variant, the controller's append text) and never defines a role.
+Offline: no server.
+"""
 import copy
 import unittest
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
-import native_agents as na
+import agent_roles as ar
 
 LOCATION = '?location[directory]=%2Fexample%2Frepo'
 
 
 def expected_for(role_models=None):
-    return na.derived_agents(role_models or {})
+    return ar.expected_roles(role_models or {})
 
 
 def payload_of(expected, role):
-    """What the server reports for a role that matches its derived definition."""
+    """What the server reports for a role that matches its expected resolution."""
     want = expected[role]
     provider, _, model_id = (want.get('model') or 'fixture/fixture').partition('/')
-    return {'id': role, 'mode': want['mode'], 'system': want['prompt'],
+    return {'id': role, 'mode': want['mode'], 'system': 'OMO default prompt\n' + want['append'],
             'model': {'providerID': provider, 'id': model_id, 'variant': want.get('variant')}}
 
 
-class DerivedAgentsTests(unittest.TestCase):
-    def test_unset_roles_have_no_model_or_variant_keys(self):
-        agents = expected_for()
-        for role in na.ROLES:
-            self.assertNotIn('model', agents[role])
-            self.assertNotIn('variant', agents[role])
+class ExpectedRolesTests(unittest.TestCase):
+    def test_unset_roles_expect_no_model_or_variant(self):
+        expected = expected_for()
+        for role in ar.ROLES:
+            self.assertNotIn('model', expected[role])
+            self.assertNotIn('variant', expected[role])
 
     def test_database_rows_set_model_and_variant_only_for_their_role(self):
-        agents = expected_for({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'},
-                               'fixer': {'model': 'openai/gpt-5-mini', 'variant': None}})
-        self.assertEqual({k: agents['oracle'][k] for k in ('model', 'variant')},
+        expected = expected_for({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'},
+                                 'fixer': {'model': 'openai/gpt-5-mini', 'variant': None}})
+        self.assertEqual({k: expected['oracle'][k] for k in ('model', 'variant')},
                          {'model': 'openai/gpt-5', 'variant': 'high'})
-        self.assertEqual(agents['fixer']['model'], 'openai/gpt-5-mini')
-        self.assertNotIn('variant', agents['fixer'])
-        self.assertNotIn('model', agents['explorer'])
+        # A model with no variant expects no variant, so an inherited variant is a mismatch, not silently accepted.
+        self.assertEqual(expected['fixer']['model'], 'openai/gpt-5-mini')
+        self.assertIsNone(expected['fixer']['variant'])
+        self.assertNotIn('model', expected['explorer'])
 
-    def test_builtins_that_compete_with_the_roles_are_disabled(self):
-        agents = expected_for()
-        for name in ('build', 'general', 'explore', 'plan'):
-            self.assertEqual(agents[name], {'disable': True})
-
-    def test_orchestrator_may_delegate_only_to_the_four_roles(self):
-        perm = expected_for()['orchestrator']['permission']
-        self.assertEqual(perm['subagent'], {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow',
-                                            'designer': 'allow', 'explorer': 'allow'})
-
-    def test_subagents_cannot_spawn_subagents(self):
-        agents = expected_for()
+    def test_each_role_has_its_oms_mode(self):
+        expected = expected_for()
+        self.assertEqual(expected['orchestrator']['mode'], 'primary')
         for role in ('fixer', 'oracle', 'designer', 'explorer'):
-            self.assertEqual(agents[role]['permission']['subagent'], 'deny', role)
-            self.assertEqual(agents[role]['mode'], 'subagent', role)
+            self.assertEqual(expected[role]['mode'], 'subagent', role)
 
-    def test_oracle_and_explorer_are_read_only(self):
-        agents = expected_for()
-        for role in ('oracle', 'explorer'):
-            for tool in ('edit', 'write', 'patch'):
-                self.assertEqual(agents[role]['permission'][tool], 'deny', f'{role}.{tool}')
+    def test_the_controller_has_no_role_prompt_or_permission_definitions(self):
+        # Issue #346: OMO owns the prompts and permissions. The module keeps only the append texts, never a prompt table.
+        self.assertFalse(hasattr(ar, 'PROMPTS'))
+        self.assertFalse(hasattr(ar, 'PERMISSIONS'))
+        self.assertFalse(hasattr(ar, 'derived_agents'))
 
-    def test_every_role_prompt_points_at_the_repository_agents_file(self):
-        for role in na.ROLES:
-            self.assertIn('AGENTS.md', na.PROMPTS[role], role)
+    def test_every_append_text_points_at_the_repository_agents_file(self):
+        for role in ar.ROLES:
+            self.assertIn('AGENTS.md', ar.APPEND_PROMPTS[role], role)
 
-    def test_every_role_prompt_states_that_a_background_shell_timeout_is_ignored(self):
-        # Issue #314: the controller plugin drops a background `timeout`; every role's prompt says so (AGENTS_RULE).
-        for role in na.ROLES:
-            self.assertIn('`timeout` on a `background: true` shell command is ignored', na.PROMPTS[role], role)
+    def test_every_append_text_states_that_a_background_shell_timeout_is_ignored(self):
+        # Issue #314: the controller plugin drops a background `timeout`; every role's append says so (AGENTS_RULE).
+        for role in ar.ROLES:
+            self.assertIn('`timeout` on a `background: true` shell command is ignored', ar.APPEND_PROMPTS[role], role)
 
-    def test_invalid_stored_values_are_refused_when_derived(self):
+    def test_the_oracle_append_carries_the_outcome_contract_verbatim(self):
+        self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['oracle'])
+        self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['orchestrator'])
+
+    def test_invalid_stored_values_are_refused(self):
         with self.assertRaises(ValueError):
             expected_for({'fixer': {'model': 'no-slash', 'variant': None}})
         with self.assertRaises(ValueError):
             expected_for({'fixer': {'model': 'a/b', 'variant': 'bad variant'}})
 
 
+class UnassignedRolesTests(unittest.TestCase):
+    def test_a_managed_default_model_leaves_no_role_unassigned(self):
+        self.assertEqual(ar.unassigned_roles({}, {'model': 'example-provider/default'}), [])
+
+    def test_no_default_and_no_rows_leaves_every_role_unassigned(self):
+        self.assertEqual(ar.unassigned_roles({}, {}), list(ar.ROLES))
+        self.assertEqual(ar.unassigned_roles({}, {'model': '  '}), list(ar.ROLES))
+        self.assertEqual(ar.unassigned_roles({}, {'model': 3}), list(ar.ROLES))
+
+    def test_only_roles_with_a_model_row_are_assigned(self):
+        rows = {'orchestrator': {'model': 'a/b'}, 'fixer': {'model': None}}
+        self.assertEqual(ar.unassigned_roles(rows, {}), [r for r in ar.ROLES if r != 'orchestrator'])
+
+
 class VerifierTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_for({'oracle': {'model': 'fixture/fixture-alt', 'variant': 'high'}})
-        self.live = {role: payload_of(self.expected, role) for role in na.ROLES}
+        self.live = {role: payload_of(self.expected, role) for role in ar.ROLES}
         self.sleeps = []
 
     def verify(self, read):
@@ -88,14 +102,12 @@ class VerifierTests(unittest.TestCase):
             self.sleeps.append(seconds)
             now[0] += seconds
 
-        return na.verify_agents(read, LOCATION, self.expected, sleep=sleep, clock=lambda: now[0])
+        return ar.verify_agents(read, LOCATION, self.expected, sleep=sleep, clock=lambda: now[0])
 
     def reader(self, live, calls=None):
         def read(path):
             if calls is not None:
                 calls.append(path)
-            if path == f'/api/agent{LOCATION}':
-                return []
             role = path.split('/')[3].split('?')[0]
             return live.get(role)
         return read
@@ -104,12 +116,12 @@ class VerifierTests(unittest.TestCase):
         calls = []
         self.assertEqual(self.verify(self.reader(self.live, calls)), [])
         self.assertEqual(self.sleeps, [], 'a matching server is never polled')
-        self.assertEqual(len(calls), len(na.ROLES))
+        self.assertEqual(len(calls), len(ar.ROLES))
         self.assertTrue(all(LOCATION in c for c in calls), 'every read targets the explicit location')
 
     def test_a_cold_404_is_polled_every_half_second_until_it_matches(self):
         calls = []
-        cold = {'fixer': 3}  # three cold answers, then the role loads
+        cold = {'fixer': 3}
 
         def read(path):
             calls.append(path)
@@ -120,7 +132,7 @@ class VerifierTests(unittest.TestCase):
             return self.live.get(role)
 
         self.assertEqual(self.verify(read), [])
-        self.assertEqual(self.sleeps, [na.READY_POLL_SECONDS] * 3)
+        self.assertEqual(self.sleeps, [ar.READY_POLL_SECONDS] * 3)
         self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/fixer')), 4)
 
     def test_a_cold_404_that_never_loads_fails_closed_at_the_ten_second_deadline(self):
@@ -129,8 +141,8 @@ class VerifierTests(unittest.TestCase):
         calls = []
         problems = self.verify(self.reader(live, calls))
         self.assertEqual(problems, ['explorer: not resolved on the server'])
-        self.assertEqual(na.READY_DEADLINE_SECONDS, 10.0)
-        self.assertLessEqual(sum(self.sleeps), na.READY_DEADLINE_SECONDS, 'never sleeps past the shared deadline')
+        self.assertEqual(ar.READY_DEADLINE_SECONDS, 10.0)
+        self.assertLessEqual(sum(self.sleeps), ar.READY_DEADLINE_SECONDS, 'never sleeps past the shared deadline')
         self.assertGreater(sum(1 for c in calls if c.startswith('/api/agent/explorer')), 2, 'polled, not single-read')
 
     def test_a_present_wrong_value_is_reported_at_once_and_never_polled(self):
@@ -144,19 +156,23 @@ class VerifierTests(unittest.TestCase):
     def test_a_wrong_model_is_reported(self):
         live = copy.deepcopy(self.live)
         live['oracle']['model']['id'] = 'other'
-        problems = self.verify(self.reader(live))
-        self.assertIn('oracle: model fixture/other != fixture/fixture-alt', problems)
+        self.assertIn('oracle: model fixture/other != fixture/fixture-alt', self.verify(self.reader(live)))
 
-    def test_a_wrong_mode_or_prompt_is_reported(self):
+    def test_a_role_resolved_from_another_plugin_without_the_append_is_reported(self):
+        # The controller's append text is the proof that OMO loaded this role with the controller's rules.
+        live = copy.deepcopy(self.live)
+        live['designer']['system'] = 'something else'
+        self.assertEqual(self.verify(self.reader(live)),
+                         ['designer: the controller append text is not in the effective system prompt'])
+
+    def test_a_wrong_mode_is_reported(self):
         live = copy.deepcopy(self.live)
         live['orchestrator']['mode'] = 'subagent'
-        live['designer']['system'] = 'something else'
         problems = self.verify(self.reader(live))
         self.assertTrue(any(p.startswith('orchestrator: mode') for p in problems), problems)
-        self.assertIn('designer: system prompt differs from the derived definition', problems)
 
     def test_role_mismatches_are_empty_for_a_matching_payload(self):
-        self.assertEqual(na.role_mismatches('oracle', self.live['oracle'], self.expected['oracle']), [])
+        self.assertEqual(ar.role_mismatches('oracle', self.live['oracle'], self.expected['oracle']), [])
 
 
 if __name__ == '__main__':

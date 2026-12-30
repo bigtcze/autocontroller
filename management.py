@@ -4207,11 +4207,11 @@ def mcp_test(install_root: Path, name: str) -> dict:
 
 def roles_list(install_root: Path) -> dict:
     """Every native role with its stored model/variant, or None for the runtime default. Read-only."""
-    import native_agents
+    import agent_roles
     import storage
     rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
     out = {}
-    for role in native_agents.ROLES:
+    for role in agent_roles.ROLES:
         row = rows.get(role)
         out[role] = None if row is None else {'model': row['model'], 'variant': row['variant']}
     return {'roles': out, 'restart_hint': 'systemctl --user restart autocontroller-runtime.service'}
@@ -4701,13 +4701,13 @@ def _onboarding_agents_gate(install_root: Path) -> None:
     An unset role falls back to the managed config's top-level `model` (RUNTIME.md). With neither, a role has no model,
     and onboarding (which restarts the runtime and then the controller) must not start autonomous work. Reads only.
     """
-    import native_agents
+    import agent_roles
     import storage
     rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
     _raw, doc = _read_managed(install_root)
     if isinstance(doc.get('model'), str) and doc['model'].strip():
         return
-    unassigned = native_agents.unassigned_roles(rows, doc)
+    unassigned = agent_roles.unassigned_roles(rows, doc)
     if unassigned:
         raise LifecycleRefusal(
             f'AI agents are not assigned: no model for {", ".join(unassigned)}. Assign each of these roles in the '

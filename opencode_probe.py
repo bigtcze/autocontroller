@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_quota import DEFAULT_VARIANT, QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
-from native_agents import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
+from agent_roles import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
 
 # A failed-execution error type is echoed into the diagnostic only when it is a plain token; anything else
 # (including message text) is replaced by a fixed reason.

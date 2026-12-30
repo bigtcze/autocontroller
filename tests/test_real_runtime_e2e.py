@@ -35,7 +35,7 @@ import controller_worker  # noqa: E402
 import management as mgmt
 import memory
 import managed_runtime
-import native_agents
+import agent_roles
 import storage
 
 LOCK = rr.mr.load_lock(rr.ROOT)
@@ -299,11 +299,11 @@ def _location_reader(rt):
 def verify_roles(rt):
     """Mismatches between the live server's five roles (at the explicit project location) and the DB-derived
     definitions. Uses the same verifier the controller uses, reading through the production launcher."""
-    import native_agents
+    import agent_roles
     import storage
-    expected = native_agents.derived_agents(storage.read_role_models(rt.base / 'controller.db'))
+    expected = agent_roles.expected_roles(storage.read_role_models(rt.base / 'controller.db'))
     read, query = _location_reader(rt)
-    return native_agents.verify_agents(read, query, expected)
+    return agent_roles.verify_agents(read, query, expected)
 
 
 def verify_roles_payload(rt):
@@ -499,7 +499,7 @@ class ResumeTests(_Base):
         store = storage.Store(self.rt.base / storage.DB_NAME)
         try:
             with store.write() as tx:
-                for role in native_agents.ROLES:
+                for role in agent_roles.ROLES:
                     tx.set_role_model(role, 'fixture/fixture', None)  # the operator's `roles set`
         finally:
             store.close()
@@ -516,7 +516,7 @@ class ResumeTests(_Base):
 
     def test_one_unassigned_non_orchestrator_role_refuses_the_run(self):
         # All five roles count: the orchestrator delegates, so a fixer with no model blocks the whole run.
-        self.rt.set_roles({role: ('fixture/fixture', None) for role in native_agents.ROLES if role != 'fixer'})
+        self.rt.set_roles({role: ('fixture/fixture', None) for role in agent_roles.ROLES if role != 'fixer'})
         config = self.rt.state / 'config' / 'opencode.json'
         doc = json.loads(config.read_text(encoding='utf-8'))
         doc.pop('model', None)  # set_roles writes rows only; the fixture's default model would cover fixer
@@ -1945,7 +1945,7 @@ class RequiredModelsRealRuntimeTests(unittest.TestCase):
         store = storage.Store(db)
         try:
             with store.write() as tx:
-                for role in native_agents.ROLES:
+                for role in agent_roles.ROLES:
                     tx.set_role_model(role, 'fixture/fixture', 'low')
                 # A role the walked root does not run on: only its row names fixture-alt, so dropping the role rows fails.
                 tx.set_role_model('fixer', 'fixture/fixture-alt', 'high')

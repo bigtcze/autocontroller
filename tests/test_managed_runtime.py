@@ -89,6 +89,11 @@ def _tree_entry(name, version, archive, installed):
     }
 
 
+def generated_omo(state):
+    """The OMO config managed_env generated for this state dir (issue #346): the file OMO itself reads."""
+    return json.loads((state / 'config' / 'oh-my-opencode-slim.json').read_text(encoding='utf-8'))
+
+
 def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, written=None, lock_edit=None):
     """A checkout-like root with a test lock whose digests match the fake archives.
 
@@ -449,7 +454,9 @@ class ManagedEnvTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name)
-        self.root, _ = make_root(self.base)
+        self.root, archives = make_root(self.base)
+        # managed_env loads the installed oh-my-opencode-slim tree (issue #346), so the pinned trees are installed first.
+        mr.install(self.root, archives, components=('jsonc-parser', 'oh-my-opencode-slim'), download=_no_download)
         self.state = self.base / 'state'
         patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
         patcher.start()
@@ -593,7 +600,9 @@ class ManagedEnvTests(unittest.TestCase):
         config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
         self.assertEqual({k: v for k, v in config.items() if k not in ('agent', 'agents', 'mcp')},
                          {'update': 'disable', 'share': 'disabled', 'shell': str(self.root / 'managed-runtime-shell'),
-                          'plugins': [str(self.root / 'opencode-plugin' / 'background-shell')]})
+                          # Exactly two plugins: the controller's background shell and the installed OMO tree (issue #346).
+                          'plugins': [str(self.root / 'opencode-plugin' / 'background-shell'),
+                                      str(mr.installed('oh-my-opencode-slim', self.root))]})
         # The decision and probe agents are both in the one merged `agents` block, each from its single source.
         import opencode_probe
         import release_policy
@@ -604,8 +613,8 @@ class ManagedEnvTests(unittest.TestCase):
                                                       'command': [mr.sys.executable, str(self.root / 'ast_grep_tools.py')]},
                                          'task': {'type': 'local', 'codemode': False,
                                                   'command': [mr.sys.executable, str(self.root / 'task_tools.py')]}})
-        self.assertEqual(set(config['agent']), {'orchestrator', 'fixer', 'oracle', 'designer', 'explorer',
-                                                'build', 'general', 'explore', 'plan'})
+        # The five roles come from oh-my-opencode-slim: the inline config names only the builtins it disables.
+        self.assertEqual(set(config['agent']), {'build', 'general', 'explore', 'plan'})
 
     def test_derived_agents_use_the_database_rows_and_fall_back_to_the_default_model(self):
         db = self.base / 'controller.db'
@@ -615,19 +624,17 @@ class ManagedEnvTests(unittest.TestCase):
         with store.write() as tx:
             tx.set_role_model('oracle', 'openai/gpt-5', 'high')
         env = mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
-        agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
-        self.assertEqual({k: agents['oracle'][k] for k in ('model', 'variant')},
-                         {'model': 'openai/gpt-5', 'variant': 'high'})
-        self.assertNotIn('model', agents['fixer'], 'an unset role keeps the managed default model')
-        self.assertNotIn('variant', agents['fixer'])
+        agents = generated_omo(self.state)['agents']
+        self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high'})
+        self.assertNotIn('fixer', agents, 'an unset role has no entry: OMO and the managed default decide')
+        self.assertNotIn('agent', json.loads(env['OPENCODE_CONFIG_CONTENT']).get('agent', {}).get('fixer', {}))
 
     def test_roles_digest_describes_the_rows_the_server_is_configured_from(self):
         # NB7: the server's agents and the digest the web service compares both come from ONE set of rows. A row
         # changed in the database after the read must not appear in the digest of a server started before it.
         rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
-        env = mr.managed_env({}, self.root, role_rows=rows)
-        agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
-        self.assertEqual(agents['oracle']['model'], 'openai/gpt-5')
+        mr.managed_env({}, self.root, role_rows=rows)
+        self.assertEqual(generated_omo(self.state)['agents']['oracle']['model'], 'openai/gpt-5')
         digest = mr.roles_digest(rows)
         self.assertEqual(digest, mr.roles_digest(dict(rows)))
         changed = {'oracle': {'model': 'openai/gpt-6', 'variant': 'high'}}
@@ -710,9 +717,9 @@ class ManagedEnvTests(unittest.TestCase):
         with self.assertRaises(mr.ManagedRuntimeError):
             mr.managed_env({'AUTOCONTROLLER_DB': 'relative/controller.db'}, self.root)
         missing = self.base / 'missing' / 'controller.db'
-        env = mr.managed_env({'AUTOCONTROLLER_DB': str(missing)}, self.root)
+        mr.managed_env({'AUTOCONTROLLER_DB': str(missing)}, self.root)
         self.assertFalse(missing.exists())
-        self.assertNotIn('model', json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']['fixer'])
+        self.assertNotIn('fixer', generated_omo(self.state).get('agents', {}))
 
     def test_refuses_operator_agent_overrides_for_native_role_ids(self):
         config = self.state / 'config'
@@ -721,7 +728,7 @@ class ManagedEnvTests(unittest.TestCase):
                      '{"agent": {"custom": {}}, "agents": {"explorer": {}}}'):
             with self.subTest(body=body):
                 (config / 'opencode.json').write_text(body, encoding='utf-8')
-                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'native roles'):
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'agent roles'):
                     mr.managed_env({}, self.root)
         (config / 'opencode.json').write_text('{"agent": {"custom": {}}}', encoding='utf-8')
         mr.managed_env({}, self.root)

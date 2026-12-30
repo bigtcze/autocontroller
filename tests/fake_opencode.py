@@ -10,10 +10,10 @@ import os
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the checkout's native_agents definitions
-import native_agents  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # the checkout's role contract (agent_roles)
+import agent_roles  # noqa: E402
 
-ROLES = native_agents.ROLES
+ROLES = agent_roles.ROLES
 # The pinned runtime version (runtime.lock.json), so the read-only preflight accepts this stand-in.
 VERSION = '2.5.1'
 
@@ -35,8 +35,10 @@ def main(argv):
             return 0
         if path.startswith('/api/agent/') and path.rsplit('/', 1)[1] in ROLES:
             role = path.rsplit('/', 1)[1]
-            want = native_agents.derived_agents({})[role]  # the same definitions the controller verifies against
-            print(json.dumps({'data': {'mode': want['mode'], 'system': want['prompt'], 'model': {}}}))
+            want = agent_roles.expected_roles({})[role]  # what the controller verifies against
+            # A stand-in OMO role: OMO's own prompt plus the controller's append text, which is how the verifier proves it.
+            system = 'OMO default prompt\n' + want['append']
+            print(json.dumps({'data': {'mode': want['mode'], 'system': system, 'model': {}}}))
             return 0
     if argv[:1] == ['run']:
         sys.stderr.write('fake opencode: model sessions are refused in onboarding tests\n')

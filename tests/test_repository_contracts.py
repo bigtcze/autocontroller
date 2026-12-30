@@ -904,10 +904,10 @@ class LifecycleModuleContractTests(unittest.TestCase):
                 else:
                     continue
                 self.assertNotIn('lifecycle', names, f'{name} imports the facade')
-            # The eager imports are at module level. The lazy ones (state_copy, native_agents,
+            # The eager imports are at module level. The lazy ones (state_copy, agent_roles,
             # management, memory, managed_runtime: each loads a module that imports lifecycle or is costly) are the only
             # nested imports allowed, and only by their exact module name.
-            lazy_allowed = {'state_copy', 'native_agents', 'management', 'memory', 'managed_runtime'}
+            lazy_allowed = {'state_copy', 'agent_roles', 'management', 'memory', 'managed_runtime'}
             nested = [node for node in ast.walk(tree)
                       if isinstance(node, (ast.Import, ast.ImportFrom)) and node not in tree.body]
             for node in nested:

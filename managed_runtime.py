@@ -59,6 +59,8 @@ ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
 ENV_DB = 'AUTOCONTROLLER_DB'
 TASK_TOOLS_NAME = 'task_tools.py'
 AST_GREP_TOOLS_NAME = 'ast_grep_tools.py'
+# The pinned oh-my-opencode-slim tree: the plugin that defines the five agent roles (issue #346).
+OMO_COMPONENT = 'oh-my-opencode-slim'
 # MCP server names the managed config owns. An operator entry under any of them is refused (single source).
 MANAGED_MCP_NAMES = frozenset({'task', 'ast_grep'})
 # Remote MCP servers written into a new managed config (issue #123; gh_grep is issue #141). Remote servers run no local
@@ -771,10 +773,10 @@ def check_config_doc(doc, name: str) -> None:
             _fail(f'managed runtime refuses plugins ({key} in {name}): no floating npm plugins')
     for key in ('agent', 'agents'):
         table = doc.get(key)
-        clash = sorted(set(table) & set(_native_agents().ROLES)) if isinstance(table, dict) else []
+        clash = sorted(set(table) & set(_agent_roles().ROLES)) if isinstance(table, dict) else []
         if clash:
-            _fail(f'managed runtime refuses {key} entries for native roles in {name}: '
-                  f'{", ".join(clash)} (the managed definitions are authoritative)')
+            _fail(f'managed runtime refuses {key} entries for agent roles in {name}: '
+                  f'{", ".join(clash)} (oh-my-opencode-slim defines them; set models in the roles page)')
     mcp = doc.get('mcp')
     if isinstance(mcp, dict):
         servers = mcp.get('servers') if isinstance(mcp.get('servers'), dict) else {}
@@ -791,7 +793,7 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
     """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
 
     role_rows: the role rows the caller already read (serve passes the same rows it digests for roles_sha256).
-    None reads them from the controller database.
+    None reads them from the controller database. They are written into the generated OMO config (omo_config.py).
 
     The server environment is an allow-list (SERVER_ENV_ALLOW). Every other caller variable is dropped
     from the server. Credentials (is_credential_env) are dropped from tool commands too and are never
@@ -815,16 +817,26 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         _write_tool_env(base, originals, [name for name in RESTORED_ENV if name not in base_env])
     config_dir = base / 'config'
     _check_config(config_dir)
+    rows = role_rows if role_rows is not None else _role_models(base_env, root)
+    # OMO's generated config and append files (issue #346): the operator settings, the role rows and the controller's
+    # enforcement. Written at every start, so a hand edit of the managed config dir cannot survive.
+    omo = _omo_config()
+    try:
+        omo.write(config_dir, rows, omo.read_operator(base))
+    except omo.OperatorSettingsError as exc:
+        _fail(f'operator settings refused: {exc}')
     inline = {
         'update': 'disable',
         'share': 'disabled',
         'shell': str(Path(root) / SHELL_NAME),
-        'agent': _native_agents().derived_agents(role_rows if role_rows is not None else _role_models(base_env, root)),
+        # The five roles are defined by oh-my-opencode-slim, not here. Only OpenCode's own builtins that compete with
+        # them are disabled (build/plan, general/explore), so `subagent` to them is rejected.
+        'agent': {name: {'disable': True} for name in ('build', 'general', 'explore', 'plan')},
         # Controller-owned hidden agents (release decision, quota probe), each single-sourced in its module.
         'agents': _controller_agents(),
-        # The controller-owned background-shell plugin (issue #314): a local directory under this install root, loaded
-        # by its exact absolute path. A background shell `timeout` would otherwise kill long-running commands.
-        'plugins': [_controller_plugin(root)],
+        # The controller-owned background-shell plugin (issue #314) and the exact installed OMO tree (issue #346): two
+        # local directories under this install root, loaded by their exact absolute paths. Nothing else is loaded.
+        'plugins': [_controller_plugin(root), str(installed(OMO_COMPONENT, root))],
         # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
         'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
                          'codemode': False},
@@ -845,18 +857,23 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         'OPENCODE_DISABLE_CLAUDE_CODE': '1',
         # The pinned binary's embedded model catalog only: no floating models.dev metadata at runtime.
         'OPENCODE_DISABLE_MODELS_FETCH': '1',
-        # Project config (opencode.json, .opencode/agent, project plugins) must not override the native roles
-        # or load repository code into the server. The role prompts tell agents to read AGENTS.md themselves.
+        # Project config (opencode.json, .opencode/agent, project plugins) must not override the roles or load
+        # repository code into the server. The role append texts tell agents to read AGENTS.md themselves.
         'OPENCODE_DISABLE_PROJECT_CONFIG': '1',
         'OPENCODE_CONFIG_CONTENT': json.dumps(inline, sort_keys=True),
     })
     return env
 
 
-def _native_agents():
-    """native_agents and storage are imported lazily: `runtime install` runs from older trees that lack them."""
-    import native_agents
-    return native_agents
+def _agent_roles():
+    """agent_roles and omo_config are imported lazily: `runtime install` runs from older trees that lack them."""
+    import agent_roles
+    return agent_roles
+
+
+def _omo_config():
+    import omo_config
+    return omo_config
 
 
 def _controller_plugin(root: Path) -> str:

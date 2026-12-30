@@ -17,7 +17,7 @@ import controller_db as cdb  # noqa: E402
 import controller_quota  # noqa: E402
 import opencode_probe  # noqa: E402
 import managed_runtime  # noqa: E402
-import native_agents  # noqa: E402
+import agent_roles  # noqa: E402
 import storage  # noqa: E402
 from opencode_probe import ProbeAdapter  # noqa: E402
 
@@ -131,7 +131,7 @@ class RequiredModelsTests(unittest.TestCase):
         store = storage.Store(self.db)
         try:
             with store.write() as tx:
-                for role in native_agents.ROLES:
+                for role in agent_roles.ROLES:
                     tx.set_role_model(role, model, variant)
         finally:
             store.close()

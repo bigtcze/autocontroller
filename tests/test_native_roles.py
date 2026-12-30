@@ -9,7 +9,7 @@ from unittest import mock
 import isolation  # noqa: E402, F401  (test isolation, issue #303; must precede the controller load below)
 spec=importlib.util.spec_from_file_location('native_controller',str(Path(__file__).resolve().parents[1]/'autonomy-controller.py'))
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
-import native_agents  # noqa: E402
+import agent_roles  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_config  # noqa: E402
 import controller_protocol  # noqa: E402
@@ -131,19 +131,19 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertIn('existing approve of that exact tree stays valid', p)
 
     def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
-        # One source (native_agents.ORACLE_OUTCOME_CONTRACT): the oracle, the orchestrator delegation rule and the
+        # One source (agent_roles.ORACLE_OUTCOME_CONTRACT): the oracle and the orchestrator append texts and the
         # final-review brief carry it verbatim, and no alternate verdict format is written anywhere.
-        na = native_agents
+        na = agent_roles
         contract = na.ORACLE_OUTCOME_CONTRACT
-        self.assertIn(contract, na.PROMPTS['oracle'])
-        self.assertIn(contract, na.PROMPTS['orchestrator'])
+        self.assertIn(contract, na.APPEND_PROMPTS['oracle'])
+        self.assertIn(contract, na.APPEND_PROMPTS['orchestrator'])
         self.assertIn(contract, self.prompt())
         self.assertIn('ORACLE_REVIEW_OUTCOME: approve tree=<T>', contract)
         self.assertIn('ORACLE_REVIEW_OUTCOME: changes tree=<T>', contract)
         self.assertIn('HEAD^{tree}', contract)
         self.assertIn('never a commit SHA', contract)
         self.assertIn('overrides any other verdict format', contract)
-        for text in (na.PROMPTS['oracle'], na.PROMPTS['orchestrator'], self.prompt()):
+        for text in (na.APPEND_PROMPTS['oracle'], na.APPEND_PROMPTS['orchestrator'], self.prompt()):
             with self.subTest(text=text[:40]):
                 self.assertNotRegex(text, r'VERDICT\s*[:=]|APPROVE\b')
 
@@ -286,13 +286,13 @@ class OpencodeExecutableRule(unittest.TestCase):
 
 
 class UnassignedRolesRule(unittest.TestCase):
-    """#127 slice 2 step 3: the one rule the onboarding gate and `status` share (native_agents.unassigned_roles)."""
+    """#127 slice 2 step 3: the one rule the onboarding gate and `status` share (agent_roles.unassigned_roles)."""
 
     ROWS_ALL = {role: {'model': 'example-provider/m', 'variant': None} for role in ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')}
 
     def setUp(self):
-        import native_agents
-        self.na = native_agents
+        import agent_roles
+        self.na = agent_roles
 
     def test_a_non_empty_default_model_covers_every_role(self):
         self.assertEqual(self.na.unassigned_roles({}, {'model': 'example-provider/default'}), [])

@@ -284,7 +284,7 @@ class OmoImportTests(unittest.TestCase):
         # Issue #118, B1, offline: the restart request is made on the production path, and the managed runtime's
         # config derivation from the database matches the imported role afterwards. No live server is started.
         import managed_runtime as mr
-        import native_agents
+        import agent_roles
         self.write_omo(preset_doc("main", {"oracle": {"model": "example-provider/big", "variant": "high"}}))
         db = self.state / storage.DB_NAME
         schema_one_database(db)
@@ -300,8 +300,8 @@ class OmoImportTests(unittest.TestCase):
         store.close()
         self.assertEqual(calls, [["systemctl", "--user", "restart", "--no-block", "autocontroller-runtime.service"]])
         served = mr._role_models({"AUTOCONTROLLER_DB": str(db)}, self.root)
-        self.assertEqual(native_agents.derived_agents(served)["oracle"]["model"], "example-provider/big")
-        self.assertEqual(native_agents.derived_agents(served)["oracle"]["variant"], "high")
+        self.assertEqual(agent_roles.expected_roles(served)["oracle"]["model"], "example-provider/big")
+        self.assertEqual(agent_roles.expected_roles(served)["oracle"]["variant"], "high")
 
     def test_a_retire_failure_after_the_committed_import_still_queues_the_restart(self):
         self.real_restart()

@@ -35,11 +35,11 @@ if args[:1]==['api']:
     # The native-agent gate reads the five roles before any guarded run: answer the derived definitions.
     role=path.split('?')[0].rsplit('/',1)[-1]
     if path.startswith('/api/agent/') and role in ('orchestrator','fixer','oracle','designer','explorer'):
-        import native_agents,storage,os
-        want=native_agents.derived_agents(storage.read_role_models(os.environ['AUTONOMY_CONTROLLER_DB']))[role]
+        import agent_roles,storage,os
+        want=agent_roles.expected_roles(storage.read_role_models(os.environ['AUTONOMY_CONTROLLER_DB']))[role]
         m=want.get('model')
         model={} if m is None else {'providerID':m.partition('/')[0],'id':m.partition('/')[2],'variant':want.get('variant')}
-        data={'mode':want['mode'],'system':want['prompt'],'model':model}
+        data={'mode':want['mode'],'system':'OMO default prompt\\n'+want['append'],'model':model}
     if data is None:
         print('not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'data':data}));sys.exit(0)

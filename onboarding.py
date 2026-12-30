@@ -19,7 +19,7 @@ import controller_standard
 from bootstrap_policy import VERSION
 import release_policy as releases
 import lifecycle
-import native_agents
+import agent_roles
 import storage
 
 ROOT = Path(__file__).resolve().parent
@@ -167,8 +167,8 @@ def runtime_preflight(binary, directory=None, *, info=None):
     # The five live definitions at the project location must match the database-derived ones. Any mismatch,
     # missing role or unreachable server fails closed; nothing is started and no model is called.
     query='?location[directory]='+urllib.parse.quote(str(directory),safe='')
-    expected=native_agents.derived_agents(storage.read_role_models(ROOT/'state'/storage.DB_NAME))
-    problems=native_agents.verify_agents(lambda path: _api_get(binary,path), query, expected)
+    expected=agent_roles.expected_roles(storage.read_role_models(ROOT/'state'/storage.DB_NAME))
+    problems=agent_roles.verify_agents(lambda path: _api_get(binary,path), query, expected)
     if problems:
         raise ValueError('Native OpenCode agents do not match the controller roles: '+'; '.join(problems[:5])+'. '+RUNTIME_HINT)
     print('Managed OpenCode runtime is reachable; the five native roles match the controller roles.')
@@ -638,21 +638,21 @@ def memory_inspect_action(args):
 def roles_action(argv):
     """Per-role model and reasoning variant in controller.db. Writes need a normal terminal (refuse_agent)."""
     import storage
-    import native_agents
+    import agent_roles
     parser=argparse.ArgumentParser(prog='autocontroller roles')
     sub=parser.add_subparsers(dest='verb')
     sub.add_parser('list')
     setter=sub.add_parser('set')
-    setter.add_argument('role',choices=native_agents.ROLES)
+    setter.add_argument('role',choices=agent_roles.ROLES)
     setter.add_argument('model')
     setter.add_argument('--variant')
     clearer=sub.add_parser('clear')
-    clearer.add_argument('role',choices=native_agents.ROLES)
+    clearer.add_argument('role',choices=agent_roles.ROLES)
     args=parser.parse_args(argv)
     db=ROOT/'state'/storage.DB_NAME
     if args.verb in (None,'list'):
         rows=storage.read_role_models(db)
-        for role in native_agents.ROLES:
+        for role in agent_roles.ROLES:
             row=rows.get(role)
             if row is None: print(f'{role}: (runtime default)')
             else: print(f"{role}: {row['model']}" + (f" variant={row['variant']}" if row['variant'] else ''))

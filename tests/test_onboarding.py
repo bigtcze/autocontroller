@@ -24,11 +24,11 @@ class _Stop(Exception):
 class OnboardingTests(unittest.TestCase):
     def test_preflight_verifies_the_pinned_runtime_and_five_native_roles_without_model_request(self):
         import json
-        import native_agents
-        expected = native_agents.derived_agents({})
+        import agent_roles
+        expected = agent_roles.expected_roles({})
         def payload(role):
             want = expected[role]
-            return {'mode': want['mode'], 'model': {}, 'system': want['prompt']}
+            return {'mode': want['mode'], 'model': {}, 'system': 'OMO default prompt\n' + want['append']}
         def fake_command(argv, **_):
             path = argv[-1]
             if path == '/api/info':
@@ -37,7 +37,7 @@ class OnboardingTests(unittest.TestCase):
                 return json.dumps({'data': []})  # the verifier's warm-up list read
             role = path.split('/api/agent/')[1].split('?')[0]
             return json.dumps({'data': payload(role)})
-        with patch.object(o.c,'command',side_effect=fake_command) as cmd, patch.object(o.native_agents.time,'sleep'):
+        with patch.object(o.c,'command',side_effect=fake_command) as cmd, patch.object(o.agent_roles.time,'sleep'):
             o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
         paths = [x.args[0][-1] for x in cmd.call_args_list]
         self.assertEqual(paths[0], '/api/info')

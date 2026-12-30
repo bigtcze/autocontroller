@@ -9,7 +9,7 @@ import time
 
 import lifecycle
 import managed_runtime
-import native_agents
+import agent_roles
 import bootstrap_policy as bootstrap
 import storage
 import controller_base
@@ -195,7 +195,7 @@ class WorkerState:
         """#127 slice 2 B1: a native role has no model, so no paid run may start (a reason string), or None.
 
         Every native role counts, and a non-empty managed default model covers them all (the same rule the wrapper
-        applies, native_agents.unassigned_roles). Fails closed: an unreadable database or managed config is a reason
+        applies, agent_roles.unassigned_roles). Fails closed: an unreadable database or managed config is a reason
         too. Deterministic work is not paused by this: only paid dispatch checks it. Logs one notice per hour.
         """
         try:
@@ -204,7 +204,7 @@ class WorkerState:
                 reason = "controller.db has no role table yet (schema 1 or missing)"
             else:
                 _raw, managed = managed_runtime.read_managed_config(self.state_home.parent)
-                missing = native_agents.unassigned_roles(role_models, managed)
+                missing = agent_roles.unassigned_roles(role_models, managed)
                 if not missing:
                     return None
                 reason = "native roles without a model: " + ", ".join(missing)

@@ -361,10 +361,10 @@ class ProcessDeath(BaseException):
 class NewOnlyFileTest(Base):
     """#127: an interrupted copy that added a file the previous release lacked leaves no leftover after undo.
 
-    The installed release is v1.0.0 without native_agents.py. The update to v1.1.0 (which declares it) copies it in,
+    The installed release is v1.0.0 without agent_roles.py. The update to v1.1.0 (which declares it) copies it in,
     and the copy is stopped with lifecycle's own copy seam, as a process death would stop it.
     """
-    NEW_ONLY = 'native_agents.py'
+    NEW_ONLY = 'agent_roles.py'
 
     def setUp(self):
         super().setUp()
@@ -375,7 +375,7 @@ class NewOnlyFileTest(Base):
         self.service.verbs.clear()
 
     def age_install_to_previous_release(self):
-        """Make the install an older release: no native_agents.py in its tree, its PROGRAM.json or its manifest."""
+        """Make the install an older release: no agent_roles.py in its tree, its PROGRAM.json or its manifest."""
         (self.install / self.NEW_ONLY).unlink()
         doc = json.loads((self.install / 'PROGRAM.json').read_text())
         doc['executable'] = [n for n in doc['executable'] if n != self.NEW_ONLY]
@@ -417,7 +417,7 @@ class NewOnlyFileTest(Base):
 
     def test_a_failed_update_that_added_a_new_only_file_removes_it_on_restore(self):
         # The failure happens inside _transition after the new-only file is copied and before PROGRAM.json is copied.
-        # The in-process abort must restore the old tree and remove native_agents.py, using the recorded set.
+        # The in-process abort must restore the old tree and remove agent_roles.py, using the recorded set.
         with self.stop_copy_after(self.NEW_ONLY):  # OSError: a failure the update itself restores from
             with self.assertRaises(OSError):
                 self.update()
@@ -426,7 +426,7 @@ class NewOnlyFileTest(Base):
         self.assertFalse((self.install / self.NEW_ONLY).exists(), 'the new-only file survived the restore')
 
     def test_recover_removes_a_leftover_new_only_file_after_the_old_program_json_is_back(self):
-        # The old PROGRAM.json is restored, native_agents.py is still there, and recover is stopped before the prune.
+        # The old PROGRAM.json is restored, agent_roles.py is still there, and recover is stopped before the prune.
         self.update_killed_after(self.NEW_ONLY)
         self.assertTrue(self.record.exists())
         self.assertNotIn(self.NEW_ONLY, lc.installed_program(self.install)['executable'],

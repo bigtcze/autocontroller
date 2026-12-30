@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-import native_agents
+import agent_roles
 import release_policy as releases
 import controller_base
 
@@ -265,7 +265,7 @@ def work_prompt(repo: str, kind: str, number: int, url: str, feedback: str = "",
         "transitive or otherwise uncertain updates need deeper review. Oracle decides the scope and must widen it when warranted. "
         "Renovate metadata, labels, SemVer or green CI alone never establish low risk; there is no automatic approval.\n"
     ) if kind == "renovate" else ""
-    oracle_contract = native_agents.ORACLE_OUTCOME_CONTRACT
+    oracle_contract = agent_roles.ORACLE_OUTCOME_CONTRACT
     findings_guidance = (
         "Prior CI/review findings for this task: resolve all legitimate blocking findings via `fixer`, check the corrections with a fresh verifier, then a NEW `oracle` review of the new tree with the prior review reference and correction diff. Reuse valid evidence; never ignore findings or claim checks that did not run. Findings:\n"
         + feedback[:6000]
