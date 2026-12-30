@@ -162,11 +162,18 @@ class NativeRolePrompts(unittest.TestCase):
     def test_work_prompt_names_native_roles_and_the_subagent_protocol(self):
         p=controller_protocol.work_prompt('org/project','issue',42,ISSUE_URL,**PROJECT)
         self.assertNotRegex(p,r'OMO|Mr\. Orchestrator|Oh My')
-        for needle in ('`subagent`','`<background-result>`','sessionID','`task_status`','`task_cancel`',
-                       '`designer`','`explorer`','`fixer`','`oracle`'):
+        # The subagent protocol and the role names are OMO's live `subagent` tool description (live dump: c-live-7zQP);
+        # the prompt keeps only the controller-specific delegation rules, not a second roster or protocol.
+        for needle in ('`subagent`', 'sessionID', '`fixer`', '`oracle`'):
             self.assertIn(needle,p)
-        self.assertRegex(p,r'designer`[^\n]*UI/UX')
-        self.assertRegex(p,r'explorer`[^\n]*search')
+        self.assertNotIn('designer`', p)
+        self.assertNotIn('explorer`', p)
+
+    def test_the_work_prompt_does_not_repeat_the_shared_host_rule(self):
+        # Correction C: the orchestrator append carries the shared-host rule once (agent_roles.SHARED_HOST_RULE).
+        p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
+        self.assertNotIn('saturate', p)
+        self.assertNotIn('mktemp', p)
 
     def test_selection_prompt_keeps_the_output_contract_and_drops_omo_wording(self):
         p=controller_protocol.selection_prompt('org/project',[{'number':7,'url':'https://github.com/org/project/issues/7'}])

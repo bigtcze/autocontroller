@@ -68,10 +68,23 @@ class ExpectedRolesTests(unittest.TestCase):
         for role in ar.ROLES:
             self.assertIn('AGENTS.md', ar.APPEND_PROMPTS[role], role)
 
-    def test_every_append_text_states_that_a_background_shell_timeout_is_ignored(self):
-        # Issue #314: the controller plugin drops a background `timeout`; every role's append says so (AGENTS_RULE).
-        for role in ar.ROLES:
-            self.assertIn('`timeout` on a `background: true` shell command is ignored', ar.APPEND_PROMPTS[role], role)
+    def test_the_shared_host_rule_is_stated_once_in_the_orchestrator_append_and_passed_on(self):
+        # Correction C: the orchestrator appends it once and tells it to pass it on; the work prompt does not repeat it.
+        self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS['orchestrator'])
+        self.assertIn('include the shared-host rule explicitly in every subagent assignment'.lower(),
+                      ar.APPEND_PROMPTS['orchestrator'].lower())
+        for role in ('fixer', 'designer'):
+            self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS[role], role)
+        for role in ('oracle', 'explorer'):
+            self.assertNotIn('mktemp', ar.APPEND_PROMPTS[role], role)
+
+    def test_only_roles_with_a_shell_tool_are_told_about_the_background_timeout(self):
+        # Issue #314: the controller plugin drops a background `timeout`. Live tool lists: oracle and explorer have no shell.
+        for role in ('orchestrator', 'fixer', 'designer'):
+            self.assertIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
+        for role in ('oracle', 'explorer'):
+            self.assertNotIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
+            self.assertNotIn('shell', ar.APPEND_PROMPTS[role].lower().replace('shell tool', ''), role)
 
     def test_the_oracle_append_carries_the_outcome_contract_verbatim(self):
         self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['oracle'])

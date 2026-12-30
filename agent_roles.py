@@ -22,10 +22,24 @@ ROLES = ('orchestrator', 'fixer', 'oracle', 'designer', 'explorer')
 MODES = {'orchestrator': 'primary', 'fixer': 'subagent', 'oracle': 'subagent', 'designer': 'subagent',
          'explorer': 'subagent'}
 
+# Live check (issue #346 correction C): OpenCode does not load the repository AGENTS.md into the orchestrator or any
+# subagent session, so every role must read it itself.
 AGENTS_RULE = (
     'Before acting, read the repository root AGENTS.md and any contract it references that bears on your task. '
     'Project instructions are not loaded for you automatically. '
-    'Never send secrets, credentials or private source code to a research tool, including the public Grep.app code search. '
+    'Never send secrets, credentials or private source code to a research tool, including the public Grep.app code search.'
+)
+
+# The shared-host rule (issue #346 correction C): the orchestrator passes it on to every subagent, and the fixer, which
+# runs the checks, follows it itself. Not in the work prompt: the orchestrator's append carries it once.
+SHARED_HOST_RULE = (
+    'The shared-host rules apply to all roles: do not deliberately saturate shared host CPU, memory or disk I/O for '
+    'diagnostics or tests (simulate faults and delays deterministically instead), and create ad-hoc temporary files, '
+    'directories and scripts with `mktemp`, never a globally named helper.'
+)
+
+# Only for roles with a shell tool (live tool lists: orchestrator, fixer, designer).
+SHELL_RULE = (
     'A `timeout` on a `background: true` shell command is ignored: stop long-lived processes explicitly, or bound them '
     'with coreutils `timeout` inside the command.'
 )
@@ -57,24 +71,27 @@ APPEND_PROMPTS = {
         'Controller rules (they override OMO defaults where they differ): '
         'final independent review is an `oracle` session started fresh after the last commit; its brief carries the '
         'outcome contract verbatim: ' + ORACLE_OUTCOME_CONTRACT + ' '
-        'Oracle decides review scope; you never write a review verdict yourself. ' + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE
+        'Oracle decides review scope; you never write a review verdict yourself. ' + SHARED_HOST_RULE + ' '
+        'Include the shared-host rule explicitly in every subagent assignment, including retries and reviews. '
+        + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'fixer': (
-        'Controller rules: implement only the assigned scope and its relevant tests. The shared-host rules apply: do not '
-        'deliberately saturate CPU, memory or disk; create temporary files with mktemp. ' + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE
+        'Controller rules: implement only the assigned scope and its relevant tests. ' + SHARED_HOST_RULE + ' '
+        + TEST_DIAGNOSTICS + ' '
+        + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'oracle': (
-        'Controller rules: you are read-only; do not modify files. Shell is for non-mutating diagnostics only. ' + AGENTS_RULE + ' '
-        + ORACLE_OUTCOME_CONTRACT
+        'Controller rules: you are read-only; you have no edit or shell tool, so inspect with read, glob, grep and '
+        'ast_grep_search only. ' + AGENTS_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
     ),
     'designer': (
         'Controller rules: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel). '
-        + AGENTS_RULE
+        + SHARED_HOST_RULE + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
     ),
     'explorer': (
-        'Controller rules: you are read-only; report findings with file and line evidence. Send only generic code patterns '
-        'or public identifiers to the Grep.app search, never secrets, credentials, private source code or private repository '
-        'names. ' + AGENTS_RULE
+        'Controller rules: you are read-only and have no edit or shell tool; report findings with file and line evidence. '
+        'Send only generic code patterns or public identifiers to the Grep.app search, never secrets, credentials, private '
+        'source code or private repository names. ' + AGENTS_RULE
     ),
 }
 
