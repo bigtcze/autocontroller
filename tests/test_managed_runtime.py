@@ -1577,11 +1577,8 @@ class CommandScopeTests(unittest.TestCase):
         absent = self._supervised(probe)
         self.assertEqual(absent.stdout, '[absent]\n', absent.stderr)
 
-    def test_an_interactive_shell_runs_bash_directly_in_the_scope_without_a_supervisor(self):
+    def test_an_interactive_shell_in_the_scope_keeps_its_exit_status_and_invocation_id(self):
         # No -c: the PTY path. The shell must be the scope's own bash (no supervisor process between it and the terminal).
-        if not os.path.isdir('/sys/fs/cgroup'):
-            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
-        self._write_accounting('oom 0\noom_kill 0\n', 'oom 0\noom_kill 0\n')
         env = self._supervised_env()
         result = subprocess.run([str(SHELL)], input='echo "[${INVOCATION_ID-absent}]"; echo "$$"\n', env=env,
                                 capture_output=True, text=True, timeout=30, check=False)
@@ -1590,8 +1587,6 @@ class CommandScopeTests(unittest.TestCase):
 
     def test_an_interactive_shell_without_memory_accounting_is_refused(self):
         marker = self.base / 'ran'
-        if not os.path.isdir('/sys/fs/cgroup'):
-            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
         result = subprocess.run([str(SHELL)], input=f'touch {marker}\n', capture_output=True, text=True,
                                 env=self._env(extra={'FAKE_SYSTEMD_RUN_EXEC': '1',
                                                      'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg)}),
@@ -1599,6 +1594,14 @@ class CommandScopeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 70, result.stderr)
         self.assertIn('no memory accounting', result.stderr)
         self.assertFalse(marker.exists())
+
+    @staticmethod
+    def _alive(pid):
+        """A zombie is dead: an orphan stays one until an ancestor reaps it, which `tail` as PID 1 never does."""
+        try:
+            return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').rsplit(')', 1)[1].split()[0] != 'Z'
+        except OSError:
+            return False
 
     def _hangup_outcome(self, env, tag):
         """Start a login shell on a real pty, as the OpenCode PTY does (`-l`), with a foreground and a background job,
@@ -1635,9 +1638,7 @@ class CommandScopeTests(unittest.TestCase):
             for name, path in (('background', bg_pid), ('foreground', fg_pid)):
                 pid = int(path.read_text().strip())
                 for _ in range(100):
-                    try:
-                        os.kill(pid, 0)
-                    except ProcessLookupError:
+                    if not self._alive(pid):
                         break
                     time.sleep(0.05)
                 else:
@@ -1659,9 +1660,6 @@ class CommandScopeTests(unittest.TestCase):
     def test_a_hangup_to_an_interactive_shell_ends_its_jobs_exactly_as_unscoped(self):
         # Closing the PTY must end the foreground and background jobs, with the same shell status and the same
         # survivors (none) as an unscoped shell. The scope has no supervisor in this path.
-        if not os.path.isdir('/sys/fs/cgroup'):
-            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
-        self._write_accounting('oom 0\noom_kill 0\n', 'oom 0\noom_kill 0\n')
         scoped = self._hangup_outcome(self._supervised_env(), 'scoped')
         unscoped = self._hangup_outcome(self._env(owner=None), 'unscoped')
         self.assertEqual(scoped, unscoped)
@@ -1731,8 +1729,6 @@ class CommandScopeTests(unittest.TestCase):
 
     def test_a_command_without_memory_accounting_is_refused_and_does_not_run(self):
         marker = self.base / 'ran'
-        if not os.path.isdir('/sys/fs/cgroup'):
-            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
         # no memory.events in self.cg: the supervisor refuses before the command runs
         result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_EXEC': '1',
                                                      'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg)})
@@ -1744,12 +1740,9 @@ class CommandScopeTests(unittest.TestCase):
         # OpenCode signals the command's process group. The command runs in that group under the supervisor, so the
         # TERM reaches it and its trap runs; the supervisor waits for it and keeps its status. The process group is
         # started as its own session leader here, so the signal cannot reach this test process.
-        if not os.path.isdir('/sys/fs/cgroup'):
-            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
         mark = self.base / 'cleaned'
         ready = self.base / 'ready'
         command = f"trap 'echo cleaned > {mark}; exit 5' TERM; touch {ready}; sleep 30 & wait"
-        self._write_accounting('oom 0\noom_kill 0\n', 'oom 0\noom_kill 0\n')
         env = self._supervised_env()
         proc = subprocess.Popen([str(SHELL), '-c', command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, start_new_session=True)

@@ -89,9 +89,10 @@ fi
 # runs in the foreground: a background child of a non-interactive shell starts with SIGINT and SIGQUIT ignored.
 # A command that traps TERM to clean up runs its cleanup, and its status is kept.
 #
-# OOM: the scope's own memory.events.local `oom` > 0 means its own limit killed a process of this command. The scope's
-# memory.events `oom_kill` > 0 without local `oom` means a parent (slice or host) killed a process in this scope; that
-# pressure is not this command's limit, so it is reported without naming a cause. Either kill forces a nonzero status.
+# OOM: the scope's own memory.events.local with both `oom` > 0 and `oom_kill` > 0 means its own limit killed a process
+# of this command (`oom` alone is not a kill). Otherwise memory.events `oom_kill` > 0 means a parent (slice or host)
+# killed a process in this scope; that pressure is not this command's limit, so it is reported without naming a cause.
+# Either kill forces a nonzero status.
 # shellcheck disable=SC2016  # single quotes are deliberate: this is fixed code for the supervisor's bash, not expanded here
 SUPERVISOR='
 noop() { :; }
@@ -130,7 +131,7 @@ fi
 exit "$rc"
 '
 # shellcheck disable=SC2016  # single quotes are deliberate: fixed code for the interactive bash, not expanded here
-# Interactive shells (no -c, e.g. the OpenCode PTY): no supervisor. A supervisor that outlives the shell would sit between the
+# Interactive shells (no non-option argument, e.g. the OpenCode PTY's `-l`): no supervisor. A supervisor that outlives the shell would sit between the
 # terminal and bash, so a hangup would not reach the shell's jobs as it does unscoped. This version restores INVOCATION_ID,
 # checks that the scope has memory accounting, then replaces itself with bash, so the shell is the scope's main process
 # with default signal handling. Nothing reports a per-command OOM kill in this mode (documented in docs/RUNTIME.md).
