@@ -20,7 +20,8 @@ need its real stderr and exit status. No model request is made. Checks, in order
   and its whole process group. Second, a command that traps TERM and writes a marker is sent SIGTERM to its own process group, the way OpenCode
   signals a shell command's group. The trap runs, and no member of the group survives. The group must differ from the
   runtime's process group, so the signal cannot reach the server;
-- runtime restart: a background descendant of a command is gone after the restart, and the PID changes.
+- runtime restart, stop and failure (the server killed): a background descendant of a command is gone after each, the
+  runtime returns active, and the restart changes the PID.
 
 The scope limits are the operator drop-ins documented in docs/RUNTIME.md. They are written for this step only and removed
 afterwards. The step creates one session per run and leaves it; no later step lists sessions.
@@ -58,12 +59,15 @@ _GROUP_TIMEOUT = 60
 _JOURNAL_TIMEOUT = 90
 # Blocking calls at _CALL_TIMEOUT: new session, cgroup route, stdin wrapper, own-limit wrapper, plain-137 wrapper,
 # aggregate wrappers, DELETE lookup (GET /api/shell), DELETE call, restart route. Background launches do not block.
-_BLOCKING_CALLS = 9
+# The stop case adds its wrapper call, stop and start; the failure case its wrapper call and kill.
+_BLOCKING_CALLS = 14
+_ACTIVE_TRIES = 30  # 1 s apart: Restart=on-failure with RestartSec=10
+_ACTIVE_TIMEOUT = 40
 _HELD_TRIES = 20  # 0.5 s apart: the held scope must appear within the 6 s hold
 _HELD_TIMEOUT = 20
-_SLEEPS = 3 + 3 + 2  # the DELETE and cancel 3 s starts, the 2 s after the restart
+_SLEEPS = 3 + 3 + 3 * 2  # the DELETE and cancel 3 s starts, 2 s after each of restart, stop and failure
 _POLLS = (
-    _HELD_TIMEOUT + (HOLD_SECONDS + 30) + 2 * _GROUP_TIMEOUT
+    _HELD_TIMEOUT + (HOLD_SECONDS + 30) + 2 * _GROUP_TIMEOUT + _ACTIVE_TIMEOUT
 )  # held scope, held-command poll, DELETE and cancel polls
 WAIT_SECONDS = _BLOCKING_CALLS * _CALL_TIMEOUT + _RESTART_TIMEOUT + _SLEEPS + _POLLS + _JOURNAL_TIMEOUT
 
@@ -376,6 +380,7 @@ def step_command_scopes(ctx) -> str:
     )
     descendant = _sh(ctx, f"cat {GUEST_HOME}/vmtest-362-restart.pid 2>/dev/null").strip()
     require(descendant.isdigit(), f"the background descendant did not record its PID: {descendant!r}")
+    require(_pid_alive(ctx, descendant), "the background descendant is not running before the restart")
     restart = ctx.ssh.run(
         "tester", ["systemctl", "--user", "restart", RUNTIME_SERVICE], timeout=_RESTART_TIMEOUT, check=False
     )
@@ -387,8 +392,40 @@ def step_command_scopes(ctx) -> str:
     require(pid_after not in ("", "0", runtime_pid), "the restart did not change the runtime PID")
     evidence["runtime_pid_after"] = pid_after
 
+    # 8. A plain stop and a killed server end a background descendant too.
+    for action in ("stop", "failure"):
+        pid_file = f"{GUEST_HOME}/vmtest-362-{action}.pid"
+        ssh_out(
+            ctx,
+            "tester",
+            [
+                "env",
+                f"AUTOCONTROLLER_COMMAND_OWNER={RUNTIME_SERVICE}",
+                SHELL,
+                "-c",
+                f"sleep 600 </dev/null >/dev/null 2>&1 & echo $! > {pid_file}",
+            ],
+            timeout=_CALL_TIMEOUT,
+        )
+        descendant = _sh(ctx, f"cat {pid_file} 2>/dev/null").strip()
+        require(descendant.isdigit() and _pid_alive(ctx, descendant), f"{action}: no running background descendant")
+        verb = ["stop"] if action == "stop" else ["kill", "--signal=KILL"]
+        ssh_out(ctx, "tester", ["systemctl", "--user", *verb, RUNTIME_SERVICE], timeout=_CALL_TIMEOUT)
+        _sh(ctx, "sleep 2")
+        require(not _pid_alive(ctx, descendant), f"{action}: the background descendant survived")
+        if action == "stop":
+            ssh_out(ctx, "tester", ["systemctl", "--user", "start", RUNTIME_SERVICE], timeout=_CALL_TIMEOUT)
+        else:
+            _sh(
+                ctx,
+                f"i=0; while [ $i -lt {_ACTIVE_TRIES} ]; do "
+                f"systemctl --user is-active --quiet {RUNTIME_SERVICE} && break; sleep 1; i=$((i + 1)); done",
+                timeout=_ACTIVE_TIMEOUT,
+            )
+        require(user_unit_state(ctx, RUNTIME_SERVICE) == "active", f"{action}: the runtime did not return active")
+
     save(ctx, "command-scope.json", json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     return (
         "command scopes: membership, status and stdin, scope description, own-limit and plain 137, shared-pressure "
-        "line, group cancellation, restart cleanup"
+        "line, group cancellation, stop, restart and failure cleanup"
     )

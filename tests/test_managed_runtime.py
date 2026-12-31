@@ -1578,9 +1578,9 @@ class CommandScopeTests(unittest.TestCase):
         self.assertEqual(absent.stdout, '[absent]\n', absent.stderr)
 
     def test_an_interactive_shell_in_the_scope_keeps_its_exit_status_and_invocation_id(self):
-        # No -c: the PTY path. The shell must be the scope's own bash (no supervisor process between it and the terminal).
+        # No -c: the PTY path. The missing supervisor is covered by the hangup test below.
         env = self._supervised_env()
-        result = subprocess.run([str(SHELL)], input='echo "[${INVOCATION_ID-absent}]"; echo "$$"\n', env=env,
+        result = subprocess.run([str(SHELL)], input='echo "[${INVOCATION_ID-absent}]"\n', env=env,
                                 capture_output=True, text=True, timeout=30, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('[absent]', result.stdout)
@@ -1777,6 +1777,9 @@ class UnitFileTests(unittest.TestCase):
 
     def test_names_itself_as_the_command_scope_owner(self):
         self.assertIn('\nEnvironment=AUTOCONTROLLER_COMMAND_OWNER=%n\n', self.text)
+
+    def test_stops_the_command_scopes_after_every_stop_restart_or_failure(self):
+        self.assertIn('\nExecStopPost=-/usr/bin/env systemctl --user stop "autocontroller-command-*.scope"\n', self.text)
 
     def test_does_not_depend_on_the_v2_service(self):
         self.assertNotIn('opencode-v2', self.text)
