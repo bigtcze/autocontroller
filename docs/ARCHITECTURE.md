@@ -289,7 +289,7 @@ Each `ProjectWorker` builds one object per concern and passes it the objects it 
 | `controller_gates.py` | `Gates`: code, review, clarification, Renovate and CI evidence for one owned pull request |
 | `controller_standard.py` | `StandardUpgrades`: Golden Standard version comparison and the single upgrade Issue |
 | `controller_tasks.py` | `Tasks`: start, defer, restore, migrate and complete an owned task |
-| `controller_progress.py` | `Progress`: the stall watch of the owned task (issue #349). Each pass records a progress mark; a window with no new mark counts a stall, and a blocked task is parked with retry backoff or keeps its ownership |
+| `controller_progress.py` | `Progress`: the stall watch of the owned task (issue #349). Each pass records a progress mark; the window runs from the last NEW mark only, so a seen mark never restarts it. An expired window with no new mark counts a stall. A blocked task is parked with retry backoff whenever its checkout allows a hand-off (every phase), otherwise paid work keeps ownership on a long retry and deterministic waits keep polling |
 | `controller_selection.py` | `Selection`: the Issue snapshot, the choice, blockers and authorized replies |
 | `controller_release_decision.py` | `ReleaseDecision`: tool-free release model runs and the parsed answer |
 | `controller_release_facts.py` | `ReleaseFacts`: the baseline release, unreleased pull requests and their attribution |
@@ -365,7 +365,7 @@ Schema 5 adds `quota_probe.failures`: the number of consecutive unsuccessful ava
 
 Schema 7 adds the nullable `project_runtime.standard_issue` and `project_runtime.standard_target` columns (issue #129): the project's upgrade Issue and the version it targets. They are separate from the `bootstrap_*` proof.
 
-Schema 9 adds the nullable `tasks.progress_since`, `progress_history` (a bounded JSON list of seen marks) and `progress_stalls` columns (issue #349). They are written only through the progress save, never through a whole-checkpoint save, which would clear them.
+Schema 9 adds the nullable `tasks.progress_since` (when the last NEW mark was seen, or the window restarted), `progress_history` (a bounded JSON list of seen marks; a stall hand-off sets it, which is how restore tells a stall-parked row from an imported one) and `progress_stalls` (the consecutive stalled-window count) columns (issue #349). There is no separate mark column: the most recent history entry is the last new mark. They are written only through the progress save, never through a whole-checkpoint save, which would clear them.
 
 Schema 8 adds `quota_models.retired_generation`, `retired_reason` and `retired_at` (issue #306). A model block whose model the effective configuration no longer requires is retired at the generation the coordinator snapshotted, with the fixed reason `required-models-excluded`. The retirement is kept apart from `cleared`, so it is never a probe success. Retirement only applies while no legacy or unresolved block exists.
 

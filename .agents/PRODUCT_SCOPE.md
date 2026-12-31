@@ -26,9 +26,11 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   CI verification; repair PRs; Project status sync.
 - **Safe wrapper** (`opencode-project-safe.py`): runs one OpenCode session per
   task, durable pending markers, crash/restart recovery of the owned session. An owned task whose passes succeed without
-  progress for an hour counts a stalled window; after three it is parked with retry backoff, or keeps ownership and names
-  the blocker when its checkout is unsafe (issue #349). Healthy long waits (an unfinished run for the exact merged commit,
-  a legitimate CI wait) are never interrupted for elapsed time.
+  progress for an hour counts a stalled window; after three it is parked with retry backoff whenever its checkout allows a
+  hand-off (every phase), otherwise it keeps ownership and names the blocker (issue #349). Paid work (code, repair) keeps
+  ownership on a long retry; deterministic waits (ci, merge, postmerge) keep polling. Healthy long waits (an unfinished run
+  for the exact merged commit, a legitimate CI wait) are never interrupted for elapsed time, and intentional pauses
+  (quota, unassigned roles, unavailable standard, deferral) restart the window without counting a stall.
 - **Release policy** (`release_policy.py`): stable SemVer, feature-release approval
   bound to tag+SHA from the controller's account, technical maintenance cadence after
   verified Renovate updates, native tag-triggered publication verification. One
