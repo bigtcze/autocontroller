@@ -196,24 +196,24 @@ describe('AI Agents roles', () => {
   });
 });
 
-/** The effective view for a runtime with one operator setting saved: oracle is pinned, the rest use the default. */
+/** The effective view for a runtime with one operator setting saved: oracle is pinned, the rest use the default.
+ * `mcps` is null for every role with no operator list (inherited from OMO), as the server sends it (issue #352). */
 const EFFECTIVE = {
   roles: {
     orchestrator: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: null, catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     oracle: { model: 'anthropic/claude-sonnet', variant: 'high', source: 'role', temperature: 0.2, skills: null,
-      mcps: ['ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     fixer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: ['ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     designer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: ['ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     explorer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: ['context7', 'gh_grep', 'ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
   },
   versions: { opencode: '2.5.1', 'oh-my-opencode-slim': '3.0.9' },
   problem: null,
   pending: true,
-  notice: null,
 };
 
 const OMO_REVISION = 'a'.repeat(64);
@@ -235,7 +235,12 @@ describe('AI Agents OMO settings (issue #346)', () => {
     // Orchestrator, fixer, designer and explorer use the managed default; oracle is pinned by a role row.
     expect(within(section).getAllByText('managed default', { exact: false })).toHaveLength(4);
     expect(within(section).getByText('0.2')).toBeTruthy();
-    expect(within(section).getByText('context7, gh_grep, ast_grep')).toBeTruthy();
+    // Issue #352: each role's MCP cell (the last cell of its row) reads as OMO's default, since no list is copied.
+    for (const name of ['Orchestrator', 'Oracle', 'Fixer', 'Designer', 'Explorer']) {
+      const row = within(section).getByRole('row', { name: new RegExp(name) });
+      const cells = within(row).getAllByRole('cell');
+      expect(cells[cells.length - 1].textContent).toBe('OMO default');
+    }
     expect(within(section).getByText(/opencode 2\.5\.1, oh-my-opencode-slim 3\.0\.9/)).toBeTruthy();
     expect(within(section).getByText(/Saved settings are pending/)).toBeTruthy();
   });
@@ -331,13 +336,15 @@ describe('AI Agents OMO settings (issue #346)', () => {
     expect(calls.some((c) => c.key === 'PUT /api/v1/roles/oracle')).toBe(false);
   });
 
-  it('an unrelated save leaves every stored value as it was, including a zero and a stored MCP list', async () => {
-    // A stored `mcps` list (here `["ast_grep"]`, no server beyond the controller search) and `temperature: 0` are valid.
-    // Saving an unrelated change must not drop them: a dropped `mcps` key gives the role OMO's default servers, and a
-    // dropped zero is a different value. An empty `mcps` is refused by the server, so it is not a stored value here.
+  it('an unrelated save leaves every stored value as it was, and clearing a saved MCP field omits mcps for that role only', async () => {
+    // Stored overrides: the fixer has an `mcps` list and a temperature, the designer an `mcps` list only, the oracle a
+    // zero temperature. Saving an unrelated change must keep each of them: a dropped `mcps` key gives the role OMO's
+    // default servers, and a dropped zero is a different value. Only the fixer's MCP field is cleared, so only its
+    // `mcps` key is omitted and its temperature stays. An empty `mcps` is refused by the server, so it is never stored.
     const stored = {
       agents: {
-        fixer: { mcps: ['ast_grep'] },
+        fixer: { mcps: ['exa'], temperature: 0.3 },
+        designer: { mcps: ['ast_grep'] },
         oracle: { temperature: 0 },
       },
       disabled_hooks: [],
@@ -353,15 +360,19 @@ describe('AI Agents OMO settings (issue #346)', () => {
     });
     const section = await screen.findByRole('region', { name: 'OMO agent settings' });
     await within(section).findByRole('button', { name: 'Save settings' });
-    // An unrelated edit: the explorer's skills. Nothing stored for the other roles is touched.
+    // An unrelated edit: the explorer's skills. Clearing the fixer's saved MCP field is the inheritance edit (issue
+    // #352): the fixer's `mcps` key is omitted, so OMO's default applies, and its other options would be kept.
     const explorer = within(section).getByRole('group', { name: 'Explorer' });
     await userEvent.type(within(explorer).getByRole('textbox', { name: 'Skills' }), 'docs');
+    const fixer = within(section).getByRole('group', { name: 'Fixer' });
+    await userEvent.clear(within(fixer).getByRole('textbox', { name: 'MCP servers' }));
     await userEvent.click(within(section).getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/omo-settings')).toBe(true));
     const put = calls.find((c) => c.key === 'PUT /api/v1/omo-settings')!;
     const body = JSON.parse(String(put.body)) as { settings: Record<string, unknown> };
     const agents = body.settings.agents as Record<string, Record<string, unknown>>;
-    expect(agents.fixer).toEqual({ mcps: ['ast_grep'] });
+    expect(agents.fixer).toEqual({ temperature: 0.3 });
+    expect(agents.designer).toEqual({ mcps: ['ast_grep'] });
     expect(agents.oracle).toEqual({ temperature: 0 });
     expect(agents.explorer).toEqual({ skills: ['docs'] });
     expect(body.settings.disabled_skills).toEqual(['x']);

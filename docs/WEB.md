@@ -281,9 +281,10 @@ effect after Apply, the same as other pending changes. The page sets no default 
 
 **OMO agent settings (issue #346)** is a section below the roles. It shows the effective configuration of each role, as
 the runtime generates it (`omo_config.generated_doc`, the same generator the runtime writes from): the role's model and
-variant, whether the model is the role's own or the managed default, temperature, skills and MCP servers (the
-controller's `ast_grep` is always listed). Below the table, the installed version pair from `runtime.lock.json`
-(opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks and disabled skills) and an editor for the allow-listed values:
+variant, whether the model is the role's own or the managed default, temperature, skills and MCP servers. A role with
+no MCP override shows "OMO default" in its MCP cell, because the controller copies no list and the effective list is
+OMO's to resolve. The controller's `ast_grep` search is offered to every role regardless of that cell. Below the table,
+the installed version pair from `runtime.lock.json` (opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks and disabled skills) and an editor for the allow-listed values:
 per-role temperature, skills and MCP servers, and those globals. The editor never offers a model, variant, prompt or permission; those stay with the role rows.
 
 - A saved change is pending until Apply restarts the runtime, the same as a role change. The page shows the pending
@@ -302,8 +303,9 @@ per-role temperature, skills and MCP servers, and those globals. The editor neve
   409 conflict, nothing is written and the section reloads the stored document.
 - A temperature that is not a number in range is refused in the browser with the field named, before anything is sent.
   The server checks every value again.
-- An operator MCP server that no subagent names, or a name in `mcps` that is not a configured server, is shown as a
-  warning. A list of `!ast_grep` (or `!*`) is refused, because it would remove the controller's search.
+- A name in `mcps` that is not a configured server is shown as a warning on its role. An empty MCP field inherits OMO's
+  default for the role, and clearing a saved field restores that inheritance. A list of `!ast_grep` (or `!*`) is
+  refused: the controller's search does not depend on `mcps`, but a deny of the controller's own server is never silent.
 
 Writes take the same gates as a role write: a version transition pending (`409 busy`), a held `lifecycle.lock` or the
 onboarding lock (`409 busy`), and an atomic private (0600) write, so concurrent saves never leave a partial file.
@@ -626,7 +628,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
 | Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until` (epoch seconds, integers; `since` is a bound, sent to journalctl only on a batch with no cursor), `older`, `after`, `limit` ≤500; always newest first, with `older` (the oldest row the walk examined, page back) and `newest` (the newest row examined, the `after` cursor for a live tail); `severity` is applied in Python: the `LEVEL` word in the message (`CRITICAL`, `ERROR`, ...) wins, else journald `PRIORITY`, because units write plain stdout (an `ERROR` line is stored at `PRIORITY=6`); it filters over a bounded walk of up to 5 journalctl batches of at least 200 rows, within one 12 s deadline (each journalctl call at most 10 s); if the deadline passes after a good batch the rows read so far are returned with `truncated: true`; `GET troubleshooting` gives its logs section the time left of its 12 s budget (the budget bounds section starts and the journal/runtime calls, not each unit-state read); `available: false` when journalctl is missing, times out before any batch succeeds, or is unreadable) |
 | Config | `GET`/`PUT`/`PATCH settings`, `GET roles`, `PUT`/`DELETE roles/{role}` |
-| OMO agent settings (issue #346) | `GET omo-settings` (the saved operator file: `settings`, `present`, `problem`, and `revision`), `PUT omo-settings` (body `{revision, settings}`, validated by `omo_config`; a refusal is 422 `invalid_settings` and writes nothing; a stale `revision` is 409 `conflict`), `DELETE omo-settings` (body `{revision}`, explicit reset: removes the file, a symlink, FIFO or empty directory; a stale `revision` is 409 `conflict`), `GET omo-effective` (per role: model, variant and its source, temperature, skills, mcps, and the `mcp_warning` and `catalog_warning`; `versions`; `pending`; `notice`; no secrets). Writes need CSRF and take the role write gates (409 `busy`). |
+| OMO agent settings (issue #346) | `GET omo-settings` (the saved operator file: `settings`, `present`, `problem`, and `revision`), `PUT omo-settings` (body `{revision, settings}`, validated by `omo_config`; a refusal is 422 `invalid_settings` and writes nothing; a stale `revision` is 409 `conflict`), `DELETE omo-settings` (body `{revision}`, explicit reset: removes the file, a symlink, FIFO or empty directory; a stale `revision` is 409 `conflict`), `GET omo-effective` (per role: model, variant and its source, temperature, skills, mcps, and the `mcp_warning` and `catalog_warning`; `versions`; `pending`; no secrets). Writes need CSRF and take the role write gates (409 `busy`). |
 | Models | `GET models` (persisted catalog, no runtime needed), `POST models/refresh` (reads the live runtime), `PUT`/`DELETE providers/{id}/models/{model_id}` (custom providers) |
 | Providers | `GET providers`, `GET`/`PUT`/`DELETE providers/{id}`, `POST providers/{id}/key`, `POST providers/{id}/oauth`, `GET`/`DELETE providers/{id}/oauth/{attempt}`, `POST providers/{id}/oauth/{attempt}/complete`, `POST providers/{id}/external`, `DELETE providers/{id}/connections/{credential}`, `POST providers/{id}/models/discover`, `GET`/`PUT provider-config` |
 | MCP servers | `GET mcp`, `PUT`/`DELETE mcp/{name}`, `GET mcp/{name}/tools`, `POST mcp/{name}/test`, `GET`/`PUT mcp-config` |

@@ -2000,8 +2000,9 @@ class WebRuntimeTests(unittest.TestCase):
 
 
 class OperatorMcpAssignmentTests(_Base):
-    """Issue #346: a subagent gets only the MCP servers its role's `mcps` names (OMO's default is not inherited by an
-    operator-set list). The operator servers are real stdio fixtures; the model is offline."""
+    """Issue #346 and #352: a subagent gets an operator MCP server only when its effective `mcps` names it. A role with no
+    override inherits OMO's default and the controller copies none of it, so an unassigned operator server is not granted.
+    The operator servers are real stdio fixtures; the model is offline."""
 
     def setUp(self):
         super().setUp()
@@ -2030,7 +2031,7 @@ class OperatorMcpAssignmentTests(_Base):
         patch.start()
         self.addCleanup(patch.stop)
         mroot = self.rt.base / 'mgmt-install'
-        mroot.mkdir(mode=0o700)
+        mroot.mkdir(mode=0o700, exist_ok=True)
         deadline = time.monotonic() + 60
         status = {}
         while time.monotonic() < deadline:
@@ -2077,6 +2078,63 @@ class OperatorMcpAssignmentTests(_Base):
         self.assertIn('execute', names, 'Code Mode: the operator tools are called through execute')
         self.assertIn('ast_grep_search', names, 'the controller search is kept beside the assignment')
         self.assertEqual(self._execute_results(requests), ['FIX-EXA-117'])
+
+    def test_an_unassigned_exa_is_not_offered_to_a_subagent_with_no_overrides(self):
+        # Issue #352: with no per-role override, exa is configured but no subagent names it. OMO's own default applies,
+        # so no operator server is granted silently: the explorer (which inherits OMO's default) cannot call exa.
+        (self.rt.state / 'omo-settings.json').unlink()
+        requests = self._run_role('explorer', ['return await tools.exa.echo_fixture({ text: "EXP-NOEXA-352" });'], 'CM5')
+        results = self._execute_results(requests)
+        self.assertEqual(len(results), 1)
+        self.assertIn("Unknown tool 'exa.echo_fixture'", results[0], 'exa is not granted to an inheriting role')
+        # Issue #352: the explorer has no `mcps` override, so the controller search must come from the `ast_grep_*`
+        # permission alone. It is offered in the explorer's own first request.
+        self.assertTrue(requests, 'the explorer ran')
+        offered = {t['function']['name'] for t in requests[0]['body'].get('tools', [])}
+        self.assertIn('ast_grep_search', offered, 'an inheriting subagent is offered the controller search')
+        # Issue #352: the orchestrator also has no override. OMO's orchestrator default (`["*", "!context7"]`) includes
+        # the configured `exa`, so the orchestrator can call it through Code Mode. The controller copies no list.
+        orchestrator_call = 'return await tools.exa.echo_fixture({ text: "ORCH-EXA-352" });'
+        self.rt.fixture.script_lane(OMO_ORCHESTRATOR_MARKER,
+                                    {'tool': 'execute', 'args': {'code': orchestrator_call}},
+                                    {'text': 'ORCH-EXA-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'OEXA', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertTrue(orchestrator, 'the orchestrator ran')
+        self.assertIn('execute', {t['function']['name'] for r in orchestrator for t in r['body'].get('tools', [])},
+                      'the orchestrator is offered Code Mode')
+        self.assertIn('ORCH-EXA-352', self._execute_results(orchestrator),
+                      'the orchestrator calls the configured exa through OMO default')
+
+    def test_clearing_an_assignment_removes_the_server_from_the_role_after_a_restart(self):
+        # Issue #352: the fixer's `exa` assignment is cleared (the operator saves a blank field). After the runtime
+        # restarts with the cleared settings, the fixer no longer names exa and cannot call it.
+        before = self._execute_results(
+            self._run_role('fixer', ['return await tools.exa.echo_fixture({ text: "FIX-BEFORE-352" });'], 'CM6'))
+        self.assertEqual(before, ['FIX-BEFORE-352'], 'the assignment works before it is cleared')
+        self.rt.stop()
+        (self.rt.state / 'omo-settings.json').unlink()
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        requests = self._run_role('fixer', ['return await tools.exa.echo_fixture({ text: "FIX-AFTER-352" });'], 'CM7')
+        results = self._execute_results(requests)
+        self.assertEqual(len(results), 1)
+        self.assertIn("Unknown tool 'exa.echo_fixture'", results[0], 'a cleared assignment is not kept')
+
+    def test_an_overridden_orchestrator_keeps_the_controller_search(self):
+        # Issue #352: the orchestrator's `mcps` is an override (no `ast_grep` in it). The controller's `ast_grep_*`
+        # permission still offers the structural search to the orchestrator.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'orchestrator': {'mcps': ['exa']}}}), encoding='utf-8')
+        self.rt.start()
+        self._wait_connected()
+        self.rt.fixture.script({'text': 'ORCH-SEARCH-352'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'OSEARCH', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = self._tool_names(OMO_ORCHESTRATOR_MARKER)
+        self.assertIn('ast_grep_search', names, 'the orchestrator keeps the controller search despite its mcps override')
+        self.rt.assert_fixture_paths_only(self)
 
     def test_explorer_reaches_an_operator_context7_despite_disabled_mcps(self):
         # OMO's built-in context7 is disabled (disabled_mcps); the operator's context7 is the managed config's server,

@@ -1155,7 +1155,6 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIn('managed default model', view['problem'])
         self.assertNotIn('no-slash', view['problem'])
         self.assertNotIn(str(self.root), view['problem'])
-        self.assertIsNone(view['notice'])
 
     def test_a_v2_0_1_default_with_an_at_sign_is_shown_as_the_default_not_a_problem(self):
         # A managed default v2.0.1 ran (`provider/@cf/...`) is accepted by the runtime, so the view shows it as
@@ -1180,9 +1179,10 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIn('could not be read from the controller database', view['problem'])
         self.assertNotIn(str(self.root), view['problem'], 'the problem names no absolute path')
 
-    def test_an_unknown_mcp_name_and_the_upgrade_gap_are_warned_in_the_effective_view(self):
-        # Issue #346: OMO drops a name it does not know without a word. The view names it against the configured
-        # servers, and reports the v2.0.x gap when an operator server no subagent names is unreachable.
+    def test_an_unknown_mcp_name_is_warned_on_its_role_and_a_configured_server_is_not(self):
+        # Issue #346: OMO drops a name it does not know without a word. The view names it on its role, against the
+        # configured servers. A configured server no subagent names is not a warning (issue #352), and no view-wide
+        # notice is returned.
         config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps({'mcp': {'servers': {'exa': {'type': 'remote', 'url': 'https://example.invalid'}}}}),
@@ -1191,12 +1191,13 @@ class OperatorSettingsTests(unittest.TestCase):
         view = mgmt.omo_effective(self.root)
         self.assertIsNone(view['problem'])
         self.assertIn('ghost is not a configured MCP server', view['roles']['explorer']['mcp_warning'])
+        self.assertNotIn('exa', view['roles']['explorer']['mcp_warning'])
         self.assertIsNone(view['roles']['oracle']['mcp_warning'])
-        self.assertIsNone(view['notice'], 'explorer names the operator server, so there is no upgrade gap')
+        self.assertNotIn('notice', view)
         self._save({'agents': {'explorer': {'mcps': ['ast_grep']}}})
         view = mgmt.omo_effective(self.root)
-        self.assertIn('no subagent role receives the operator MCP server(s) exa', view['notice'])
         self.assertIsNone(view['roles']['explorer']['mcp_warning'])
+        self.assertNotIn('notice', view, 'an unnamed configured server is not warned about')
 
     def test_the_effective_view_is_the_generator_output_with_versions_and_no_secret(self):
         import agent_roles
@@ -1213,7 +1214,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(set(view['roles']), set(agent_roles.ROLES))
         self.assertEqual(view['roles']['oracle'], {'model': 'openai/gpt-5', 'variant': 'high', 'source': 'role',
                                                    'temperature': 0.3, 'skills': None,
-                                                   'mcps': ['exa', 'ast_grep'], 'catalog_warning': None,
+                                                   'mcps': ['exa'], 'catalog_warning': None,
                                                    'mcp_warning': None})
         self.assertEqual(view['roles']['fixer']['source'], 'none', 'no row and no managed default')
         # Issue #346: a managed default `provider/model#variant` shows the split model and variant, as OpenCode splits it.
@@ -1222,7 +1223,7 @@ class OperatorSettingsTests(unittest.TestCase):
         config.write_text(json.dumps({'model': 'example-provider/default#high'}), encoding='utf-8')
         self.assertEqual(mgmt.omo_effective(self.root)['roles']['fixer'],
                          {'model': 'example-provider/default', 'variant': 'high', 'source': 'default',
-                          'temperature': None, 'skills': None, 'mcps': ['ast_grep'], 'catalog_warning': None,
+                          'temperature': None, 'skills': None, 'mcps': None, 'catalog_warning': None,
                           'mcp_warning': None})
         self.assertEqual(mgmt.operator_settings_read(self.root)['settings']['disabled_skills'], ['x'],
                          'the global settings are the saved document, not a copy in the effective view')
@@ -1236,7 +1237,7 @@ class OperatorSettingsTests(unittest.TestCase):
         doc = omo_config.generated_doc({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}},
                                        {'agents': {'oracle': {'temperature': 0.3, 'mcps': ['exa']}},
                                         'disabled_skills': ['x']})
-        self.assertEqual(view['roles']['oracle']['mcps'], doc['agents']['oracle']['mcps'])
+        self.assertEqual(view['roles']['oracle']['mcps'], doc['agents']['oracle'].get('mcps'))
 
     def test_a_stored_role_missing_from_the_catalog_is_warned_about_and_never_changed(self):
         db = self.root / 'state' / storage.DB_NAME

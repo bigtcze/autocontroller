@@ -178,7 +178,6 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
 
       {!invalid && view?.problem ? <Notice tone="error">{t('omo.viewProblem', { reason: view.problem })}</Notice> : null}
       {view?.pending === true ? <Notice tone="warn">{t('omo.pending')}</Notice> : null}
-      {view?.notice ? <Notice tone="warn">{view.notice}</Notice> : null}
 
       {view?.roles ? (
         <Table.ScrollContainer minWidth={800}>

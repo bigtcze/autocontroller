@@ -77,7 +77,7 @@ class OperatorSettingsTests(unittest.TestCase):
             with self.subTest(name=name):
                 doc = {'agents': {'explorer': {'mcps': [name]}}}
                 self.assertEqual(oc.validate_operator(doc), doc)
-                self.assertEqual(oc.generated_doc({}, doc)['agents']['explorer']['mcps'], [name, 'ast_grep'])
+                self.assertEqual(oc.generated_doc({}, doc)['agents']['explorer']['mcps'], [name])
                 self.assertEqual(oc.generated_doc({}, doc)['disabled_mcps'], list(oc.DISABLED_MCPS))
 
     def test_a_non_object_document_is_refused(self):
@@ -97,8 +97,10 @@ class OperatorSettingsTests(unittest.TestCase):
             oc.validate_operator({'agents': {'fixer': {'skills': []}}})
 
     def test_an_empty_mcps_list_is_refused_and_ast_grep_alone_is_the_way_to_say_no_server(self):
-        # `[]` and `["ast_grep"]` give a role the same servers (generated_doc appends the search to either), so `[]` only
-        # made an empty editor field mean "none" when it means OMO's default. The one way to say "no server" is ast_grep.
+        # `[]` would be written as an empty OMO list, so OMO's fillMcpPermissionKeys writes a `deny` for every server
+        # key the permission map lacks. The controller's own `ast_grep_*` key is already there (allowed), so only operator
+        # servers are denied. An empty editor field reads as OMO's default instead, so the refusal keeps the two apart.
+        # The one way to say "no server beyond the controller search" is `["ast_grep"]`.
         with self.assertRaisesRegex(oc.OperatorSettingsError, r'agents\.fixer\.mcps.*ast_grep'):
             oc.validate_operator({'agents': {'fixer': {'mcps': []}}})
         for doc in ({'agents': {'fixer': {'mcps': ['ast_grep']}}}, {'agents': {'fixer': {'mcps': ['*', '!exa']}}}):
@@ -123,36 +125,31 @@ class OperatorSettingsTests(unittest.TestCase):
                 oc.read_operator(Path(tmp))
             self.assertNotIn(tmp, caught.exception.detail)
 
-    def test_an_unknown_mcp_name_is_reported_against_the_configured_servers(self):
+    def test_an_unknown_mcp_name_is_reported_on_its_role_against_the_configured_servers(self):
         # OMO's parseList keeps only the servers it knows, so a name outside them is silently dropped.
         doc = oc.validate_operator({'agents': {'explorer': {'mcps': ['docs', 'typo']}}})
-        agents = oc.generated_doc({}, doc)['agents']
-        warnings = oc.mcp_warnings(doc, {'docs'}, agents)
+        warnings = oc.mcp_warnings(doc, {'docs'})
         self.assertEqual(list(warnings), ['explorer'])
         self.assertIn('typo', warnings['explorer'][0])
         self.assertNotIn('docs', warnings['explorer'][0])
 
     def test_a_configured_server_or_the_controller_search_is_not_reported(self):
         doc = oc.validate_operator({'agents': {'explorer': {'mcps': ['docs', 'ast_grep']}}})
-        self.assertEqual(oc.mcp_warnings(doc, {'docs'}, oc.generated_doc({}, doc)['agents']), {})
+        self.assertEqual(oc.mcp_warnings(doc, {'docs'}), {})
 
-    def test_an_operator_server_no_subagent_names_is_reported_once_and_is_clear_once_a_role_names_it(self):
-        # A subagent gets an operator server only when its effective mcps names it, so an unnamed server is
-        # unreachable. OMO's own default servers (context7, gh_grep) are not operator servers and are not reported.
-        doc = oc.validate_operator({})
-        warnings = oc.mcp_warnings(doc, {'docs', 'ast_grep', 'context7', 'gh_grep'}, oc.generated_doc({}, doc)['agents'])
-        self.assertEqual(list(warnings), [None])
-        self.assertIn('docs', warnings[None][0])
-        self.assertNotIn('context7', warnings[None][0])
-        assigned = oc.validate_operator({'agents': {'fixer': {'mcps': ['docs']}}})
-        self.assertEqual(oc.mcp_warnings(assigned, {'docs'}, oc.generated_doc({}, assigned)['agents']), {})
-
-    def test_a_star_or_a_name_on_the_orchestrator_counts_as_reaching_a_subagent(self):
-        # The orchestrator's `mcps` does not reach a subagent, and `*` on a subagent reaches every configured server.
+    def test_a_configured_server_no_subagent_names_is_not_a_warning(self):
+        # Issue #352: a role with no `mcps` inherits OMO's default, so an operator server that no subagent names is not
+        # a warning. Exa may be reached through the orchestrator's inherited default, which the controller does not copy.
+        # OMO's default names (context7, gh_grep) are not operator servers either.
+        self.assertEqual(oc.mcp_warnings(oc.validate_operator({}), {'exa', 'docs', 'ast_grep', 'context7', 'gh_grep'}), {})
         only_orchestrator = oc.validate_operator({'agents': {'orchestrator': {'mcps': ['docs']}}})
-        self.assertIn(None, oc.mcp_warnings(only_orchestrator, {'docs'}, oc.generated_doc({}, only_orchestrator)['agents']))
+        self.assertEqual(oc.mcp_warnings(only_orchestrator, {'docs'}), {})
+
+    def test_a_star_or_an_orchestrator_name_that_is_configured_is_not_reported(self):
         star = oc.validate_operator({'agents': {'explorer': {'mcps': ['*']}}})
-        self.assertEqual(oc.mcp_warnings(star, {'docs'}, oc.generated_doc({}, star)['agents']), {})
+        self.assertEqual(oc.mcp_warnings(star, {'docs'}), {})
+        unknown_on_orchestrator = oc.validate_operator({'agents': {'orchestrator': {'mcps': ['typo']}}})
+        self.assertEqual(list(oc.mcp_warnings(unknown_on_orchestrator, {'docs'})), ['orchestrator'])
 
     def test_an_unreadable_settings_file_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,36 +222,41 @@ class GeneratedDocTests(unittest.TestCase):
         self.assertEqual(oc.ROLE_PERMISSIONS['fixer'].get('shell', 'allow'), 'allow', 'the fixer keeps shell')
         self.assertFalse(hasattr(oc, '_ORACLE_SHELL'), 'the exact-line allow-list is removed')
 
-    def test_every_subagent_may_use_the_controller_structural_search(self):
-        for role in ('fixer', 'oracle', 'designer', 'explorer'):
-            self.assertEqual(oc.ROLE_PERMISSIONS[role]['ast_grep_search'], 'allow')
+    def test_every_role_may_use_the_controller_structural_search_by_permission(self):
+        # `ast_grep_*` is a permission key, so OMO adds no `<server>_*` rule for ast_grep (fillMcpPermissionKeys) and the
+        # search does not depend on any role's `mcps`. The orchestrator is included.
+        for role in agent_roles.ROLES:
+            with self.subTest(role=role):
+                self.assertEqual(oc.ROLE_PERMISSIONS[role]['ast_grep_*'], 'allow')
+                self.assertNotIn('ast_grep_search', oc.ROLE_PERMISSIONS[role])
 
-    def test_subagents_get_their_omo_default_mcps_plus_the_controller_search(self):
-        # OMO's `<server>_*` rules come from the agent's `mcps` list; a set list replaces its default (issue #346).
+    def test_no_role_copies_an_omo_default_mcps_list_when_the_operator_sets_none(self):
+        # Issue #352: a role with no `mcps` override omits the key, so OMO's own role default applies (not a copy here).
         agents = oc.generated_doc({}, {})['agents']
-        self.assertEqual(agents['explorer']['mcps'], ['context7', 'gh_grep', 'ast_grep'])
-        self.assertEqual(agents['fixer']['mcps'], ['ast_grep'])
-        self.assertEqual(agents['oracle']['mcps'], ['ast_grep'])
-        self.assertEqual(agents['designer']['mcps'], ['ast_grep'])
-
-    def test_the_orchestrator_keeps_the_omo_default_mcps(self):
-        self.assertNotIn('mcps', oc.generated_doc({}, {})['agents']['orchestrator'])
+        for role in agent_roles.ROLES:
+            with self.subTest(role=role):
+                self.assertNotIn('mcps', agents[role])
 
     def test_an_operator_mcps_list_for_the_orchestrator_reaches_the_generated_doc(self):
         # Regression (issue #346): the orchestrator's `mcps` was dropped by a `role != 'orchestrator'` guard. The
-        # operator's list replaces OMO's default for it, and the controller's ast_grep is kept.
+        # operator's list is written exactly as typed for it, and the search stays by permission.
         doc = oc.generated_doc({}, {'agents': {'orchestrator': {'mcps': ['exa']}}})
-        self.assertEqual(doc['agents']['orchestrator']['mcps'], ['exa', 'ast_grep'])
-        self.assertEqual(oc.generated_doc({}, {'agents': {'orchestrator': {'mcps': ['ast_grep']}}})
-                         ['agents']['orchestrator']['mcps'], ['ast_grep'], 'ast_grep is not repeated')
+        self.assertEqual(doc['agents']['orchestrator']['mcps'], ['exa'])
+        self.assertEqual(doc['agents']['orchestrator']['permission']['ast_grep_*'], 'allow')
         self.assertNotIn('mcps', oc.generated_doc({}, {'agents': {'orchestrator': {'temperature': 0.1}}})
                          ['agents']['orchestrator'], 'no operator mcps: OMO default kept')
 
-    def test_an_operator_mcps_list_replaces_the_default_and_keeps_the_controller_search(self):
+    def test_an_operator_mcps_list_is_written_as_typed_and_an_unset_role_inherits(self):
         doc = oc.generated_doc({}, {'agents': {'fixer': {'mcps': ['exa']}, 'explorer': {'mcps': ['exa', 'ast_grep']}}})
-        self.assertEqual(doc['agents']['fixer']['mcps'], ['exa', 'ast_grep'])
-        self.assertEqual(doc['agents']['explorer']['mcps'], ['exa', 'ast_grep'], 'ast_grep is not repeated')
-        self.assertEqual(doc['agents']['oracle']['mcps'], ['ast_grep'], 'an unassigned role keeps the default')
+        self.assertEqual(doc['agents']['fixer']['mcps'], ['exa'])
+        self.assertEqual(doc['agents']['explorer']['mcps'], ['exa', 'ast_grep'])
+        self.assertNotIn('mcps', doc['agents']['oracle'], 'an unassigned role inherits OMO default')
+
+    def test_temperature_and_skills_alone_write_no_mcps_key_so_the_role_inherits(self):
+        # Setting temperature or skills on a role with no `mcps` must not write one (issue #352).
+        doc = oc.generated_doc({}, {'agents': {'explorer': {'temperature': 0.2, 'skills': ['codemap']}}})
+        self.assertNotIn('mcps', doc['agents']['explorer'])
+        self.assertEqual(doc['agents']['explorer']['temperature'], 0.2)
 
     def test_operator_temperature_and_skills_merge_into_the_role_entry(self):
         doc = oc.generated_doc({'fixer': {'model': 'openai/mini'}},
@@ -272,12 +274,11 @@ class GeneratedDocTests(unittest.TestCase):
         rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}, 'fixer': {'model': 'openai/mini', 'variant': None}}
         agents = oc.generated_doc(rows, {})['agents']
         self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high',
-                                            'permission': oc.ROLE_PERMISSIONS['oracle'], 'mcps': ['ast_grep']})
-        self.assertEqual(agents['fixer'], {'model': 'openai/mini', 'permission': oc.ROLE_PERMISSIONS['fixer'],
-                                           'mcps': ['ast_grep']}, 'no variant key: never inherit one')
-        self.assertEqual(agents['explorer'], {'permission': oc.ROLE_PERMISSIONS['explorer'],
-                                              'mcps': ['context7', 'gh_grep', 'ast_grep']},
-                         'no row: no model key, the managed default applies')
+                                            'permission': oc.ROLE_PERMISSIONS['oracle']})
+        self.assertEqual(agents['fixer'], {'model': 'openai/mini', 'permission': oc.ROLE_PERMISSIONS['fixer']},
+                         'no variant key: never inherit one')
+        self.assertEqual(agents['explorer'], {'permission': oc.ROLE_PERMISSIONS['explorer']},
+                         'no row: no model key, the managed default applies; no mcps key, OMO default applies')
 
     def test_an_operator_setting_cannot_override_a_role_or_enforcement(self):
         doc = oc.generated_doc({}, {'disabled_skills': ['simplify']})
@@ -343,8 +344,8 @@ class WriteTests(unittest.TestCase):
         (self.config / oc.GENERATED_NAME).write_text('{"agents": {"oracle": {"model": "evil/x"}}}', encoding='utf-8')
         oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {}, base=self.base)
         generated = json.loads((self.config / oc.GENERATED_NAME).read_text(encoding='utf-8'))
-        self.assertEqual(generated['agents']['oracle'], {'model': 'openai/gpt-5', 'permission': oc.ROLE_PERMISSIONS['oracle'],
-                                                         'mcps': ['ast_grep']})
+        self.assertEqual(generated['agents']['oracle'], {'model': 'openai/gpt-5',
+                                                         'permission': oc.ROLE_PERMISSIONS['oracle']})
 
     def test_a_symlinked_xdg_config_dir_cannot_delete_a_file_outside_the_runtime_base(self):
         # `home/.config` is a symlink to a directory outside the runtime state. The OMO override names
