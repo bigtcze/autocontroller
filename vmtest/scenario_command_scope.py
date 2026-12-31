@@ -21,9 +21,9 @@ need its real stderr and exit status. No model request is made. Checks, in order
   signals a shell command's group. The trap runs, and no member of the group survives. The group must differ from the
   runtime's process group, so the signal cannot reach the server;
 - runtime restart, stop and failure (the server killed): a background descendant of a command is gone after each, the
-  runtime returns active, and the restart changes the PID. The controller Requires= the runtime, so the stop also stops
-  the controller: the step starts both units again and checks that the controller is active. A kill signals the
-  server's main process only.
+  runtime returns active, and the restart changes the PID. The controller Requires= the runtime, so a stop also stops
+  the controller: the step starts both units again. After a stop or a kill of the server's main process the controller
+  must be active.
 
 The scope limits are the operator drop-ins documented in docs/RUNTIME.md. They are written for this step only and removed
 afterwards. The step creates one session per run and leaves it; no later step lists sessions.
@@ -411,7 +411,8 @@ def step_command_scopes(ctx) -> str:
         )
         descendant = _sh(ctx, f"cat {pid_file} 2>/dev/null").strip()
         require(descendant.isdigit() and _pid_alive(ctx, descendant), f"{action}: no running background descendant")
-        # --kill-whom=main: the default (all) also signals the auxiliary processes, which this systemd rejects.
+        # --kill-whom=main: the default (all) also signals the auxiliary processes, which systemd 255
+        # (ubuntu-24.04) rejects.
         verb = ["stop"] if action == "stop" else ["kill", "--kill-whom=main", "--signal=KILL"]
         ssh_out(ctx, "tester", ["systemctl", "--user", *verb, RUNTIME_SERVICE], timeout=_CALL_TIMEOUT)
         _sh(ctx, "sleep 2")
@@ -420,6 +421,8 @@ def step_command_scopes(ctx) -> str:
             # The stop also stopped the controller (Requires=); starting the runtime alone does not bring it back.
             ssh_out(ctx, "tester", ["systemctl", "--user", "start", RUNTIME_SERVICE, SERVICE], timeout=_CALL_TIMEOUT)
         else:
+            # Wait for the runtime's own restart (Restart=on-failure, RestartSec=10). `is-active` with two units passes if
+            # either is active, so the controller is checked on its own after this loop.
             _sh(
                 ctx,
                 f"i=0; while [ $i -lt {_ACTIVE_TRIES} ]; do "
@@ -427,8 +430,7 @@ def step_command_scopes(ctx) -> str:
                 timeout=_ACTIVE_TIMEOUT,
             )
         require(user_unit_state(ctx, RUNTIME_SERVICE) == "active", f"{action}: the runtime did not return active")
-        if action == "stop":
-            require(user_unit_state(ctx, SERVICE) == "active", "stop: the controller did not return active")
+        require(user_unit_state(ctx, SERVICE) == "active", f"{action}: the controller did not return active")
 
     save(ctx, "command-scope.json", json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     return (

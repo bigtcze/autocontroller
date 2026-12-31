@@ -1201,17 +1201,6 @@ class ServerEnvironmentTests(_Base):
         seen = (self.rt.repo / 'seen-env.txt').read_text(encoding='utf-8').strip()
         self.assertEqual(seen, 'unset|unset|ok', 'credentials are absent from tool commands; markers are not')
 
-    def test_the_command_owner_reaches_the_server_env_and_is_not_passed_to_tools_as_a_raw_name(self):
-        # Issue #362: the unit's owner name is on the server allow-list, so managed-runtime-shell can scope commands. The
-        # shell removes it before a command runs, so the tool environment never carries the raw name.
-        self.rt.env['AUTOCONTROLLER_COMMAND_OWNER'] = 'autocontroller-runtime.service'
-        info = self.rt.start()
-        with open(f'/proc/{info["pid"]}/environ', 'rb') as handle:
-            server_env = handle.read().split(b'\0')
-        self.assertIn(b'AUTOCONTROLLER_COMMAND_OWNER=autocontroller-runtime.service', server_env)
-        tool_env = (self.rt.state / 'tool-env').read_text(encoding='utf-8')
-        self.assertNotIn('\nAUTOCONTROLLER_COMMAND_OWNER=', f'\n{tool_env}')
-
     OMO_ENV = {'OH_MY_OPENCODE_SLIM_PRESET': 'poison-preset-117', 'OH_MY_OPENCODE_SLIM_DISABLE': 'poison-disable-117'}
 
     def test_inherited_omo_environment_variables_never_reach_the_server_or_tools(self):

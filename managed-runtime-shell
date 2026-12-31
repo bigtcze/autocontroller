@@ -71,8 +71,8 @@ unset tool_env
 
 # Issue #362: when autocontroller-runtime.service owns this shell (AUTOCONTROLLER_COMMAND_OWNER=%n, set only by that
 # unit), each command runs in a transient user scope under autocontroller-commands.slice. The scope is bound to the
-# owner (BindsTo=). That does not cover a restart, so the owner's unit also stops the scopes in ExecStopPost=. The owner variable is removed before anything else runs,
-# and the command never inherits it. Without the variable the shell behaves as before: exec /bin/bash "$@".
+# owner (BindsTo=). That does not cover a restart, so the owner's unit also stops the scopes in ExecStopPost=.
+# The owner variable is removed before anything else runs, and the command never inherits it. Without the variable the shell behaves as before: exec /bin/bash "$@".
 owner="${AUTOCONTROLLER_COMMAND_OWNER-}"
 unset AUTOCONTROLLER_COMMAND_OWNER
 if [[ -z "$owner" ]]; then
@@ -93,10 +93,10 @@ fi
 # of this command (`oom` alone is not a kill). Otherwise memory.events `oom_kill` > 0 means a parent (slice or host)
 # killed a process in this scope; that pressure is not this command's limit, so it is reported without naming a cause.
 # Either kill forces a nonzero status.
+# Both supervisors start with SCOPE_CHECK: the INVOCATION_ID restore and the memory-accounting check, with @NOUN@ filled
+# in per mode ("command" or "shell") so each keeps its own refusal wording.
 # shellcheck disable=SC2016  # single quotes are deliberate: this is fixed code for the supervisor's bash, not expanded here
-SUPERVISOR='
-noop() { :; }
-trap noop TERM INT HUP
+SCOPE_CHECK='
 # systemd-run sets INVOCATION_ID for the scope, so the value the caller had (or its absence) is restored here. The first
 # argument is "set:VALUE" or "unset", passed by the wrapper.
 case "$1" in
@@ -107,9 +107,15 @@ shift
 cg="$(sed -n "s/^0:://p" /proc/self/cgroup)"
 dir="/sys/fs/cgroup$cg"
 if [[ ! -r "$dir/memory.events" ]]; then
-  echo "managed-runtime-shell: the command scope has no memory accounting; the command was not run" >&2
+  echo "managed-runtime-shell: the command scope has no memory accounting; the @NOUN@ was not run" >&2
   exit 70
 fi
+'
+# shellcheck disable=SC2016  # the single quotes are deliberate; the concatenated SCOPE_CHECK is expanded here, the rest is not
+SUPERVISOR='
+noop() { :; }
+trap noop TERM INT HUP
+'"${SCOPE_CHECK//@NOUN@/command}"'
 # The group redirect drops only the "Killed"/"Terminated" line this supervisor would print about its child (an unscoped
 # command has no parent shell to print it). The command itself writes to the original stderr.
 exec {err}>&2
@@ -131,22 +137,13 @@ fi
 exit "$rc"
 '
 # shellcheck disable=SC2016  # single quotes are deliberate: fixed code for the interactive bash, not expanded here
-# Interactive shells (no non-option argument, e.g. the OpenCode PTY's `-l`): no supervisor. A supervisor that outlives the shell would sit between the
-# terminal and bash, so a hangup would not reach the shell's jobs as it does unscoped. This version restores INVOCATION_ID,
-# checks that the scope has memory accounting, then replaces itself with bash, so the shell is the scope's main process
+# Interactive shells (no non-option argument, e.g. the OpenCode PTY's `-l`): no supervisor. A supervisor that outlives
+# the shell would sit between the terminal and bash, so a hangup would not reach the shell's jobs as it does unscoped.
+# This version restores INVOCATION_ID, checks that the scope has memory accounting, then replaces itself with bash, so
+# the shell is the scope's main process
 # with default signal handling. Nothing reports a per-command OOM kill in this mode (documented in docs/RUNTIME.md).
 SUPERVISOR_INTERACTIVE='
-case "$1" in
-  unset) unset INVOCATION_ID ;;
-  set:*) export INVOCATION_ID="${1#set:}" ;;
-esac
-shift
-cg="$(sed -n "s/^0:://p" /proc/self/cgroup)"
-dir="/sys/fs/cgroup$cg"
-if [[ ! -r "$dir/memory.events" ]]; then
-  echo "managed-runtime-shell: the command scope has no memory accounting; the shell was not run" >&2
-  exit 70
-fi
+'"${SCOPE_CHECK//@NOUN@/shell}"'
 exec /bin/bash "$@"
 '
 if ! [[ "$owner" =~ ^[A-Za-z0-9@:._-]+\.service$ ]]; then

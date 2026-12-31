@@ -1500,8 +1500,6 @@ class CommandScopeTests(unittest.TestCase):
 
     def _supervised_env(self, events='oom 0\noom_kill 0\n', local='oom 0\noom_kill 0\n', extra=None):
         """Environment for a run where the fake systemd-run execs the supervisor, which reads self.cg as its scope."""
-        if not os.path.isdir('/sys/fs/cgroup'):
-            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
         self._write_accounting(events, local)
         return self._env(extra={'FAKE_SYSTEMD_RUN_EXEC': '1', 'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg),
                                 **(extra or {})})
@@ -1534,7 +1532,7 @@ class CommandScopeTests(unittest.TestCase):
         self.assertRegex(units[0], r'^--unit=autocontroller-command-[0-9a-f-]+\.scope$')
 
     def test_systemd_255_gets_the_oom_policy_and_expansion_switch(self):
-        self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': '257'})
+        self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': '255'})
         argv = self._argv()
         self.assertIn('OOMPolicy=continue', argv)
         self.assertIn('--expand-environment=no', argv)
