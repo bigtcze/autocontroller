@@ -4573,10 +4573,10 @@ def omo_effective(install_root: Path) -> dict:
     version pair. Read-only, and no secret is in it. The saved global settings are GET omo-settings, not repeated here.
 
     Each role: its model and variant (the stored row, or the managed default with no variant, `source` says which),
-    temperature, skills, mcps (`ast_grep` included) and its warnings. A None temperature, skills or mcps means OMO's
-    default applies. `pending` is whether the saved file differs from what the live runtime was started with (the same
-    rule as pending.roles). `notice` is the one configuration-wide warning. A database that cannot be read, or a file
-    that refuses to load, has no roles: its reason is returned as `problem`.
+    temperature, skills, mcps (the operator's list as typed, or None: OMO's default applies) and its warning. A None
+    temperature, skills or mcps means OMO's default applies. `pending` is whether the saved file differs from what the
+    live runtime was started with (the same rule as pending.roles). A database that cannot be read, or a file that
+    refuses to load, has no roles: its reason is returned as `problem`.
     """
     import agent_roles
     import managed_runtime
@@ -4604,7 +4604,7 @@ def omo_effective(install_root: Path) -> dict:
             # value itself is not echoed: it is operator-edited text, and the reason is what the operator must fix.
             return _omo_view_problem(versions, 'the managed default model is not provider/model[#variant]; fix opencode.json')
     doc = omo_config.generated_doc(rows, operator, default_model)
-    notes = omo_config.mcp_warnings(operator, configured, doc['agents'])
+    notes = omo_config.mcp_warnings(operator, configured)
     roles = {}
     for role in agent_roles.ROLES:
         entry = doc['agents'][role]
@@ -4620,12 +4620,12 @@ def omo_effective(install_root: Path) -> dict:
                        'catalog_warning': _catalog_warning(catalog, model['model'], model['variant']),
                        'mcp_warning': ' '.join(notes.get(role, [])) or None}
     return {'roles': roles, 'versions': versions, 'problem': None,
-            'pending': _operator_pending(install_root), 'notice': ' '.join(notes.get(None, [])) or None}
+            'pending': _operator_pending(install_root)}
 
 
 def _omo_view_problem(versions: dict, problem: str) -> dict:
     """The effective view when no roles can be shown: the reason, and the version pair that is still known."""
-    return {'roles': None, 'versions': versions, 'problem': problem, 'pending': None, 'notice': None}
+    return {'roles': None, 'versions': versions, 'problem': problem, 'pending': None}
 
 
 def _persisted_catalog(install_root: Path) -> dict:

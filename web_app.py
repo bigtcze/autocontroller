@@ -503,7 +503,6 @@ class OmoEffectiveOut(_Out):
     versions: dict[str, str | None]
     problem: str | None = None
     pending: bool | str | None = None
-    notice: str | None = None
 
 
 class SettingsOut(_Out):

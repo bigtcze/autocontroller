@@ -31,12 +31,8 @@ STALE_CONFIG_NAMES = ('oh-my-opencode-slim.jsonc',)
 DISABLED_AGENTS = ('observer', 'council', 'councillor')
 # OMO's remote MCPs. The managed opencode.json `mcp` list is the operator's, so OMO's copies are disabled.
 DISABLED_MCPS = ('context7', 'gh_grep')
-# OMO 3.0.9 default `mcps` per role (chunks/plugin-rxtdfewa.js DEFAULT_AGENT_MCPS). OMO writes one `<server>_*`
-# permission per configured MCP server from an agent's `mcps` list, so a subagent with no list has no MCP tools. A
-# role's `mcps` value replaces OMO's default, so the default is written here with the controller's `ast_grep` added.
-# The orchestrator keeps OMO's default (no `mcps` key is written for it).
-OMO_DEFAULT_MCPS = {'designer': [], 'oracle': [], 'explorer': ['context7', 'gh_grep'], 'fixer': []}
-# The controller's structural search, offered to every subagent (issue #346: the regression against 932f99a).
+# The controller's structural search. Its `ast_grep_*` permission is written for every role (ROLE_PERMISSIONS), so it
+# stays available whatever `mcps` the operator sets, and the orchestrator too.
 CONTROLLER_MCPS = ('ast_grep',)
 # OMO tools removed from registration (issue #346). `disabled_tools` removes a tool entirely, so no role can see it:
 #   ast_grep_search/ast_grep_replace  the managed `ast_grep` MCP (ast_grep_tools.py) is the one structural search, and
@@ -56,8 +52,9 @@ DISABLED_TOOLS = ('ast_grep_search', 'ast_grep_replace', 'task_reply', 'task_rep
 #                 may read and interrupt its own children (task_status, task_cancel).
 #   oracle, explorer: read-only. OMO leaves the edit tools open for them, so they are denied by name here.
 #   fixer, designer: no child control and no delegation. Subagents may not nest.
-#   every subagent: the controller's structural search (ast_grep_search) is allowed back, since OMO's subagent rules
-#                 deny ast_grep_* by default.
+#   every role: `ast_grep_*` is allowed, the controller's structural search (ast_grep_tools.py). It is written as a
+#                 permission key, so OMO does not add its own `<server>_*` rule for `ast_grep` (fillMcpPermissionKeys):
+#                 the search stays allowed whatever `mcps` an operator sets for the role, the orchestrator's included.
 _SUBAGENT_DENY = {'subagent': 'deny', 'task_status': 'deny', 'task_cancel': 'deny'}
 # Read-only roles also get no edit and no host effect (worktree, session, automation, image/video generation). The
 # host tools they could reach are the live `opencode_*`, `automation_*`, `generate_*` names (see the E2E check).
@@ -71,11 +68,11 @@ _READ_ONLY = {'edit': 'deny', 'write': 'deny', 'patch': 'deny', 'apply_patch': '
 ROLE_PERMISSIONS = {
     'orchestrator': {'subagent': {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow', 'designer': 'allow',
                                   'explorer': 'allow'},
-                     'task_status': 'allow', 'task_cancel': 'allow'},
-    'fixer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
-    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': 'allow', 'ast_grep_search': 'allow'},
-    'designer': {**_SUBAGENT_DENY, 'ast_grep_search': 'allow'},
-    'explorer': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': 'deny', 'ast_grep_search': 'allow'},
+                     'task_status': 'allow', 'task_cancel': 'allow', 'ast_grep_*': 'allow'},
+    'fixer': {**_SUBAGENT_DENY, 'ast_grep_*': 'allow'},
+    'oracle': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': 'allow', 'ast_grep_*': 'allow'},
+    'designer': {**_SUBAGENT_DENY, 'ast_grep_*': 'allow'},
+    'explorer': {**_SUBAGENT_DENY, **_READ_ONLY, 'shell': 'deny', 'ast_grep_*': 'allow'},
 }
 
 # OMO 3.0.9 hooks, copied from its schema (dist/config/schema.d.ts, DISABLED_HOOKS_VALUES).
@@ -115,8 +112,8 @@ def _valid_mcps(value: Any) -> bool:
     # `disabled_mcps` keeps OMO's remote servers off, and an operator's own server with that name is assignable.
     # A deny that would remove the controller's own search is refused (see _removes_controller_mcp): OMO's parseList
     # takes the deny over the allow, so `!ast_grep` or `!*` would drop the search that every subagent must keep.
-    # An empty list is refused (EMPTY_REFUSED): it gives the same servers as `["ast_grep"]`, the one value that says
-    # "no MCP server beyond the controller's search", and an empty field in the editor reads as OMO's default instead.
+    # An empty list is refused (EMPTY_REFUSED): the one value that says "no MCP server beyond the controller's search" is
+    # `["ast_grep"]`, and an empty field in the editor reads as OMO's default (inherit) instead.
     return _is_string_list(value) and len(value) > 0 and not _removes_controller_mcp(value)
 
 
@@ -213,43 +210,22 @@ def read_operator(state: Path) -> dict:
     return validate_operator(doc)
 
 
-def _mcp_reach(items: list[str], known: set[str]) -> set[str]:
-    """The servers OMO gives a role with this `mcps` list: OMO's parseList (allow, minus deny; `*` allows every known
-    name; a `!*` denies all)."""
-    deny = {item[1:] for item in items if item.startswith('!')}
-    if '*' in deny:
-        return set()
-    allow = [item for item in items if not item.startswith('!')]
-    return (known if '*' in allow else set(allow) & known) - deny
+def mcp_warnings(operator: dict, configured: set[str]) -> dict[str, list[str]]:
+    """Warnings for names typed in the operator's `mcps` that OMO would silently drop: {role: [messages]}.
 
-
-def mcp_warnings(operator: dict, configured: set[str], agents: dict) -> dict[str | None, list[str]]:
-    """Warnings for MCP names OMO would silently drop, against the servers the runtime really has.
-
-    `operator` is the validated operator settings; `agents` is the generated doc's `agents` (the effective `mcps` of each
-    role, OMO's defaults included). `configured` is the managed `mcp.servers` names. OMO keeps a name only when it is a
-    server OMO knows, and `ast_grep` is the controller's own, so both count as known.
-    Returns {role: [messages]}: an operator-typed name that is not configured is reported on its role. The key None
-    holds one message when an operator server reaches no subagent: a subagent gets an operator server only when its
-    effective `mcps` names it (v2.0.x's native agents gave every subagent every server; docs/RUNTIME.md).
+    `operator` is the validated operator settings; `configured` is the managed `mcp.servers` names. OMO keeps a name only
+    when it is a server OMO knows, and `ast_grep` is the controller's own, so both count as known. A configured server
+    that no subagent names is not a warning: a role with no `mcps` inherits OMO's default, which may already include it
+    (for example `exa` for the orchestrator), and OMO's own roles decide what they receive.
     """
-    warnings: dict[str | None, list[str]] = {}
+    warnings: dict[str, list[str]] = {}
     known = set(configured) | set(CONTROLLER_MCPS)
     for role in agent_roles.ROLES:
         typed = operator.get('agents', {}).get(role, {}).get('mcps') or []
         unknown = [name for name in typed if not name.startswith('!') and name != '*' and name not in known]
         if unknown:
-            warnings.setdefault(role, []).append(
-                f'{", ".join(unknown)} is not a configured MCP server, so OMO ignores it; add the server or remove the name')
-    reached: set[str] = set()
-    for role in agent_roles.ROLES:
-        if role != 'orchestrator' and agents.get(role, {}).get('mcps') is not None:
-            reached |= _mcp_reach(agents[role]['mcps'], known)
-    unreached = sorted(name for name in configured if name not in CONTROLLER_MCPS and name not in reached)
-    if unreached:
-        warnings[None] = [
-            'no subagent role receives the operator MCP server(s) ' + ', '.join(unreached) +
-            '; a subagent gets an operator server only when its mcps names it (issue #346)']
+            warnings[role] = [
+                f'{", ".join(unknown)} is not a configured MCP server, so OMO ignores it; add the server or remove the name']
     return warnings
 
 
@@ -288,13 +264,13 @@ def generated_doc(role_rows: dict, operator: dict, default_model: str | None = N
         for key in ('temperature', 'skills'):
             if key in options:
                 entry[key] = options[key]
-        # A set `mcps` replaces OMO's default for the role, so the controller's search is added to it. An operator `mcps`
-        # applies to any role, the orchestrator included; with none set, a subagent gets its OMO default plus the search,
-        # and the orchestrator keeps OMO's default (no key). An operator `mcps` name is the operator's server, so
-        # `context7` here is assignable: DISABLED_MCPS only keeps OMO's remote copies off (see test_real_runtime_e2e).
-        if 'mcps' in options or role != 'orchestrator':
-            base = options['mcps'] if 'mcps' in options else OMO_DEFAULT_MCPS[role]
-            entry['mcps'] = [*base, *(name for name in CONTROLLER_MCPS if name not in base)]
+        # `mcps` is written only when the operator set it, exactly as typed: OMO then uses that list in place of its own
+        # default for the role. With none set the key is omitted, so OMO resolves the role's defaults itself (the
+        # orchestrator's `["*", "!context7"]`, a subagent's own list). The controller's search needs no `mcps` entry:
+        # its `ast_grep_*` permission is in ROLE_PERMISSIONS for every role. An operator `mcps` name is the operator's
+        # server, so `context7` here is assignable: DISABLED_MCPS only keeps OMO's remote copies off.
+        if 'mcps' in options:
+            entry['mcps'] = list(options['mcps'])
         agents[role] = entry
     doc['agents'] = agents
     doc.update(operator)

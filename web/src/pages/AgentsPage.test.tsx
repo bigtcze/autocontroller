@@ -196,24 +196,24 @@ describe('AI Agents roles', () => {
   });
 });
 
-/** The effective view for a runtime with one operator setting saved: oracle is pinned, the rest use the default. */
+/** The effective view for a runtime with one operator setting saved: oracle is pinned, the rest use the default.
+ * `mcps` is null for every role with no operator list (inherited from OMO), as the server sends it (issue #352). */
 const EFFECTIVE = {
   roles: {
     orchestrator: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: null, catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     oracle: { model: 'anthropic/claude-sonnet', variant: 'high', source: 'role', temperature: 0.2, skills: null,
-      mcps: ['ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     fixer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: ['ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     designer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: ['ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
     explorer: { model: 'openai/gpt-4o', variant: null, source: 'default', temperature: null, skills: null,
-      mcps: ['context7', 'gh_grep', 'ast_grep'], catalog_warning: null },
+      mcps: null, catalog_warning: null, mcp_warning: null },
   },
   versions: { opencode: '2.5.1', 'oh-my-opencode-slim': '3.0.9' },
   problem: null,
   pending: true,
-  notice: null,
 };
 
 const OMO_REVISION = 'a'.repeat(64);
@@ -235,7 +235,9 @@ describe('AI Agents OMO settings (issue #346)', () => {
     // Orchestrator, fixer, designer and explorer use the managed default; oracle is pinned by a role row.
     expect(within(section).getAllByText('managed default', { exact: false })).toHaveLength(4);
     expect(within(section).getByText('0.2')).toBeTruthy();
-    expect(within(section).getByText('context7, gh_grep, ast_grep')).toBeTruthy();
+    // Issue #352: no role has an MCP override, so every MCP cell reads as OMO's default (none is copied from OMO).
+    expect(within(section).queryByText('context7, gh_grep, ast_grep')).toBeNull();
+    expect(within(section).getAllByText('OMO default').length).toBeGreaterThanOrEqual(5);
     expect(within(section).getByText(/opencode 2\.5\.1, oh-my-opencode-slim 3\.0\.9/)).toBeTruthy();
     expect(within(section).getByText(/Saved settings are pending/)).toBeTruthy();
   });

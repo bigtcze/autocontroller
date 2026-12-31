@@ -1592,8 +1592,6 @@ export interface components {
          *     the saved document (GET omo-settings), not repeated here.
          */
         OmoEffectiveOut: {
-            /** Notice */
-            notice?: string | null;
             /** Pending */
             pending?: boolean | string | null;
             /** Problem */

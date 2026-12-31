@@ -1340,17 +1340,6 @@
         "additionalProperties": true,
         "description": "The effective OMO configuration (omo_effective): per role, the version pair and pending. The global settings are\nthe saved document (GET omo-settings), not repeated here.",
         "properties": {
-          "notice": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Notice"
-          },
           "pending": {
             "anyOf": [
               {

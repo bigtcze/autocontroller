@@ -666,7 +666,7 @@ class ManagedEnvTests(unittest.TestCase):
         env = mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
         agents = generated_omo(self.state)['agents']
         self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high',
-                                            'permission': oc.ROLE_PERMISSIONS['oracle'], 'mcps': ['ast_grep']})
+                                            'permission': oc.ROLE_PERMISSIONS['oracle']})
         self.assertNotIn('model', agents['fixer'], 'no managed default in this config: the role has no model key')
         self.assertNotIn('agent', json.loads(env['OPENCODE_CONFIG_CONTENT']).get('agent', {}).get('fixer', {}))
 

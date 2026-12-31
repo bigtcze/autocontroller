@@ -302,8 +302,9 @@ per-role temperature, skills and MCP servers, and those globals. The editor neve
   409 conflict, nothing is written and the section reloads the stored document.
 - A temperature that is not a number in range is refused in the browser with the field named, before anything is sent.
   The server checks every value again.
-- An operator MCP server that no subagent names, or a name in `mcps` that is not a configured server, is shown as a
-  warning. A list of `!ast_grep` (or `!*`) is refused, because it would remove the controller's search.
+- A name in `mcps` that is not a configured server is shown as a warning on its role. An empty MCP field inherits OMO's
+  default for the role, and clearing a saved field restores that inheritance. A list of `!ast_grep` (or `!*`) is
+  refused, because it would remove the controller's search.
 
 Writes take the same gates as a role write: a version transition pending (`409 busy`), a held `lifecycle.lock` or the
 onboarding lock (`409 busy`), and an atomic private (0600) write, so concurrent saves never leave a partial file.
