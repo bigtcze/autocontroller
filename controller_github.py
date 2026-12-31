@@ -750,8 +750,8 @@ def published_release(repo: str, tag: str) -> dict | None:
     return result
 
 
-def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, missing_is_failed=False) -> str:
-    """Validate a successful push run for the exact merged commit, never old main."""
+def main_ci_verdict(repo: str, sha: str, workflow_file: str = "required.yml") -> str:
+    """The push run state for the exact commit: "missing" (no run), "pending" (unfinished), "passed" or "failed"."""
     if not re.fullmatch(r"[a-fA-F0-9]{40}", sha or ""):
         raise controller_base.ControllerError("Merged PR has no valid merge commit SHA")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml",workflow_file):
@@ -763,11 +763,19 @@ def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, m
         raise controller_base.ControllerError(f"Cannot verify {workflow_file} on main")
     rows = [r for r in rows if r.get("head_sha") == sha and r.get("event") == "push"]
     if not rows:
-        return "failed" if missing_is_failed else "pending"
+        return "missing"
     latest = max(rows, key=lambda r: (r.get("run_number", 0),r.get("run_attempt", 0),r.get("id",0)))
     if latest.get("status") != "completed":
         return "pending"
     return "passed" if latest.get("conclusion") == "success" else "failed"
+
+
+def main_ci_state(repo: str, sha: str, workflow_file: str = "required.yml", *, missing_is_failed=False) -> str:
+    """Validate a successful push run for the exact merged commit, never old main."""
+    state = main_ci_verdict(repo, sha, workflow_file)
+    if state == "missing":
+        return "failed" if missing_is_failed else "pending"
+    return state
 
 
 def viewer() -> dict:

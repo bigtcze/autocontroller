@@ -1,0 +1,335 @@
+"""Stall detection of the owned task (issue #349), on a controlled clock.
+
+Each test drives the real ProjectWorker: the progress window, the mark and the hand-off run against the real SQLite
+state. Only GitHub and the wrapper are faked; the clock is patched on controller_progress.time.
+"""
+from pathlib import Path
+from unittest.mock import patch
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+import isolation  # noqa: E402, F401  (test isolation, issue #303)
+import controller_db as cdb
+import controller_gates
+import controller_github
+import controller_progress
+import controller_selection
+import controller_worker
+
+SHA = 'a' * 40
+MERGE = 'b' * 40
+URL = 'https://github.com/org/demo/issues/11'
+WINDOW = controller_gates.CI_WAIT_ASSESS_SECONDS
+
+
+class Clock:
+    def __init__(self, now=1_000_000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class StallCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cfg = {'name': 'demo', 'repo': 'org/demo', 'directory': str(root / 'checkout'),
+               'project_owner': 'org', 'project_number': 1}
+        identity = patch.dict(os.environ)
+        identity.start()
+        self.addCleanup(identity.stop)
+        for name in ('GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL'):
+            os.environ.pop(name, None)
+        subprocess.run(['git', 'init', '-q', str(root / 'checkout')], check=True)
+        subprocess.run(['git', '-C', str(root / 'checkout'), 'config', 'user.name', 'Example Operator'], check=True)
+        subprocess.run(['git', '-C', str(root / 'checkout'), 'config', 'user.email', 'operator@example.invalid'],
+                       check=True)
+        self.w = controller_worker.ProjectWorker(cfg, {'state_dir': str(root / 'state'), 'opencode': 'oc',
+                                                       'wrapper': 'wrapper'}, threading.Event(), threading.Lock())
+        cdb.assign_roles(cdb.register_project(root / 'state', 'demo', 'org/demo', root / 'checkout'))
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
+        snapshot = patch.object(controller_selection.Selection, 'selection_snapshot',
+                                return_value={'cursor': 0, 'facts': {}})
+        snapshot.start()
+        self.addCleanup(snapshot.stop)
+        self.clock = Clock()
+        clock = patch.object(controller_progress, 'time')
+        clock.start().time = self.clock
+        self.addCleanup(clock.stop)
+        self.pr = {'number': 21, 'state': 'open', 'merged_at': None, 'draft': False,
+                   'head': {'sha': SHA, 'repo': {'full_name': 'org/demo'}}, 'base': {'ref': 'main'},
+                   'merge_commit_sha': None}
+        self.item = {'number': 11, 'status': 'In Progress', 'item_id': 'item', 'url': URL}
+        self.main_ci = 'missing'
+        self.agent_calls = 0
+        self.wrapper_calls = []
+        for target in (
+            patch.object(self.w.gates, 'related_pr', side_effect=lambda *a: dict(self.pr)),
+            patch.object(controller_github, 'pr_data', side_effect=lambda *a: dict(self.pr)),
+            patch.object(controller_github, 'pr_ci_state', return_value='passed'),
+            # create=True: on the pre-change tree the function is absent, so the #103 test fails on its behavior, not here.
+            patch.object(controller_github, 'main_ci_verdict', side_effect=lambda *a: self.main_ci, create=True),
+            # The real mapping: a missing run is pending (or failed for the bootstrap), as main_ci_state returns it.
+            patch.object(controller_github, 'main_ci_state',
+                         side_effect=lambda *a, **k: 'pending' if self.main_ci == 'missing' else self.main_ci),
+            patch.object(controller_github, 'command', side_effect=self._command),
+            patch.object(controller_github, 'issue_state', return_value='open'),
+            patch.object(self.w.checkout, 'checkout_state', return_value=('main', False)),
+            patch.object(self.w.checkout, 'checkout_problem', return_value=''),
+            patch.object(self.w.checkout, 'cleanup_checkout'),
+            patch.object(self.w.checkout, 'unpushed_work', return_value=False),
+            patch.object(self.w.state.project, 'set_status'),
+            patch.object(self.w.state.project, 'item', return_value=self.item),
+            # The PR's commit list (pulls/{n}/commits): one commit, the current head, as test_quality_gates stubs it.
+            patch.object(controller_github, 'gh_api_pages', side_effect=lambda *a, **kw: [
+                {'sha': self.pr['head']['sha'], 'commit': {'message': 'feat: change'}}]),
+            # The merge phase reads the viewer's merge body (GraphQL); offline, it is the same stub test_quality_gates uses.
+            patch.object(controller_github, 'gh_json', side_effect=lambda *a, **kw: {'data': {'repository': {
+                'pullRequest': {'viewerMergeBodyText': 'Default body\n'}}}}),
+            patch.object(self.w.state.project, 'active_items', return_value=[self.item]),
+            patch.object(self.w.gates, 'review_evidence',
+                         side_effect=lambda *a: ({'sha': SHA, 'tree': 't' * 40, 'session': 's', 'root': 'r',
+                                                  'outcome': 'approve'}, '', None)),
+            patch.object(self.w.execution, 'run_wrapper', side_effect=self._agent),
+        ):
+            target.start()
+            self.addCleanup(target.stop)
+        self.w.gates.phase_rejection = ''
+
+    def _command(self, argv, **kwargs):
+        """A merge marks the PR merged, as GitHub does; any other command reads as empty output."""
+        if argv[:3] == ['gh', 'pr', 'merge']:
+            self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        return ''
+
+    def _agent(self, prompt, kind, number, **kw):
+        self.agent_calls += 1
+        self.wrapper_calls.append(prompt)
+        return 0, 'Orchestrator: fixer completed; oracle reviewed, no blockers'
+
+    def stage(self, phase, **extra):
+        cp = {'kind': 'issue', 'number': 11, 'url': URL, 'phase': phase, 'pr_number': 21, 'retry_same_task': True,
+              **extra}
+        if phase in ('merge', 'postmerge') and cp.get('ready_sha') and 'review_evidence' not in cp:
+            cp['review_evidence'] = {'sha': cp['ready_sha'], 'tree': 't' * 40, 'session': 's', 'root': 'r',
+                                     'outcome': 'approve'}
+        self.w.state.save_checkpoint(cp)
+
+    def restart(self):
+        """A new process: a new worker over the same state directory, with the controller database closed first."""
+        self.w.state._db and self.w.state._db.close()
+        state_dir = self.w.state.directory.parent / 'state'
+        worker = controller_worker.ProjectWorker(
+            {'name': 'demo', 'repo': 'org/demo', 'directory': str(self.w.state.directory),
+             'project_owner': 'org', 'project_number': 1},
+            {'state_dir': str(state_dir), 'opencode': 'oc', 'wrapper': 'wrapper'}, threading.Event(), threading.Lock())
+        self.w = worker
+        self.addCleanup(lambda: self.w.state._db and self.w.state._db.close())
+        return worker
+
+    def stored(self):
+        """The task's progress columns whether it is owned or parked (load_progress reads owned rows only)."""
+        row = self.w.state.db._conn().execute(
+            'SELECT t.progress_mark, t.progress_since, t.progress_history, t.progress_stalls FROM tasks t '
+            'JOIN projects p ON p.id = t.project_id WHERE p.name = ? AND t.finished_at IS NULL ORDER BY t.id LIMIT 1',
+            (self.w.state.name,)).fetchone()
+        return tuple(row) if row else (None, None, None, None)
+
+    def cycle(self, kind='issue', number=11):
+        cp = self.w.state.load_checkpoint()
+        self.w._cycle(kind, number, URL, None)
+        return cp
+
+    def wait_out(self, windows=1):
+        self.clock.advance(WINDOW * windows + 1)
+
+
+class MissingPostmergeRunTests(StallCase):
+    """#103: the merged PR's required push run never appeared. The controller must not wait forever."""
+
+    def test_missing_run_is_a_stall_and_the_task_is_blocked_after_three_windows(self):
+        self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        self.stage('postmerge', ready_sha=SHA, merge_commit=MERGE)
+        self.cycle()  # the first observation of this mark: progress, no assessment yet
+        for _ in range(controller_progress.MAX_STALLED_WINDOWS):
+            self.wait_out()
+            self.cycle()
+        self.assertEqual(self.w.state.load_checkpoint().get('phase'), 'postmerge',
+                         'postmerge keeps polling (deterministic wait): ownership is kept')
+        self.assertIsNotNone(self.w.state.load_checkpoint().get('kind'))
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], controller_progress.MAX_STALLED_WINDOWS)
+        notice = self.w.state.db.load_notices(self.w.state.name)
+        blocked = [v['message'] for k, v in notice.items() if k.startswith('blocked:issue:11')]
+        self.assertTrue(blocked, 'the blocked state is reported')
+        self.assertIn(f'no push run for merged commit {MERGE[:12]}', blocked[0],
+                      'the precise blocker names the missing run for the exact merged commit')
+
+    def test_a_restart_while_waiting_keeps_the_window_and_still_blocks_the_task(self):
+        self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        self.stage('postmerge', ready_sha=SHA, merge_commit=MERGE)
+        self.cycle()
+        self.wait_out()
+        self.cycle()  # one stalled window counted
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1)
+        self.restart()
+        self.wait_out()
+        self.cycle()  # the restarted process keeps counting: the window survived the restart
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 2)
+
+    def test_missing_run_is_distinct_from_an_unfinished_run_in_main_ci_verdict(self):
+        """Missing and unfinished are different verdicts: only an unfinished run is legitimate waiting."""
+        self.main_ci = 'pending'
+        self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        self.stage('postmerge', ready_sha=SHA, merge_commit=MERGE)
+        self.cycle()
+        self.wait_out(3)
+        self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 0,
+                         'an unfinished run for the exact SHA is legitimate: the count stays at zero')
+
+    def test_an_expired_missing_run_is_never_mistaken_for_a_finished_one(self):
+        """The #103 regression: a missing run must not complete the task; only a passed run completes it."""
+        self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        self.stage('postmerge', ready_sha=SHA, merge_commit=MERGE)
+        self.cycle()
+        self.wait_out(controller_progress.MAX_STALLED_WINDOWS + 1)
+        self.cycle()
+        self.assertEqual(self.w.state.load_checkpoint().get('phase'), 'postmerge')
+        self.assertEqual(self.w.state.db.load_latest_finished_checkpoint(self.w.state.name, 'issue', 11), {})
+
+
+class UnchangedPollsInAnotherPhaseTests(StallCase):
+    def test_unchanged_ci_polls_reach_assessment_after_one_window(self):
+        """Successful but unchanged polls of a pending CI wait count one stalled window after one hour."""
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
+            self.stage('ci')
+            self.cycle()
+            self.wait_out()
+            self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1,
+                         'an unchanged successful poll in the ci phase counts a stalled window after one hour')
+
+    def test_repeated_observations_do_not_postpone_assessment(self):
+        self.stage('merge', ready_sha=SHA, merge_commit=None)
+        self.cycle()
+        for _ in range(3):
+            self.clock.advance(WINDOW // 4)
+            self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3] or 0, 0,
+                         'polls inside one window never reset or postpone the window')
+        self.clock.advance(WINDOW)
+        self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1,
+                         'the window expires on schedule, however often the task is polled')
+
+
+class IneffectiveRecoveryTests(StallCase):
+    def test_unchanged_recovery_cannot_loop_silently(self):
+        """Repeated unchanged passes reach the blocked state; assessment is never postponed indefinitely."""
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
+            self.stage('ci')
+            self.cycle()
+            for _ in range(controller_progress.MAX_STALLED_WINDOWS):
+                self.wait_out()
+                self.cycle()
+        # The third stalled window hands the task off: it is parked with a retry, never left looping.
+        self.assertEqual(self.stored()[3], controller_progress.MAX_STALLED_WINDOWS)
+        self.assertEqual(self.w.state.load_checkpoint(), {}, 'the owned slot is released to the parked task')
+        self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2], 'a stall hand-off, not a legacy one')
+
+    def test_a_restored_blocked_task_parks_again_without_a_paid_pass(self):
+        """A blocked task restored unchanged is re-assessed before any agent pass: it parks again, no paid run."""
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
+            self.stage('ci')
+            self.cycle()
+            for _ in range(controller_progress.MAX_STALLED_WINDOWS):
+                self.wait_out()
+                self.cycle()
+            self.assertEqual(self.agent_calls, 0, 'a pending CI wait runs no agent: nothing paid so far')
+            self.wait_out()  # the retry backoff is due and the window has expired
+            self.assertIsNotNone(self.w.tasks.restore_parked(), 'a due stall hand-off restores')
+            self.assertTrue(self.w.progress.expired_blocked())
+            calls_before = self.agent_calls
+            self.cycle()
+        self.assertEqual(self.agent_calls, calls_before, 'the restored unchanged task is watched before any paid pass')
+        self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2],
+                             'it parks again without a paid run')
+
+
+class ProgressResetsAssessmentTests(StallCase):
+    def test_a_new_mark_resets_the_window_and_the_count(self):
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
+            self.stage('ci')
+            self.cycle()
+            self.wait_out()
+            self.cycle()
+            self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1)
+            self.pr['head']['sha'] = 'c' * 40  # a new head: a genuinely new mark
+            self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 0,
+                         'a mark not in history is progress: the stalled count resets')
+
+    def test_a_previously_seen_mark_is_not_progress(self):
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
+            self.stage('ci')
+            self.cycle()  # mark A
+            self.pr['head']['sha'] = 'c' * 40
+            self.cycle()  # mark B: progress
+            self.pr['head']['sha'] = SHA  # back to mark A, already in history
+            self.cycle()  # seen before: not progress, its own window starts
+            self.wait_out()
+            self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1,
+                         'a mark seen before is not progress: it counts a stalled window once its window expires')
+
+
+class LegitimateWorkTests(StallCase):
+    def test_a_legitimate_ci_wait_verdict_restarts_the_window_without_a_stall(self):
+        self.stage('ci', ci_wait_findings='2026-12-10T00:00Z legitimate: stability window 2 of 3 days remain')
+        self.cycle()
+        self.wait_out()
+        self.cycle()
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3] or 0, 0,
+                         'a legitimate CI wait restarts the window and never counts a stall')
+
+    def test_a_running_active_agent_is_never_watched(self):
+        self.stage('code', ready_sha=None)
+        self.w.state.save_checkpoint({'kind': 'issue', 'number': 11, 'url': URL, 'phase': 'code', 'pr_number': 21})
+        with patch.object(self.w.state, 'has_marker', return_value=True), \
+                patch.object(self.w.progress, 'watch') as watch:
+            self.cycle()
+        watch.assert_not_called()
+
+    def test_an_expired_deferral_is_not_watched_while_it_is_unexpired(self):
+        self.stage('code', ready_sha=None)
+        self.w.state.retry('issue:11', 'deferred: waiting', min_seconds=WINDOW, deferred=True, until=self.clock.now + WINDOW)
+        with patch.object(self.w.progress, 'observe') as observe:
+            self.w.progress.watch('issue', 11, self.w.state.load_checkpoint(), self.pr)
+        observe.assert_not_called()
+
+
+class NormalCompletionTests(StallCase):
+    def test_a_later_passing_run_for_the_exact_merge_sha_completes_the_task(self):
+        self.main_ci = 'missing'
+        self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        self.stage('postmerge', ready_sha=SHA, merge_commit=MERGE)
+        self.cycle()
+        self.wait_out()
+        self.cycle()  # stalled: the run is still missing
+        self.main_ci = 'passed'  # the required push run later succeeds for the exact merge SHA
+        self.cycle()
+        self.assertEqual(self.w.state.load_checkpoint(), {},
+                         'a passing exact-SHA run completes the task: no checkpoint remains')
+        self.assertEqual(self.w.state.db.load_latest_finished_checkpoint(self.w.state.name, 'issue', 11)['outcome'],
+                         'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -32,6 +32,26 @@ class Tasks:
         self.execution=execution
         self.gates=gates
 
+    def hand_off_checkout(self, key: str, checkpoint: dict, *, label: str = "deferred") -> bool:
+        """True when the owned task's checkout may be released for a parked hand-off (issue #185, issue #349).
+
+        Never for a repairing task, a dirty, detached or unpushed checkout, or a marker that is not settled. A settled
+        marker must release first. The checkout is cleaned up only when every check passes. ``label`` names the
+        hand-off in the notice when the cleanup fails.
+        """
+        branch, dirty = self.checkout.checkout_state()
+        safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.checkout.unpushed_work()
+                and not (self.state.has_marker() and not self.execution.settled_pending()))
+        if safe and self.execution.settled_pending():
+            safe = self.execution.release_settled()
+        if safe:
+            try:
+                self.checkout.cleanup_checkout()
+            except controller_base.ControllerError as exc:
+                self.state.notice(f"task-deferred-keep:{key}", f"{key} {label}; checkout not handed off: {str(exc)[:200]}")
+                safe = False
+        return safe
+
     def defer_task(self, key: str, checkpoint: dict, deferral: tuple[float | None, str]) -> None:
         """Park a task for a reported external dependency (issue #185).
 
@@ -57,17 +77,7 @@ class Tasks:
         controller_github.gh_json("api","--method","POST",f"repos/{self.state.repo}/issues/{int(checkpoint['number'])}/comments","-f",f"body={body}")
         self.state.notice(f"task-deferred:{key}", f"{key} deferred for an external dependency; work resumes {when}", warning=False)
         retry_kwargs = dict(until=until, deferred=True, reason=f"deferred: {reason}")
-        branch, dirty = self.checkout.checkout_state()
-        safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.checkout.unpushed_work()
-                and not (self.state.has_marker() and not self.execution.settled_pending()))
-        if safe and self.execution.settled_pending():
-            safe = self.execution.release_settled()
-        if safe:
-            try:
-                self.checkout.cleanup_checkout()
-            except controller_base.ControllerError as exc:
-                self.state.notice(f"task-deferred-keep:{key}", f"{key} deferred; checkout not handed off: {str(exc)[:200]}")
-                safe = False
+        safe = self.hand_off_checkout(key, checkpoint)
         if not safe:
             # Keep ownership (repair obligation, marker or dirty/unpushed work); the retry still blocks AI until due.
             clear_agent_completion(checkpoint)
@@ -150,13 +160,26 @@ class Tasks:
             return None
         if not self.checkout.checkout_neutral():
             return None
+        head = self.state.db.parked_head(self.state.name)
+        if head is not None and head[2] is not None:
+            # A stall hand-off (issue #349) is restored only when its retry is due, and never as a legacy restore.
+            if not self.state.project_retry_due(f"{head[0]}:{head[1]}"):
+                return None
         with self.state.db.write() as tx:
             promoted = tx.promote_parked(self.state.name)
             if promoted is None:
                 return None
             promoted.pop("revision", None)  # read-only in the checkpoint dict, rejected by tx.save_checkpoint
-            tx.save_checkpoint(self.state.name, {**promoted, "legacy_restored": True})
+            stall = head is not None and head[2] is not None
+            if not stall:
+                tx.save_checkpoint(self.state.name, {**promoted, "legacy_restored": True})
+            else:
+                tx.save_checkpoint(self.state.name, promoted)
         key = f"{promoted['kind']}:{promoted['number']}"
+        if stall:
+            self.state.notice(f"stall-restored:{key}", f"{key}: parked after a stall; its retry is due, resuming",
+                              warning=False)
+            return promoted
         self.state.notice(f"legacy-hold:{key}", f"{key}: legacy blocker hold reconciled into unified recovery", warning=False)
         return promoted
 

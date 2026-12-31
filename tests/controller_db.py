@@ -35,6 +35,8 @@ def schema_one_database(path) -> Path:
     conn.execute("ALTER TABLE project_runtime DROP COLUMN standard_target")
     for column in ("retired_generation", "retired_reason", "retired_at"):  # a database created before schema 8
         conn.execute(f"ALTER TABLE quota_models DROP COLUMN {column}")
+    for column in ("progress_mark", "progress_since", "progress_history", "progress_stalls"):  # before schema 9 (#349)
+        conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
     conn.execute("PRAGMA user_version = 1")
     conn.commit()
     conn.close()

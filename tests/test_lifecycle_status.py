@@ -648,7 +648,7 @@ class PendingMigrationStatusTest(unittest.TestCase):
         conn.execute('PRAGMA user_version = 7')
         conn.commit()
         conn.close()
-        self.assertEqual(storage.SCHEMA_VERSION, 8)
+        self.assertEqual(storage.SCHEMA_VERSION, 9)
         self.assertEqual(lifecycle_projects.database_state(self.db), 'pending_migration')
         import management
         # The unit reads are stubbed as unreadable (None, what management.unit_state gives when systemctl cannot answer):

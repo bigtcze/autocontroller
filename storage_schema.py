@@ -12,7 +12,7 @@ from collections.abc import Callable
 
 from storage_connection import StorageError
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 PHASES_TASK = ("selection", "code", "repair", "ci", "merge", "postmerge")
 PHASES_RELEASE = ("create", "prepare", "qualify", "approval", "publish", "verify")
@@ -466,9 +466,19 @@ ALTER TABLE quota_models ADD COLUMN retired_reason TEXT CHECK (retired_reason IS
 ALTER TABLE quota_models ADD COLUMN retired_at REAL;
 """
 
+# Schema 9 (issue #349): the owned task's progress checkpoint, kept across polls and restarts. ``progress_mark`` is the
+# last observed progress mark, ``progress_since`` when that mark was first seen, ``progress_history`` a bounded JSON list
+# of recently seen marks, and ``progress_stalls`` the count of consecutive stalled windows. All nullable: no existing row changes.
+_SCHEMA_V9 = """
+ALTER TABLE tasks ADD COLUMN progress_mark TEXT;
+ALTER TABLE tasks ADD COLUMN progress_since REAL;
+ALTER TABLE tasks ADD COLUMN progress_history TEXT;
+ALTER TABLE tasks ADD COLUMN progress_stalls INTEGER CHECK (progress_stalls IS NULL OR progress_stalls >= 0);
+"""
+
 # Ordered migrations. Each entry runs in one transaction with its user_version bump.
 MIGRATIONS = [(1, _SCHEMA_V1), (2, _SCHEMA_V2), (3, _SCHEMA_V3), (4, _SCHEMA_V4), (5, _SCHEMA_V5), (6, _SCHEMA_V6),
-              (7, _SCHEMA_V7), (8, _SCHEMA_V8)]
+              (7, _SCHEMA_V7), (8, _SCHEMA_V8), (9, _SCHEMA_V9)]
 
 
 def _statements(sql: str) -> list[str]:

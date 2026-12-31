@@ -168,6 +168,25 @@ class TaskReads(Reads):
             return {}
         return _task_checkpoint(conn, int(row[0]))
 
+    def load_progress(self, project: str) -> tuple[str | None, float | None, str | None, int | None]:
+        """The owned task's progress columns (mark, since, history JSON, stalled-window count); all None when none."""
+        row = self._conn().execute(
+            "SELECT t.progress_mark, t.progress_since, t.progress_history, t.progress_stalls FROM tasks t "
+            "JOIN projects p ON p.id = t.project_id WHERE p.name = ? AND p.removed_at IS NULL AND t.owned = 1 "
+            "AND t.finished_at IS NULL", (project,)).fetchone()
+        return (None, None, None, None) if row is None else (row[0], row[1], row[2], row[3])
+
+    def parked_head(self, project: str) -> tuple[str, int, str | None] | None:
+        """(kind, number, progress_mark) of the oldest parked task (the one ``promote_parked`` takes); None when none.
+
+        ``progress_mark`` is set only by a stall hand-off (issue #349): imported parked tasks never carry one.
+        """
+        row = self._conn().execute(
+            "SELECT t.kind, t.number, t.progress_mark FROM tasks t JOIN projects p ON p.id = t.project_id "
+            "WHERE p.name = ? AND p.removed_at IS NULL AND t.owned = 0 AND t.finished_at IS NULL ORDER BY t.id LIMIT 1",
+            (project,)).fetchone()
+        return None if row is None else (row[0], int(row[1]), row[2])
+
     def parked_subjects(self, project: str) -> set[tuple[str, int]]:
         """(kind, number) of the unfinished imported parked tasks (owned=0) of ``project``."""
         rows = self._conn().execute(
@@ -292,6 +311,22 @@ class TaskWrites(Writes):
         assignments = ", ".join(f"{c} = NULL" for c in columns)
         self.conn.execute(f"UPDATE tasks SET {assignments}, updated_at = ?, revision = revision + 1 "
                           f"WHERE project_id = ? AND owned = 1 AND finished_at IS NULL", (time.time(), pid))
+
+    def park_task(self, project: str) -> None:
+        """Hand the owned task off to the parked slot (owned=0). Its checkpoint and progress columns stay as they are."""
+        pid = self._project_id(project)
+        cur = self.conn.execute("UPDATE tasks SET owned = 0, updated_at = ?, revision = revision + 1 "
+                                "WHERE project_id = ? AND owned = 1 AND finished_at IS NULL", (time.time(), pid))
+        if cur.rowcount != 1:
+            raise StorageError(f"no owned unfinished task to park for {project!r}")
+
+    def save_progress(self, project: str, mark: str | None, since: float | None, history: str | None,
+                      stalls: int | None) -> None:
+        """Write the owned task's progress columns only (never a whole-dict checkpoint, which would clear them)."""
+        pid = self._project_id(project)
+        self.conn.execute("UPDATE tasks SET progress_mark = ?, progress_since = ?, progress_history = ?, "
+                          "progress_stalls = ? WHERE project_id = ? AND owned = 1 AND finished_at IS NULL",
+                          (mark, since, history, stalls, pid))
 
     def set_legacy_hold(self, project: str, reason: str | None) -> None:
         """Set or clear ``legacy_hold_reason`` on the owned unfinished task (worker refuses it while set)."""

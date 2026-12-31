@@ -13,6 +13,8 @@ bash scripts/offline-tests.sh     # full hermetic suite: every group concurrentl
 bash scripts/offline-tests.sh settled  # one static group (scripts/test-groups.txt), same environment
 ```
 
+Stall detection (issue #349) is tested in `tests/test_progress_stall.py` on a controlled clock (`controller_progress.time`), with real SQLite state and only GitHub and the wrapper faked. The #103 missing-run regression must fail when only the controller wiring is reverted.
+
 Groups are whole modules, balanced from measured CI module times. Each CI `tests` job runs one group;
 `rest` is every test module not named in a group.
 
