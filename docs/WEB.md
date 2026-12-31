@@ -283,9 +283,8 @@ effect after Apply, the same as other pending changes. The page sets no default 
 the runtime generates it (`omo_config.generated_doc`, the same generator the runtime writes from): the role's model and
 variant, whether the model is the role's own or the managed default, temperature, skills and MCP servers (the
 controller's `ast_grep` is always listed). Below the table, the installed version pair from `runtime.lock.json`
-(opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks, disabled skills and
-the question timeout) and an editor for the allow-listed values: per-role temperature, skills and MCP servers, and those
-globals. The editor never offers a model, variant, prompt or permission; those stay with the role rows.
+(opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks and disabled skills) and an editor for the allow-listed values:
+per-role temperature, skills and MCP servers, and those globals. The editor never offers a model, variant, prompt or permission; those stay with the role rows.
 
 - A saved change is pending until Apply restarts the runtime, the same as a role change. The page shows the pending
   notice while the saved file differs from what the live runtime started with.
@@ -301,8 +300,8 @@ globals. The editor never offers a model, variant, prompt or permission; those s
 - The editor is not offered until the stored document has loaded: the section shows a loading state, and on a load
   error a **Try again** button. A save or reset echoes the `revision` it read; if the file changed since, the save is a
   409 conflict, nothing is written and the section reloads the stored document.
-- A temperature or question timeout that is not a number in range, or a question timeout that is not a whole number,
-  is refused in the browser with the field named, before anything is sent. The server checks every value again.
+- A temperature that is not a number in range is refused in the browser with the field named, before anything is sent.
+  The server checks every value again.
 - An operator MCP server that no subagent names, or a name in `mcps` that is not a configured server, is shown as a
   warning. A list of `!ast_grep` (or `!*`) is refused, because it would remove the controller's search.
 

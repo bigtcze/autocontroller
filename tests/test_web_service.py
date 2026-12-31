@@ -1243,7 +1243,7 @@ class SlicePlusWebTests(WebTestBase):
                          {'settings': {}, 'present': False, 'problem': None})
         revision = view['revision']
         status, _, raw = server.request('PUT', '/api/v1/omo-settings',
-                                        {'revision': revision, 'settings': {'questionTimeoutMs': 0}}, headers=headers)
+                                        {'revision': revision, 'settings': {'disabled_skills': ['x']}}, headers=headers)
         self.assertEqual(status, 403, 'a write without the CSRF token is refused')
         status, _, raw = server.request('PUT', '/api/v1/omo-settings',
                                         {'revision': revision, 'settings': {'agents': {'oracle': {'temperature': 0.5}}}},

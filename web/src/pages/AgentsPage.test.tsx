@@ -257,6 +257,50 @@ describe('AI Agents OMO settings (issue #346)', () => {
     expect(calls.filter((c) => c.key === 'DELETE /api/v1/omo-settings')).toHaveLength(1);
   });
 
+  it('a reset clears unsaved hook and skill edits, so the next valid file shows its stored values and a save does not write the typed ones', async () => {
+    // Item 6: the hook and skill fields keep unsaved text in component state. The file turns invalid while the page is
+    // mounted (the editor is replaced by the reset notice), and a reset must clear that text. Otherwise the next valid
+    // file would show the typed values and a save would write them back.
+    // Driven by a 409 conflict: the page reloads the stored document, which the file has made invalid, while the typed
+    // hook and skill text is still in state. Then Reset runs, and the next valid file must show its stored values.
+    let storedReads = 0;
+    let mode: 'valid' | 'invalid' | 'reset' = 'valid';
+    const { calls } = renderAgents({
+      'GET /api/v1/roles': () => json(ROLES),
+      'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),
+      'GET /api/v1/providers': () => json(PROVIDERS),
+      'GET /api/v1/omo-effective': () => json({ ...EFFECTIVE, pending: false }),
+      'GET /api/v1/omo-settings': () => {
+        storedReads += 1;
+        if (mode === 'invalid') {
+          return json({ settings: null, present: true, problem: "operator settings key 'x' is not an allowed OMO setting", revision: OMO_REVISION });
+        }
+        return json({ settings: { disabled_hooks: ['phase-reminder'], disabled_skills: ['docs'] }, present: true, problem: null, revision: OMO_REVISION });
+      },
+      'PUT /api/v1/omo-settings': () => {
+        mode = 'invalid';
+        return json({ code: 'conflict', error: 'conflict', detail: 'changed' }, 409);
+      },
+      'DELETE /api/v1/omo-settings': () => {
+        mode = 'valid';
+        return json({ settings: {}, present: false, problem: null, revision: OMO_REVISION });
+      },
+    });
+    const section = await screen.findByRole('region', { name: 'OMO agent settings' });
+    const hooks = await within(section).findByRole('textbox', { name: 'Disabled hooks' });
+    await userEvent.clear(hooks);
+    await userEvent.type(hooks, 'cache-monitor');
+    await userEvent.type(within(section).getByRole('textbox', { name: 'Disabled skills' }), 'simplify');
+    await userEvent.click(within(section).getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(within(section).getByRole('button', { name: 'Reset settings file' })).toBeTruthy());
+    await userEvent.click(within(section).getByRole('button', { name: 'Reset settings file' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'DELETE /api/v1/omo-settings')).toBe(true));
+    // The reset stores the DELETE response (no hooks or skills), so the fields show that: never the typed text.
+    await waitFor(() => expect((within(section).getByRole('textbox', { name: 'Disabled hooks' }) as HTMLTextAreaElement).value).toBe(''));
+    expect((within(section).getByRole('textbox', { name: 'Disabled skills' }) as HTMLTextAreaElement).value).toBe('');
+    expect(storedReads).toBeGreaterThan(1);
+  });
+
   it('saves only allow-listed values, and the save is the only write', async () => {
     const { calls } = renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
@@ -298,7 +342,6 @@ describe('AI Agents OMO settings (issue #346)', () => {
       },
       disabled_hooks: [],
       disabled_skills: ['x'],
-      questionTimeoutMs: 0,
     };
     const { calls } = renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
@@ -321,7 +364,6 @@ describe('AI Agents OMO settings (issue #346)', () => {
     expect(agents.fixer).toEqual({ mcps: ['ast_grep'] });
     expect(agents.oracle).toEqual({ temperature: 0 });
     expect(agents.explorer).toEqual({ skills: ['docs'] });
-    expect(body.settings.questionTimeoutMs).toBe(0);
     expect(body.settings.disabled_skills).toEqual(['x']);
     expect(body.settings.disabled_hooks).toBeUndefined();
   });

@@ -10,9 +10,6 @@ import classes from '../theme/console.module.css';
 /** The one role name list the server sends; the editor only shows the per-role fields it allows (omo_config). */
 const ROLE_ORDER = ['orchestrator', 'oracle', 'fixer', 'designer', 'explorer'] as const;
 
-/** The largest question timeout OMO accepts (omo_config QUESTION_TIMEOUT_MAX_MS). */
-const QUESTION_TIMEOUT_MIN_MS = 60000;
-const QUESTION_TIMEOUT_MAX_MS = 2147483647;
 const TEMPERATURE_MIN = 0;
 const TEMPERATURE_MAX = 2;
 
@@ -31,13 +28,6 @@ function numberOf(text: string): number | null {
   return text.trim() !== '' && Number.isFinite(value) ? value : null;
 }
 
-/** An integer question timeout: 0 (off) or a millisecond count in OMO's range (omo_config validates it again). */
-function timeoutOf(text: string): number | null {
-  const value = numberOf(text);
-  return value !== null && Number.isInteger(value) && (value === 0 || (value >= QUESTION_TIMEOUT_MIN_MS && value <= QUESTION_TIMEOUT_MAX_MS))
-    ? value : null;
-}
-
 /**
  * OMO settings (issue #346): the effective configuration per role, the operator's saved values, and the invalid-file
  * reset. The server is the one validator (omo_config); the client checks numbers so a typo names its field before a
@@ -54,7 +44,6 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
   const [drafts, setDrafts] = useState<Record<string, { temperature: string; skills: string; mcps: string }>>({});
   const [hooks, setHooks] = useState<string | null>(null);
   const [skills, setSkills] = useState<string | null>(null);
-  const [questionTimeout, setQuestionTimeout] = useState<string | null>(null);
 
   const fail = (error: unknown) => setMessage({ tone: 'error', text: errorText(error, t) });
   const current: OmoSettingsResponse | undefined = stored.data;
@@ -116,21 +105,11 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
     if (skillList) {
       body.disabled_skills = skillList;
     }
-    const timeoutValue = (questionTimeout ?? String(settings.questionTimeoutMs ?? '')).trim();
-    if (timeoutValue !== '') {
-      const value = timeoutOf(timeoutValue);
-      if (value === null) {
-        setMessage({ tone: 'error', text: t('omo.badTimeout', { min: QUESTION_TIMEOUT_MIN_MS, max: QUESTION_TIMEOUT_MAX_MS }) });
-        return;
-      }
-      body.questionTimeoutMs = value;
-    }
     save.mutate({ revision: current.revision, settings: body }, {
       onSuccess: () => {
         setDrafts({});
         setHooks(null);
         setSkills(null);
-        setQuestionTimeout(null);
         setMessage({ tone: 'ok', text: t('omo.saved') });
       },
       onError: fail,
@@ -145,6 +124,8 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
     reset.mutate(current.revision, {
       onSuccess: () => {
         setDrafts({});
+        setHooks(null);
+        setSkills(null);
         setMessage({ tone: 'ok', text: t('omo.resetDone') });
       },
       onError: fail,
@@ -277,9 +258,6 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
                 autosize minRows={1} disabled={busy} onChange={(event) => setHooks(event.currentTarget.value)} />
               <Textarea label={t('omo.disabledSkills')} flex="1 1 14rem" value={skills ?? ((settings.disabled_skills as string[] | undefined) ?? []).join(', ')}
                 autosize minRows={1} disabled={busy} onChange={(event) => setSkills(event.currentTarget.value)} />
-              <TextInput label={t('omo.questionTimeout')} flex="1 1 14rem" value={questionTimeout ?? String(settings.questionTimeoutMs ?? '')}
-                inputMode="numeric" description={t('omo.questionTimeoutHint')} inputWrapperOrder={HINT_BELOW} disabled={busy}
-                onChange={(event) => setQuestionTimeout(event.currentTarget.value)} />
             </Group>
           </Stack>
           <Group gap="xs">

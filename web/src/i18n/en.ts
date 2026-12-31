@@ -415,8 +415,6 @@ export const en = {
     editTitle: 'Edit settings',
     disabledHooks: 'Disabled hooks',
     disabledSkills: 'Disabled skills',
-    questionTimeout: 'Question timeout (ms)',
-    questionTimeoutHint: '0 turns it off; otherwise 60000 to 2147483647.',
     save: 'Save settings',
     saved: 'Saved. Apply to restart the runtime and use the new settings.',
     reset: 'Reset settings file',
@@ -428,7 +426,6 @@ export const en = {
     retry: 'Try again',
     loading: 'Loading the OMO settings…',
     badNumber: '{{field}} must be a number from {{min}} to {{max}}. Nothing was saved.',
-    badTimeout: 'The question timeout must be 0 (off) or a whole number of milliseconds from {{min}} to {{max}}. Nothing was saved.',
   },
   mcp: {
     title: 'MCP Servers',

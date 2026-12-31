@@ -1099,7 +1099,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(mgmt.operator_settings_read(self.root)['settings'], {'agents': {'oracle': {'temperature': 0.2}}})
 
     def test_a_refused_value_names_the_key_and_writes_nothing(self):
-        self._save({'questionTimeoutMs': 0})
+        self._save({'disabled_skills': ['x']})
         before = self.path.read_bytes()
         for bad in ({'agents': {'orchestrator': {'model': 'x/y'}}}, {'unknownKey': 1}, {'questionTimeoutMs': 5}):
             with self.assertRaises(mgmt.SettingsError) as caught:
@@ -1115,7 +1115,7 @@ class OperatorSettingsTests(unittest.TestCase):
             self.addCleanup(held.close)
             fcntl.flock(held, fcntl.LOCK_EX)
             with self.assertRaises(mgmt.SettingsBusy):
-                self._save({'questionTimeoutMs': 0})
+                self._save({'disabled_skills': ['x']})
             self.assertFalse(self.path.exists(), f'{lock_name} held: nothing is written')
             fcntl.flock(held, fcntl.LOCK_UN)
             held.close()
@@ -1123,7 +1123,7 @@ class OperatorSettingsTests(unittest.TestCase):
     def test_a_pending_transition_refuses_the_write(self):
         with mock.patch.object(mgmt, '_refuse_transition_pending', side_effect=mgmt.SettingsBusy('recover first')):
             with self.assertRaises(mgmt.SettingsBusy):
-                self._save({'questionTimeoutMs': 0})
+                self._save({'disabled_skills': ['x']})
         self.assertFalse(self.path.exists())
 
     def test_an_invalid_file_is_reported_with_its_reason_and_reset_makes_it_startable(self):
@@ -1156,6 +1156,18 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertNotIn('no-slash', view['problem'])
         self.assertNotIn(str(self.root), view['problem'])
         self.assertIsNone(view['notice'])
+
+    def test_a_v2_0_1_default_with_an_at_sign_is_shown_as_the_default_not_a_problem(self):
+        # Item 2: a managed default v2.0.1 ran (`provider/@cf/...`) is accepted by the runtime, so the view shows it as
+        # the split model with the default source, the same value the generated config and the verifier use.
+        config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(json.dumps({'model': 'provider/@cf/meta/llama#high'}), encoding='utf-8')
+        view = mgmt.omo_effective(self.root)
+        self.assertIsNone(view['problem'])
+        self.assertEqual(view['roles']['fixer']['model'], 'provider/@cf/meta/llama')
+        self.assertEqual(view['roles']['fixer']['variant'], 'high')
+        self.assertEqual(view['roles']['fixer']['source'], 'default')
 
     def test_an_unreadable_controller_database_is_a_problem_not_a_view_of_empty_rows(self):
         # Issue #346 item 7: a database the controller cannot read must not show every role as the managed default. A file

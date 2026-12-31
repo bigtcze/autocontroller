@@ -788,9 +788,14 @@ def check_config_doc(doc, name: str) -> None:
                   '(see docs/RUNTIME.md "Upgrading from a hand-edited mcp.ast_grep entry")')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
-    if doc.get('model') is not None:
+    # The default is judged the way _managed_default_model reads it (stripped; blank means no default), so this check and
+    # the generated config and the view see the same value.
+    default = doc.get('model')
+    if isinstance(default, str):
+        default = default.strip() or None
+    if default is not None:
         try:
-            _agent_roles().split_default_model(doc['model'])
+            _agent_roles().split_default_model(default if isinstance(default, str) else '')
         except (TypeError, ValueError):
             _fail(f'managed runtime refuses a default model that is not provider/model[#variant] in {name}')
 
@@ -832,7 +837,8 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
     default_model = _managed_default_model(root)
     try:
         settings = operator if operator is not None else omo.read_operator(base)
-        omo.write(config_dir, rows, settings, default_model)
+        # OMO also searches $XDG_CONFIG_HOME/opencode (the isolated home's config dir): its overrides are cleaned too.
+        omo.write(config_dir, rows, settings, default_model, search_dirs=(base / 'home' / '.config' / 'opencode',))
     except omo.OperatorSettingsError as exc:
         _fail(f'operator settings refused: {exc}')
     inline = {

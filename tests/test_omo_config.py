@@ -19,9 +19,9 @@ class OperatorSettingsTests(unittest.TestCase):
             self.assertEqual(oc.read_operator(Path(tmp)), {})
 
     def test_allowed_keys_with_valid_values_are_accepted(self):
-        doc = {'disabled_hooks': ['phase-reminder'], 'disabled_skills': ['simplify'], 'questionTimeoutMs': 0}
+        doc = {'disabled_hooks': ['phase-reminder'], 'disabled_skills': ['simplify']}
         self.assertEqual(oc.validate_operator(doc), doc)
-        self.assertEqual(oc.validate_operator({'questionTimeoutMs': 60000}), {'questionTimeoutMs': 60000})
+        self.assertEqual(oc.validate_operator({'disabled_hooks': []}), {'disabled_hooks': []})
 
     def test_an_unknown_key_is_refused_by_name_never_ignored(self):
         with self.assertRaisesRegex(oc.OperatorSettingsError, "'marketplace'"):
@@ -36,10 +36,15 @@ class OperatorSettingsTests(unittest.TestCase):
                 oc.validate_operator({key: None})
 
     def test_bad_values_are_refused_with_the_key_named(self):
-        for doc in ({'disabled_hooks': ['not-a-hook']}, {'disabled_skills': [3]},
-                    {'questionTimeoutMs': 1}, {'questionTimeoutMs': True}):
+        for doc in ({'disabled_hooks': ['not-a-hook']}, {'disabled_skills': [3]}, {'disabled_skills': 'simplify'}):
             with self.subTest(doc=doc), self.assertRaisesRegex(oc.OperatorSettingsError, 'not valid'):
                 oc.validate_operator(doc)
+
+    def test_the_question_timeout_is_not_an_operator_setting(self):
+        # OMO 3.0.9 reads questionTimeoutMs only in its TUI plugin (tui-impl), which the headless controller never loads,
+        # so the key would change nothing. It is refused by name like any other unknown key.
+        with self.assertRaisesRegex(oc.OperatorSettingsError, "'questionTimeoutMs'"):
+            oc.validate_operator({'questionTimeoutMs': 0})
 
     def test_per_role_temperature_skills_and_mcps_are_accepted(self):
         doc = {'agents': {'explorer': {'temperature': 0.2, 'skills': ['codemap'], 'mcps': ['exa']},
@@ -131,7 +136,7 @@ class OperatorSettingsTests(unittest.TestCase):
         doc = oc.validate_operator({'agents': {'explorer': {'mcps': ['docs', 'ast_grep']}}})
         self.assertEqual(oc.mcp_warnings(doc, {'docs'}, oc.generated_doc({}, doc)['agents']), {})
 
-    def test_an_operator_server_no_role_receives_is_flagged_once_as_the_upgrade_gap(self):
+    def test_an_operator_server_no_subagent_names_is_reported_once_and_is_clear_once_a_role_names_it(self):
         # Item 6: a subagent gets an operator server only when its effective mcps names it, so an unnamed server is
         # unreachable. OMO's own default servers (context7, gh_grep) are not operator servers and are not reported.
         doc = oc.validate_operator({})
@@ -310,6 +315,24 @@ class WriteTests(unittest.TestCase):
         self.assertFalse((self.config / 'oh-my-opencode-slim.jsonc').exists())
         self.assertFalse((prompts / 'fixer.md').exists())
         self.assertFalse((prompts / 'custom_append.md').exists())
+
+    def test_an_override_in_the_xdg_config_dir_OMO_also_searches_is_removed(self):
+        # Item 4: OMO reads $XDG_CONFIG_HOME/opencode as well as $OPENCODE_CONFIG_DIR (getConfigSearchDirs). The isolated
+        # XDG dir is cleaned of OMO's override names, the operator's own file there is kept, and nothing is written there.
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = Path(tmp) / 'home' / '.config' / 'opencode'
+            (xdg / oc.PROMPTS_DIR).mkdir(parents=True)
+            (xdg / 'oh-my-opencode-slim.jsonc').write_text('{"agents": {}}', encoding='utf-8')
+            (xdg / oc.PROMPTS_DIR / 'fixer.md').write_text('replaced prompt', encoding='utf-8')
+            (xdg / oc.PROMPTS_DIR / 'explore.md').write_text('legacy alias prompt', encoding='utf-8')
+            (xdg / 'opencode.json').write_text('{"keep": true}', encoding='utf-8')
+            oc.write(self.config, {}, {}, search_dirs=(xdg,))
+            self.assertFalse((xdg / 'oh-my-opencode-slim.jsonc').exists())
+            self.assertFalse((xdg / oc.PROMPTS_DIR / 'fixer.md').exists())
+            self.assertFalse((xdg / oc.PROMPTS_DIR / 'explore.md').exists())
+            self.assertEqual((xdg / 'opencode.json').read_text(encoding='utf-8'), '{"keep": true}')
+            self.assertFalse((xdg / oc.GENERATED_NAME).exists(), 'nothing is written into the XDG dir')
+            self.assertFalse((xdg / oc.PROMPTS_DIR / 'fixer_append.md').exists())
 
     def test_a_hand_edited_generated_config_is_overwritten_each_start(self):
         oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {})

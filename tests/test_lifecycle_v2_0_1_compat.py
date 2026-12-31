@@ -148,32 +148,33 @@ class V201RollbackTests(unittest.TestCase):
                                    'license_file': 'licenses/x.txt'} for n, (v, d) in comps.items()}}
 
     def test_v2_0_1_rollback_keeps_its_own_packages_and_prunes_only_its_prefixes(self):
-        base = Path(tempfile.mkdtemp(prefix='v201-rollback-'))
-        new = {'opencode': ('2.5.1', 'a' * 64), 'oh-my-opencode-slim': ('3.0.9', 'c' * 64)}
-        old = {'opencode': ('2.5.0', 'b' * 64), 'oh-my-opencode-slim': ('3.0.8', 'd' * 64)}
-        root = self._install_root(base, self._lock(new), self._lock(old))
-        keep_new = self._package(root, 'opencode', '2.5.1', 'a' * 64)
-        keep_old = self._package(root, 'opencode', '2.5.0', 'b' * 64)
-        stale_omo = self._package(root, 'oh-my-opencode-slim', '3.0.7', 'e' * 64)
-        proc = run_v201('prune', str(root), TAG, 'commit')
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        remaining = last_json(proc)['remaining']
-        # The active and the rollback opencode packages are kept. v2.0.1 does not know the OMO prefix, so its stale
-        # tree is left in place (see the fixture README).
-        self.assertIn(keep_new, remaining)
-        self.assertIn(keep_old, remaining)
-        self.assertIn(stale_omo, remaining)
+        # v2.0.1 shipped opencode, engram and ast-grep only (no OMO component), so both locks are v2.0.1-shaped.
+        with tempfile.TemporaryDirectory(prefix='v201-rollback-') as base:
+            new = {'opencode': ('2.5.1', 'a' * 64), 'engram': ('3.9.0', 'f' * 64)}
+            old = {'opencode': ('2.5.0', 'b' * 64), 'ast-grep': ('0.51.4', 'c' * 64)}
+            root = self._install_root(Path(base), self._lock(new), self._lock(old))
+            keep_new = self._package(root, 'opencode', '2.5.1', 'a' * 64)
+            keep_old = self._package(root, 'opencode', '2.5.0', 'b' * 64)
+            stale_omo = self._package(root, 'oh-my-opencode-slim', '3.0.7', 'e' * 64)
+            proc = run_v201('prune', str(root), TAG, 'commit')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            remaining = last_json(proc)['remaining']
+            # The active and the rollback opencode packages are kept. v2.0.1 does not know the OMO prefix, so its stale
+            # tree is left in place (see the fixture README).
+            self.assertIn(keep_new, remaining)
+            self.assertIn(keep_old, remaining)
+            self.assertIn(stale_omo, remaining)
 
     def test_v2_0_1_prune_removes_an_unused_opencode_package(self):
-        base = Path(tempfile.mkdtemp(prefix='v201-prune-'))
-        root = self._install_root(base, self._lock({'opencode': ('2.5.1', 'a' * 64)}), None)
-        keep = self._package(root, 'opencode', '2.5.1', 'a' * 64)
-        gone = self._package(root, 'opencode', '2.5.0', 'b' * 64)
-        proc = run_v201('prune', str(root), TAG, 'commit')
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        remaining = last_json(proc)['remaining']
-        self.assertIn(keep, remaining)
-        self.assertNotIn(gone, remaining)
+        with tempfile.TemporaryDirectory(prefix='v201-prune-') as base:
+            root = self._install_root(Path(base), self._lock({'opencode': ('2.5.1', 'a' * 64)}), None)
+            keep = self._package(root, 'opencode', '2.5.1', 'a' * 64)
+            gone = self._package(root, 'opencode', '2.5.0', 'b' * 64)
+            proc = run_v201('prune', str(root), TAG, 'commit')
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            remaining = last_json(proc)['remaining']
+            self.assertIn(keep, remaining)
+            self.assertNotIn(gone, remaining)
 
 
 if __name__ == '__main__':

@@ -81,8 +81,6 @@ ROLE_PERMISSIONS = {
 # OMO 3.0.9 hooks, copied from its schema (dist/config/schema.d.ts, DISABLED_HOOKS_VALUES).
 OMO_HOOKS = ('phase-reminder', 'foreground-fallback', 'deepwork-goal', 'chat-headers', 'cache-monitor',
              'tool-loop-guard', 'search-path-guard', 'absolute-path-rescue', 'apply-patch', 'council-inject')
-QUESTION_TIMEOUT_MIN_MS = 60000
-QUESTION_TIMEOUT_MAX_MS = 2147483647
 
 
 class OperatorSettingsError(ValueError):
@@ -133,10 +131,9 @@ def _removes_controller_mcp(items: list[str]) -> bool:
 
 
 # The allow-list of OMO keys an operator may set (slice 3 edits these). Each entry validates one value; the rest of the
-# OMO schema is refused by name. Why these keys:
+# OMO schema is refused by name. Why these keys (each has a server-side consumer in OMO 3.0.9's headless plugin):
 #   disabled_hooks    switches off OMO's own runtime hooks by name (the enum is OMO's schema).
 #   disabled_skills   OMO skill names to hide from every agent.
-#   questionTimeoutMs bounded auto-answer for OMO's question tool, so an unattended run cannot block forever (0 is off).
 #   agents            per-role OMO options that do not conflict with controller ownership (OMO 3.0.9 AgentOverrideConfig):
 #                     `temperature` (0-2), `skills` (names), `mcps` (server names, OMO list syntax). Roles, model,
 #                     variant, prompt and permission stay controller-owned, so they are refused here by name.
@@ -149,12 +146,11 @@ EMPTY_REFUSED = {
     'skills': 'omit skills to keep the OMO default, or name at least one skill',
     'mcps': 'omit mcps to keep the OMO default, or write ["ast_grep"] for no server beyond the controller search',
 }
+# `agents` is checked by _agents_problem in validate_operator (it names the bad role and option), so its entry is None.
 ALLOWED: dict[str, Any] = {
     'disabled_hooks': lambda v: isinstance(v, list) and all(item in OMO_HOOKS for item in v),
     'disabled_skills': _is_string_list,
-    'questionTimeoutMs': lambda v: (isinstance(v, int) and not isinstance(v, bool)
-                                    and (v == 0 or QUESTION_TIMEOUT_MIN_MS <= v <= QUESTION_TIMEOUT_MAX_MS)),
-    'agents': lambda v: _agents_problem(v) is None,
+    'agents': None,
 }
 
 
@@ -167,15 +163,14 @@ def validate_operator(doc: Any) -> dict:
     if not isinstance(doc, dict):
         raise OperatorSettingsError('operator settings must be a JSON object')
     for key in sorted(doc):
-        check = ALLOWED.get(key)
-        if check is None:
+        if key not in ALLOWED:
             raise OperatorSettingsError(f'operator settings key {key!r} is not an allowed OMO setting '
                                         f'(allowed: {", ".join(sorted(ALLOWED))})')
         if key == 'agents':
             problem = _agents_problem(doc[key])
             if problem is not None:
                 raise OperatorSettingsError(problem)
-        elif not check(doc[key]):
+        elif not ALLOWED[key](doc[key]):
             raise OperatorSettingsError(f'operator settings value for {key!r} is not valid')
     return dict(doc)
 
@@ -329,15 +324,39 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
-def write(config_dir: Path, role_rows: dict, operator: dict, default_model: str | None = None) -> None:
+def _clean_search_dir(search_dir: Path) -> None:
+    """Remove what OMO would read as an override from one of its config search dirs (issue #346 item 4).
+
+    OMO reads `oh-my-opencode-slim.json[c]` and `oh-my-opencode-slim/<name>.md` (and `_append.md`) from every dir in
+    getConfigSearchDirs: $OPENCODE_CONFIG_DIR and $XDG_CONFIG_HOME/opencode. Only those names are removed here; any other
+    file in the dir is the operator's, and is left alone.
+    """
+    for name in STALE_CONFIG_NAMES:
+        _remove(search_dir / name)
+    prompts = search_dir / PROMPTS_DIR
+    if prompts.is_symlink() or (prompts.exists() and not prompts.is_dir()):
+        _remove(prompts)
+    if prompts.is_dir():
+        for entry in prompts.iterdir():
+            if entry.name.endswith('.md') or entry.is_symlink():
+                _remove(entry)
+
+
+def write(config_dir: Path, role_rows: dict, operator: dict, default_model: str | None = None, *,
+          search_dirs: tuple[Path, ...] = ()) -> None:
     """Write the generated OMO config and append files into `config_dir`, removing anything else OMO would read.
 
     Removed: a `.jsonc` OMO config, every `<agent>.md` replacement prompt, and every `*_append.md` that is not one of
     the controller's five. The directory `oh-my-opencode-slim/` holds only the controller's append files afterwards.
+    `search_dirs` are the other dirs OMO searches (the isolated XDG config dir): they are cleaned of OMO's override
+    files and never written to, so a stale override there cannot replace a role's prompt.
     """
     config_dir = Path(config_dir)
     # Validate and build the document first: a refused operator setting writes nothing.
     text = json.dumps(generated_doc(role_rows, operator, default_model), indent=2, sort_keys=True) + '\n'
+    for other in search_dirs:
+        if Path(other) != config_dir:
+            _clean_search_dir(Path(other))
     for name in STALE_CONFIG_NAMES:
         _remove(config_dir / name)
     prompts = config_dir / PROMPTS_DIR

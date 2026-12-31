@@ -102,6 +102,19 @@ class OnboardingTests(unittest.TestCase):
         run.assert_called_once_with('systemctl','--user','enable','--now','autocontroller-runtime.service')
         self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/info'])
 
+    def test_an_unreadable_managed_config_is_one_refusal_not_a_traceback(self):
+        # Item 5: read_managed_config raises ManagedRuntimeError, an Exception that the __main__ handler does not catch.
+        # The preflight maps it to a ValueError, which the handler prints as one line.
+        import json
+        import managed_runtime
+        live = json.dumps({'data': {'version': o.PINNED_OPENCODE_VERSION}})
+        with patch.object(o.c, 'command', return_value=live), \
+                patch.object(managed_runtime, 'read_managed_config',
+                             side_effect=managed_runtime.ManagedRuntimeError('managed config cannot be read: x')):
+            with self.assertRaisesRegex(ValueError, 'managed OpenCode config cannot be read') as ctx:
+                o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+        self.assertIsInstance(ctx.exception.__cause__, managed_runtime.ManagedRuntimeError)
+
     def test_preflight_refuses_a_different_runtime_version(self):
         import json
         with patch.object(o.c,'command',return_value=json.dumps({'data':{'version':'2.0.0'}})):

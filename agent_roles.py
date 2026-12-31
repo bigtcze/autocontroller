@@ -115,14 +115,21 @@ _MODEL_RE = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.:/-]+')
 _VARIANT_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
 
 
+# The managed default is not a role row: v2.0.1 passed the top-level `model` to OpenCode as written, with no check. So this
+# accepts any non-empty model without whitespace that has a `/` (the form OpenCode resolves as provider/model), including
+# characters the row rule refuses (for example `@`). The `#variant` part keeps the row rule (_VARIANT_RE).
+_DEFAULT_MODEL_RE = re.compile(r'[^\s#]+/[^\s#]+')
+
+
 def split_default_model(ref: str) -> tuple[str, str | None]:
     """A managed default `provider/model` or `provider/model#variant` as (model, variant), split as OpenCode splits it.
 
     The `#variant` form is the one the managed config may carry (docs/RUNTIME.md): the variant is the default's own.
-    Raises ValueError for a value that is not that form.
+    Raises ValueError only for a value the controller cannot split or write: no `/`, whitespace, an empty model or variant,
+    or a second `#`. Role rows are checked by _MODEL_RE and are not affected.
     """
     model, sep, variant = ref.partition('#')
-    if not _MODEL_RE.fullmatch(model) or (sep and not _VARIANT_RE.fullmatch(variant)):
+    if not _DEFAULT_MODEL_RE.fullmatch(model) or (sep and not _VARIANT_RE.fullmatch(variant)):
         raise ValueError(f'invalid managed default model: {ref!r}')
     return model, (variant if sep else None)
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
+import agent_roles
 import managed_runtime as mr
 import omo_config as oc
 import release_fixture as rf
@@ -880,6 +881,50 @@ class ManagedEnvTests(unittest.TestCase):
             with self.subTest(body=body):
                 (config / 'opencode.json').write_text(body, encoding='utf-8')
                 with self.assertRaises(mr.ManagedRuntimeError):
+                    mr.managed_env({}, self.root)
+
+    def test_a_blank_or_padded_managed_default_is_judged_as_the_runtime_reads_it(self):
+        # Item 2 (upgrade regression): v2.0.1 never checked the managed default, and its `_managed_default_model` reads it
+        # stripped, with blank as no default. A blank or padded default that works must not stop the runtime.
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for model in ('', '   ', ' example-provider/default ', 'example-provider/default#high '):
+            with self.subTest(model=model):
+                (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
+                mr.managed_env({}, self.root)  # does not raise
+                self.assertEqual(mr._managed_default_model(self.root), model.strip() or None)
+
+    def test_a_default_v2_0_1_passed_to_opencode_is_accepted_and_split_consistently(self):
+        # Item 2 (upgrade regression): v2.0.1 never checked the managed default, so every value below ran there. The
+        # split, the verifier's expectation, the generated config and the view must all accept it, with no ValueError.
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        cases = {
+            'provider/@cf/meta/llama': ('provider/@cf/meta/llama', None),
+            'provider/@cf/meta/llama#high': ('provider/@cf/meta/llama', 'high'),
+            'example-provider/default#high': ('example-provider/default', 'high'),
+        }
+        for model, (want_model, want_variant) in cases.items():
+            with self.subTest(model=model):
+                (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
+                mr.managed_env({}, self.root)  # the runtime starts
+                self.assertEqual(mr._managed_default_model(self.root), model)
+                self.assertEqual(agent_roles.split_default_model(model), (want_model, want_variant))
+                want = agent_roles.expected_roles({}, model)['fixer']
+                self.assertEqual((want['model'], want['variant']), (want_model, want_variant))
+                doc = oc.generated_doc({}, {}, model)
+                self.assertEqual(doc['agents']['fixer'].get('model'), want_model)
+                self.assertEqual(doc['agents']['fixer'].get('variant'), want_variant)
+
+    def test_a_managed_default_the_controller_cannot_split_or_write_is_refused_with_a_mapped_reason(self):
+        # Only a value that cannot be split or written is refused: no `/`, whitespace, an empty model or variant, or a
+        # second `#`. The refusal is at startup with a fixed reason, so no traceback reaches an operator.
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for model in ('no-slash', 'provider/model #high', 'provider/model#', 'provider/#high', 'provider/model#a#b'):
+            with self.subTest(model=model):
+                (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'not provider/model'):
                     mr.managed_env({}, self.root)
 
     def test_accepts_jsonc_comments_and_plugin_word_in_strings(self):

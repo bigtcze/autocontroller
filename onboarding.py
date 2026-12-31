@@ -151,7 +151,7 @@ def reload_stale_roles(binary):
 
 
 def runtime_preflight(binary, directory=None, *, info=None):
-    """Read-only check of the running managed OpenCode: pinned version and the five native roles. No model request.
+    """Read-only check of the running managed OpenCode: pinned version and the five agent roles. No model request.
 
     The version check needs no directory, so onboarding runs it before any checkout exists; `info` is the
     /api/info data from ensure_runtime (probed here when omitted). The per-location role check needs
@@ -168,13 +168,17 @@ def runtime_preflight(binary, directory=None, *, info=None):
     # missing role or unreachable server fails closed; nothing is started and no model is called.
     query='?location[directory]='+urllib.parse.quote(str(directory),safe='')
     import managed_runtime
-    _raw, managed = managed_runtime.read_managed_config(ROOT)
+    try:
+        _raw, managed = managed_runtime.read_managed_config(ROOT)
+    except managed_runtime.ManagedRuntimeError as exc:
+        # An unreadable managed config is reported as one line, like the other onboarding refusals (no traceback).
+        raise ValueError(f'The managed OpenCode config cannot be read: {exc}. {RUNTIME_HINT}') from exc
     default_model = managed.get('model') if isinstance(managed.get('model'), str) else None
     expected=agent_roles.expected_roles(storage.read_role_models(ROOT/'state'/storage.DB_NAME), default_model)
     problems=agent_roles.verify_agents(lambda path: _api_get(binary,path), query, expected)
     if problems:
-        raise ValueError('Native OpenCode agents do not match the controller roles: '+'; '.join(problems[:5])+'. '+RUNTIME_HINT)
-    print('Managed OpenCode runtime is reachable; the five native roles match the controller roles.')
+        raise ValueError('OpenCode agent roles do not match the controller roles: '+'; '.join(problems[:5])+'. '+RUNTIME_HINT)
+    print('Managed OpenCode runtime is reachable; the five agent roles match the controller roles.')
 
 
 def authorize():
