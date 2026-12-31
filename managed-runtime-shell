@@ -72,7 +72,8 @@ unset tool_env
 # Issue #362: when autocontroller-runtime.service owns this shell (AUTOCONTROLLER_COMMAND_OWNER=%n, set only by that
 # unit), each command runs in a transient user scope under autocontroller-commands.slice. The scope is bound to the
 # owner (BindsTo=). That does not cover a restart, so the owner's unit also stops the scopes in ExecStopPost=.
-# The owner variable is removed before anything else runs, and the command never inherits it. Without the variable the shell behaves as before: exec /bin/bash "$@".
+# The owner variable is removed before anything else runs, and the command never inherits it. Without the variable the
+# shell behaves as before: exec /bin/bash "$@".
 owner="${AUTOCONTROLLER_COMMAND_OWNER-}"
 unset AUTOCONTROLLER_COMMAND_OWNER
 if [[ -z "$owner" ]]; then
@@ -140,8 +141,8 @@ exit "$rc"
 # Interactive shells (no non-option argument, e.g. the OpenCode PTY's `-l`): no supervisor. A supervisor that outlives
 # the shell would sit between the terminal and bash, so a hangup would not reach the shell's jobs as it does unscoped.
 # This version restores INVOCATION_ID, checks that the scope has memory accounting, then replaces itself with bash, so
-# the shell is the scope's main process
-# with default signal handling. Nothing reports a per-command OOM kill in this mode (documented in docs/RUNTIME.md).
+# the shell is the scope's main process with default signal handling. Nothing reports a per-command OOM kill in this
+# mode (documented in docs/RUNTIME.md).
 SUPERVISOR_INTERACTIVE='
 '"${SCOPE_CHECK//@NOUN@/shell}"'
 exec /bin/bash "$@"
