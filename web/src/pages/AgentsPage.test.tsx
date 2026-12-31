@@ -333,7 +333,7 @@ describe('AI Agents OMO settings (issue #346)', () => {
     expect(calls.some((c) => c.key === 'PUT /api/v1/roles/oracle')).toBe(false);
   });
 
-  it('an unrelated save leaves every stored value as it was, including a zero and a stored MCP list', async () => {
+  it('an unrelated save leaves every stored value as it was, and clearing a saved MCP field omits mcps for that role only', async () => {
     // A stored `mcps` list (here `["ast_grep"]`, no server beyond the controller search) and `temperature: 0` are valid.
     // Saving an unrelated change must not drop them: a dropped `mcps` key gives the role OMO's default servers, and a
     // dropped zero is a different value. An empty `mcps` is refused by the server, so it is not a stored value here.
@@ -355,15 +355,18 @@ describe('AI Agents OMO settings (issue #346)', () => {
     });
     const section = await screen.findByRole('region', { name: 'OMO agent settings' });
     await within(section).findByRole('button', { name: 'Save settings' });
-    // An unrelated edit: the explorer's skills. Nothing stored for the other roles is touched.
+    // An unrelated edit: the explorer's skills. Clearing the fixer's saved MCP field is the inheritance edit (issue
+    // #352): the fixer's `mcps` key is omitted, so OMO's default applies, and its other options would be kept.
     const explorer = within(section).getByRole('group', { name: 'Explorer' });
     await userEvent.type(within(explorer).getByRole('textbox', { name: 'Skills' }), 'docs');
+    const fixer = within(section).getByRole('group', { name: 'Fixer' });
+    await userEvent.clear(within(fixer).getByRole('textbox', { name: 'MCP servers' }));
     await userEvent.click(within(section).getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(calls.some((c) => c.key === 'PUT /api/v1/omo-settings')).toBe(true));
     const put = calls.find((c) => c.key === 'PUT /api/v1/omo-settings')!;
     const body = JSON.parse(String(put.body)) as { settings: Record<string, unknown> };
     const agents = body.settings.agents as Record<string, Record<string, unknown>>;
-    expect(agents.fixer).toEqual({ mcps: ['ast_grep'] });
+    expect(agents.fixer).toBeUndefined();
     expect(agents.oracle).toEqual({ temperature: 0 });
     expect(agents.explorer).toEqual({ skills: ['docs'] });
     expect(body.settings.disabled_skills).toEqual(['x']);

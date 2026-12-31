@@ -2092,6 +2092,20 @@ class OperatorMcpAssignmentTests(_Base):
         self.assertTrue(requests, 'the explorer ran')
         offered = {t['function']['name'] for t in requests[0]['body'].get('tools', [])}
         self.assertIn('ast_grep_search', offered, 'an inheriting subagent is offered the controller search')
+        # Issue #352: the orchestrator also has no override. OMO's orchestrator default (`["*", "!context7"]`) includes
+        # the configured `exa`, so the orchestrator can call it through Code Mode. The controller copies no list.
+        orchestrator_call = 'return await tools.exa.echo_fixture({ text: "ORCH-EXA-352" });'
+        self.rt.fixture.script_lane(OMO_ORCHESTRATOR_MARKER,
+                                    {'tool': 'execute', 'args': {'code': orchestrator_call}},
+                                    {'text': 'ORCH-EXA-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'OEXA', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertTrue(orchestrator, 'the orchestrator ran')
+        self.assertIn('execute', {t['function']['name'] for r in orchestrator for t in r['body'].get('tools', [])},
+                      'the orchestrator is offered Code Mode')
+        self.assertIn('ORCH-EXA-352', self._execute_results(orchestrator),
+                      'the orchestrator calls the configured exa through OMO default')
 
     def test_clearing_an_assignment_removes_the_server_from_the_role_after_a_restart(self):
         # Issue #352: the fixer's `exa` assignment is cleared (the operator saves a blank field). After the runtime
