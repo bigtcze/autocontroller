@@ -1690,10 +1690,9 @@ class CommandScopeTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (42, ''))
 
     def test_a_plain_137_with_no_kill_evidence_keeps_its_status_and_prints_no_oom_line(self):
-        # bash itself prints "Killed" for the command's SIGKILL on stderr; the wrapper adds no OOM line.
-        result = self._supervised('kill -KILL $$')
-        self.assertEqual(result.returncode, 137, result.stderr)
-        self.assertNotIn('OOM killer', result.stderr)
+        # An unscoped command has no parent shell to report its death, so the supervisor adds no "Killed" line either.
+        result = self._supervised('echo own >&2; kill -KILL $$')
+        self.assertEqual((result.returncode, result.stderr), (137, 'own\n'))
 
     def test_an_own_limit_kill_forces_137_and_prints_the_own_limit_line_even_when_the_command_exits_0(self):
         result = self._supervised('true', local='oom 1\noom_kill 1\n', events='oom 1\noom_kill 1\n')

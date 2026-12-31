@@ -109,8 +109,13 @@ if [[ ! -r "$dir/memory.events" ]]; then
   echo "managed-runtime-shell: the command scope has no memory accounting; the command was not run" >&2
   exit 70
 fi
-/bin/bash "$@"
-rc=$?
+# The group redirect drops only the "Killed"/"Terminated" line this supervisor would print about its child (an unscoped
+# command has no parent shell to print it). The command itself writes to the original stderr.
+exec {err}>&2
+{
+  /bin/bash "$@" 2>&"$err" {err}>&-
+  rc=$?
+} 2>/dev/null
 own_oom="$(awk "\$1 == \"oom\" { print \$2 }" "$dir/memory.events.local" 2>/dev/null)"
 own_kill="$(awk "\$1 == \"oom_kill\" { print \$2 }" "$dir/memory.events.local" 2>/dev/null)"
 scope_kill="$(awk "\$1 == \"oom_kill\" { print \$2 }" "$dir/memory.events" 2>/dev/null)"
@@ -169,14 +174,13 @@ if [[ "$systemd_version" =~ ^[0-9]+$ ]]; then
 fi
 caller_invocation="unset"
 if [[ -n "${INVOCATION_ID+set}" ]]; then caller_invocation="set:${INVOCATION_ID}"; fi
-# A `-c` argument means a command (OpenCode runs `<shell> -c <cmd>`): the supervisor reports its status and OOM evidence.
-# Anything else is an interactive shell (the PTY): it runs bash directly in the scope, with no supervisor.
+# Any non-option argument is a command or script (OpenCode runs `<shell> -c <cmd>`): the supervisor reports its status
+# and OOM evidence. Only options or nothing is an interactive shell (the PTY): bash runs directly, with no supervisor.
 supervisor="$SUPERVISOR_INTERACTIVE"
 for arg in "$@"; do
-  case "$arg" in
-    -c) supervisor="$SUPERVISOR"; break ;;
-    -*) ;;
-    *) break ;;
-  esac
+  if [[ "$arg" != -* ]]; then
+    supervisor="$SUPERVISOR"
+    break
+  fi
 done
 exec systemd-run "${run_args[@]}" -- /bin/bash -c "$supervisor" autocontroller-command "$caller_invocation" "$@"
