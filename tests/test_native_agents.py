@@ -11,6 +11,7 @@ from pathlib import Path
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import agent_roles as ar
+import wrapper_loader
 
 LOCATION = '?location[directory]=%2Fexample%2Frepo'
 
@@ -162,6 +163,12 @@ class NormalisedDefaultTests(unittest.TestCase):
 class GuardDefaultTests(unittest.TestCase):
     """Item 2 (review): the guard's verifier reads the same normalised default as the runtime, so a padded or blank
     managed default does not refuse a guarded run that the runtime would start."""
+
+    def setUp(self):
+        # guard_api binds the temporary AUTONOMY_PROJECT_ROOT when it is imported. Drop the guard modules before and
+        # after each test (as wrapper_loader does) so none stays in sys.modules bound to a deleted directory.
+        wrapper_loader._drop_guard_modules()
+        self.addCleanup(wrapper_loader._drop_guard_modules)
 
     def _run_guard(self, managed_model):
         import os

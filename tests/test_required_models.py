@@ -220,8 +220,8 @@ class RequiredModelsTests(unittest.TestCase):
         # Padded default (review item 2, quota sites): the runtime starts with the stripped value, so the quota identity
         # must be the stripped provider/model, not a split of the raw padded string.
         managed = {"model": " provider/model-padded "}
-        self.assertEqual(self.collect(managed=managed, config=self.config, paid=NEW)
-                         >= {("provider", "model-padded", "default")}, True)
+        identities = self.collect(managed=managed, config=self.config, paid=NEW)
+        self.assertTrue({("provider", "model-padded", "default")} <= identities, identities)
 
     def test_role_still_referencing_the_obsolete_model_retains_it(self):
         # Only one non-orchestrator role names OLD: no other source (orchestrator, managed, paid, release) supplies it.

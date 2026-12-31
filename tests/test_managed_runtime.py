@@ -895,6 +895,32 @@ class ManagedEnvTests(unittest.TestCase):
             mr.managed_env({}, self.root)
         self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 1}')
 
+    def test_a_symlinked_config_dir_is_refused_before_any_chmod_or_write(self):
+        # Item 1 (review): `state/.../config` is a symlink outside the runtime. Nothing under it may be chmodded or
+        # written, so the outside directory keeps its mode and its files.
+        outside = self.base / 'outside-config'
+        outside.mkdir()
+        os.chmod(outside, 0o755)
+        (outside / 'opencode.json').write_text('{"keep": 1}', encoding='utf-8')
+        (outside / 'oh-my-opencode-slim.jsonc').write_text('{"keep": 2}', encoding='utf-8')
+        self.state.mkdir(parents=True, mode=0o700)
+        (self.state / 'config').symlink_to(outside)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'managed runtime directory refused'):
+            mr.managed_env({}, self.root)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['oh-my-opencode-slim.jsonc', 'opencode.json'])
+        self.assertEqual((outside / 'opencode.json').read_text(encoding='utf-8'), '{"keep": 1}')
+        self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 2}')
+
+    def test_a_symlinked_data_dir_is_still_accepted_because_the_controller_never_writes_config_there(self):
+        # The operator may symlink data/cache to another disk. Only config and home are contained.
+        other_disk = self.base / 'other-disk'
+        other_disk.mkdir(mode=0o755)
+        self.state.mkdir(parents=True, mode=0o700)
+        (self.state / 'data').symlink_to(other_disk)
+        mr.managed_env({}, self.root)
+        self.assertTrue((self.state / 'config' / 'opencode.json').is_file())
+
     def test_a_blank_or_padded_managed_default_is_judged_as_the_runtime_reads_it(self):
         # Item 2 (upgrade regression): v2.0.1 never checked the managed default, and its `_managed_default_model` reads it
         # stripped, with blank as no default. A blank or padded default that works must not stop the runtime.
@@ -905,6 +931,17 @@ class ManagedEnvTests(unittest.TestCase):
                 (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
                 mr.managed_env({}, self.root)  # does not raise
                 self.assertEqual(mr._managed_default_model(self.root), model.strip() or None)
+
+    def test_a_present_non_string_managed_default_is_refused_with_the_invalid_default_reason(self):
+        # Item 2 (review): a present, non-null `model` that is not a string was refused before fd39aa8 and must be again.
+        # A missing or null model, and a blank or padded string, stay accepted (covered by the tests around this one).
+        for model in (3, [], {}, True):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(mr.ManagedRuntimeError,
+                                            'refuses a default model that is not provider/model'):
+                    mr.check_config_doc({'model': model}, 'opencode.json')
+        mr.check_config_doc({}, 'opencode.json')
+        mr.check_config_doc({'model': None}, 'opencode.json')
 
     def test_a_default_v2_0_1_passed_to_opencode_is_accepted_and_split_consistently(self):
         # Item 2 (upgrade regression): v2.0.1 never checked the managed default, so every value below ran there. The

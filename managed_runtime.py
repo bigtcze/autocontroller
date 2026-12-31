@@ -576,8 +576,19 @@ def runtime_base(root: Path = ROOT) -> Path:
 
 
 def state_dir(root: Path = ROOT) -> Path:
-    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs.
+
+    The managed config dir and the isolated home are chmodded and written through, so each must be a real directory
+    inside the base (omo_config's containment check). That is checked before anything is chmodded (issue #346 item 1).
+    The data, state and cache dirs are not written to by the controller's config code, so they may be symlinks.
+    """
     base = runtime_base(root)
+    omo = _omo_config()
+    try:
+        for sub in (base / 'config', base / 'home'):
+            omo._real_dir_under(base, sub)
+    except omo.ConfigDirError as exc:
+        _fail(f'managed runtime directory refused: {exc}')
     for sub in (base, base / 'home', base / 'config', base / 'data', base / 'state', base / 'cache'):
         sub.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(sub, 0o700)
@@ -790,12 +801,16 @@ def check_config_doc(doc, name: str) -> None:
         _fail(f'managed runtime requires update "disable" in {name}')
     # The default is judged the way _managed_default_model reads it (normalise_default_model), so this check and the
     # generated config, the verifier and the view see the same value.
+    # A present, non-null `model` that is not a string is refused with the same reason as an invalid one.
+    invalid = f'managed runtime refuses a default model that is not provider/model[#variant] in {name}'
+    if doc.get('model') is not None and not isinstance(doc.get('model'), str):
+        _fail(invalid)
     default = _agent_roles().normalise_default_model(doc.get('model'))
     if default is not None:
         try:
             _agent_roles().split_default_model(default)
         except ValueError:
-            _fail(f'managed runtime refuses a default model that is not provider/model[#variant] in {name}')
+            _fail(invalid)
 
 
 def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None,
