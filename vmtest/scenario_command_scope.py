@@ -16,7 +16,8 @@ need its real stderr and exit status. No model request is made. Checks, in order
 - shared pressure: five 30 MiB commands run at the same time under a 128 MiB slice limit. Each is far under its own
   64 MiB limit, and the five together exceed the slice limit. At least one exits 137; each such exit prints the
   shared-pressure line and never the own-limit line;
-- cancellation: a command that traps TERM and writes a marker is sent SIGTERM to its own process group, the way OpenCode
+- cancellation, two checks. First the server's own route: `DELETE /api/shell/:id` removes a running session-route command
+  and its whole process group. Second, a command that traps TERM and writes a marker is sent SIGTERM to its own process group, the way OpenCode
   signals a shell command's group. The trap runs, and no member of the group survives. The group must differ from the
   runtime's process group, so the signal cannot reach the server;
 - runtime restart: a background descendant of a command is gone after the restart, and the PID changes.
@@ -52,8 +53,8 @@ AGGREGATE_HOLD_SECONDS = 4
 _CALL_TIMEOUT = 120
 # Blocking SSH calls with a 120 s timeout: new session, cgroup route, stdin wrapper, own-limit wrapper, plain-137 wrapper,
 # aggregate wrappers, restart route, systemctl restart. The background route launches do not block the step.
-_BLOCKING_CALLS = 8
-_SLEEPS = 1 + 3 + 2                      # the 1 s and 3 s and 2 s settles
+_BLOCKING_CALLS = 10                     # 8 above, plus the DELETE lookup (GET /api/shell) and the DELETE call
+_SLEEPS = 1 + 3 + 3 + 2                  # the 1 s, the DELETE and cancel 3 s starts, the 2 s after the restart
 _POLLS = (HOLD_SECONDS + 30) + 60        # held-command poll (bounded) and cancel-command poll (bounded)
 WAIT_SECONDS = _BLOCKING_CALLS * _CALL_TIMEOUT + _SLEEPS + _POLLS + 90   # + the journal read
 
@@ -143,6 +144,27 @@ def _wait_group_empty(ctx, pgid: str, tries: int = 120) -> None:
     _sh(ctx, f'i=0; while [ $i -lt {tries} ]; do '
              f"n=$(for d in /proc/[0-9]*; do awk -v g={pgid} '$5 == g' \"$d/stat\" 2>/dev/null; done | wc -l); "
              '[ "$n" -eq 0 ] && break; sleep 0.5; i=$((i + 1)); done', timeout=tries * 2 + 30)
+
+
+_DELETE_MARK = 'vmtest-362-delete-marker'
+
+
+def _delete_command(pgid_file: str) -> str:
+    """A command for the DELETE check: it records its group and a background child, then waits. `_DELETE_MARK` is in its
+    text so GET /api/shell can find it."""
+    return (f"awk '{{print $5}}' /proc/$$/stat > {pgid_file}; : {_DELETE_MARK}; "
+            'sleep 600 & wait')
+
+
+def _shell_id_for(ctx, marker: str) -> str:
+    """The id of the running shell command whose text contains `marker` (GET /api/shell, one SSH call)."""
+    raw = _sh(ctx, _launcher_argv('api', 'GET', '/api/shell'))
+    try:
+        rows = json.loads(raw).get('data', [])
+    except (ValueError, AttributeError):
+        return ''
+    matches = [r.get('id', '') for r in rows if marker in r.get('command', '')]
+    return matches[0] if len(matches) == 1 else ''
 
 
 def _cancel_command(pgid_file: str, mark_file: str) -> str:
@@ -236,8 +258,22 @@ def step_command_scopes(ctx) -> str:
     finally:
         _remove_limits(ctx)
 
-    # 6. Cancellation, as OpenCode sends it: SIGTERM to the command's process group. The command records its own group,
-    # traps TERM and writes a marker. The group must not be the runtime's group or the server's.
+    # 6a. Cancellation through the server's own route: DELETE /api/shell/:id removes a session-route command and its whole
+    # process group (probed on the pinned server, scoped and unscoped alike). It sends no catchable TERM, so the trap
+    # check (6b) is a separate check. The shell id is found in GET /api/shell by the command text.
+    _route_background(ctx, session_id, 'msg_362delete', _delete_command(f'{GUEST_HOME}/vmtest-362-delete.pgid'), done)
+    _sh(ctx, 'sleep 3')
+    del_pgid = _sh(ctx, f'cat {GUEST_HOME}/vmtest-362-delete.pgid 2>/dev/null').strip()
+    require(del_pgid.isdigit() and del_pgid != runtime_pgid, f'the delete-cancel command group is not usable: {del_pgid!r}')
+    shell_id = _shell_id_for(ctx, _DELETE_MARK)
+    require(shell_id.startswith('sh_'), f'the running command is not in GET /api/shell: {shell_id!r}')
+    _sh(ctx, f'{_launcher_argv("api", "DELETE", f"/api/shell/{shell_id}")} >/dev/null 2>&1')
+    _wait_group_empty(ctx, del_pgid)
+    require(_group_members(ctx, del_pgid) == 0, f'DELETE left process group {del_pgid} running')
+    evidence['delete_cancel_group'] = del_pgid
+
+    # 6b. Signal the group, the way a process-group cancel reaches a TERM-trapping command: the trap runs and writes the
+    # marker. The command records its own group, traps TERM, and then exits. The group must not be the runtime's.
     done = f'{GUEST_HOME}/vmtest-362-cancel.end'
     pgid_file = f'{GUEST_HOME}/vmtest-362-cancel.pgid'
     mark_file = f'{GUEST_HOME}/vmtest-362-cancel.mark'
