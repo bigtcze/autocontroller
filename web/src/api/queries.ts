@@ -12,7 +12,7 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
   type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
   type LogsResponse, type MemoryDeletedResponse, type MemoryDetailResponse, type MemoryEdit, type MemoryListResponse,
-  type MemoryStatus } from './client';
+  type MemoryStatus, type OmoEffectiveResponse, type OmoSettingsResponse } from './client';
 
 export const queryKeys = {
   setup: ['setup'] as const,
@@ -25,6 +25,8 @@ export const queryKeys = {
   providerConfig: ['provider-config'] as const,
   models: ['models'] as const,
   roles: ['roles'] as const,
+  omoSettings: ['omo-settings'] as const,
+  omoEffective: ['omo-effective'] as const,
   mcp: ['mcp'] as const,
   mcpConfig: ['mcp-config'] as const,
   github: ['github'] as const,
@@ -543,6 +545,72 @@ export function useSaveRole(csrfToken: string | null) {
       void queryClient.invalidateQueries({ queryKey: queryKeys.status });
     },
   });
+}
+
+/** The effective OMO configuration per role, with the saved-but-not-applied state (issue #346). Read-only. */
+export function useOmoEffective() {
+  return useQuery({
+    queryKey: queryKeys.omoEffective,
+    queryFn: ({ signal }) => unwrap<OmoEffectiveResponse>(api.GET('/api/v1/omo-effective', { signal })),
+    retry: false,
+  });
+}
+
+/** The operator settings file: its values, or the reason it is refused (the UI offers reset from there). */
+export function useOmoSettings() {
+  return useQuery({
+    queryKey: queryKeys.omoSettings,
+    queryFn: ({ signal }) => unwrap<OmoSettingsResponse>(api.GET('/api/v1/omo-settings', { signal })),
+    retry: false,
+  });
+}
+
+/**
+ * Saves the operator settings (PUT). A save is pending until Apply restarts the runtime. `revision` is the one the
+ * client loaded: a stale one is a 409 conflict, and the stored document is reloaded so the next save starts from it.
+ */
+export function useSaveOmoSettings(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ revision, settings }: { revision: string; settings: Record<string, unknown> }) =>
+      unwrap<OmoSettingsResponse>(api.PUT('/api/v1/omo-settings', {
+        body: { revision, settings },
+        headers: csrfHeaders('PUT', csrfToken),
+      })),
+    onSuccess: (data) => {
+      markApplyNeeded(queryClient);
+      queryClient.setQueryData<OmoSettingsResponse>(queryKeys.omoSettings, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+    onError: (error) => reloadOnConflict(queryClient, error),
+  });
+}
+
+/** Removes the operator settings file (DELETE): the explicit reset that makes an invalid file startable again. */
+export function useResetOmoSettings(csrfToken: string | null) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (revision: string) => unwrap<OmoSettingsResponse>(api.DELETE('/api/v1/omo-settings', {
+      body: { revision },
+      headers: csrfHeaders('DELETE', csrfToken),
+    })),
+    onSuccess: (data) => {
+      markApplyNeeded(queryClient);
+      queryClient.setQueryData<OmoSettingsResponse>(queryKeys.omoSettings, data);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.status });
+    },
+    onError: (error) => reloadOnConflict(queryClient, error),
+  });
+}
+
+/** A conflict means the file changed since it was read: reload the stored document and the effective view. */
+function reloadOnConflict(queryClient: QueryClient, error: unknown) {
+  if (error instanceof ApiError && error.code === 'conflict') {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.omoSettings });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.omoEffective });
+  }
 }
 
 /** Returns one role to the runtime default (DELETE). */

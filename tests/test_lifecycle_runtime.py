@@ -83,6 +83,10 @@ class InstallOnUpdateTest(RuntimeBase):
             pkg = next(self.world.install / 'runtime' / n for n in names if n.startswith(prefix))
             self.assertTrue((pkg / prefix.rstrip('-')).is_file())
             self.assertTrue((pkg / 'LICENSE').is_file())
+        for prefix in ('jsonc-parser-', 'oh-my-opencode-slim-'):
+            pkg = next(self.world.install / 'runtime' / n for n in names if n.startswith(prefix))
+            self.assertTrue((pkg / 'package.json').is_file())
+            self.assertTrue((pkg / 'LICENSE').is_file())
 
     def test_release_assets_are_fetched_from_the_release_not_the_pinned_url(self):
         self.update()
@@ -210,6 +214,22 @@ class PackageGarbageCollectionTest(RuntimeBase):
         self.assertIn('.stage-leftover', names, 'anything else under runtime/ is left alone')
         self.assertTrue(set(kept) <= set(names))
         self.assertTrue(lifecycle_release._package_names(lock) <= set(names))
+
+    def test_stale_npm_tree_directories_are_pruned_like_binary_packages(self):
+        self.update()
+        runtime = self.world.install / 'runtime'
+        stale = [runtime / 'jsonc-parser-0.0.1-000000000000', runtime / 'oh-my-opencode-slim-0.0.1-000000000000']
+        for directory in stale:
+            directory.mkdir()
+            (directory / 'package.json').write_text('{}\n')
+        other = runtime / 'unrelated-0.0.1-000000000000'
+        other.mkdir()
+        lifecycle_release.prune_runtime_packages(self.world.install)
+        for directory in stale:
+            self.assertFalse(directory.exists(), f'a stale npm tree is removed: {directory.name}')
+        self.assertTrue(other.is_dir(), 'a directory with no pinned component prefix is left alone')
+        active = [n for n in self.package_names() if n.startswith('jsonc-parser-3.3.1-')]
+        self.assertEqual(len(active), 1, 'the active jsonc-parser tree is kept')
 
     def test_unreadable_rollback_lock_removes_nothing(self):
         self.update()

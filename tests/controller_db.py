@@ -62,12 +62,12 @@ def seed_quota(path, state: dict) -> None:
 
 def assign_roles(path, model: str = 'example-provider/big', roles=None) -> Path:
     """Give each native role (all five by default) a model in controller.db, the rows the runtime reads."""
-    import native_agents
+    import agent_roles
     path = ensure_db(path)
     store = storage.Store(path)
     try:
         with store.write() as tx:
-            for role in roles or native_agents.ROLES:
+            for role in roles or agent_roles.ROLES:
                 tx.set_role_model(role, model, None)
     finally:
         store.close()
@@ -76,12 +76,12 @@ def assign_roles(path, model: str = 'example-provider/big', roles=None) -> Path:
 
 def clear_roles(path) -> Path:
     """Clear the model of every native role in controller.db (the unassigned world; the store's own write path)."""
-    import native_agents
+    import agent_roles
     path = ensure_db(path)
     store = storage.Store(path)
     try:
         with store.write() as tx:
-            for role in native_agents.ROLES:
+            for role in agent_roles.ROLES:
                 tx.set_role_model(role, None, None)
     finally:
         store.close()

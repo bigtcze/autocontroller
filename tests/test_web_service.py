@@ -1229,6 +1229,58 @@ class SlicePlusWebTests(WebTestBase):
         self.assertEqual(status, 409, raw)
         self.assertEqual(db.read_bytes(), before, 'a refused role write must not modify controller.db')
 
+    def test_omo_settings_put_validates_saves_and_resets_over_http_and_an_invalid_value_writes_nothing(self):
+        # Issue #346: the operator settings go through omo_config's allow-list only. A refused value leaves the file as
+        # it was, a write needs the CSRF token, and reset removes the file so an invalid one can be replaced.
+        root, server = self.fixture_install()
+        headers, csrf = self.admin(root, server)
+        mutate = {**headers, 'X-CSRF-Token': csrf}
+        path = root / 'state' / 'runtime' / 'omo-settings.json'
+        status, _, raw = server.request('GET', '/api/v1/omo-settings', headers=headers)
+        self.assertEqual(status, 200, raw)
+        view = json.loads(raw)
+        self.assertEqual({k: view[k] for k in ('settings', 'present', 'problem')},
+                         {'settings': {}, 'present': False, 'problem': None})
+        revision = view['revision']
+        status, _, raw = server.request('PUT', '/api/v1/omo-settings',
+                                        {'revision': revision, 'settings': {'disabled_skills': ['x']}}, headers=headers)
+        self.assertEqual(status, 403, 'a write without the CSRF token is refused')
+        status, _, raw = server.request('PUT', '/api/v1/omo-settings',
+                                        {'revision': revision, 'settings': {'agents': {'oracle': {'temperature': 0.5}}}},
+                                        headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertEqual(json.loads(raw)['settings'], {'agents': {'oracle': {'temperature': 0.5}}})
+        self.assertTrue(path.is_file())
+        before = path.read_bytes()
+        # A second save that still echoes the first revision is a conflict (409), and writes nothing.
+        status, _, raw = server.request('PUT', '/api/v1/omo-settings',
+                                        {'revision': revision, 'settings': {'disabled_skills': ['late']}}, headers=mutate)
+        self.assertEqual(status, 409, raw)
+        self.assertEqual(json.loads(raw)['error'], 'conflict')
+        self.assertEqual(path.read_bytes(), before, 'a stale save writes nothing')
+        current = json.loads(server.request('GET', '/api/v1/omo-settings', headers=headers)[2])['revision']
+        status, _, raw = server.request('PUT', '/api/v1/omo-settings',
+                                        {'revision': current, 'settings': {'agents': {'orchestrator': {'model': 'x/y'}}}},
+                                        headers=mutate)
+        self.assertEqual(status, 422, raw)
+        self.assertEqual(json.loads(raw)['error'], 'invalid_settings')
+        self.assertIn('agents.orchestrator.model', json.loads(raw)['detail'])
+        self.assertEqual(path.read_bytes(), before, 'a refused value writes nothing')
+        status, _, raw = server.request('DELETE', '/api/v1/omo-settings', {'revision': current}, headers=mutate)
+        self.assertEqual(status, 200, raw)
+        self.assertFalse(path.exists())
+        self.assertFalse(json.loads(raw)['present'])
+        # The effective view is a read: session only, the five roles, the version pair, and no secret.
+        status, _, raw = server.request('GET', '/api/v1/omo-effective', headers=headers)
+        self.assertEqual(status, 200, raw)
+        effective = json.loads(raw)
+        self.assertEqual(set(effective['roles']), {'orchestrator', 'oracle', 'fixer', 'designer', 'explorer'})
+        self.assertEqual(set(effective['versions']), {'opencode', 'oh-my-opencode-slim'})
+        self.assertIsNone(effective['problem'])
+        self.assertNotIn('api_key', raw.decode('utf-8').lower())
+        status, _, _ = server.request('GET', '/api/v1/omo-effective')
+        self.assertEqual(status, 401, 'the effective view needs a session')
+
     def seed_catalog(self, db, provider, model, variants=()):
         """A catalog row as a refresh would store it (the role check reads only this table)."""
         import storage

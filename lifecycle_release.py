@@ -130,6 +130,8 @@ def stage_release(gh, repo: str, staging: Path, tag: str | None = None) -> dict:
 # fetched and checked here, then installed by the staged tree's own managed_runtime.py under the install root, before
 # any stop.
 RUNTIME_LOCK = 'runtime.lock.json'
+# runtime/ directory prefixes of the pinned components (managed_runtime.package_dir names them <component>-<version>).
+PRUNE_PREFIXES = ('opencode-', 'engram-', 'ast-grep-', 'jsonc-parser-', 'oh-my-opencode-slim-')
 
 
 RUNTIME_INSTALL_TIMEOUT = 900
@@ -259,8 +261,9 @@ def prune_runtime_packages(target: Path):
 
     Keeps what the install's runtime.lock.json names and, when the rollback snapshot carries a lock, what that names
     (a snapshot without one needs no packages). Fails closed: a missing, unreadable or invalid lock where one is
-    required removes nothing. Only real directories named opencode-*, engram-* or ast-grep-* are candidates; anything
-    else under runtime/ is left alone. Called after a committed transition, so any failure here is skipped, never raised.
+    required removes nothing. Only real directories named after a pinned component (PRUNE_PREFIXES) are candidates;
+    anything else under runtime/ is left alone. Called after a committed transition, so any failure here is skipped,
+    never raised.
     """
     try:
         keep = _package_names(lifecycle_base._read_json(target / RUNTIME_LOCK))
@@ -271,7 +274,7 @@ def prune_runtime_packages(target: Path):
         if not runtime.is_dir() or runtime.is_symlink():
             return
         for entry in runtime.iterdir():
-            if entry.name.startswith(('opencode-', 'engram-', 'ast-grep-')) and entry.name not in keep \
+            if entry.name.startswith(PRUNE_PREFIXES) and entry.name not in keep \
                     and entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
     except (OSError, ValueError):

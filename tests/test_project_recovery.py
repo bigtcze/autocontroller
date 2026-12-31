@@ -19,6 +19,7 @@ import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_db as cdb
 import lifecycle as lc
 import lifecycle_project_recovery
+import management as mgmt
 import onboarding
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,6 +136,38 @@ class SubmitAndDiagnosticsTests(RecoveryBase):
         self.assertEqual(d['recovery_request']['latest_result']['status'], 'completed')
         text = '\n'.join(onboarding.project_lines(d))
         self.assertIn('recovery result: completed', text)
+
+    def test_rejected_request_reason_reaches_recovery_status_unchanged(self):
+        # The reader returns each reason as literal data, and the validator raises the same text. The management status
+        # exposes it as pending_problem, so a rejected request is reported with its own reason, not a different one.
+        good = {'schema': 1, 'nonce': 'a' * 32, 'requested_at': NOW,
+                'task': {'kind': 'issue', 'number': 7, 'started': self.started}, 'execution': None}
+        cases = {
+            'recovery request is not valid JSON': b'{',
+            'recovery request has an unexpected shape': json.dumps({**good, 'extra': 1}).encode('utf-8'),
+            'recovery request nonce is malformed': json.dumps({**good, 'nonce': 'XYZ'}).encode('utf-8'),
+            'recovery request task kind is not recoverable':
+                json.dumps({**good, 'task': {**good['task'], 'kind': 'bogus'}}).encode('utf-8'),
+        }
+        self.request_path().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for reason, raw in cases.items():
+            with self.subTest(reason=reason):
+                self.request_path().write_bytes(raw)
+                self.assertEqual(lc.read_recovery_request(self.state, NAME), (None, reason))
+                with self.assertRaises(lc.LifecycleError) as ctx:
+                    lifecycle_project_recovery.validate_recovery_request(raw)
+                self.assertEqual(str(ctx.exception), reason)
+                status = mgmt.recovery_status(self.target, NAME)
+                self.assertIsNone(status['pending'])
+                self.assertEqual(status['pending_problem'], reason)
+        # A symlinked request and an absent one keep their own reasons.
+        self.request_path().unlink()
+        decoy = self.base / 'decoy-request.json'
+        decoy.write_bytes(cases['recovery request is not valid JSON'])
+        self.request_path().symlink_to(decoy)
+        self.assertEqual(mgmt.recovery_status(self.target, NAME)['pending_problem'], 'request is not a regular file')
+        self.request_path().unlink()
+        self.assertEqual(mgmt.recovery_status(self.target, NAME)['pending_problem'], 'request vanished')
 
     def test_cli_refuses_inside_an_agent_session_and_without_confirmation(self):
         with self.assertRaisesRegex(lc.LifecycleError, 'refused inside an agent session'):

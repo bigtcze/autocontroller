@@ -30,7 +30,7 @@ repositories. Relevant threats:
   repository. Branch prefix or login text alone is never sufficient; the live
   PR is re-verified before any agent invocation.
 - Review exception (issue #230): only an original Renovate update may merge
-  without native `oracle` evidence. It needs the identity above, exactly one
+  without `oracle` evidence. It needs the identity above, exactly one
   commit that is the head and that GitHub signed for the Renovate App, no
   recorded agent task or retry, green checks and a merge state in which GitHub
   permits the merge, all re-read right before the exact-SHA merge. Pending or

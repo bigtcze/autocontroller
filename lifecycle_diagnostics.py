@@ -121,14 +121,14 @@ def _agents_status_line(target: Path) -> str:
     """
     try:
         import management  # lazy: management imports lifecycle at module level
-        import native_agents  # lazy: a tree without native_agents.py must still load lifecycle (update recovery)
+        import agent_roles  # lazy: a tree without agent_roles.py must still load lifecycle (update recovery)
         rows = storage.read_role_models_checked(target / 'state' / storage.DB_NAME)
         _raw, doc = management._read_managed(target)
         if rows is None and lifecycle_projects.database_state(target / 'state' / storage.DB_NAME) == 'pending_migration':
             return 'native agents: unknown (controller.db pending migration; autocontroller start imports the roles)'
         if rows is None:
             return 'native agents: unknown (controller.db is missing, unreadable or not yet upgraded)'
-        missing = native_agents.unassigned_roles(rows, doc)
+        missing = agent_roles.unassigned_roles(rows, doc)
     except Exception:  # status reports; it never fails on a source it cannot read
         return 'native agents: unknown (the managed config or controller.db could not be read)'
     if not missing:

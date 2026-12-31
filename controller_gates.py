@@ -9,7 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-import native_agents
+import agent_roles
 import release_policy as releases
 import controller_base
 import controller_github
@@ -332,7 +332,7 @@ class Gates:
         on its exact repair PR (related_pr pins it), like any other task. `note` adds caller-specific guidance.
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
-        contract = native_agents.ORACLE_OUTCOME_CONTRACT
+        contract = agent_roles.ORACLE_OUTCOME_CONTRACT
         feedback = (
             f"A completed native `oracle` review of this exact tree is required before merge. Independent "
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "

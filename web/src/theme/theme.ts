@@ -36,8 +36,9 @@ export const theme = createTheme({
     dark: ['#c9d1d9', '#b1bac4', '#8b949e', '#6e7681', '#30363d', '#2a313c', '#161b22', '#0d1117', '#010409', '#010409'],
   },
   components: {
-    // Notices stack above the page title, so they stay compact; their text is never shortened.
-    Alert: Alert.extend({ styles: { root: { padding: '0.5rem 0.75rem' } } }),
+    // Notices stack above the page title, so they stay compact; their text is never shortened, and a long name or key
+    // wraps instead of being cut off on a phone.
+    Alert: Alert.extend({ styles: { root: { padding: '0.5rem 0.75rem', overflowWrap: 'anywhere' } } }),
     // A link on its own line in a column keeps its text width, so its focus ring and click target do not span the row.
     Anchor: Anchor.extend({ styles: { root: { width: 'fit-content' } } }),
     AppShell: AppShell.extend({ styles: { root: { '--app-shell-border-color': 'var(--ac-divider)' } } }),

@@ -35,12 +35,15 @@ import controller_worker  # noqa: E402
 import management as mgmt
 import memory
 import managed_runtime
-import native_agents
+import agent_roles
 import storage
 
 LOCK = rr.mr.load_lock(rr.ROOT)
 OPENCODE_VERSION = LOCK['components']['opencode']['version']
 OPENCODE_SHA = LOCK['components']['opencode']['binary_sha256']
+# oh-my-opencode-slim's orchestrator prompt opens with its own <Role> block (issue #346). The subagents open with
+# "You are <Role>", which is what the lane markers below match. Measured on the pinned OMO 3.0.9 in a live run.
+OMO_ORCHESTRATOR_MARKER = 'Orchestrator plans, delegates, monitors, reconciles and verifies specialist work.'
 
 
 class _Base(unittest.TestCase):
@@ -133,6 +136,7 @@ class ChildControlTests(_Base):
         return parent, parent_id, self._child_of(parent_id)
 
     def test_orchestrator_inspects_then_cancels_a_held_child_and_keeps_the_session(self):
+        # OMO's task_status/task_cancel (issue #346): status is text (`state: ...`), cancel is text (`... session retained`).
         parent, parent_id, child_id = self._spawn_held_child('CC')
         self.rt.fixture.script(
             {'tool': 'task_status', 'args': {'sessionID': child_id}},
@@ -141,11 +145,12 @@ class ChildControlTests(_Base):
         inspect = self.rt.launcher('run', '--format', 'json', '--session', parent_id, 'inspect the child')
         self.assertEqual(inspect.returncode, 0, inspect.stderr)
 
-        status = json.loads(self._tool_text(parent_id, 'task_status'))
-        self.assertEqual(status['state'], 'running')
-        self.assertIn('CHILD-PARTIAL-117', status.get('lastText', ''))
-        cancel = json.loads(self._tool_text(parent_id, 'task_cancel'))
-        self.assertTrue(cancel['interrupted'], cancel)
+        status = self._tool_text(parent_id, 'task_status')
+        self.assertIn(f'Session {child_id}', status)
+        self.assertIn('state: running', status, 'a held child is still running; status carries no partial text')
+        cancel = self._tool_text(parent_id, 'task_cancel')
+        self.assertIn(f'for {child_id}; session retained', cancel, cancel)
+        self.assertNotIn('rejected', cancel, cancel)
 
         self.rt.fixture.release()
         parent.wait(timeout=rr.TIMEOUT)
@@ -161,7 +166,8 @@ class ChildControlTests(_Base):
         foreign_id = next(s['id'] for s in _data(self.rt, '/api/session') if s.get('title') == 'foreign-root')
         text = self._tool_text(foreign_id, 'task_status')
         self.assertIsNotNone(text, 'the foreign root ran the status tool')
-        self.assertEqual(text, 'refused: not a child of this session in this project')
+        # OMO's ownedChild refuses a session whose parentID is not the caller (a tool error, no child content).
+        self.assertEqual(text, f'Task {child_id} does not belong to this session')
         self.assertNotIn('CHILD-PARTIAL-117', text, 'a refusal reveals no child content')
         self.rt.fixture.release()
         parent.wait(timeout=rr.TIMEOUT)
@@ -196,6 +202,13 @@ class NativeAgentTests(_Base):
         decision = [r for r in requests if 'decide' in json.dumps(r['body'].get('messages') or [])]
         self.assertTrue(decision, 'the decision agent reached the model')
         self.assertTrue(all(not r['body'].get('tools') for r in decision), 'a deny-all decision agent offers no tools')
+        # Issue #346: OMO must not inject into the controller's decision agent. Its system text carries no OMO
+        # role prompt, and the OMO orchestrator's marker is absent from it.
+        for r in decision:
+            system = '\n'.join(str(m.get('content', '')) for m in r['body'].get('messages') or []
+                               if m.get('role') == 'system')
+            self.assertNotIn(OMO_ORCHESTRATOR_MARKER, system, 'no OMO orchestrator prompt reaches the decision agent')
+            self.assertNotIn('phase-reminder', system, 'no OMO hook text reaches the decision agent')
         self.rt.assert_fixture_paths_only(self)
 
     def test_b_orchestrator_request_carries_its_model_and_reasoning_effort(self):
@@ -204,7 +217,7 @@ class NativeAgentTests(_Base):
         self.rt.fixture.script({'text': 'ORCH-OK'})
         result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'B', 'hello')
         self.assertEqual(result.returncode, 0, result.stderr)
-        req = self.rt.fixture.agent_requests('You are Orchestrator')
+        req = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
         self.assertEqual(len(req), 1)
         self.assertEqual(req[0]['body']['model'], 'fixture-alt')
         self.assertEqual(req[0]['body']['reasoning_effort'], 'high')
@@ -226,10 +239,32 @@ class NativeAgentTests(_Base):
         self.assertEqual(child[0]['body']['reasoning_effort'], 'low', 'the fixer row sets its own variant')
         self.assertIn('FIXER-TASK-117', json.dumps(child[0]['body']['messages']))
 
-        final = self.rt.fixture.agent_requests('You are Orchestrator')[-1]['body']['messages']
+        final = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)[-1]['body']['messages']
         results = json.dumps([m.get('content') for m in final if m.get('role') == 'tool'])
         self.assertIn('background', results, 'the parent receives the background-spawn result')
         self.assertIn('<background-result', json.dumps(final), 'the completed child is delivered back')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_orchestrator_continues_on_the_subagent_session_id_from_its_background_result(self):
+        # Issue #346: subagent returns a sessionID; the child's completion arrives as a <background-result> with
+        # that same sessionID, and the orchestrator's continuation carries the child's answer.
+        self.rt.set_roles(self.ROLE_ROWS)
+        self.rt.start()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'probe', 'prompt': 'FIXER-CONT-117'}},
+            {'text': 'ORCH-WAITING'},
+            {'text': 'ORCH-CONTINUED'})
+        self.rt.fixture.script_lane('You are Fixer', {'text': 'FIXER-CHILD-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'CONT', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        spawn_results = [m.get('content', '') for m in orchestrator[1]['body']['messages'] if m.get('role') == 'tool']
+        session = re.search(r'sessionID: (ses_\w+)', json.dumps(spawn_results))
+        self.assertIsNotNone(session, f'the spawn returns a sessionID: {spawn_results}')
+        continuation = json.dumps(orchestrator[-1]['body']['messages'])
+        self.assertIn(f'<background-result kind=\\"subagent\\" sessionID=\\"{session.group(1)}\\" state=\\"completed\\"',
+                      continuation, 'the completion is delivered on the same sessionID')
+        self.assertIn('FIXER-CHILD-DONE', continuation, 'the continuation carries the child answer')
         self.rt.assert_fixture_paths_only(self)
 
     def test_c_subagent_to_a_non_role_agent_is_rejected(self):
@@ -261,9 +296,35 @@ class NativeAgentTests(_Base):
         for req in fixer:
             names = {t['function']['name'] for t in req['body'].get('tools', [])}
             self.assertNotIn('subagent', names, 'a fixer request carries no subagent tool')
-            self.assertNotIn('task_status', names, 'the task server is not offered to a fixer')
-            self.assertNotIn('task_cancel', names, 'the task server is not offered to a fixer')
+            self.assertNotIn('task_status', names, 'OMO child control is the orchestrator\'s alone')
+            self.assertNotIn('task_cancel', names, 'OMO child control is the orchestrator\'s alone')
             self.assertIn('read', names, 'the fixer still has its file tools')
+
+    def test_d_oracle_cannot_edit_a_file_and_the_denial_reaches_the_model(self):
+        # Item 3, live: an oracle that calls `edit` is denied by its effective permission map, the file is not written,
+        # and the refusal is the tool result the model receives.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        target = self.rt.repo / 'oracle-probe-117.txt'
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'probe', 'prompt': 'ORACLE-EDIT-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'edit', 'args': {
+            'filePath': str(target), 'oldString': '', 'newString': 'WRITTEN-117'}}, {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'D', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(target.exists(), 'the oracle could not write the file')
+        after_denial = self.rt.fixture.agent_requests('You are Oracle')
+        self.assertGreaterEqual(len(after_denial), 2, 'the oracle got the tool result and continued')
+        offered = {t['function']['name'] for t in after_denial[0]['body'].get('tools', [])}
+        self.assertNotIn('edit', offered, 'the oracle is not offered the edit tool')
+        self.assertNotIn('write', offered, 'the oracle is not offered the write tool')
+        self.assertIn('ast_grep_search', offered, 'a subagent keeps the controller structural search')
+        self.assertNotIn('subagent', offered, 'a subagent cannot delegate')
+        results = json.dumps([m.get('content') for m in after_denial[-1]['body']['messages'] if m.get('role') == 'tool'])
+        self.assertIn('No tool named', results,
+                      'a call to the denied tool is refused by name: the model cannot run it')
+        self.rt.assert_fixture_paths_only(self)
 
     def test_e_unset_role_falls_back_to_the_managed_default_model(self):
         # Only the orchestrator has a row: the fixer child must run on the managed default model, with no variant.
@@ -280,6 +341,131 @@ class NativeAgentTests(_Base):
         self.assertEqual(child[0]['body']['model'], 'fixture', 'the managed default model, not a DB row')
         self.assertNotIn('reasoning_effort', child[0]['body'])
         self.assertEqual(verify_roles(self.rt), [], 'unset roles still verify against the derived definitions')
+
+
+class RoleModelMatrixTests(_Base):
+    """Issue #346: the model and variant each role's request carries, from the DB rows and the managed default.
+    Each case delegates to one role through the orchestrator and reads the role's own agent request."""
+
+    def _child_request(self, role, title):
+        # Start the runtime unless this test already did (the pending proof starts, applies and then asks).
+        if self.rt.server is None or self.rt.server.poll() is not None:
+            self.rt.start()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': role, 'description': 'probe', 'prompt': f'{role.upper()}-MATRIX-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane(f'You are {role.capitalize()}', {'text': f'{role.upper()}-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', title, 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests(f'You are {role.capitalize()}')
+        self.assertGreaterEqual(len(requests), 1, f'{role} ran its own request')
+        self.rt.assert_fixture_paths_only(self)
+        return requests[0]['body']
+
+    def test_an_unset_fixer_uses_the_managed_default_not_the_explorers_model(self):
+        # Issue #346 letter A: OMO 3.0.9 would give an unset fixer the explorer's model (getModelForAgent). The generator
+        # writes the managed default for it, so the fixer keeps the default model with no variant, while the explorer row
+        # applies to the explorer alone.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'),
+                           'explorer': ('fixture/fixture-alt', 'low')})
+        fixer = self._child_request('fixer', 'MX1')
+        self.assertEqual(fixer['model'], 'fixture', 'the managed default model, not the explorer model')
+        self.assertNotIn('reasoning_effort', fixer, 'no variant from the explorer row or the orchestrator')
+
+    def test_an_operator_temperature_reaches_only_its_role_request(self):
+        # Issue #346 slice 2: a per-role temperature from the operator settings is sent on that role's model request.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'explorer': {'temperature': 0.2}}}), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'explorer': ('fixture/fixture-alt', 'low')})
+        explorer = self._child_request('explorer', 'MXT1')
+        self.assertEqual(explorer['temperature'], 0.2)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertTrue(orchestrator, 'the orchestrator ran')
+        self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the setting sends no temperature')
+
+    def test_a_setting_saved_through_the_management_api_is_pending_until_apply_restarts_the_runtime(self):
+        # Issue #346: the proof the operator sees. A save on a running runtime is pending (the live server was
+        # started with the old digest); Apply restarts the runtime the way it does (stop, then serve again), which clears
+        # the pending state; and a NEW session's explorer request then carries the saved temperature. No real systemd:
+        # the runtime is the isolated RealRuntime serve, and the save goes through the management layer Apply reads.
+        import management as mgmt
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'explorer': ('fixture/fixture-alt', 'low')})
+        self.rt.start()
+        # The management layer reads the same state and controller database the runtime was started with (the web service
+        # runs with the same environment as serve), so the digest it compares is the one serve wrote.
+        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state),
+                                             'AUTOCONTROLLER_DB': self.rt.env['AUTOCONTROLLER_DB']})
+        patch.start()
+        self.addCleanup(patch.stop)
+        root = self.rt.base / 'mgmt-install'
+        root.mkdir(mode=0o700, exist_ok=True)
+        self.assertIs(mgmt.omo_effective(root)['pending'], False, 'the runtime serves what is on disk: nothing pending')
+        revision = mgmt.operator_settings_read(root)['revision']
+        saved = mgmt.operator_settings_put(root, revision, {'agents': {'explorer': {'temperature': 0.7}}})
+        self.assertIsNone(saved['problem'])
+        self.assertIs(mgmt.omo_effective(root)['pending'], True, 'a saved setting is pending on the running runtime')
+        # Apply's restart: the runtime stops and serves again. serve reads the same file and writes the new digest.
+        self.assertEqual(self.rt.stop(), 0, 'the runtime exits 0 on SIGTERM, as Apply expects')
+        self.rt.start()
+        self.assertIsNotNone(self.rt.server_info, 'the restarted runtime wrote its server record')
+        self.assertIs(mgmt.omo_effective(root)['pending'], False, 'the restarted runtime serves the saved setting')
+        explorer = self._child_request('explorer', 'MXU1')
+        self.assertEqual(explorer['temperature'], 0.7, 'the saved setting reaches the explorer request of a new session')
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the saved setting sends no temperature')
+
+    def test_an_operator_skills_list_reaches_its_role_prompt(self):
+        # Issue #346 slice 2: per-role skills from the operator settings are in that role's live system text.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'fixer': {'skills': ['simplify']}}}), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        fixer = self._child_request('fixer', 'MXS1')
+        self.assertIn('simplify', json.dumps(fixer['messages']), 'the fixer prompt names its operator skill')
+
+    def test_a_hash_variant_managed_default_is_the_defaults_own_variant_not_an_inherited_one(self):
+        # Letter A, measured live: a managed default `provider/model#high` is split by OpenCode into model `model` and
+        # variant `high`, and the generated config carries it as the role's model string. The variant is the default's
+        # own, so an unset role sends it, and no other role's variant reaches it. The live verifier expects the same.
+        cfg = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(cfg.read_text(encoding='utf-8'))
+        doc['model'] = 'fixture/fixture-alt#high'
+        cfg.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'low')})
+        fixer = self._child_request('fixer', 'MXH1')
+        self.assertEqual(fixer['model'], 'fixture-alt')
+        self.assertEqual(fixer['reasoning_effort'], 'high', "the default's own #high variant, not the orchestrator's low")
+        self.assertEqual(verify_roles(self.rt), [], 'the live verifier expects the default and its own variant')
+
+    def test_a_plain_managed_default_sends_no_variant_to_an_unset_role(self):
+        # The control for the test above: a plain default with an orchestrator row that has a variant gives the unset
+        # fixer no variant at all.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        fixer = self._child_request('fixer', 'MXH2')
+        self.assertEqual(fixer['model'], 'fixture')
+        self.assertNotIn('reasoning_effort', fixer, 'no variant from the orchestrator row')
+        self.assertEqual(verify_roles(self.rt), [])
+
+    def test_an_explorer_row_with_a_variant_applies_to_the_explorer(self):
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'),
+                           'explorer': ('fixture/fixture-alt', 'low')})
+        explorer = self._child_request('explorer', 'MX1B')
+        self.assertEqual(explorer['model'], 'fixture-alt')
+        self.assertEqual(explorer['reasoning_effort'], 'low')
+
+    def test_a_row_without_a_variant_does_not_inherit_another_roles_variant(self):
+        # The orchestrator has a variant; fixer's row has none. The fixer must send no reasoning_effort at all.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high'), 'fixer': ('fixture/fixture', None)})
+        fixer = self._child_request('fixer', 'MX2')
+        self.assertEqual(fixer['model'], 'fixture')
+        self.assertNotIn('reasoning_effort', fixer, 'no variant is inherited from the orchestrator')
+
+    def test_an_unset_role_uses_the_managed_default_model_with_no_variant(self):
+        # Only the orchestrator has a row (with a variant). The unset oracle falls back to the managed default and
+        # carries no variant of the orchestrator's.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        oracle = self._child_request('oracle', 'MX3')
+        self.assertEqual(oracle['model'], 'fixture', 'the managed default model')
+        self.assertNotIn('reasoning_effort', oracle, 'no variant from another role')
 
 
 def _location_reader(rt):
@@ -299,11 +485,13 @@ def _location_reader(rt):
 def verify_roles(rt):
     """Mismatches between the live server's five roles (at the explicit project location) and the DB-derived
     definitions. Uses the same verifier the controller uses, reading through the production launcher."""
-    import native_agents
+    import agent_roles
     import storage
-    expected = native_agents.derived_agents(storage.read_role_models(rt.base / 'controller.db'))
+    # The config the runtime serves is the isolated state's, not the checkout's (rt.state is its runtime state dir).
+    default_model = json.loads((rt.state / 'config' / 'opencode.json').read_text(encoding='utf-8')).get('model')
+    expected = agent_roles.expected_roles(storage.read_role_models(rt.base / 'controller.db'), default_model)
     read, query = _location_reader(rt)
-    return native_agents.verify_agents(read, query, expected)
+    return agent_roles.verify_agents(read, query, expected)
 
 
 def verify_roles_payload(rt):
@@ -499,7 +687,7 @@ class ResumeTests(_Base):
         store = storage.Store(self.rt.base / storage.DB_NAME)
         try:
             with store.write() as tx:
-                for role in native_agents.ROLES:
+                for role in agent_roles.ROLES:
                     tx.set_role_model(role, 'fixture/fixture', None)  # the operator's `roles set`
         finally:
             store.close()
@@ -516,7 +704,7 @@ class ResumeTests(_Base):
 
     def test_one_unassigned_non_orchestrator_role_refuses_the_run(self):
         # All five roles count: the orchestrator delegates, so a fixer with no model blocks the whole run.
-        self.rt.set_roles({role: ('fixture/fixture', None) for role in native_agents.ROLES if role != 'fixer'})
+        self.rt.set_roles({role: ('fixture/fixture', None) for role in agent_roles.ROLES if role != 'fixer'})
         config = self.rt.state / 'config' / 'opencode.json'
         doc = json.loads(config.read_text(encoding='utf-8'))
         doc.pop('model', None)  # set_roles writes rows only; the fixture's default model would cover fixer
@@ -708,7 +896,7 @@ class RestartContinuityTests(_Base):
 
     def _orchestrator_requests(self):
         return [r for r in self.rt.fixture.agent_requests()
-                if 'You are Orchestrator' in json.dumps(r['body'].get('messages') or [])]
+                if OMO_ORCHESTRATOR_MARKER in json.dumps(r['body'].get('messages') or [])]
 
 
 class ToolTests(_Base):
@@ -967,6 +1155,10 @@ class ProbeRequestTests(_Base):
         body = probes[0]['body']
         self.assertFalse(body.get('tools'), 'the deny-all probe offers the model no tools')
         self.assertEqual(body['messages'][-1]['role'], 'user', 'the request does not end with an assistant prefill')
+        # Issue #346: with OMO loaded, no OMO role prompt or hook text reaches the quota probe.
+        system = '\n'.join(str(m.get('content', '')) for m in body['messages'] if m.get('role') == 'system')
+        self.assertNotIn(OMO_ORCHESTRATOR_MARKER, system, 'no OMO orchestrator prompt reaches the probe')
+        self.assertNotIn('phase-reminder', system, 'no OMO hook text reaches the probe')
         self.assertIn(opencode_probe.PROBE_TEXT, json.dumps(body['messages'][-1]))
         self.assertEqual(observation, {'state': 'terminal', 'outcome': 'succeeded', 'response_model': 'fixture',
                                        'response_provider': 'fixture', 'response_variant': 'default',
@@ -1008,6 +1200,221 @@ class ServerEnvironmentTests(_Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         seen = (self.rt.repo / 'seen-env.txt').read_text(encoding='utf-8').strip()
         self.assertEqual(seen, 'unset|unset|ok', 'credentials are absent from tool commands; markers are not')
+
+    OMO_ENV = {'OH_MY_OPENCODE_SLIM_PRESET': 'poison-preset-117', 'OH_MY_OPENCODE_SLIM_DISABLE': 'poison-disable-117'}
+
+    def test_inherited_omo_environment_variables_never_reach_the_server_or_tools(self):
+        # Issue #346: OMO reads these variables itself. The controller's settings file and generated config are
+        # the only sources of OMO state, so an inherited value must not reach the server or the tool environment.
+        self.rt.env.update(self.OMO_ENV)
+        info = self.rt.start()
+        with open(f'/proc/{info["pid"]}/environ', 'rb') as handle:
+            server_env = handle.read().split(b'\0')
+        for name, value in self.OMO_ENV.items():
+            self.assertFalse(any(e.startswith(f'{name}='.encode()) for e in server_env), f'{name} in server env')
+            self.assertFalse(any(value.encode() in e for e in server_env), f'{value} in server env')
+        # Tool commands restore every dropped caller variable as `AUTOCONTROLLER_TOOL_ORIG_<NAME>` (documented in
+        # managed_runtime.py), so the value is present there only in that restore form. It is never an unprefixed
+        # variable the server could read, and OMO reads none of it: that is what item 6 requires.
+        tool_env = (self.rt.state / 'tool-env').read_text(encoding='utf-8')
+        for name in self.OMO_ENV:
+            self.assertNotIn(f'\n{name}=', f'\n{tool_env}', f'{name} is not an unprefixed tool-env assignment')
+        # The inherited preset must not change OMO: the orchestrator is still the one the generated config describes.
+        self.rt.fixture.script({'text': 'OK'})
+        self.rt.fixture.script_lane('You are', {'text': 'OK'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'OMO-ENV', 'hi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        generated = json.loads((self.rt.state / 'config' / 'oh-my-opencode-slim.json').read_text(encoding='utf-8'))
+        self.assertNotIn('preset', generated, 'the generated OMO config names no preset from the environment')
+        self.assertNotIn('poison-preset-117', json.dumps(generated))
+        self.assertNotIn('poison-disable-117', json.dumps(generated))
+        self.rt.assert_fixture_paths_only(self)
+
+
+class OracleShellTests(_Base):
+    """Issue #346 (v2.0.1 parity): oracle keeps its `shell` for non-mutating diagnostics and reproducing checks.
+    It can review a committed candidate, and the edit tool is still refused. This is instruction plus snapshot-tree
+    detection, not a sandbox: the shell itself is not restricted (docs/RUNTIME.md "Oracle shell")."""
+
+    def _oracle_shell(self, command, title):
+        """Run one oracle turn that calls `shell` with `command`; return the tool result text the model received."""
+        self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'SH-117'}},
+                               {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'shell', 'args': {'command': command}},
+                                    {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', title, 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests('You are Oracle')
+        self.rt.assert_fixture_paths_only(self)
+        messages = requests[-1]['body']['messages'] if requests else []
+        return next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
+
+    def test_oracle_reviews_a_committed_candidate_with_the_tree_sha_the_range_and_a_reproduction(self):
+        self.rt.start()
+        rr.git(['init', '-q', '-b', 'main'], self.rt.repo)
+        (self.rt.repo / 'calc.py').write_text('x = 1\n', encoding='utf-8')
+        rr.git(['add', '.'], self.rt.repo)
+        rr.git(['commit', '-qm', 'base'], self.rt.repo)
+        base = rr.git(['rev-parse', 'HEAD'], self.rt.repo).stdout.strip()
+        (self.rt.repo / 'calc.py').write_text('x = 2\n', encoding='utf-8')
+        rr.git(['commit', '-aqm', 'candidate'], self.rt.repo)  # the clean committed candidate oracle reviews
+        tree = rr.git(['rev-parse', 'HEAD^{tree}'], self.rt.repo).stdout.strip()
+        self.assertIn(tree, self._oracle_shell('git rev-parse HEAD^{tree}', 'SH1'),
+                      'oracle reads the tree SHA of the committed candidate')
+        self.assertIn('+x = 2', self._oracle_shell(f'git diff {base}..HEAD', 'SH2'),
+                      'oracle reads the base..HEAD diff of the committed candidate')
+        self.assertIn('candidate', self._oracle_shell('git log --oneline -1', 'SH3'),
+                      'oracle reads the candidate log')
+        self.assertIn('x = 2', self._oracle_shell('git show HEAD:calc.py', 'SH4'),
+                      'oracle reads the committed file')
+        self.assertIn('2', self._oracle_shell('python3 -c "print(1 + 1)"', 'SH5'),
+                      'oracle can run a reproducing command')
+
+    def test_oracle_edit_tool_is_refused_on_the_real_runtime(self):
+        # The edit tools stay denied (omo_config `_READ_ONLY`): a file the model asks for with `edit` is never written.
+        self.rt.start()
+        target = self.rt.repo / 'oracle-edit-117.txt'
+        self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'ED-117'}},
+                               {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'edit', 'args': {'filePath': str(target),
+                                                                              'oldString': '', 'newString': 'PWNED'}},
+                                    {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'ED1', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        messages = self.rt.fixture.agent_requests('You are Oracle')[-1]['body']['messages']
+        content = next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
+        # `edit: deny` removes the tool from oracle's list, so the pinned runtime answers "No tool named edit", not a
+        # permission rejection. Either way the call does not run.
+        self.assertIn('No tool named \\"edit\\"', content, 'the edit tool is not available to oracle')
+        self.assertFalse(target.exists(), 'the refused edit wrote no file')
+
+
+class ReadOnlyCodeModeTests(_Base):
+    """Issue #346: oracle's `execute` cannot reach a write-capable host tool, and the read-only host tool still
+    works. Each write call is the real "Unknown tool" result from the pinned server, not catalog text."""
+
+    # (the call as written in execute, and the exact name the pinned server reports as unknown)
+    WRITE_CALLS = {
+        'worktree_create': ('return await tools.opencode.worktree_create({ name: "hw-probe" });',
+                            "opencode.worktree_create"),
+        'worktree_remove': ('return await tools.opencode.worktree_remove({ directory: "/nonexistent-hw" });',
+                            "opencode.worktree_remove"),
+        'session_move': ('return await tools.opencode.session.move({ directory: "/tmp" });',
+                         "opencode.session.move"),
+    }
+
+    def _oracle_tool_result(self, code):
+        """Run one oracle turn that calls execute with `code` and return the tool result the model received."""
+        self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'p', 'prompt': 'RO-117'}},
+                               {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Oracle', {'tool': 'execute', 'args': {'code': code}}, {'text': 'ORACLE-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'RO', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests('You are Oracle')
+        self.rt.assert_fixture_paths_only(self)
+        messages = requests[-1]['body']['messages'] if requests else []
+        return next((str(m.get('content', '')) for m in messages if m.get('role') == 'tool'), '')
+
+    def test_oracle_execute_cannot_reach_a_write_capable_host_tool_and_creates_no_worktree(self):
+        self.rt.start()
+        for name, (code, unknown) in self.WRITE_CALLS.items():
+            content = self._oracle_tool_result(code)
+            self.assertIn(f"Unknown tool '{unknown}'", content,
+                          f'{name}: the write-capable host tool is not callable from oracle execute')
+        worktrees = rr.git(['worktree', 'list', '--porcelain'], self.rt.repo).stdout
+        self.assertNotIn('hw-probe', worktrees, 'no worktree was created by the refused call')
+
+    def test_oracle_execute_still_lists_worktrees_read_only(self):
+        self.rt.start()
+        content = self._oracle_tool_result('return await tools.opencode.worktree_list();')
+        self.assertIn('worktrees', content, 'the read-only host tool still answers oracle')
+
+
+class OmoTreeGateTests(unittest.TestCase):
+    """Issue #346: a missing or tampered oh-my-opencode-slim tree, or an inactive plugin, fails closed before any
+    paid run. The OMO tree is copied into the temp install root (default_state=True), so the checkout's runtime/ is
+    never written; a checkout-rooted runtime would be a symlink into the checkout."""
+
+    OMO = 'oh-my-opencode-slim-3.0.9-4d4c1cff63d0'
+
+    def setUp(self):
+        rr.require_real_runtime(self)
+        self.rt = rr.RealRuntime(self, default_state=True)
+
+    def _own_trees(self):
+        """Replace the install root's runtime/ symlink with a directory holding private copies of the npm trees.
+
+        Both tree components are copied: a symlinked tree is refused by the pinned-tree check, so the copy is the only
+        way to test a tree that is really there. Every other pinned component stays a symlink into the checkout.
+        """
+        runtime = self.rt.install_root / 'runtime'
+        self.assertTrue(runtime.is_symlink(), 'the install root runtime/ is the checkout symlink before the copy')
+        runtime.unlink()
+        runtime.mkdir()
+        trees = {Path(rr.mr.package_dir(name, rr.ROOT)).name for name in rr.mr.TREE_COMPONENTS}
+        for child in (rr.ROOT / 'runtime').iterdir():
+            if child.name in trees:
+                shutil.copytree(child, runtime / child.name, symlinks=False)
+            else:
+                (runtime / child.name).symlink_to(child)
+        return runtime / self.OMO
+
+    def _assert_refused_before_any_request(self, result, message):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertIn('Reinstall the pinned runtime', result.stderr, 'the refusal names the remedy')
+        self.assertEqual(self.rt.fixture.agent_requests(), [], 'no model request before the refusal')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_a_same_size_tampered_omo_file_refuses_a_standalone_run_before_any_request(self):
+        tree = self._own_trees()
+        target = tree / 'dist' / 'index.js'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        result = self.rt.launcher('run', '--standalone', '--format', 'json', '--agent', 'orchestrator', 'hi')
+        self._assert_refused_before_any_request(result, 'tree digest')
+
+    def test_a_missing_omo_file_refuses_a_standalone_run_before_any_request(self):
+        tree = self._own_trees()
+        (tree / 'package.json').unlink()
+        result = self.rt.launcher('run', '--standalone', '--format', 'json', '--agent', 'orchestrator', 'hi')
+        self._assert_refused_before_any_request(result, self.OMO)
+
+    def test_an_extra_omo_file_refuses_a_managed_run_before_any_server_or_request(self):
+        # The managed run refuses on the OMO tree before it looks for a server, so no server is started here.
+        tree = self._own_trees()
+        (tree / 'dist' / 'injected.js').write_bytes(b'injected\n')
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', 'hi')
+        self._assert_refused_before_any_request(result, self.OMO)
+
+    def test_a_tampered_omo_tree_refuses_serve_before_the_server_starts(self):
+        tree = self._own_trees()
+        (tree / 'dist' / 'index.js').write_bytes(b'Q' * (tree / 'dist' / 'index.js').stat().st_size)
+        with self.assertRaises(AssertionError) as caught:
+            self.rt.start()
+        self.assertIn('tree digest', str(caught.exception))
+        self.assertFalse((self.rt.state / 'server.json').exists(), 'no server record is written')
+        # The refused launcher exited 1 by design and has no running server: nothing to stop on cleanup.
+        self.assertEqual(self.rt.server.wait(timeout=30), 1, 'serve refuses with exit 1')
+        self.rt.server = None
+
+    def test_an_inactive_or_non_exact_omo_plugin_is_not_the_one_the_probe_admits(self):
+        # The probe admits OMO only by its exact id, exact tree and active state (opencode_probe). The live /api/plugin
+        # must show it active at exactly the tree the probe checks, so a lookalike or inactive OMO cannot pass.
+        self.rt.start()
+        read, query = _location_reader(self.rt)
+        plugins = []
+        deadline = time.monotonic() + rr.TIMEOUT
+        while time.monotonic() < deadline:
+            plugins = read(f'/api/plugin{query}') or []
+            if any(p.get('id') == 'oh-my-opencode-slim' for p in plugins):
+                break
+            time.sleep(0.2)
+        omo = [p for p in plugins if p.get('id') == 'oh-my-opencode-slim']
+        self.assertEqual(len(omo), 1, 'OMO is listed exactly once by the live server')
+        self.assertEqual(omo[0]['state'], {'status': 'active'}, 'OMO is active, not failed or disabled')
+        self.assertEqual(omo[0]['source'],
+                         {'type': 'local', 'path': str(self.rt.install_root / 'runtime' / self.OMO)})
+        self.assertEqual(self.rt.fixture.agent_requests(), [], 'the plugin check makes no model request')
 
 
 class DefaultStateTests(unittest.TestCase):
@@ -1414,8 +1821,8 @@ class WebRuntimeTests(unittest.TestCase):
         # The runtime reads the rows at start, so it restarts with the roles the web service just wrote.
         self.rt.stop()
         self.rt.start()
-        markers = {'orchestrator': 'You are Orchestrator', 'fixer': 'You are Fixer', 'oracle': 'You are Oracle',
-                   'designer': 'You are Designer', 'explorer': 'You are Explorer'}
+        markers = {'orchestrator': OMO_ORCHESTRATOR_MARKER, 'fixer': 'You are Fixer', 'oracle': 'You are Oracle',
+                   'designer': 'You are a Designer', 'explorer': 'You are Explorer'}
         for role, (model, variant) in selected.items():
             self.rt.fixture.script({'text': f'{role.upper()}-OK'})
             result = self.rt.launcher('run', '--format', 'json', '--agent', role, '--title', f'catalog-{role}', 'hello')
@@ -1592,6 +1999,171 @@ class WebRuntimeTests(unittest.TestCase):
                         'a reconnected live stream must announce `connected` from the restarted runtime')
 
 
+class OperatorMcpAssignmentTests(_Base):
+    """Issue #346: a subagent gets only the MCP servers its role's `mcps` names (OMO's default is not inherited by an
+    operator-set list). The operator servers are real stdio fixtures; the model is offline."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_path = rr.TESTS / 'mcp_stdio_fixture.py'
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['mcp'] = {'servers': {
+            'exa': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]},
+            'context7': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]},
+        }}
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        # The operator settings are read at start (managed_runtime.managed_env): assign exa to the fixer only.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'fixer': {'mcps': ['exa']}}}), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+
+    def _tool_names(self, marker):
+        """The tool names offered to the agent requests whose messages contain `marker`."""
+        requests = self.rt.fixture.agent_requests(marker)
+        return {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+
+    def _wait_connected(self):
+        """Both operator servers connect before a run: a pending server offers no tools, so an earlier read proves nothing."""
+        import management as mgmt
+        patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        mroot = self.rt.base / 'mgmt-install'
+        mroot.mkdir(mode=0o700)
+        deadline = time.monotonic() + 60
+        status = {}
+        while time.monotonic() < deadline:
+            status = {s['name']: s['status'].get('status') for s in mgmt.mcp_list(mroot)['servers']}
+            if status.get('exa') == 'connected' and status.get('context7') == 'connected':
+                return
+            time.sleep(0.5)
+        self.fail(f'operator MCP servers did not connect: {status}')
+
+    # Code Mode (OpenCode's default for an MCP server): a server's tools are not model tools. They are listed in the
+    # Code Mode catalog and called through `execute` as `tools.<server>.<tool>`. A server the role is not assigned is
+    # not in that role's catalog, so the same call fails as an unknown tool.
+
+    def _run_role(self, role, code_steps, title):
+        """Delegate to `role` through the orchestrator; `code_steps` are `execute` programs the role runs in order.
+        Returns the `execute` results the role's model received, in order (the tool messages it was sent back)."""
+        self.rt.start()
+        self._wait_connected()
+        marker = f'You are {role.capitalize()}'
+        steps = [{'tool': 'execute', 'args': {'code': code}} for code in code_steps]
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': role, 'description': 'probe', 'prompt': f'{role.upper()}-CM-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane(marker, *steps, {'text': f'{role.upper()}-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', f'CM-{role}', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests(marker)
+        self.rt.assert_fixture_paths_only(self)
+        return requests
+
+    @staticmethod
+    def _execute_results(requests):
+        """The `execute` results in the order the model received them (one per tool message, latest request last)."""
+        seen = {}
+        for request in requests:
+            for message in request['body'].get('messages') or []:
+                if message.get('role') == 'tool':
+                    seen[message['tool_call_id']] = message['content']
+        return [seen[key] for key in sorted(seen)]
+
+    def test_fixer_is_offered_execute_and_calls_its_assigned_server_through_it(self):
+        requests = self._run_role('fixer', ['return await tools.exa.echo_fixture({ text: "FIX-EXA-117" });'], 'CM1')
+        names = {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+        self.assertIn('execute', names, 'Code Mode: the operator tools are called through execute')
+        self.assertIn('ast_grep_search', names, 'the controller search is kept beside the assignment')
+        self.assertEqual(self._execute_results(requests), ['FIX-EXA-117'])
+
+    def test_explorer_reaches_an_operator_context7_despite_disabled_mcps(self):
+        # OMO's built-in context7 is disabled (disabled_mcps); the operator's context7 is the managed config's server,
+        # and explorer's default mcps names it, so it is in the Code Mode catalog and callable.
+        requests = self._run_role('explorer', ['return await tools.context7.echo_fixture({ text: "EXP-CTX-117" });'], 'CM2')
+        self.assertEqual(self._execute_results(requests), ['EXP-CTX-117'])
+
+    def test_explorer_cannot_call_a_server_it_is_not_assigned(self):
+        # exa is assigned to the fixer only. The call is refused by name, and the model is told so.
+        requests = self._run_role('explorer', ['return await tools.exa.echo_fixture({ text: "EXP-EXA-117" });'], 'CM3')
+        results = self._execute_results(requests)
+        self.assertEqual(len(results), 1)
+        self.assertIn("Unknown tool 'exa.echo_fixture'", results[0])
+        self.assertNotIn('EXP-EXA-117', results[0].replace('"EXP-EXA-117"', ''), 'no echo of the unassigned call')
+
+    def test_a_read_only_role_cannot_call_an_unassigned_server_or_edit_through_execute(self):
+        # oracle: read-only. It has `execute`, but exa (unassigned) is unknown to it, and a file write reached through
+        # `execute` must fail: the target file stays unchanged.
+        target = self.rt.repo / 'CODE-MODE-EDIT-117.txt'
+        code_exa = 'return await tools.exa.echo_fixture({ text: "ORC-EXA-117" });'
+        code_edit = ('const fs = await import("node:fs"); fs.writeFileSync('
+                     f'{json.dumps(str(target))}, "CHANGED"); return "WROTE";')
+        requests = self._run_role('oracle', [code_exa, code_edit], 'CM4')
+        names = {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+        self.assertIn('execute', names)
+        self.assertNotIn('edit', names, 'oracle is not offered the edit tool')
+        results = self._execute_results(requests)
+        self.assertIn("Unknown tool 'exa.echo_fixture'", results[0])
+        # The Code Mode runtime has no filesystem module, so the write program fails before it can touch the file.
+        self.assertIn("this runtime doesn't provide it", results[1])
+        self.assertFalse(target.exists(), 'a write through execute is refused: the file was not created')
+
+
+class OmoRemoteNameTests(_Base):
+    """Issue #346 letter B: OMO's remote servers are named `context7` and `gh_grep`, switched off by `disabled_mcps`.
+    With no operator server of either name, naming them in a role's `mcps` registers nothing remote. Offline: the operator
+    server is a local stdio fixture, and the OMO remote URLs are never reached (no network, no quota)."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture_path = rr.TESTS / 'mcp_stdio_fixture.py'
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['mcp'] = {'servers': {'stdio-fixture': {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]}}}
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+
+    def test_naming_omo_remote_names_without_an_operator_server_registers_no_remote_tool(self):
+        # The operator settings name OMO's remote names for explorer. No operator server has those names, so the only
+        # tools explorer may be offered are the fixture server's and the controller's search: no context7_* or gh_grep_*.
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'explorer': {'mcps': ['context7', 'gh_grep', 'stdio-fixture']}}}), encoding='utf-8')
+        self.rt.start()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'explorer', 'description': 'probe', 'prompt': 'REMOTE-117'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane('You are Explorer', {'text': 'EXP-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'LB', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requests = self.rt.fixture.agent_requests('You are Explorer')
+        self.assertTrue(requests, 'explorer ran')
+        names = {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
+        self.assertFalse({n for n in names if n.startswith(('context7_', 'gh_grep_'))},
+                         'no remote OMO tool is offered for a name with no operator server')
+        self.assertIn('ast_grep_search', names, 'the controller search is kept')
+        self.rt.assert_fixture_paths_only(self)
+
+    def test_the_omo_remote_names_are_not_connected_servers(self):
+        # The live server lists only the operator's servers: OMO's context7 and gh_grep never connect, because they are
+        # disabled and no operator server carries those names.
+        self.rt.start()
+        read, query = _location_reader(self.rt)
+        deadline = time.monotonic() + 60
+        connected = {}
+        while time.monotonic() < deadline:
+            # The live shape is `data`: a list of {name, status: {status}} (ast_grep and the operator servers).
+            entries = read(f'/api/mcp{query}') or []
+            connected = {e['name']: e['status'].get('status') for e in entries}
+            if connected.get('stdio-fixture') == 'connected':
+                break
+            time.sleep(0.5)
+        self.assertEqual(connected.get('stdio-fixture'), 'connected', 'the operator server connected: the list is live')
+        self.assertFalse(set(connected) & {'context7', 'gh_grep'},
+                         f'no OMO remote server is listed: {sorted(connected)}')
+        self.rt.assert_fixture_paths_only(self)
+
+
 class McpServerTests(_Base):
     """Issue #123 against the real pinned OpenCode, offline: a connected stdio server, a failed remote and a failed
     local server, and a disabled server beside the managed task server. An unavailable optional MCP server must not
@@ -1654,7 +2226,7 @@ class McpServerTests(_Base):
         self.assertTrue(info.get('version'), info)
         # Read through the management location (the same list the product shows), not the bare checkout directory.
         rows = mgmt._mcp_runtime_rows(self.mgmt_root, time.monotonic() + mgmt.MCP_STATUS_DEADLINE_SECONDS)
-        self.assertIn('task', rows, 'the managed task server stays present beside the optional servers')
+        self.assertIn('ast_grep', rows, 'the managed ast_grep server stays present beside the optional servers')
 
     def test_a_slow_handshake_is_pending_or_connected_never_a_refusal(self):
         # The pinned runtime's connect call blocks past RUNTIME_TIMEOUT on an 8 s handshake: mcp_test must answer with the
@@ -1945,7 +2517,7 @@ class RequiredModelsRealRuntimeTests(unittest.TestCase):
         store = storage.Store(db)
         try:
             with store.write() as tx:
-                for role in native_agents.ROLES:
+                for role in agent_roles.ROLES:
                     tx.set_role_model(role, 'fixture/fixture', 'low')
                 # A role the walked root does not run on: only its row names fixture-alt, so dropping the role rows fails.
                 tx.set_role_model('fixer', 'fixture/fixture-alt', 'high')

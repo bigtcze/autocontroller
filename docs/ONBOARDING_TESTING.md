@@ -15,7 +15,7 @@ ones.
 | Stand-in | File | Models | Refuses / fails closed |
 | --- | --- | --- | --- |
 | `gh` | `tests/fake_gh.py` | The `gh` invocations onboarding and the controller's Project code use: `auth`, `api` (repos, issues, user, branch protection summary `repos/O/R/branches/B`, branch rules `repos/O/R/rules/branches/B`, repository rulesets list, get and POST `repos/O/R/rulesets`, labels list `repos/O/R/labels`), `label create` (refuses an existing label, never `--force`), `project` (list, create, link, view, field-list, item-add, item-edit), and `api graphql` for the Project item reads (`repositoryOwner … projectV2.items` and `repository … issue.projectItems`). The rulesets POST reads its JSON body from `--input -`. | Exits 4 on any unlisted invocation. Exits 5 if `GH_TOKEN`, `GITHUB_TOKEN` or `GH_ENTERPRISE_TOKEN` is set, and records the refusal in a sidecar `<state>.refused` file without reading or mutating state. |
-| `opencode` | `tests/fake_opencode.py` | The read-only API probe (`api GET /api/info` and the five native role definitions). Every call is logged. | `run` (a paid model session) always exits 3. Unknown forms exit 4. |
+| `opencode` | `tests/fake_opencode.py` | The read-only API probe (`api GET /api/info` and the five agent role definitions). Every call is logged. | `run` (a paid model session) always exits 3. Unknown forms exit 4. |
 | `systemctl` | `tests/fake_systemctl.py` | `--user` with `enable`, `disable`, `restart`, `start`, `stop`, `is-active`, `status`, `show`, `daemon-reload`, for `autocontroller.service` and `autocontroller-runtime.service`. | Anything else exits 4. Faults fail before any effect. |
 
 State lives in JSON files inside the disposable world. `fake_gh.py` takes an

@@ -115,8 +115,8 @@ def write_role(target: Path, role: str, model, variant=None, check=None) -> None
     and propagates unchanged to the caller.
     Raises LifecycleError with the user-facing message. Callers own the agent-session refusal (refuse_agent).
     """
-    import native_agents
-    if role not in native_agents.ROLES:
+    import agent_roles
+    if role not in agent_roles.ROLES:
         message = f'unknown role {role!r}'
         raise lifecycle_base.LifecycleError(message, public=message)
     store = open_current_store(target)

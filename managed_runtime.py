@@ -32,7 +32,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 LOCK_NAME = 'runtime.lock.json'
-COMPONENTS = ('opencode', 'engram', 'ast-grep')
+COMPONENTS = ('opencode', 'engram', 'ast-grep', 'jsonc-parser', 'oh-my-opencode-slim')
+# Tree components are npm package tarballs (member `package`), installed as a whole directory. Their pin is the
+# installed tree, not one executable: binary_sha256 is _tree_digest() and binary_size the total bytes of its files.
+TREE_COMPONENTS = frozenset({'jsonc-parser', 'oh-my-opencode-slim'})
+# A tree's own packages, copied into its node_modules at install from the verified installed dependency. The OMO
+# server imports jsonc-parser statically (it is the only non-builtin static import in dist/server); its other
+# runtime dependencies are reached only through createRequire at run time and are not bundled.
+TREE_DEPENDENCIES = {'oh-my-opencode-slim': ('jsonc-parser',)}
+TREE_MEMBER = 'package'
+TREE_MEMBER_PREFIX = TREE_MEMBER + '/'
+NPM_URL_PREFIX = 'https://registry.npmjs.org/'
+MAX_TREE_BYTES = 64 * 1024 * 1024
 PLATFORM = 'linux-amd64'
 SCHEMA = 1
 HEX64 = re.compile(r'[0-9a-f]{64}')
@@ -46,9 +57,12 @@ MAX_MEMBER_BYTES = 1024 * 1024 * 1024
 ENV_STATE = 'AUTOCONTROLLER_RUNTIME_STATE'
 ENV_PORT = 'AUTOCONTROLLER_RUNTIME_PORT'
 ENV_DB = 'AUTOCONTROLLER_DB'
-TASK_TOOLS_NAME = 'task_tools.py'
 AST_GREP_TOOLS_NAME = 'ast_grep_tools.py'
-# MCP server names the managed config owns. An operator entry under any of them is refused (single source).
+# The pinned oh-my-opencode-slim tree: the plugin that defines the five agent roles (issue #346).
+OMO_COMPONENT = 'oh-my-opencode-slim'
+# MCP server names the managed config owns. An operator entry under any of them is refused (single source). `task` stays
+# reserved though no managed server uses it: OMO's permission rules match `task_*`, and an MCP tool is named
+# `<server>_<tool>`, so an operator server named `task` would fall under the orchestrator-only task_status/task_cancel rules.
 MANAGED_MCP_NAMES = frozenset({'task', 'ast_grep'})
 # Remote MCP servers written into a new managed config (issue #123; gh_grep is issue #141). Remote servers run no local
 # process. Existing managed configs are never rewritten, so an administrator's edits and removals persist.
@@ -148,10 +162,15 @@ def _check_component(name: str, comp, root: Path | None) -> dict:
     if not isinstance(asset, str) or not asset or '/' in asset or asset in ('.', '..'):
         _fail(f'{origin}: asset must be one plain file name')
     url = comp['url']
-    if not isinstance(url, str) or not url.startswith('https://github.com/') or '/releases/download/' not in url \
+    if name in TREE_COMPONENTS:
+        if asset != f'{name}-{version}.tgz' or url != f'{NPM_URL_PREFIX}{name}/-/{asset}':
+            _fail(f'{origin}: url must be the official npm tarball {NPM_URL_PREFIX}{name}/-/{name}-{version}.tgz')
+    elif not isinstance(url, str) or not url.startswith('https://github.com/') or '/releases/download/' not in url \
             or not url.endswith('/' + asset):
         _fail(f'{origin}: url must be a github.com release-download URL ending in the asset name')
     _safe_member(comp['member'], origin)
+    if (name in TREE_COMPONENTS) != (comp['member'] == TREE_MEMBER):
+        _fail(f'{origin}: member must be {TREE_MEMBER!r} for an npm package tree and the binary name otherwise')
     license_file = comp['license_file']
     if not isinstance(license_file, str) or not license_file.startswith('licenses/') \
             or '..' in license_file.split('/') or (root is not None and not (root / license_file).is_file()):
@@ -223,11 +242,86 @@ def _check_binary(component: str, comp: dict, path: Path, verify: bool) -> Path:
     return path
 
 
+def _tree_manifest(root: Path, *, hashes: bool) -> tuple[list[str], int]:
+    """(sorted manifest lines, total file bytes) of an installed npm tree.
+
+    One line per entry under root: `dir <rel>` for a directory and `file <sha256> <size> <rel>` for a regular file
+    (sha256 is `-` when hashes is False). A link, device or any other non-regular entry is refused, so the manifest
+    lists every file and directory that is there, and a missing, altered or extra entry changes it.
+    """
+    lines, total = [], 0
+
+    def unreadable(exc):
+        raise ManagedRuntimeError(f'cannot read installed tree {root}: {exc}') from exc
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=unreadable):
+        for name in dirs + files:
+            path = Path(current, name)
+            rel = path.relative_to(root).as_posix()
+            info = os.lstat(path)
+            if name in dirs and stat.S_ISDIR(info.st_mode):
+                lines.append(f'dir {rel}\n')
+            elif name in files and stat.S_ISREG(info.st_mode):
+                # One manifest line per entry: a newline in a name would make two entries read as one.
+                if '\n' in rel or '\r' in rel:
+                    _fail(f'installed tree has a file name with a line break: {path!r}')
+                total += info.st_size
+                digest = _sha256_file(path) if hashes else '-'
+                lines.append(f'file {digest} {info.st_size} {rel}\n')
+            else:
+                _fail(f'installed tree contains a link or a non-regular entry: {path}')
+    return sorted(lines), total
+
+
+def _tree_digest(lines: list[str]) -> str:
+    return hashlib.sha256(''.join(lines).encode('utf-8')).hexdigest()
+
+
+def _check_tree(component: str, comp: dict, path: Path, verify: bool) -> Path:
+    """An installed npm tree is the directory whose manifest matches the pin (binary_size, and with verify the digest)."""
+    try:
+        info = os.lstat(path)
+    except OSError as exc:
+        raise ManagedRuntimeError(f'{component} is not installed: {path}') from exc
+    if not stat.S_ISDIR(info.st_mode):
+        _fail(f'{component} package is not a regular directory: {path}')
+    lines, total = _tree_manifest(path, hashes=verify)
+    if total != comp['binary_size']:
+        _fail(f'{component} package has the wrong size: {path}')
+    if verify and _tree_digest(lines) != comp['binary_sha256']:
+        _fail(f'{component} package fails its pinned tree digest (a file is missing, altered or extra): {path}')
+    return path
+
+
+def _check_package(component: str, comp: dict, package: Path, *, verify: bool) -> Path:
+    """The installed form of one component: its executable, or the package directory of an npm tree."""
+    if component in TREE_COMPONENTS:
+        return _check_tree(component, comp, package, verify)
+    return _check_binary(component, comp, package / component, verify)
+
+
+def installed(component: str, root: Path = ROOT, *, verify: bool = False) -> Path:
+    """The installed form of a component (binary, or npm tree directory); verify checks its pinned digest."""
+    root = Path(root)
+    lock = load_lock(root)
+    return _check_package(component, _component_lock(lock, component, root), package_dir(component, root, lock),
+                          verify=verify)
+
+
+def _verify_all(root: Path) -> None:
+    """Every pinned component, installed and matching its digest; the launcher's gate before any start."""
+    for name in COMPONENTS:
+        if name in TREE_COMPONENTS:
+            installed(name, root, verify=True)
+        else:
+            binary(name, root, verify=True)
+
+
 def binary(component: str, root: Path = ROOT, *, verify: bool = False) -> Path:
     """The installed binary of a component; refuses anything but the exact pinned regular executable."""
-    root = Path(root)
-    comp = _component_lock(None, component, root)
-    return _check_binary(component, comp, package_dir(component, root, load_lock(root)) / component, verify)
+    if component in TREE_COMPONENTS:
+        _fail(f'{component} is an npm package tree, not a binary')
+    return installed(component, root, verify=verify)
 
 
 def _archive_bytes(comp: dict, archives: Path | None, download) -> bytes:
@@ -280,6 +374,69 @@ def _extract_member(data: bytes, comp: dict, dest: Path) -> None:
         raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
 
 
+def _tree_wanted(name: str, rel: str) -> bool:
+    """The npm tarball files a tree installs, per package. Nothing else is written; the tree digest covers what is kept.
+
+    oh-my-opencode-slim: package.json, dist/** and each bundled skill's SKILL.md, which the plugin reads at run time.
+    jsonc-parser: package.json and lib/** (its `main` is lib/umd/main.js; lib/** is its complete build output).
+    """
+    if rel == 'package.json':
+        return True
+    if name == 'jsonc-parser':
+        return rel.startswith('lib/')
+    if rel.startswith('dist/'):
+        return True
+    parts = rel.split('/')
+    return len(parts) == 4 and parts[:2] == ['src', 'skills'] and parts[3] == 'SKILL.md'
+
+
+def _extract_tree(name: str, data: bytes, dest: Path) -> None:
+    """Write the run-time files of an npm package tarball under dest (a new, empty directory).
+
+    Every member must be a regular file or a directory under the single `package/` prefix; a link, device, traversal,
+    absolute or backslash name, a duplicate, or an oversized member refuses the whole archive. Only the files
+    _tree_wanted names are written.
+    """
+    import io
+    seen: set[str] = set()
+    total = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as tar:
+            for member in tar:
+                path = member.name[2:] if member.name.startswith('./') else member.name
+                if path == TREE_MEMBER and member.isdir():
+                    continue
+                if not path.startswith(TREE_MEMBER_PREFIX) or '\\' in path or path.startswith('/'):
+                    _fail(f'archive member is outside the package prefix: {member.name!r}')
+                rel = path[len(TREE_MEMBER_PREFIX):]
+                if any(part in ('', '.', '..') for part in rel.split('/')):
+                    _fail(f'archive member has an unsafe path: {member.name!r}')
+                if member.isdir():
+                    continue
+                if not member.isreg():
+                    _fail(f'archive member is not a regular file: {member.name!r}')
+                if rel in seen:
+                    _fail(f'duplicate archive member: {member.name!r}')
+                seen.add(rel)
+                if not _tree_wanted(name, rel):  # `name` is the component (the parameter), never the member
+                    continue
+                if member.size > MAX_MEMBER_BYTES:
+                    _fail(f'archive member is too large: {member.name!r}')
+                total += member.size
+                if total > MAX_TREE_BYTES:
+                    _fail('package tree exceeds its size limit')
+                handle = tar.extractfile(member)
+                if handle is None:
+                    _fail(f'unreadable archive member: {member.name!r}')
+                target = dest / rel
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with open(target, 'wb') as out:
+                    shutil.copyfileobj(handle, out, 1024 * 1024)
+                os.chmod(target, 0o600)
+    except (tarfile.TarError, EOFError, OSError) as exc:  # OSError: a member path that clashes with an earlier file
+        raise ManagedRuntimeError(f'cannot read package archive: {exc}') from exc
+
+
 def _extract_zip_member(data: bytes, comp: dict, dest: Path) -> None:
     """Write only the regular file named `member` from the zip; other members are ignored (same rules as tar)."""
     import io
@@ -302,14 +459,32 @@ def _extract_zip_member(data: bytes, comp: dict, dest: Path) -> None:
         raise ManagedRuntimeError(f'cannot read {comp["asset"]}: {exc}') from exc
 
 
+def _install_tree(name: str, root: Path, lock: dict, data: bytes, target: Path, staging: Path) -> None:
+    """Build one npm tree in staging (the package directory, not yet final) and check it against its pin."""
+    comp = lock['components'][name]
+    _extract_tree(name, data, staging)
+    for dep in TREE_DEPENDENCIES.get(name, ()):
+        dep_dir = package_dir(dep, target, lock)
+        # The dependency is installed (and verified) before this tree: its files go under node_modules/<dep>.
+        _check_tree(dep, lock['components'][dep], dep_dir, verify=True)
+        shutil.copytree(dep_dir, staging / 'node_modules' / dep, symlinks=False)
+    if not (staging / 'package.json').is_file():
+        _fail(f'{name} package has no package.json')
+    shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+    lines, total = _tree_manifest(staging, hashes=True)
+    if total != comp['binary_size'] or _tree_digest(lines) != comp['binary_sha256']:
+        _fail(f'{name} package fails its pinned tree digest')
+
+
 def _install_component(name: str, root: Path, lock: dict, archives, download, target: Path) -> bool:
     """Install one pinned component under target/runtime; return False when an already-verified package is kept.
 
-    The lock and the license files come from root (the launcher's own tree); packages go under target.
+    The lock and the license files come from root (the launcher's own tree); packages go under target. A tree's
+    dependencies are installed first (listed earlier in COMPONENTS).
     """
     comp = lock['components'][name]
     try:
-        _check_binary(name, comp, package_dir(name, target, lock) / name, verify=True)
+        _check_package(name, comp, package_dir(name, target, lock), verify=True)
         return False
     except ManagedRuntimeError:
         pass
@@ -320,17 +495,23 @@ def _install_component(name: str, root: Path, lock: dict, archives, download, ta
     staging = Path(tempfile.mkdtemp(prefix='.stage-', dir=runtime_dir))
     try:
         os.chmod(staging, 0o700)
-        _extract_member(data, comp, staging / name)
-        os.chmod(staging / name, 0o700)
-        if _sha256_file(staging / name) != comp['binary_sha256']:
-            _fail(f'{name} binary fails its pinned SHA256')
-        shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+        if name in TREE_COMPONENTS:
+            build = staging / 'package'
+            build.mkdir(mode=0o700)
+            _install_tree(name, root, lock, data, target, build)
+        else:
+            _extract_member(data, comp, staging / name)
+            os.chmod(staging / name, 0o700)
+            if _sha256_file(staging / name) != comp['binary_sha256']:
+                _fail(f'{name} binary fails its pinned SHA256')
+            shutil.copyfile(Path(root) / comp['license_file'], staging / 'LICENSE')
+            build = staging
         final = package_dir(name, target, lock)
         if final.is_dir() and not final.is_symlink():
             shutil.rmtree(final)
         elif final.is_symlink() or final.exists():
             final.unlink()
-        os.rename(staging, final)
+        os.rename(build, final)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return True
@@ -395,8 +576,19 @@ def runtime_base(root: Path = ROOT) -> Path:
 
 
 def state_dir(root: Path = ROOT) -> Path:
-    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs."""
+    """Runtime state: AUTOCONTROLLER_RUNTIME_STATE (absolute) or root/state/runtime; 0700 dirs.
+
+    The managed config dir and the isolated home are chmodded and written through, so each must be a real directory
+    inside the base (omo_config's containment check). That is checked before anything is chmodded (issue #346 item 1).
+    The data, state and cache dirs are not written to by the controller's config code, so they may be symlinks.
+    """
     base = runtime_base(root)
+    omo = _omo_config()
+    try:
+        for sub in (base / 'config', base / 'home'):
+            omo.real_dir_under(base, sub)
+    except omo.ConfigDirError as exc:
+        _fail(f'managed runtime directory refused: {exc}')
     for sub in (base, base / 'home', base / 'config', base / 'data', base / 'state', base / 'cache'):
         sub.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(sub, 0o700)
@@ -593,10 +785,10 @@ def check_config_doc(doc, name: str) -> None:
             _fail(f'managed runtime refuses plugins ({key} in {name}): no floating npm plugins')
     for key in ('agent', 'agents'):
         table = doc.get(key)
-        clash = sorted(set(table) & set(_native_agents().ROLES)) if isinstance(table, dict) else []
+        clash = sorted(set(table) & set(_agent_roles().ROLES)) if isinstance(table, dict) else []
         if clash:
-            _fail(f'managed runtime refuses {key} entries for native roles in {name}: '
-                  f'{", ".join(clash)} (the managed definitions are authoritative)')
+            _fail(f'managed runtime refuses {key} entries for agent roles in {name}: '
+                  f'{", ".join(clash)} (oh-my-opencode-slim defines them; set models in the roles page)')
     mcp = doc.get('mcp')
     if isinstance(mcp, dict):
         servers = mcp.get('servers') if isinstance(mcp.get('servers'), dict) else {}
@@ -607,13 +799,26 @@ def check_config_doc(doc, name: str) -> None:
                   '(see docs/RUNTIME.md "Upgrading from a hand-edited mcp.ast_grep entry")')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
+    # The default is judged the way _managed_default_model reads it (normalise_default_model), so this check and the
+    # generated config, the verifier and the view see the same value.
+    # A present, non-null `model` that is not a string is refused with the same reason as an invalid one.
+    invalid = f'managed runtime refuses a default model that is not provider/model[#variant] in {name}'
+    if doc.get('model') is not None and not isinstance(doc.get('model'), str):
+        _fail(invalid)
+    default = _agent_roles().normalise_default_model(doc.get('model'))
+    if default is not None:
+        try:
+            _agent_roles().split_default_model(default)
+        except ValueError:
+            _fail(invalid)
 
 
-def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None) -> dict:
+def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, role_rows: dict | None = None,
+                operator: dict | None = None) -> dict:
     """The environment for every managed OpenCode process: isolated HOME/XDG, inline pinned config.
 
     role_rows: the role rows the caller already read (serve passes the same rows it digests for roles_sha256).
-    None reads them from the controller database.
+    None reads them from the controller database. They are written into the generated OMO config (omo_config.py).
 
     The server environment is an allow-list (SERVER_ENV_ALLOW). Every other caller variable is dropped
     from the server. Credentials (is_credential_env) are dropped from tool commands too and are never
@@ -637,21 +842,37 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         _write_tool_env(base, originals, [name for name in RESTORED_ENV if name not in base_env])
     config_dir = base / 'config'
     _check_config(config_dir)
+    rows = role_rows if role_rows is not None else _role_models(base_env, root)
+    # OMO's generated config and append files (issue #346): the operator settings, the role rows and the controller's
+    # enforcement. Written at every start, so a hand edit of the managed config dir cannot survive. serve passes the
+    # operator settings it read once (the same object it digests); None reads the file here.
+    omo = _omo_config()
+    default_model = _managed_default_model(root)
+    try:
+        settings = operator if operator is not None else omo.read_operator(base)
+        # OMO also searches $XDG_CONFIG_HOME/opencode (the isolated home's config dir): its overrides are cleaned too.
+        # `base` is the runtime base: every directory write touches must be a real directory inside it.
+        omo.write(config_dir, rows, settings, default_model, search_dirs=(base / 'home' / '.config' / 'opencode',),
+                  base=base)
+    except omo.ConfigDirError as exc:
+        _fail(f'managed OMO config directory refused: {exc}')
+    except omo.OperatorSettingsError as exc:
+        _fail(f'operator settings refused: {exc}')
     inline = {
         'update': 'disable',
         'share': 'disabled',
         'shell': str(Path(root) / SHELL_NAME),
-        'agent': _native_agents().derived_agents(role_rows if role_rows is not None else _role_models(base_env, root)),
+        # The five roles are defined by oh-my-opencode-slim, not here. Only OpenCode's own builtins that compete with
+        # them are disabled (build/plan, general/explore), so `subagent` to them is rejected.
+        'agent': {name: {'disable': True} for name in ('build', 'general', 'explore', 'plan')},
         # Controller-owned hidden agents (release decision, quota probe), each single-sourced in its module.
         'agents': _controller_agents(),
-        # The controller-owned background-shell plugin (issue #314): a local directory under this install root, loaded
-        # by its exact absolute path. A background shell `timeout` would otherwise kill long-running commands.
-        'plugins': [_controller_plugin(root)],
-        # Read-only status and interrupt-only cancel for the orchestrator's own child sessions (task_tools.py).
-        'mcp': {'task': {'type': 'local', 'command': [sys.executable, str(Path(root) / TASK_TOOLS_NAME)],
-                         'codemode': False},
-                # Read-only structural search with the pinned ast-grep binary (ast_grep_tools.py, issue #141).
-                'ast_grep': {'type': 'local', 'command': [sys.executable, str(Path(root) / AST_GREP_TOOLS_NAME)],
+        # The controller-owned background-shell plugin (issue #314) and the exact installed OMO tree (issue #346): two
+        # local directories under this install root, loaded by their exact absolute paths. Nothing else is loaded.
+        'plugins': [_controller_plugin(root), str(installed(OMO_COMPONENT, root))],
+        # Read-only structural search with the pinned ast-grep binary (ast_grep_tools.py, issue #141). Child-session
+        # status and cancel are OMO's native task_status/task_cancel, enabled for the orchestrator only (issue #346).
+        'mcp': {'ast_grep': {'type': 'local', 'command': [sys.executable, str(Path(root) / AST_GREP_TOOLS_NAME)],
                              'codemode': False}},
     }
     env.update({
@@ -667,18 +888,33 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         'OPENCODE_DISABLE_CLAUDE_CODE': '1',
         # The pinned binary's embedded model catalog only: no floating models.dev metadata at runtime.
         'OPENCODE_DISABLE_MODELS_FETCH': '1',
-        # Project config (opencode.json, .opencode/agent, project plugins) must not override the native roles
-        # or load repository code into the server. The role prompts tell agents to read AGENTS.md themselves.
+        # Project config (opencode.json, .opencode/agent, project plugins) must not override the roles or load
+        # repository code into the server. The role append texts tell agents to read AGENTS.md themselves.
         'OPENCODE_DISABLE_PROJECT_CONFIG': '1',
         'OPENCODE_CONFIG_CONTENT': json.dumps(inline, sort_keys=True),
     })
     return env
 
 
-def _native_agents():
-    """native_agents and storage are imported lazily: `runtime install` runs from older trees that lack them."""
-    import native_agents
-    return native_agents
+def _agent_roles():
+    """agent_roles and omo_config are imported lazily: `runtime install` runs from older trees that lack them."""
+    import agent_roles
+    return agent_roles
+
+
+def _managed_default_model(root: Path) -> str | None:
+    """The managed config's top-level `model` (the default an unset role uses), or None. `_check_config` read and
+    validated this file already, so an unreadable one never reaches here."""
+    try:
+        _raw, doc = read_managed_config(Path(root))
+    except ManagedRuntimeError:
+        return None
+    return _agent_roles().normalise_default_model(doc.get('model'))
+
+
+def _omo_config():
+    import omo_config
+    return omo_config
 
 
 def _controller_plugin(root: Path) -> str:
@@ -707,11 +943,43 @@ def _role_models(base_env, root: Path) -> dict:
     return storage.read_role_models(db)
 
 
-def roles_digest(rows) -> str | None:
-    """sha256 of the canonical JSON of the role rows the server was started with (None for no rows). Never raises."""
+def operator_now(root: Path = ROOT) -> dict | None:
+    """The operator settings on disk now ({} when there is no file), or None when the file is unreadable or invalid.
+
+    The same reader serve uses (omo_config.read_operator), so the digest and the generated config agree. Never raises.
+    """
+    omo = _omo_config()
+    try:
+        return omo.read_operator(runtime_base(Path(root)))
+    except (omo.OperatorSettingsError, ManagedRuntimeError):
+        return None
+
+
+def roles_digest(rows, operator: dict | None = None) -> str | None:
+    """sha256 of what the server was started with: the role rows and, when there are operator settings, those too.
+
+    None for no rows. With no operator settings the digest is the rows-only digest it always was, so an install with no
+    operator file shows no false pending. `operator` is the settings serve read (an empty or absent dict adds nothing).
+    Never raises.
+    """
     if rows is None:
         return None
-    return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    document = {'operator': operator, 'rows': rows} if operator else rows
+    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def served_roles_digest(root: Path, rows) -> str | None:
+    """roles_digest over the rows and the operator file as they are on disk now (the web's and quota's comparison).
+
+    None when there are no rows, or when the operator file is unreadable: a file that cannot be read cannot say what a
+    server would be started with, so the caller reports unknown rather than guessing. Never raises.
+    """
+    if rows is None:
+        return None
+    operator = operator_now(root)
+    if operator is None:
+        return None
+    return roles_digest(rows, operator)
 
 
 def providers_digest(root: Path = ROOT) -> str | None:
@@ -816,14 +1084,20 @@ def serve(root: Path = ROOT) -> int:
     """Run the pinned OpenCode server on loopback with a per-runtime password until a signal stops it."""
     root = Path(root)
     lock = load_lock(root)
-    for name in COMPONENTS:
-        binary(name, root, verify=True)
+    _verify_all(root)
     base = state_dir(root)
     password = _read_secret(base)
     # NB7: one read of the role rows. The server is configured from these rows and roles_sha256 digests the same rows,
     # so the digest describes what this server was started with. An unreadable database fails here, as before.
     role_rows = _role_models(os.environ, root)
-    env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows)
+    # The operator settings are read once too (issue #346 digest): the same object configures the server and is folded
+    # into roles_sha256, so a saved setting is pending until the runtime restarts (see roles_digest).
+    omo = _omo_config()
+    try:
+        operator = omo.read_operator(base)
+    except omo.OperatorSettingsError as exc:
+        _fail(f'operator settings refused: {exc}')
+    env = managed_env(os.environ, root, write_tool_env=True, role_rows=role_rows, operator=operator)
     # providers_sha256: the managed opencode.json as it is before the server starts. The server reads it at start and
     # on each reload, so the web service compares this digest with the file now to report pending provider changes.
     providers_sha256 = providers_digest(root)
@@ -877,7 +1151,7 @@ def serve(root: Path = ROOT) -> int:
                 _fail(f'cannot read the start time of managed server pid {child.pid}')
             # roles_sha256: the role rows this server was started with (the same read as above); the web service
             # compares it with the current database to report pending role changes (issue #119).
-            roles_sha256 = roles_digest(role_rows)
+            roles_sha256 = roles_digest(role_rows, operator)
             _write_private(server_file, json.dumps({
                 'url': holder['url'],
                 'pid': child.pid,
@@ -1049,6 +1323,19 @@ def _refuse_while_transition_pending(argv: list[str], root: Path) -> None:
         raise ManagedRuntimeError(str(exc)) from exc
 
 
+def _verify_omo_tree(root: Path) -> None:
+    """The agent roles plugin (issue #346) must be the exact pinned tree before any client run or API call.
+
+    `serve` verifies every pinned component, but a `run` (including --standalone, which has no server) loads the tree
+    through managed_env without a digest check. A missing or altered tree refuses here, before any model request.
+    """
+    try:
+        installed(OMO_COMPONENT, root, verify=True)
+    except ManagedRuntimeError as exc:
+        _fail(f'{exc}. Reinstall the pinned runtime: python3 managed_runtime.py runtime fetch --out DIR && '
+              'python3 managed_runtime.py runtime install --archives DIR')
+
+
 def _passthrough(argv: list[str], root: Path) -> int:
     """Exec the pinned OpenCode binary; this returns only for refusals (exec never returns on success)."""
     head = argv[0] if argv else ''
@@ -1056,6 +1343,7 @@ def _passthrough(argv: list[str], root: Path) -> int:
         print(f'managed runtime: `{head}` is not available through the managed launcher', file=sys.stderr)
         return 2
     _refuse_while_transition_pending(argv, root)
+    _verify_omo_tree(root)
     opencode = str(binary('opencode', root))
     if head == 'run':
         # Every `run` (managed server or --standalone) loads the project's own plugins: refuse before exec.
@@ -1104,8 +1392,7 @@ def _runtime_cli(argv: list[str], root: Path) -> int:
         return 0
     if args.command == 'verify':
         load_lock(root)
-        for name in COMPONENTS:
-            binary(name, root, verify=True)
+        _verify_all(root)
         print('verified: ' + ', '.join(COMPONENTS))
         return 0
     doc = _server_record(state_dir(root))

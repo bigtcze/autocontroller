@@ -389,7 +389,8 @@ class World:
             (self.src_repo / 'managed_runtime.py').write_text((ROOT / 'managed_runtime.py').read_text(encoding='utf-8'))
             (self.src_repo / 'licenses').mkdir(exist_ok=True)
             for name in runtime_lock['components']:
-                (self.src_repo / 'licenses' / f'{name}.txt').write_text(f'MIT {name}\n')
+                # The npm trees' pins cover their LICENSE bytes, so every license is the one the fixture pins.
+                (self.src_repo / 'licenses' / f'{name}.txt').write_bytes(rf.license_bytes(name))
         git(self.src_repo, 'add', '-A')
         git(self.src_repo, 'commit', '-q', '-m', text)
         if archives is not None:

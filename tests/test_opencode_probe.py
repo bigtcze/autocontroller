@@ -101,6 +101,12 @@ class ProbeAdapterTests(unittest.TestCase):
                                 'source': {'type': 'local',
                                            'path': op.controller_plugin_path(Path(op.__file__).resolve().parent)},
                                 'state': {'status': 'active'}, 'features': {'server': True}})
+            # The agent roles plugin (issue #346): oh-my-opencode-slim, loaded by its exact installed tree.
+            if self.plugin_drop != op.OMO_PLUGIN_ID:
+                plugins.append({'id': op.OMO_PLUGIN_ID,
+                                'source': {'type': 'local',
+                                           'path': op.omo_plugin_path(Path(op.__file__).resolve().parent)},
+                                'state': {'status': 'active'}, 'features': {'server': True, 'tui': True}})
             if self.plugin_override is not None:
                 plugins.append(self.plugin_override)
             result = {
@@ -109,7 +115,7 @@ class ProbeAdapterTests(unittest.TestCase):
                                 {'type': 'document', 'path': str(self.adapter.state_home / 'config' / 'opencode.json'),
                                  'info': {'$schema': 'https://opencode.ai/config.json'}}],
                 '/api/plugin': plugins,
-                '/api/mcp': self.mcp if self.mcp else [{'name': 'task', 'status': {'status': 'connected'}}],
+                '/api/mcp': self.mcp if self.mcp else [{'name': 'ast_grep', 'status': {'status': 'connected'}}],
                 '/api/agent': [{'id': PROBE_AGENT, 'name': PROBE_AGENT, 'system': PROBE_SYSTEM, 'mode': 'primary',
                                 'steps': self.steps,
                                 'permissions': [{'action': '*', 'resource': '*', 'effect': 'allow'},
@@ -358,20 +364,44 @@ class ProbeAdapterTests(unittest.TestCase):
             self.ensure()
         self.plugin_drop = None
 
+    def test_omo_plugin_lookalikes_and_a_missing_plugin_are_refused(self):
+        # The agent roles plugin (issue #346) is admitted only by its exact id, exact installed tree and active state.
+        exact = {'id': op.OMO_PLUGIN_ID,
+                 'source': {'type': 'local', 'path': op.omo_plugin_path(Path(op.__file__).resolve().parent)},
+                 'state': {'status': 'active'}, 'features': {'server': True, 'tui': True}}
+        lookalikes = {
+            'same id at another path': {**exact, 'source': {'type': 'local', 'path': '/tmp/elsewhere/omo'}},
+            'same id from a package': {**exact, 'source': {'type': 'package'}},
+            'same id not active': {**exact, 'state': {'status': 'error'}},
+            'same id at a tampered version path': {**exact, 'source': {'type': 'local', 'path': exact['source']['path'] + '-old'}},
+        }
+        for name, row in lookalikes.items():
+            with self.subTest(name):
+                self.plugin_drop = op.OMO_PLUGIN_ID
+                self.plugin_override = row
+                with self.assertRaisesRegex(RuntimeError, 'Agent roles plugin'):
+                    self.ensure()
+        # Missing entirely: fail closed before any session is created.
+        self.plugin_override = None
+        self.plugin_drop = op.OMO_PLUGIN_ID
+        with self.assertRaisesRegex(RuntimeError, 'Agent roles plugin'):
+            self.ensure()
+        self.plugin_drop = None
+
     def test_runtime_plugin_inventory_rejects_external_plugin_and_mcp(self):
         self.plugin_override = {'id': 'external', 'source': {'type': 'package'}, 'state': {'status': 'active'}}
         with self.assertRaises(RuntimeError):
             self.ensure()
         self.plugin_override = None
-        # The managed task server must still be present: an operator's servers alone do not satisfy the probe.
+        # The managed ast_grep server must still be present: an operator's servers alone do not satisfy the probe.
         self.mcp = [{'name': 'exa', 'status': {'status': 'connected'}}]
-        with self.assertRaisesRegex(RuntimeError, 'lacks the managed task server'):
+        with self.assertRaisesRegex(RuntimeError, 'lacks the managed ast_grep server'):
             self.ensure()
 
-    def test_operator_mcp_servers_beside_the_managed_task_server_are_allowed(self):
+    def test_operator_mcp_servers_beside_the_managed_ast_grep_server_are_allowed(self):
         # Issue #123: Exa and Context7 (and custom servers) may be configured; issue #141: an unreachable Grep.app
         # (failed) beside them does not refuse the probe either.
-        self.mcp = [{'name': 'task', 'status': {'status': 'connected'}},
+        self.mcp = [{'name': 'ast_grep', 'status': {'status': 'connected'}},
                     {'name': 'exa', 'status': {'status': 'failed'}},
                     {'name': 'context7', 'status': {'status': 'connected'}},
                     {'name': 'gh_grep', 'status': {'status': 'failed'}}]
@@ -402,8 +432,11 @@ class ProbeAdapterTests(unittest.TestCase):
                                 'state': {'status': 'active'}}
         with self.assertRaises(RuntimeError):
             self.ensure()
-        self.assertIsNotNone(self.adapter.diagnostic)
-        self.assertNotIn('oh-my-opencode-slim', self.adapter.diagnostic)
+        # The refusal names the agent roles plugin on purpose (issue #346 item 7: an actionable message), and it must
+        # not echo the plugin's source path or the outer overlay's content.
+        self.assertEqual(self.adapter.diagnostic,
+                         'Agent roles plugin (oh-my-opencode-slim) is missing, inactive or not the exact install tree')
+        self.assertNotIn('package', self.adapter.diagnostic)
 
     def test_path_less_config_document_is_accepted_and_malformed_one_is_refused(self):
         # OpenCode v2.4.4 Config.Document.path is optional (Console, well-known and

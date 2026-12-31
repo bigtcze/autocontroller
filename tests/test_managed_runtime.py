@@ -19,7 +19,10 @@ from pathlib import Path
 from unittest import mock
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
+import agent_roles
 import managed_runtime as mr
+import omo_config as oc
+import release_fixture as rf
 import storage
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,10 +78,29 @@ def _entry(name, version, asset, member, archive, binary, license_file):
     }
 
 
+def _tree_entry(name, version, archive, installed):
+    """A lock entry for an npm tree: its tarball from the registry, pinned to the installed tree (release_fixture)."""
+    digest, size = rf.tree_pin(installed)
+    asset = f'{name}-{version}.tgz'
+    return {
+        'version': version, 'tag': f'v{version}', 'source': f'https://github.com/example-owner/{name}',
+        'commit': 'a' * 40, 'asset': asset, 'url': f'https://registry.npmjs.org/{name}/-/{asset}',
+        'archive_sha256': hashlib.sha256(archive).hexdigest(), 'archive_size': len(archive),
+        'member': 'package', 'binary_sha256': digest, 'binary_size': size,
+        'license': 'MIT', 'license_file': f'licenses/{name}.txt',
+    }
+
+
+def generated_omo(state):
+    """The OMO config managed_env generated for this state dir (issue #346): the file OMO itself reads."""
+    return json.loads((state / 'config' / 'oh-my-opencode-slim.json').read_text(encoding='utf-8'))
+
+
 def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, written=None, lock_edit=None):
     """A checkout-like root with a test lock whose digests match the fake archives.
 
-    Returns (root, archives). `written` overrides the bytes stored under archives/<asset>.
+    Returns (root, archives). `written` overrides the bytes stored under archives/<asset>. The two npm trees are
+    built from release_fixture, so their pins are the installed-tree digest the real install computes.
     """
     base = Path(base)
     root = base / 'checkout'
@@ -87,19 +109,28 @@ def make_root(base, *, oc_archive=None, eg_archive=None, ag_archive=None, writte
     (root / 'licenses' / 'opencode.txt').write_text('MIT opencode\n', encoding='utf-8')
     (root / 'licenses' / 'engram.txt').write_text('MIT engram\n', encoding='utf-8')
     (root / 'licenses' / 'ast-grep.txt').write_text('MIT ast-grep\n', encoding='utf-8')
+    for name in rf.TREE_COMPONENTS:
+        (root / 'licenses' / f'{name}.txt').write_bytes(rf.license_bytes(name))
     oc = oc_archive if oc_archive is not None else _tgz([('tools/extra', b'x'), ('opencode', OC_BIN)])
     eg = eg_archive if eg_archive is not None else _tgz([('tools/extra', b'z'), ('engram', EG_BIN)])
     ag = ag_archive if ag_archive is not None else _zip([('LICENSE', b'x'), ('ast-grep', AG_BIN)])
+    jp_files, jp_installed = rf.tree_parts('jsonc-parser')
+    omo_files, omo_installed = rf.tree_parts('oh-my-opencode-slim')
+    jp = rf._tgz_files(jp_files)
+    omo = rf._tgz_files(omo_files)
     lock = {'schema': 1, 'platform': 'linux-amd64', 'components': {
         'opencode': _entry('opencode', '2.5.1', OC_ASSET, 'opencode', oc, OC_BIN, 'licenses/opencode.txt'),
         'engram': _entry('engram', '3.9.0', EG_ASSET, 'engram', eg, EG_BIN, 'licenses/engram.txt'),
         'ast-grep': _entry('ast-grep', '0.51.4', AG_ASSET, 'ast-grep', ag, AG_BIN, 'licenses/ast-grep.txt'),
+        'jsonc-parser': _tree_entry('jsonc-parser', '3.3.1', jp, jp_installed),
+        'oh-my-opencode-slim': _tree_entry('oh-my-opencode-slim', '3.0.9', omo, omo_installed),
     }}
     if lock_edit is not None:
         lock_edit(lock)
     (root / 'runtime.lock.json').write_text(json.dumps(lock), encoding='utf-8')
     archives.mkdir()
-    files = {OC_ASSET: oc, EG_ASSET: eg, AG_ASSET: ag}
+    files = {OC_ASSET: oc, EG_ASSET: eg, AG_ASSET: ag, 'jsonc-parser-3.3.1.tgz': jp,
+             'oh-my-opencode-slim-3.0.9.tgz': omo}
     files.update(written or {})
     for asset, data in files.items():
         (archives / asset).write_bytes(data)
@@ -163,6 +194,18 @@ class LockValidationTests(unittest.TestCase):
         self._refused(lambda lock: lock['components']['opencode'].update(archive_size=0), 'positive')
         self._refused(lambda lock: lock['components']['engram'].update(binary_size=True), 'positive')
 
+    def test_an_npm_tree_must_come_from_the_official_registry_tarball(self):
+        # Correction E: an npm tree is refused from any URL but the official npm tarball for its own name and version.
+        omo = 'oh-my-opencode-slim'
+        self._refused(lambda lock: lock['components'][omo].update(
+            url=f'https://github.com/{omo}/{omo}/releases/download/v3.0.9/{omo}-3.0.9.tgz'), 'url')
+        self._refused(lambda lock: lock['components'][omo].update(
+            url=f'https://registry.npmjs.org.example.invalid/{omo}/-/{omo}-3.0.9.tgz'), 'url')
+        self._refused(lambda lock: lock['components'][omo].update(
+            url=f'https://registry.npmjs.org/{omo}/-/other-3.0.9.tgz'), 'url')
+        # An asset name that is not the pinned version's tarball fails the same official-tarball check.
+        self._refused(lambda lock: lock['components'][omo].update(asset=f'{omo}-3.0.8.tgz'), 'official npm tarball')
+
     def test_refuses_non_github_or_mismatched_urls(self):
         self._refused(lambda lock: lock['components']['opencode'].update(
             url='http://github.com/example-owner/opencode/releases/download/v2.5.1/' + OC_ASSET), 'url')
@@ -201,17 +244,32 @@ class InstallTests(unittest.TestCase):
 
     def test_installs_only_the_pinned_member_from_archives_dir(self):
         root, archives = make_root(self.base)
-        self.assertEqual(mr.install(root, archives, download=_no_download), ['opencode', 'engram', 'ast-grep'])
+        self.assertEqual(mr.install(root, archives, download=_no_download), list(mr.COMPONENTS))
         for name, data in (('opencode', OC_BIN), ('engram', EG_BIN), ('ast-grep', AG_BIN)):
             path = mr.binary(name, root, verify=True)
             self.assertEqual(path.read_bytes(), data)
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
             self.assertEqual((path.parent / 'LICENSE').read_text(encoding='utf-8'),
                              (root / 'licenses' / f'{name}.txt').read_text(encoding='utf-8'))
-        for package in (root / 'runtime').iterdir():
-            member = next(c['member'] for c in _lock(root)['components'].values()
-                          if package.name.startswith(f'{c["member"]}-'))
-            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', member])
+        for name in ('opencode', 'engram', 'ast-grep'):
+            package = mr.package_dir(name, root)
+            self.assertEqual(sorted(p.name for p in package.iterdir()), ['LICENSE', name])
+
+    def test_installs_npm_trees_with_only_the_run_time_files_and_offline_jsonc_parser(self):
+        root, archives = make_root(self.base)
+        # OMO's jsonc-parser dependency is installed first (COMPONENTS order) and copied into its node_modules.
+        mr.install(root, archives, components=('jsonc-parser', 'oh-my-opencode-slim'), download=_no_download)
+        omo = mr.package_dir('oh-my-opencode-slim', root)
+        jsonc = mr.package_dir('jsonc-parser', root)
+        # jsonc-parser was installed as a dependency; the OMO tree carries a verified copy of it.
+        self.assertTrue(jsonc.is_dir())
+        self.assertEqual(mr.installed('jsonc-parser', root, verify=True), jsonc)
+        self.assertEqual(sorted(p.name for p in omo.iterdir()), ['LICENSE', 'dist', 'node_modules', 'package.json', 'src'])
+        self.assertTrue((omo / 'node_modules' / 'jsonc-parser' / 'lib' / 'umd' / 'main.js').is_file())
+        self.assertFalse((omo / 'README.md').exists(), 'files outside the run-time set are not installed')
+        self.assertEqual(mr.installed('oh-my-opencode-slim', root, verify=True), omo)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'not a binary'):
+            mr.binary('oh-my-opencode-slim', root)
 
     def test_second_install_skips_verified_packages(self):
         root, archives = make_root(self.base)
@@ -290,6 +348,109 @@ class InstallTests(unittest.TestCase):
                                   _lock(root)['components']['opencode']['archive_size'])])
 
 
+class TreeVerificationTests(unittest.TestCase):
+    """The installed npm tree is pinned as a whole: a missing, altered or extra file fails `verify`."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.root, self.archives = make_root(self.base)
+        mr.install(self.root, self.archives, components=('jsonc-parser', 'oh-my-opencode-slim'),
+                   download=_no_download)
+        self.tree = mr.package_dir('oh-my-opencode-slim', self.root)
+
+    def test_intact_tree_verifies(self):
+        self.assertEqual(mr.installed('oh-my-opencode-slim', self.root, verify=True), self.tree)
+
+    def test_altered_file_of_the_same_size_fails_only_verify(self):
+        target = self.tree / 'dist' / 'index.js'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        self.assertEqual(mr.installed('oh-my-opencode-slim', self.root), self.tree)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_missing_file_is_refused(self):
+        (self.tree / 'package.json').unlink()
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'wrong size|tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_extra_file_is_refused(self):
+        (self.tree / 'dist' / 'extra.js').write_bytes(b'injected\n')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'wrong size|tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_extra_file_in_the_copied_dependency_is_refused(self):
+        (self.tree / 'node_modules' / 'jsonc-parser' / 'lib' / 'umd' / 'evil.js').write_bytes(b'injected\n')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'wrong size|tree digest'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_symlink_inside_the_tree_is_refused(self):
+        (self.tree / 'dist' / 'link.js').symlink_to(self.tree / 'package.json')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'link or a non-regular'):
+            mr.installed('oh-my-opencode-slim', self.root, verify=True)
+
+    def test_the_run_gate_passes_the_intact_omo_tree_and_refuses_a_same_size_edit(self):
+        # Issue #346: `run` (including --standalone) verifies the OMO tree before any client passthrough.
+        mr._verify_omo_tree(self.root)
+        target = self.tree / 'dist' / 'index.js'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'tree digest.*Reinstall the pinned runtime'):
+            mr._verify_omo_tree(self.root)
+
+    def test_a_tampered_jsonc_parser_package_fails_its_own_pin(self):
+        # Same length, different bytes: only the tree digest can catch it.
+        target = mr.package_dir('jsonc-parser', self.root) / 'package.json'
+        target.write_bytes(b'Q' * target.stat().st_size)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'tree digest'):
+            mr.installed('jsonc-parser', self.root, verify=True)
+
+    def _tree_archive_case(self, data, message):
+        """Repin the OMO archive to `data` (so only the member check can refuse it), then install it."""
+        def repin(lock):
+            comp = lock['components']['oh-my-opencode-slim']
+            comp.update(archive_sha256=hashlib.sha256(data).hexdigest(), archive_size=len(data))
+        root, archives = make_root(tempfile.mkdtemp(dir=self.base), lock_edit=repin,
+                                   written={'oh-my-opencode-slim-3.0.9.tgz': data})
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, message):
+            mr.install(root, archives, components=('oh-my-opencode-slim',), download=_no_download)
+        self.assertFalse((root / 'runtime').exists() and any((root / 'runtime').iterdir()))
+
+    def test_unsafe_tree_members_refuse_the_whole_archive(self):
+        cases = {
+            'traversal': ([('package/../escape.js', b'x')], 'unsafe path'),
+            'absolute': ([('/package/package.json', b'x')], 'outside the package prefix'),
+            'outside prefix': ([('other/package.json', b'x')], 'outside the package prefix'),
+            'duplicate': ([('package/package.json', b'x'), ('package/package.json', b'y')], 'duplicate'),
+            'file then nested path': ([('package/dist/a', b'x'), ('package/dist/a/b', b'y')], 'cannot read package archive'),
+        }
+        for label, (members, message) in cases.items():
+            with self.subTest(label):
+                self._tree_archive_case(_tgz(members), message)
+
+    def test_a_symlink_member_in_a_tree_archive_is_refused(self):
+        self._tree_archive_case(_tgz(links=[('package/dist/index.js', '/etc/passwd')]), 'not a regular file')
+
+    def test_an_installed_member_over_the_member_limit_refuses_the_archive(self):
+        # Correction E: MAX_MEMBER_BYTES is enforced on every installed npm member, before its bytes are written.
+        with mock.patch.object(mr, 'MAX_MEMBER_BYTES', 8):
+            self._tree_archive_case(_tgz([('package/dist/index.js', b'0123456789')]), 'too large')
+
+    def test_a_tree_over_the_tree_limit_refuses_the_archive(self):
+        # Correction E: MAX_TREE_BYTES caps the sum of the installed files, so many small members can still be refused.
+        members = [(f'package/dist/f{i}.js', b'x' * 10) for i in range(4)]
+        with mock.patch.object(mr, 'MAX_TREE_BYTES', 25):
+            self._tree_archive_case(_tgz(members), 'size limit')
+
+    def test_a_member_outside_the_run_time_files_is_not_counted_against_the_tree_limit(self):
+        # Only the files _tree_wanted keeps are written, so only they count; a large file the tree does not install is skipped.
+        members = [('package/README.md', b'x' * 1000), ('package/package.json', b'{}')]
+        with mock.patch.object(mr, 'MAX_TREE_BYTES', 25):
+            dest = Path(tempfile.mkdtemp(dir=self.base))
+            mr._extract_tree('oh-my-opencode-slim', _tgz(members), dest)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), ['package.json'])
+
+
 class BinaryVerificationTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -334,7 +495,9 @@ class ManagedEnvTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.base = Path(self._tmp.name)
-        self.root, _ = make_root(self.base)
+        self.root, archives = make_root(self.base)
+        # managed_env loads the installed oh-my-opencode-slim tree (issue #346), so the pinned trees are installed first.
+        mr.install(self.root, archives, components=('jsonc-parser', 'oh-my-opencode-slim'), download=_no_download)
         self.state = self.base / 'state'
         patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
         patcher.start()
@@ -478,19 +641,20 @@ class ManagedEnvTests(unittest.TestCase):
         config = json.loads(env['OPENCODE_CONFIG_CONTENT'])
         self.assertEqual({k: v for k, v in config.items() if k not in ('agent', 'agents', 'mcp')},
                          {'update': 'disable', 'share': 'disabled', 'shell': str(self.root / 'managed-runtime-shell'),
-                          'plugins': [str(self.root / 'opencode-plugin' / 'background-shell')]})
+                          # Exactly two plugins: the controller's background shell and the installed OMO tree (issue #346).
+                          'plugins': [str(self.root / 'opencode-plugin' / 'background-shell'),
+                                      str(mr.installed('oh-my-opencode-slim', self.root))]})
         # The decision and probe agents are both in the one merged `agents` block, each from its single source.
         import opencode_probe
         import release_policy
         self.assertEqual(config['agents'], {**release_policy.DECISION_AGENT_CONFIG['agents'],
                                             **opencode_probe.PROBE_AGENT_CONFIG})
         self.assertEqual(set(config['agents']), {release_policy.DECISION_AGENT, opencode_probe.PROBE_AGENT})
+        # The only controller MCP server is the structural search (issue #346): child status and cancel are OMO's.
         self.assertEqual(config['mcp'], {'ast_grep': {'type': 'local', 'codemode': False,
-                                                      'command': [mr.sys.executable, str(self.root / 'ast_grep_tools.py')]},
-                                         'task': {'type': 'local', 'codemode': False,
-                                                  'command': [mr.sys.executable, str(self.root / 'task_tools.py')]}})
-        self.assertEqual(set(config['agent']), {'orchestrator', 'fixer', 'oracle', 'designer', 'explorer',
-                                                'build', 'general', 'explore', 'plan'})
+                                                      'command': [mr.sys.executable, str(self.root / 'ast_grep_tools.py')]}})
+        # The five roles come from oh-my-opencode-slim: the inline config names only the builtins it disables.
+        self.assertEqual(set(config['agent']), {'build', 'general', 'explore', 'plan'})
 
     def test_derived_agents_use_the_database_rows_and_fall_back_to_the_default_model(self):
         db = self.base / 'controller.db'
@@ -500,24 +664,83 @@ class ManagedEnvTests(unittest.TestCase):
         with store.write() as tx:
             tx.set_role_model('oracle', 'openai/gpt-5', 'high')
         env = mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
-        agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
-        self.assertEqual({k: agents['oracle'][k] for k in ('model', 'variant')},
-                         {'model': 'openai/gpt-5', 'variant': 'high'})
-        self.assertNotIn('model', agents['fixer'], 'an unset role keeps the managed default model')
-        self.assertNotIn('variant', agents['fixer'])
+        agents = generated_omo(self.state)['agents']
+        self.assertEqual(agents['oracle'], {'model': 'openai/gpt-5', 'variant': 'high',
+                                            'permission': oc.ROLE_PERMISSIONS['oracle'], 'mcps': ['ast_grep']})
+        self.assertNotIn('model', agents['fixer'], 'no managed default in this config: the role has no model key')
+        self.assertNotIn('agent', json.loads(env['OPENCODE_CONFIG_CONTENT']).get('agent', {}).get('fixer', {}))
+
+    def test_an_unset_role_gets_the_managed_default_model_not_the_explorers(self):
+        # Issue #346 letter A: OMO gives an unset fixer the explorer's model; the generated config names the managed
+        # default for every role with no row, so an upgraded install's fixer keeps its default model.
+        db = self.base / 'controller.db'
+        storage.create_database(db, origin='fresh')
+        store = storage.Store(db)
+        self.addCleanup(store.close)
+        with store.write() as tx:
+            tx.set_role_model('explorer', 'openai/gpt-5-mini', 'low')
+        mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)  # creates config/opencode.json on a fresh state
+        config = self.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc['model'] = 'example-provider/default'
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        mr.managed_env({'AUTOCONTROLLER_DB': str(db)}, self.root)
+        agents = generated_omo(self.state)['agents']
+        self.assertEqual(agents['explorer']['model'], 'openai/gpt-5-mini')
+        self.assertEqual(agents['fixer']['model'], 'example-provider/default', 'the managed default, not the explorer')
+        self.assertNotIn('variant', agents['fixer'], 'the default carries no variant')
 
     def test_roles_digest_describes_the_rows_the_server_is_configured_from(self):
         # NB7: the server's agents and the digest the web service compares both come from ONE set of rows. A row
         # changed in the database after the read must not appear in the digest of a server started before it.
         rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
-        env = mr.managed_env({}, self.root, role_rows=rows)
-        agents = json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']
-        self.assertEqual(agents['oracle']['model'], 'openai/gpt-5')
+        mr.managed_env({}, self.root, role_rows=rows)
+        self.assertEqual(generated_omo(self.state)['agents']['oracle']['model'], 'openai/gpt-5')
         digest = mr.roles_digest(rows)
         self.assertEqual(digest, mr.roles_digest(dict(rows)))
         changed = {'oracle': {'model': 'openai/gpt-6', 'variant': 'high'}}
         self.assertNotEqual(digest, mr.roles_digest(changed))
         self.assertIsNone(mr.roles_digest(None))
+
+    def _write_operator(self, text: str):
+        self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.state / oc.OPERATOR_FILE).write_text(text, encoding='utf-8')
+
+    def test_no_operator_file_keeps_the_rows_only_digest_so_an_upgrade_shows_no_pending(self):
+        # Issue #346 digest fold: with no operator settings, roles_sha256 is exactly the value it was before the fold.
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        self.assertFalse((self.state / oc.OPERATOR_FILE).exists())
+        self.assertEqual(mr.served_roles_digest(self.root, rows), mr.roles_digest(rows))
+        self.assertEqual(mr.roles_digest(rows, {}), mr.roles_digest(rows))
+        self.assertEqual(mr.roles_digest(rows, None), mr.roles_digest(rows))
+
+    def test_a_saved_operator_setting_changes_the_digest_and_is_pending_until_restart(self):
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        before = mr.roles_digest(rows)
+        operator = {'agents': {'oracle': {'temperature': 0.2}}}
+        self.assertNotEqual(mr.roles_digest(rows, operator), before)
+        # The file on disk is what the web and quota compare with the digest serve wrote.
+        self._write_operator(json.dumps(operator))
+        self.assertEqual(mr.served_roles_digest(self.root, rows), mr.roles_digest(rows, operator))
+        self.assertNotEqual(mr.served_roles_digest(self.root, rows), before)
+
+    def test_an_unreadable_operator_file_is_unknown_never_a_clean_digest(self):
+        rows = {'oracle': {'model': 'openai/gpt-5', 'variant': 'high'}}
+        self._write_operator('{"not_allowed": true}')
+        self.assertIsNone(mr.served_roles_digest(self.root, rows))
+        self.assertIsNone(mr.operator_now(self.root))
+
+    def test_serve_refuses_an_invalid_operator_file_before_it_starts_anything(self):
+        self._write_operator('{"agents": {"orchestrator": {"model": "x/y"}}}')
+        rows = {}
+        with mock.patch.object(mr, 'load_lock', return_value={'components': {}}), \
+                mock.patch.object(mr, '_verify_all', return_value=None), \
+                mock.patch.object(mr, '_read_secret', return_value='pw'), \
+                mock.patch.object(mr, '_role_models', return_value=rows), \
+                mock.patch.object(mr.subprocess, 'Popen') as popen:
+            with self.assertRaisesRegex(mr.ManagedRuntimeError, 'operator settings refused'):
+                mr.serve(self.root)
+        popen.assert_not_called()
 
     def test_serve_reads_the_role_rows_once_and_hands_those_rows_to_the_env(self):
         # NB7: serve reads the rows once and passes that same object to managed_env (the agents) and to the digest.
@@ -536,6 +759,7 @@ class ManagedEnvTests(unittest.TestCase):
             raise OSError('stop before any process starts')
 
         with mock.patch.object(mr, 'load_lock', return_value={'components': {}}), \
+                mock.patch.object(mr, '_verify_all', return_value=None), \
                 mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'), \
                 mock.patch.object(mr, '_read_secret', return_value='pw'), \
                 mock.patch.object(mr, '_role_models', side_effect=read_once), \
@@ -556,6 +780,7 @@ class ManagedEnvTests(unittest.TestCase):
 
         popen_stub = mock.Mock(side_effect=popen)
         patches = [mock.patch.object(mr, 'load_lock', return_value={'components': {}}),
+                   mock.patch.object(mr, '_verify_all', return_value=None),
                    mock.patch.object(mr, 'binary', return_value=self.root / 'opencode'),
                    mock.patch.object(mr, '_read_secret', return_value='managed-secret-323'),
                    mock.patch.object(mr, '_role_models', return_value={}),
@@ -593,9 +818,10 @@ class ManagedEnvTests(unittest.TestCase):
         with self.assertRaises(mr.ManagedRuntimeError):
             mr.managed_env({'AUTOCONTROLLER_DB': 'relative/controller.db'}, self.root)
         missing = self.base / 'missing' / 'controller.db'
-        env = mr.managed_env({'AUTOCONTROLLER_DB': str(missing)}, self.root)
+        mr.managed_env({'AUTOCONTROLLER_DB': str(missing)}, self.root)
         self.assertFalse(missing.exists())
-        self.assertNotIn('model', json.loads(env['OPENCODE_CONFIG_CONTENT'])['agent']['fixer'])
+        # Every role carries the controller's permission map; a role without a row has no model key.
+        self.assertNotIn('model', generated_omo(self.state).get('agents', {}).get('fixer', {}))
 
     def test_refuses_operator_agent_overrides_for_native_role_ids(self):
         config = self.state / 'config'
@@ -604,7 +830,7 @@ class ManagedEnvTests(unittest.TestCase):
                      '{"agent": {"custom": {}}, "agents": {"explorer": {}}}'):
             with self.subTest(body=body):
                 (config / 'opencode.json').write_text(body, encoding='utf-8')
-                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'native roles'):
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'agent roles'):
                     mr.managed_env({}, self.root)
         (config / 'opencode.json').write_text('{"agent": {"custom": {}}}', encoding='utf-8')
         mr.managed_env({}, self.root)
@@ -648,11 +874,106 @@ class ManagedEnvTests(unittest.TestCase):
     def test_refuses_plugins_and_non_disabled_update_in_managed_config(self):
         config = self.state / 'config'
         config.mkdir(parents=True, mode=0o700)
+        # Issue #346: a managed default that is not `provider/model[#variant]` is refused here, not at launch.
         for body in ('{"plugins": ["left-pad"]}', '{"plugin": ["x"]}', '{"update": "auto"}',
-                     '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}'):
+                     '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}',
+                     '{"model": "no-slash"}', '{"model": "example-provider/default#"}', '{"model": "a/b#high bad"}'):
             with self.subTest(body=body):
                 (config / 'opencode.json').write_text(body, encoding='utf-8')
                 with self.assertRaises(mr.ManagedRuntimeError):
+                    mr.managed_env({}, self.root)
+
+    def test_a_symlinked_home_config_is_refused_at_start_and_the_outside_override_survives(self):
+        # The isolated HOME's .config dir is a symlink to a directory outside the runtime state. The start
+        # must refuse with a mapped reason, and the OMO override outside must not be deleted.
+        outside = self.base / 'outside-config' / 'opencode'
+        outside.mkdir(parents=True)
+        (outside / 'oh-my-opencode-slim.jsonc').write_text('{"keep": 1}', encoding='utf-8')
+        home = mr.state_dir(self.root) / 'home'
+        (home / '.config').symlink_to(self.base / 'outside-config')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'managed OMO config directory refused'):
+            mr.managed_env({}, self.root)
+        self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 1}')
+
+    def test_a_symlinked_config_dir_is_refused_before_any_chmod_or_write(self):
+        # `state/.../config` is a symlink outside the runtime. Nothing under it may be chmodded or
+        # written, so the outside directory keeps its mode and its files.
+        outside = self.base / 'outside-config'
+        outside.mkdir()
+        os.chmod(outside, 0o755)
+        (outside / 'opencode.json').write_text('{"keep": 1}', encoding='utf-8')
+        (outside / 'oh-my-opencode-slim.jsonc').write_text('{"keep": 2}', encoding='utf-8')
+        self.state.mkdir(parents=True, mode=0o700)
+        (self.state / 'config').symlink_to(outside)
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'managed runtime directory refused'):
+            mr.managed_env({}, self.root)
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['oh-my-opencode-slim.jsonc', 'opencode.json'])
+        self.assertEqual((outside / 'opencode.json').read_text(encoding='utf-8'), '{"keep": 1}')
+        self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 2}')
+
+    def test_a_symlinked_data_dir_is_still_accepted_because_the_controller_never_writes_config_there(self):
+        # The operator may symlink data/cache to another disk. Only config and home are contained.
+        other_disk = self.base / 'other-disk'
+        other_disk.mkdir(mode=0o755)
+        self.state.mkdir(parents=True, mode=0o700)
+        (self.state / 'data').symlink_to(other_disk)
+        mr.managed_env({}, self.root)
+        self.assertTrue((self.state / 'config' / 'opencode.json').is_file())
+
+    def test_a_blank_or_padded_managed_default_is_judged_as_the_runtime_reads_it(self):
+        # Upgrade regression: v2.0.1 never checked the managed default, and its `_managed_default_model` reads it
+        # stripped, with blank as no default. A blank or padded default that works must not stop the runtime.
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for model in ('', '   ', ' example-provider/default ', 'example-provider/default#high '):
+            with self.subTest(model=model):
+                (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
+                mr.managed_env({}, self.root)  # does not raise
+                self.assertEqual(mr._managed_default_model(self.root), model.strip() or None)
+
+    def test_a_present_non_string_managed_default_is_refused_with_the_invalid_default_reason(self):
+        # A present, non-null `model` that is not a string stays refused.
+        # A missing or null model, and a blank or padded string, stay accepted (covered by the tests around this one).
+        for model in (3, [], {}, True):
+            with self.subTest(model=model):
+                with self.assertRaisesRegex(mr.ManagedRuntimeError,
+                                            'refuses a default model that is not provider/model'):
+                    mr.check_config_doc({'model': model}, 'opencode.json')
+        mr.check_config_doc({}, 'opencode.json')
+        mr.check_config_doc({'model': None}, 'opencode.json')
+
+    def test_a_default_v2_0_1_passed_to_opencode_is_accepted_and_split_consistently(self):
+        # Upgrade regression: v2.0.1 never checked the managed default, so every value below ran there. The
+        # split, the verifier's expectation, the generated config and the view must all accept it, with no ValueError.
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        cases = {
+            'provider/@cf/meta/llama': ('provider/@cf/meta/llama', None),
+            'provider/@cf/meta/llama#high': ('provider/@cf/meta/llama', 'high'),
+            'example-provider/default#high': ('example-provider/default', 'high'),
+        }
+        for model, (want_model, want_variant) in cases.items():
+            with self.subTest(model=model):
+                (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
+                mr.managed_env({}, self.root)  # the runtime starts
+                self.assertEqual(mr._managed_default_model(self.root), model)
+                self.assertEqual(agent_roles.split_default_model(model), (want_model, want_variant))
+                want = agent_roles.expected_roles({}, model)['fixer']
+                self.assertEqual((want['model'], want['variant']), (want_model, want_variant))
+                doc = oc.generated_doc({}, {}, model)
+                self.assertEqual(doc['agents']['fixer'].get('model'), want_model)
+                self.assertEqual(doc['agents']['fixer'].get('variant'), want_variant)
+
+    def test_a_managed_default_the_controller_cannot_split_or_write_is_refused_with_a_mapped_reason(self):
+        # Only a value that cannot be split or written is refused: no `/`, whitespace, an empty model or variant, or a
+        # second `#`. The refusal is at startup with a fixed reason, so no traceback reaches an operator.
+        config = self.state / 'config'
+        config.mkdir(parents=True, mode=0o700)
+        for model in ('no-slash', 'provider/model #high', 'provider/model#', 'provider/#high', 'provider/model#a#b'):
+            with self.subTest(model=model):
+                (config / 'opencode.json').write_text(json.dumps({'model': model}), encoding='utf-8')
+                with self.assertRaisesRegex(mr.ManagedRuntimeError, 'not provider/model'):
                     mr.managed_env({}, self.root)
 
     def test_accepts_jsonc_comments_and_plugin_word_in_strings(self):

@@ -628,7 +628,7 @@ def roles_digest(install_root: Path) -> str | None:
         rows = storage.read_role_models(storage.role_db_path(os.environ, install_root))
     except Exception:
         return None
-    return managed_runtime.roles_digest(rows)
+    return managed_runtime.served_roles_digest(install_root, rows)
 
 
 def _runtime_record(install_root: Path) -> dict | None:
@@ -4207,11 +4207,11 @@ def mcp_test(install_root: Path, name: str) -> dict:
 
 def roles_list(install_root: Path) -> dict:
     """Every native role with its stored model/variant, or None for the runtime default. Read-only."""
-    import native_agents
+    import agent_roles
     import storage
     rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
     out = {}
-    for role in native_agents.ROLES:
+    for role in agent_roles.ROLES:
         row = rows.get(role)
         out[role] = None if row is None else {'model': row['model'], 'variant': row['variant']}
     return {'roles': out, 'restart_hint': 'systemctl --user restart autocontroller-runtime.service'}
@@ -4405,6 +4405,270 @@ def roles_clear(install_root: Path, role: str) -> dict:
     except lifecycle.LifecycleError as exc:
         raise _refusal(exc) from exc
     return roles_list(install_root)
+
+
+# ---------------------------------------------------------------- OMO operator settings (issue #346)
+
+def _operator_path(install_root: Path) -> Path:
+    import managed_runtime
+    import omo_config
+    return managed_runtime.runtime_base(install_root) / omo_config.OPERATOR_FILE
+
+
+def _operator_kind(path: Path) -> str | None:
+    """What is at the operator settings path, without following a link: None (absent), 'symlink', 'directory', 'file'
+    or 'other' (a FIFO, socket or device). Only 'file' is read or replaced; the others are refused or removed."""
+    if path.is_symlink():
+        return 'symlink'
+    if not path.exists():
+        return None
+    if path.is_dir():
+        return 'directory'
+    return 'file' if path.is_file() else 'other'
+
+
+def _operator_revision(install_root: Path) -> str:
+    """The revision a save or reset must echo: the sha256 of the file's bytes (sha256 of nothing when it is absent).
+    A path that is not a regular file has a fixed marker in place of its bytes, so it is revisioned too, and never read."""
+    path = _operator_path(install_root)
+    kind = _operator_kind(path)
+    if kind is None:
+        raw = b''
+    elif kind == 'file':
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b'\0unreadable'
+    else:
+        raw = b'\0' + kind.encode('ascii')
+    return config_revision(raw)
+
+
+def _read_operator_checked(install_root: Path) -> dict:
+    """The operator settings the runtime reads (omo_config.read_operator, the one reader), or SettingsError naming why.
+    The error's detail is the authored text (no path): omo_config keeps the path for serve's own log."""
+    import managed_runtime
+    import omo_config
+    try:
+        return omo_config.read_operator(managed_runtime.runtime_base(install_root))
+    except omo_config.OperatorSettingsError as exc:
+        raise SettingsError(str(exc), detail=exc.detail) from exc
+
+
+def _remove_operator_path(path: Path, kind: str | None) -> None:
+    """Remove whatever is at the operator settings path, never following it. A symlink, FIFO or file is unlinked (the
+    link itself, not its target); an empty directory is removed with rmdir. A non-empty directory is refused, not
+    recursed into, and a failure is a SettingsError with authored text (the reset reports it honestly)."""
+    if kind is None:
+        return
+    try:
+        if kind == 'directory':
+            path.rmdir()
+        else:
+            path.unlink()
+    except OSError as exc:
+        raise SettingsError('operator settings path could not be removed; check the path by hand') from exc
+
+
+def _write_operator(install_root: Path, revision: str, document: dict | None) -> None:
+    """Replace or remove the operator settings file under the write gates; document None removes it (reset).
+
+    Order, as write_settings: lifecycle.lock held refuses, a pending transition refuses, then the onboarding lock is
+    taken without waiting. Under that lock the revision the client read is checked (a stale one is a conflict, so two
+    saves never lose an update), the document is validated, and only then is anything written. A refused value or a
+    conflict leaves the file as it was. A directory, FIFO or symlink is never followed: a reset removes a symlink or a
+    FIFO with unlink, and a directory is refused by name (SettingsError) so nothing is deleted recursively.
+    """
+    import lifecycle
+    import omo_config
+    if not isinstance(revision, str) or not revision:
+        raise SettingsError('revision is required')
+    if document is not None:
+        try:
+            document = omo_config.validate_operator(document)
+        except omo_config.OperatorSettingsError as exc:
+            raise SettingsError(str(exc), detail=exc.detail) from exc
+    if lifecycle._lifecycle_lock_held(install_root / lifecycle.LIFECYCLE_LOCK):
+        raise SettingsBusy('an update, rollback or uninstall holds lifecycle.lock; retry later')
+    _refuse_transition_pending(install_root)
+    path = _operator_path(install_root)
+    try:
+        with lifecycle.locked(install_root / lifecycle.ONBOARDING_LOCK, blocking=False):
+            if _operator_revision(install_root) != revision:
+                raise SettingsConflict('operator settings changed since they were read; reload and retry')
+            kind = _operator_kind(path)
+            if document is None:
+                _remove_operator_path(path, kind)
+                return
+            if kind not in (None, 'file'):
+                # A symlink, directory or FIFO is never replaced by a save: only a reset removes it.
+                raise SettingsError(f'operator settings path is {_OPERATOR_KIND_TEXT[kind]}; reset it to remove the path')
+            _write_private(path, json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+    except lifecycle.LifecycleError as exc:
+        raise SettingsBusy('onboarding is running; retry later') from exc
+
+
+_OPERATOR_KIND_TEXT = {'symlink': 'a symbolic link', 'directory': 'a directory', 'other': 'not a regular file'}
+
+
+def operator_settings_read(install_root: Path) -> dict:
+    """GET the operator settings file: its values when valid, and the reason it is refused when it is not.
+
+    `problem` is the authored reason the runtime refuses to start on this file (no path in it). `revision` is what a save
+    or reset must echo. Read-only: a symlink, directory or FIFO is reported, never followed or read.
+    """
+    revision = _operator_revision(install_root)
+    kind = _operator_kind(_operator_path(install_root))
+    if kind is None:
+        return {'settings': {}, 'present': False, 'problem': None, 'revision': revision}
+    if kind != 'file':
+        return {'settings': None, 'present': True, 'revision': revision,
+                'problem': f'operator settings path is {_OPERATOR_KIND_TEXT[kind]}; reset it to remove the path'}
+    try:
+        settings = _read_operator_checked(install_root)
+    except SettingsError as exc:
+        return {'settings': None, 'present': True, 'problem': exc.detail, 'revision': revision}
+    return {'settings': settings, 'present': True, 'problem': None, 'revision': revision}
+
+
+def operator_settings_put(install_root: Path, revision: str, document) -> dict:
+    """PUT the operator settings: CAS on the file bytes, validated by omo_config, then saved. Nothing is written on a
+    refusal. A save is pending until Apply restarts the runtime (roles_sha256 folds the file in; see pending_changes)."""
+    if not isinstance(document, dict):
+        raise SettingsError('operator settings must be a JSON object')
+    _write_operator(install_root, revision, document)
+    return operator_settings_read(install_root)
+
+
+def operator_settings_reset(install_root: Path, revision: str) -> dict:
+    """Remove the operator settings path (the explicit reset that makes an invalid file startable again). CAS on the
+    revision the client read. A non-empty directory is refused; a file, symlink, FIFO or empty directory is removed."""
+    _write_operator(install_root, revision, None)
+    if _operator_kind(_operator_path(install_root)) is not None:
+        raise SettingsError('operator settings could not be removed; check the path by hand')
+    return operator_settings_read(install_root)
+
+
+def _role_db_readable(db: Path) -> bool:
+    """False only when the controller database file exists and cannot be read as SQLite (read-only). A missing file is
+    readable: the runtime then has no role rows, the same as serve reads it. Never creates or writes the file."""
+    import sqlite3
+    if not db.is_file():
+        return True
+    try:
+        conn = sqlite3.connect(f'{db.resolve().as_uri()}?mode=ro', uri=True, timeout=1)
+    except sqlite3.Error:
+        return False
+    try:
+        conn.execute('SELECT name FROM sqlite_master LIMIT 1').fetchall()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return True
+
+
+def omo_effective(install_root: Path) -> dict:
+    """The effective OMO configuration per role, from the one generator (omo_config.generated_doc), plus the installed
+    version pair. Read-only, and no secret is in it. The saved global settings are GET omo-settings, not repeated here.
+
+    Each role: its model and variant (the stored row, or the managed default with no variant, `source` says which),
+    temperature, skills, mcps (`ast_grep` included) and its warnings. A None temperature, skills or mcps means OMO's
+    default applies. `pending` is whether the saved file differs from what the live runtime was started with (the same
+    rule as pending.roles). `notice` is the one configuration-wide warning. A database that cannot be read, or a file
+    that refuses to load, has no roles: its reason is returned as `problem`.
+    """
+    import agent_roles
+    import managed_runtime
+    import omo_config
+    import storage
+    versions = _omo_versions(install_root)
+    db = storage.role_db_path(os.environ, install_root)
+    if not _role_db_readable(db):
+        # A database that cannot be read is a problem, never a view of empty rows (every role would read as the managed
+        # default, which is not what the runtime has). A missing file is not this case: it has no rows.
+        return _omo_view_problem(versions, 'the role models could not be read from the controller database; check its state')
+    rows = storage.read_role_models(db)
+    catalog = _persisted_catalog(install_root)
+    try:
+        operator = _read_operator_checked(install_root)
+        configured = set(_mcp_servers(_read_managed(install_root)[1]))
+    except (SettingsError, ProviderError) as exc:
+        return _omo_view_problem(versions, exc.detail)
+    default_model = managed_runtime._managed_default_model(install_root)
+    if default_model is not None:
+        try:
+            default_ref, default_variant = agent_roles.split_default_model(default_model)
+        except ValueError:
+            # The runtime refuses to start on this value (managed_runtime._check_config), with the same fixed reason. The
+            # value itself is not echoed: it is operator-edited text, and the reason is what the operator must fix.
+            return _omo_view_problem(versions, 'the managed default model is not provider/model[#variant]; fix opencode.json')
+    doc = omo_config.generated_doc(rows, operator, default_model)
+    notes = omo_config.mcp_warnings(operator, configured, doc['agents'])
+    roles = {}
+    for role in agent_roles.ROLES:
+        entry = doc['agents'][role]
+        row = rows.get(role)
+        if row is not None and row.get('model') is not None:
+            model = {'model': row['model'], 'variant': row.get('variant'), 'source': 'role'}
+        elif default_model:
+            model = {'model': default_ref, 'variant': default_variant, 'source': 'default'}
+        else:
+            model = {'model': None, 'variant': None, 'source': 'none'}
+        roles[role] = {**model, 'temperature': entry.get('temperature'), 'skills': entry.get('skills'),
+                       'mcps': entry.get('mcps'),
+                       'catalog_warning': _catalog_warning(catalog, model['model'], model['variant']),
+                       'mcp_warning': ' '.join(notes.get(role, [])) or None}
+    return {'roles': roles, 'versions': versions, 'problem': None,
+            'pending': _operator_pending(install_root), 'notice': ' '.join(notes.get(None, [])) or None}
+
+
+def _omo_view_problem(versions: dict, problem: str) -> dict:
+    """The effective view when no roles can be shown: the reason, and the version pair that is still known."""
+    return {'roles': None, 'versions': versions, 'problem': problem, 'pending': None, 'notice': None}
+
+
+def _persisted_catalog(install_root: Path) -> dict:
+    """The persisted model catalog ({(provider, model): metadata}), read-only. Empty when it is missing or unreadable."""
+    import storage
+    try:
+        return storage.read_model_catalog(install_root / 'state' / storage.DB_NAME)
+    except Exception:
+        return {}
+
+
+def _catalog_warning(catalog: dict, model, variant) -> str | None:
+    """A warning when a stored role's model is not in the catalog, or its variant is not one the model lists.
+
+    Never changes the stored role: the warning is shown and the row is kept as it is (the role write gate runs only on
+    a write). None when there is no stored model (the managed default) or the catalog is empty (not yet refreshed).
+    """
+    if model is None or not catalog:
+        return None
+    provider, _, model_id = model.partition('/')
+    entry = catalog.get((provider, model_id))
+    if entry is None:
+        return f'{model} is not in the model catalog; refresh the catalog or pick a known model'
+    if variant is not None and variant not in (entry.get('variants') or []):
+        return f'{model} does not list the reasoning variant {variant!r}; pick a supported one'
+    return None
+
+
+def _omo_versions(install_root: Path) -> dict:
+    """The installed version pair from runtime.lock.json (opencode and oh-my-opencode-slim). Never raises."""
+    import managed_runtime
+    try:
+        lock = managed_runtime.load_lock(install_root)
+    except Exception:
+        return {'opencode': None, 'oh-my-opencode-slim': None}
+    components = lock.get('components') or {}
+    return {name: (components.get(name) or {}).get('version') for name in ('opencode', 'oh-my-opencode-slim')}
+
+
+def _operator_pending(install_root: Path) -> bool | str:
+    """Whether the saved operator settings differ from what the live runtime was started with: True, False, or
+    'unknown'. The same rule as pending.roles: roles_digest folds the file in, and pending_changes compares it."""
+    return pending_changes(None, roles_digest(install_root), None, _runtime_record(install_root), None, None)['roles']
 
 
 GITHUB_REQUIRED_SCOPES = frozenset({'repo', 'project', 'workflow'})
@@ -4701,13 +4965,13 @@ def _onboarding_agents_gate(install_root: Path) -> None:
     An unset role falls back to the managed config's top-level `model` (RUNTIME.md). With neither, a role has no model,
     and onboarding (which restarts the runtime and then the controller) must not start autonomous work. Reads only.
     """
-    import native_agents
+    import agent_roles
     import storage
     rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
     _raw, doc = _read_managed(install_root)
-    if isinstance(doc.get('model'), str) and doc['model'].strip():
+    if agent_roles.normalise_default_model(doc.get('model')) is not None:
         return
-    unassigned = native_agents.unassigned_roles(rows, doc)
+    unassigned = agent_roles.unassigned_roles(rows, doc)
     if unassigned:
         raise LifecycleRefusal(
             f'AI agents are not assigned: no model for {", ".join(unassigned)}. Assign each of these roles in the '

@@ -671,7 +671,7 @@ class BundleTests(ArchiveFixture):
         bundle = json.loads(files['BUNDLE.json'])
         self.assertEqual(bundle['schema'], 1)
         self.assertEqual((bundle['tag'], bundle['commit']), (TAG, self.commit))
-        self.assertEqual({c['name'] for c in bundle['runtime']}, {'opencode', 'engram', 'ast-grep'})
+        self.assertEqual({c['name'] for c in bundle['runtime']}, set(release_fixture.LOCK_ASSETS))
         opencode = next(c for c in bundle['runtime'] if c['name'] == 'opencode')
         lock = json.loads(files['runtime.lock.json'])
         self.assertEqual(opencode['version'], lock['components']['opencode']['version'])

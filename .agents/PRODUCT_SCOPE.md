@@ -9,7 +9,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   `/api/v1/mcp`, and through the MCP Servers page in the web GUI. No marketplace, no proxy, no personal-config import.
 - **Model catalog** (issue #122): the runtime's models are cached in `controller.db` (schema 4), the Models and AI Agents
   pages in the web GUI show them, and roles are validated against the catalog. Custom models are added to the managed
-  provider config. No OMO configuration, no curated model database, no invented capabilities or prices.
+  provider config. No operator OMO configuration beyond the generated allow-list (per-role temperature, skills and MCP servers, plus a few plugin switches; see `docs/RUNTIME.md`), no OMO prompt or permission editing, no curated model database, no invented capabilities or prices.
 - **Installer** (`install.sh`): Debian 12/13, Ubuntu 24.04/26.04 with systemd;
   installs Git, Python, GitHub CLI, mise from distribution/vendor APT sources;
   installs the user service; `--install-only` updates program files only.
@@ -43,7 +43,7 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   every agent role (#141, slice 1; no rewrite).
 - **Web management backend** (`management.py`, `web_app.py`, `autocontroller-web.service`; #119, see
   [docs/WEB.md](../docs/WEB.md)): a local HTTP API for status, project diagnostics, recovery requests, logs, settings,
-  native roles, and `apply` (restarts the controller without a drain, #338). One administrator with password login. The installer enables and
+  agent roles, and `apply` (restarts the controller without a drain, #338). One administrator with password login. The installer enables and
   starts the web unit (outside `--install-only`). The web GUI (`web/`, #120) has Overview, account, Projects, Releases,
   Settings, AI provider, agent, model and MCP pages, with Sessions, Logs, Troubleshooting and Memory (#137) as described in
   their own sections of docs/WEB.md. Each release archive carries the compiled GUI as `web/dist/` (see docs/WEB.md).

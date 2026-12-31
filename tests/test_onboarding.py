@@ -24,11 +24,11 @@ class _Stop(Exception):
 class OnboardingTests(unittest.TestCase):
     def test_preflight_verifies_the_pinned_runtime_and_five_native_roles_without_model_request(self):
         import json
-        import native_agents
-        expected = native_agents.derived_agents({})
+        import agent_roles
+        expected = agent_roles.expected_roles({})
         def payload(role):
             want = expected[role]
-            return {'mode': want['mode'], 'model': {}, 'system': want['prompt']}
+            return {'mode': want['mode'], 'model': {}, 'system': 'OMO default prompt\n' + want['append']}
         def fake_command(argv, **_):
             path = argv[-1]
             if path == '/api/info':
@@ -37,7 +37,7 @@ class OnboardingTests(unittest.TestCase):
                 return json.dumps({'data': []})  # the verifier's warm-up list read
             role = path.split('/api/agent/')[1].split('?')[0]
             return json.dumps({'data': payload(role)})
-        with patch.object(o.c,'command',side_effect=fake_command) as cmd, patch.object(o.native_agents.time,'sleep'):
+        with patch.object(o.c,'command',side_effect=fake_command) as cmd, patch.object(o.agent_roles.time,'sleep'):
             o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
         paths = [x.args[0][-1] for x in cmd.call_args_list]
         self.assertEqual(paths[0], '/api/info')
@@ -101,6 +101,58 @@ class OnboardingTests(unittest.TestCase):
             o.runtime_preflight(binary,info=o.ensure_runtime(binary))
         run.assert_called_once_with('systemctl','--user','enable','--now','autocontroller-runtime.service')
         self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/info'])
+
+    def test_a_padded_managed_default_passes_the_preflight_as_the_runtime_reads_it(self):
+        # The preflight verifies with the stripped default, as the runtime starts with it. A padded
+        # default (' a/b ') must pass; the raw value would have expected a model no role resolves to.
+        import json
+        import agent_roles
+        import managed_runtime
+        padded = ' example-provider/default#high '
+        expected = agent_roles.expected_roles({}, 'example-provider/default#high')
+        def payload(role):
+            want = expected[role]
+            model = {'providerID': 'example-provider', 'id': 'default'} if want.get('model') else {}
+            if want.get('model') and want.get('variant'):
+                model['variant'] = want['variant']
+            return {'mode': want['mode'], 'model': model, 'system': 'OMO default prompt\n' + want['append']}
+        def fake_command(argv, **_):
+            path = argv[-1]
+            if path == '/api/info':
+                return json.dumps({'data': {'version': o.PINNED_OPENCODE_VERSION}})
+            if path.startswith('/api/agent?'):
+                return json.dumps({'data': []})
+            role = path.split('/api/agent/')[1].split('?')[0]
+            return json.dumps({'data': payload(role)})
+        with patch.object(o.c, 'command', side_effect=fake_command), patch.object(o.agent_roles.time, 'sleep'), \
+                patch.object(managed_runtime, 'read_managed_config', return_value=(None, {'model': padded})), \
+                patch.object(o.storage, 'read_role_models', return_value={}):
+            o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+
+    def test_a_blank_managed_default_passes_the_preflight_as_no_default(self):
+        # A blank default is no default. The preflight must not treat '   ' as a model to verify.
+        import managed_runtime
+        with patch.object(o.c, 'command', return_value='{"data": {"version": "%s"}}' % o.PINNED_OPENCODE_VERSION), \
+                patch.object(managed_runtime, 'read_managed_config', return_value=(None, {'model': '   '})), \
+                patch.object(o.storage, 'read_role_models', return_value={}), \
+                patch.object(o.agent_roles, 'verify_agents', return_value=['x']) as verify:
+            with self.assertRaisesRegex(ValueError, 'do not match'):
+                o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+        expected = verify.call_args.args[2]
+        self.assertIsNone(expected['fixer'].get('model'), 'a blank default expects no model, not the blank string')
+
+    def test_an_unreadable_managed_config_is_one_refusal_not_a_traceback(self):
+        # read_managed_config raises ManagedRuntimeError, an Exception that the __main__ handler does not catch.
+        # The preflight maps it to a ValueError, which the handler prints as one line.
+        import json
+        import managed_runtime
+        live = json.dumps({'data': {'version': o.PINNED_OPENCODE_VERSION}})
+        with patch.object(o.c, 'command', return_value=live), \
+                patch.object(managed_runtime, 'read_managed_config',
+                             side_effect=managed_runtime.ManagedRuntimeError('managed config cannot be read: x')):
+            with self.assertRaisesRegex(ValueError, 'managed OpenCode config cannot be read') as ctx:
+                o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
+        self.assertIsInstance(ctx.exception.__cause__, managed_runtime.ManagedRuntimeError)
 
     def test_preflight_refuses_a_different_runtime_version(self):
         import json

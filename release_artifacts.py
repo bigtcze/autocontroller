@@ -41,7 +41,7 @@ EXECUTABLE_PROGRAM_FILES = ('guard_api.py', 'guard_sessions.py', 'guard_checkout
                             'lifecycle_legacy.py', 'lifecycle_project_recovery.py', 'lifecycle_engram.py', 'lifecycle_units.py',
                             'lifecycle_diagnostics.py', 'lifecycle_removal.py', 'lifecycle_transition.py',
                             'onboarding.py', 'lifecycle.py', 'storage.py', 'state_copy.py',
-                            'install.sh', 'managed_runtime.py', 'managed-runtime-shell', 'native_agents.py', 'task_tools.py',
+                            'install.sh', 'managed_runtime.py', 'managed-runtime-shell', 'agent_roles.py', 'omo_config.py', 'managed_mcp.py',
                             'ast_grep_tools.py', 'management.py', 'web_app.py',
                             'controller_base.py', 'controller_github.py', 'controller_protocol.py',
                             'controller_config.py', 'controller_quota.py', 'controller_activation.py',

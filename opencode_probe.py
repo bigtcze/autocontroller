@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_quota import DEFAULT_VARIANT, QUOTA_ERROR_TYPES, UNKNOWN_PENDING_SOURCE, ref_identity
-from native_agents import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
+from agent_roles import READY_DEADLINE_SECONDS, READY_POLL_SECONDS
 
 # A failed-execution error type is echoed into the diagnostic only when it is a plain token; anything else
 # (including message text) is replaced by a fixed reason.
@@ -36,7 +36,7 @@ _FINISHED_OUTCOMES = frozenset({"succeeded", "failed"})
 def _finished(session: dict[str, Any]) -> bool:
     """A session that has finished: an outcome that is final, or idle time that is positive and not older than busy.
 
-    Idle time alone is enough (task_tools and guard_settlement both treat an idle session without an outcome as
+    Idle time alone is enough (OMO's task_status and guard_settlement both treat an idle session without an outcome as
     completed), because a finished child often has no outcome. Any other outcome is not finished, whatever its idle
     time: an interrupted session can still be continued on its persisted model, and an unknown outcome fails closed.
     A session that never ran has no idle time, and it stays in flight. An unknown or malformed time block is not
@@ -78,11 +78,26 @@ REQUIRED_PLUGINS = frozenset({"opencode.config.agent", "opencode.models.dev", "o
 # not, and without the plugin a background shell timeout would kill long-running commands again.
 CONTROLLER_PLUGIN_ID = "autocontroller.background-shell"
 CONTROLLER_PLUGIN_RELPATH = ("opencode-plugin", "background-shell")
+# The agent roles plugin (issue #346): oh-my-opencode-slim, loaded from its exact installed tree. It is the only other
+# external plugin the probe admits, by this id AND this exact path (a lookalike at another path is refused).
+OMO_PLUGIN_ID = "oh-my-opencode-slim"
+OMO_COMPONENT = "oh-my-opencode-slim"
 
 
 def controller_plugin_path(root: Path) -> str:
     """The exact configured path of the controller plugin directory under an install root."""
     return str(Path(root).joinpath(*CONTROLLER_PLUGIN_RELPATH))
+
+
+def omo_plugin_path(root: Path) -> str:
+    """The exact configured path of the installed oh-my-opencode-slim tree under an install root.
+
+    Built the way managed_runtime.package_dir builds it (`runtime/<component>-<version>-<sha12>` from the lock), so a
+    pin bump moves the expected path with it. Read here, not imported: managed_runtime imports this module lazily.
+    """
+    lock = json.loads((Path(root) / "runtime.lock.json").read_text(encoding="utf-8"))
+    comp = lock["components"][OMO_COMPONENT]
+    return str(Path(root) / "runtime" / f'{OMO_COMPONENT}-{comp["version"]}-{comp["binary_sha256"][:12]}')
 
 
 class _ColdRead(RuntimeError):
@@ -165,7 +180,7 @@ class ProbeAdapter:
             raise RuntimeError("Malformed OpenCode probe API response") from exc
 
     def _ready(self, read, cold=lambda value: value is None):
-        """Run ``read()`` until its answer is not cold, within READY_DEADLINE_SECONDS (native_agents.poll_ready rules).
+        """Run ``read()`` until its answer is not cold, within READY_DEADLINE_SECONDS (agent_roles.poll_ready rules).
 
         Cold means a native NotFound (``_ColdRead``) or an answer ``cold`` accepts (None, or an empty or
         still-incomplete list). A present answer is returned at once, so a wrong value fails in the caller.
@@ -508,25 +523,30 @@ class ProbeAdapter:
         # exact configured source path under this install root. Every other external plugin, and any lookalike (same
         # id at another path, another source type), refuses the probe.
         # This module's directory is the install root (managed_runtime.ROOT).
-        expected_source = {"type": "local", "path": controller_plugin_path(Path(__file__).resolve().parent)}
+        install_root = Path(__file__).resolve().parent
+        expected_source = {"type": "local", "path": controller_plugin_path(install_root)}
         controller = [plugin for plugin in plugins if plugin.get("id") == CONTROLLER_PLUGIN_ID]
         if len(controller) != 1 or controller[0].get("source") != expected_source \
                 or controller[0].get("state") != {"status": "active"}:
             raise RuntimeError("Controller background-shell plugin is missing or not the exact install plugin")
-        others = [plugin for plugin in plugins if plugin.get("id") != CONTROLLER_PLUGIN_ID]
+        omo_source = {"type": "local", "path": omo_plugin_path(install_root)}
+        omo = [plugin for plugin in plugins if plugin.get("id") == OMO_PLUGIN_ID]
+        if len(omo) != 1 or omo[0].get("source") != omo_source or omo[0].get("state") != {"status": "active"}:
+            raise RuntimeError("Agent roles plugin (oh-my-opencode-slim) is missing, inactive or not the exact install tree")
+        others = [plugin for plugin in plugins if plugin.get("id") not in (CONTROLLER_PLUGIN_ID, OMO_PLUGIN_ID)]
         if any(plugin.get("source") != {"type": "builtin"} or plugin.get("state") != {"status": "active"}
                or not isinstance(plugin.get("id"), str) for plugin in others):
             raise RuntimeError("Unexpected or non-active probe plugin")
         ids = {plugin["id"] for plugin in others}
         if not required <= ids or any(not name.startswith("opencode.") for name in ids):
             raise RuntimeError("Probe plugin inventory does not match the allowlist")
-        # The managed task server must be present. Other MCP servers are operator choices (issue #123: Exa and Context7,
-        # issue #141: Grep.app, and custom servers from the management API). They may be connected, disabled or failed
-        # (an unreachable remote is a failed row) and cannot reach the probe agent, whose permissions deny every tool;
-        # a missing task server still refuses.
+        # The managed ast_grep server must be present (the controller's own MCP server, issue #346). Other MCP servers
+        # are operator choices (issue #123: Exa and Context7, issue #141: Grep.app, and custom servers from the management
+        # API). They may be connected, disabled or failed (an unreachable remote is a failed row) and cannot reach the
+        # probe agent, whose permissions deny every tool; a missing managed server still refuses.
         mcp = self._rows(self._ready(lambda: self._location_data("/api/mcp"), cold=lambda v: not v))
-        if "task" not in {row.get("name") for row in mcp}:
-            raise RuntimeError("Probe MCP inventory lacks the managed task server")
+        if "ast_grep" not in {row.get("name") for row in mcp}:
+            raise RuntimeError("Probe MCP inventory lacks the managed ast_grep server")
         agents = self._rows(self._ready(
             lambda: self._location_data("/api/agent"),
             cold=lambda v: not isinstance(v, list) or not any(

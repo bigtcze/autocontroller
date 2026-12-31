@@ -5,7 +5,7 @@ A stdio MCP server that the managed OpenCode loads as the `ast_grep` server (`mc
 so the model sees `ast_grep_search`. Each call runs one `ast-grep run` search (never rewrite, update or an
 interactive mode) in the caller's project directory, with stdin on /dev/null, no `--follow`, and bounds on
 wall-clock time, matches and bytes. Paths must be project-relative and must resolve inside the project.
-Protocol handling is shared with task_tools.py. Stdlib only.
+Protocol handling and the managed API client are shared through managed_mcp.py. Stdlib only.
 """
 import json
 import os
@@ -16,8 +16,8 @@ import tempfile
 import threading
 import time
 
+import managed_mcp as mm
 import managed_runtime as mr
-import task_tools as tt
 
 SERVER_NAME = 'autocontroller-ast-grep'
 TOOL_NAME = 'search'
@@ -36,35 +36,35 @@ MAX_PATHS = 50
 
 
 def _caller(meta):
-    caller_id = meta.get(tt.CALLER_META) if isinstance(meta, dict) else None
-    if not isinstance(caller_id, str) or not tt.SESSION_ID_RE.fullmatch(caller_id):
-        raise tt.Refused('the request carries no calling session identity')
+    caller_id = meta.get(mm.CALLER_META) if isinstance(meta, dict) else None
+    if not isinstance(caller_id, str) or not mm.SESSION_ID_RE.fullmatch(caller_id):
+        raise mm.Refused('the request carries no calling session identity')
     return caller_id
 
 
 def _arguments(arguments):
     """(pattern, lang, paths) after strict shape checks; paths are not resolved here."""
     if not isinstance(arguments, dict) or not set(arguments) <= ARGUMENT_KEYS:
-        raise tt.Refused('arguments must be an object with pattern, lang and optional paths')
+        raise mm.Refused('arguments must be an object with pattern, lang and optional paths')
     pattern, lang = arguments.get('pattern'), arguments.get('lang')
     if not isinstance(pattern, str) or not pattern.strip() or len(pattern) > MAX_PATTERN_CHARS or '\x00' in pattern:
-        raise tt.Refused('pattern must be a non-empty string')
+        raise mm.Refused('pattern must be a non-empty string')
     if not isinstance(lang, str) or not lang.strip() or '\x00' in lang:
-        raise tt.Refused('lang must be a non-empty string, for example python or javascript')
+        raise mm.Refused('lang must be a non-empty string, for example python or javascript')
     paths = arguments.get('paths', [])
     if not isinstance(paths, list) or len(paths) > MAX_PATHS \
             or not all(isinstance(p, str) and p and '\x00' not in p for p in paths):
-        raise tt.Refused(f'paths must be a list of up to {MAX_PATHS} non-empty project-relative strings')
+        raise mm.Refused(f'paths must be a list of up to {MAX_PATHS} non-empty project-relative strings')
     return pattern, lang, paths
 
 
 def _project_dir(caller_id):
-    session = tt._session(caller_id)
+    session = mm._session(caller_id)
     if session is None:
-        raise tt.Refused('the calling session was not found')
-    directory = tt._directory(session)
+        raise mm.Refused('the calling session was not found')
+    directory = mm._directory(session)
     if directory is None or not os.path.isdir(directory):
-        raise tt.RuntimeFault('the calling session has no project directory')
+        raise mm.RuntimeFault('the calling session has no project directory')
     return directory
 
 
@@ -73,12 +73,12 @@ def _resolve_paths(project, paths):
     root = os.path.realpath(project)
     for raw in paths:
         if os.path.isabs(raw) or raw.startswith('\\') or '..' in re.split(r'[\\/]', raw):
-            raise tt.Refused(f'path must be project-relative with no ".." or absolute prefix: {raw}')
+            raise mm.Refused(f'path must be project-relative with no ".." or absolute prefix: {raw}')
         target = os.path.realpath(os.path.join(root, raw))
         if target != root and not target.startswith(root + os.sep):
-            raise tt.Refused(f'path resolves outside the project: {raw}')
+            raise mm.Refused(f'path resolves outside the project: {raw}')
         if not os.path.exists(target):
-            raise tt.Refused(f'path does not exist in the project: {raw}')
+            raise mm.Refused(f'path does not exist in the project: {raw}')
     return paths
 
 
@@ -86,7 +86,7 @@ def _binary():
     try:
         return mr.binary('ast-grep', mr.ROOT, verify=True)
     except mr.ManagedRuntimeError as exc:
-        raise tt.RuntimeFault(f'{exc}; run `python3 managed_runtime.py runtime install`') from exc
+        raise mm.RuntimeFault(f'{exc}; run `python3 managed_runtime.py runtime install`') from exc
 
 
 def _argv(binary, pattern, lang, paths):
@@ -103,7 +103,7 @@ def _run(argv, cwd):
         try:
             proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err)
         except OSError as exc:
-            raise tt.RuntimeFault(f'cannot start ast-grep: {exc}') from exc
+            raise mm.RuntimeFault(f'cannot start ast-grep: {exc}') from exc
         expired = threading.Event()
 
         def expire():
@@ -129,7 +129,7 @@ def _run(argv, cwd):
                     if expired.is_set():
                         break
                     early = True
-                    raise tt.RuntimeFault('ast-grep produced output that is not JSON') from exc
+                    raise mm.RuntimeFault('ast-grep produced output that is not JSON') from exc
                 if len(records) > MAX_MATCHES:
                     capped = early = True
                     break
@@ -147,11 +147,11 @@ def _run(argv, cwd):
                 try:
                     code = proc.wait(timeout=KILL_WAIT_SECONDS)
                 except subprocess.TimeoutExpired as exc:
-                    raise tt.RuntimeFault('ast-grep did not exit after it was killed') from exc
+                    raise mm.RuntimeFault('ast-grep did not exit after it was killed') from exc
             finally:
                 timer.cancel()
         if expired.is_set():
-            raise tt.RuntimeFault(f'ast-grep timed out after {TIMEOUT_SECONDS} s; narrow the paths or the pattern')
+            raise mm.RuntimeFault(f'ast-grep timed out after {TIMEOUT_SECONDS} s; narrow the paths or the pattern')
         err.seek(0)
         stderr = err.read(MAX_STDERR_BYTES).decode('utf-8', 'replace')
     if capped:
@@ -161,7 +161,7 @@ def _run(argv, cwd):
     warning = next((line.strip() for line in stderr.splitlines() if PATTERN_WARNING in line), None)
     if warning is not None:
         if not records:
-            raise tt.RuntimeFault(f'invalid pattern: {warning}')
+            raise mm.RuntimeFault(f'invalid pattern: {warning}')
         return records, False, warning
     if code == 0:
         return records, False, None
@@ -170,7 +170,7 @@ def _run(argv, cwd):
     if code == 1 and not any(line.startswith('ERROR') for line in stderr.splitlines()):
         return records, False, None
     detail = stderr.strip()[:MAX_LINE_CHARS * 4] or 'no error output'
-    raise tt.RuntimeFault(f'ast-grep failed (exit {code}): {detail}')
+    raise mm.RuntimeFault(f'ast-grep failed (exit {code}): {detail}')
 
 
 def _format(records, truncated, warning):
@@ -181,7 +181,7 @@ def _format(records, truncated, warning):
             line = record['range']['start']['line'] + 1
             text = record['lines'].split('\n', 1)[0].strip()
         except (KeyError, TypeError, IndexError) as exc:
-            raise tt.RuntimeFault('ast-grep produced an unexpected match record') from exc
+            raise mm.RuntimeFault('ast-grep produced an unexpected match record') from exc
         files.add(file)
         lines.append(f'{file}:{line}: {text[:MAX_LINE_CHARS]}')
     count = len(records)
@@ -204,13 +204,13 @@ def _call(params):
         resolved = _resolve_paths(project, paths)
         records, truncated, warning = _run(_argv(_binary(), pattern, lang, resolved), project)
         text = _format(records, truncated, warning)
-    except tt.Refused as exc:
-        return tt._text(f'refused: {exc}', error=True)
-    except tt.RuntimeFault as exc:
-        return tt._text(f'runtime error: {exc}', error=True)
+    except mm.Refused as exc:
+        return mm._text(f'refused: {exc}', error=True)
+    except mm.RuntimeFault as exc:
+        return mm._text(f'runtime error: {exc}', error=True)
     except Exception as exc:  # fail closed: a bug is a tool error, never a search result
-        return tt._text(f'runtime error: internal {type(exc).__name__}', error=True)
-    return tt._text(text, error=False)
+        return mm._text(f'runtime error: internal {type(exc).__name__}', error=True)
+    return mm._text(text, error=False)
 
 
 TOOLS = [
@@ -226,12 +226,12 @@ TOOLS = [
 
 
 def respond(message):
-    """The JSON-RPC response to one message for this server (task_tools' protocol layer, this tool list)."""
-    return tt.handle(message, tools=TOOLS, call=_call, server_name=SERVER_NAME)
+    """The JSON-RPC response to one message for this server (managed_mcp's protocol layer, this tool list)."""
+    return mm.handle(message, tools=TOOLS, call=_call, server_name=SERVER_NAME)
 
 
 def main() -> int:
-    tt.serve(sys.stdin, sys.stdout, respond=respond)
+    mm.serve(sys.stdin, sys.stdout, respond=respond)
     return 0
 
 

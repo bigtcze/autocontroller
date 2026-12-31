@@ -37,11 +37,9 @@ PROXY_URL = 'http://127.0.0.1:9'
 
 
 def real_runtime_status():
-    """(available, reason). Available means the pinned OpenCode, Engram and ast-grep packages verify."""
+    """(available, reason). Available means every pinned package verifies: the binaries and the npm trees."""
     try:
-        mr.binary('opencode', ROOT, verify=True)
-        mr.binary('engram', ROOT, verify=True)
-        mr.binary('ast-grep', ROOT, verify=True)
+        mr._verify_all(ROOT)
     except mr.ManagedRuntimeError as exc:
         return False, str(exc)
     return True, ''
@@ -51,7 +49,7 @@ def require_real_runtime(test):
     """Fail, never skip, when the pinned packages are missing or do not match runtime.lock.json."""
     ok, reason = real_runtime_status()
     if not ok:
-        test.fail(f'pinned OpenCode/Engram/ast-grep runtime is not installed or does not verify ({reason}). '
+        test.fail(f'pinned runtime packages are not installed or do not verify ({reason}). '
                   f'Fix with: {FIX_COMMAND}')
 
 
@@ -107,9 +105,9 @@ class RealRuntime:
             # would send the state dir back into the checkout. The lock and pinned packages are symlinked (read-only).
             for name in ('managed_runtime.py', 'managed-runtime-shell'):
                 shutil.copy2(ROOT / name, self.install_root / name)
-            # managed_env imports these lazily (native_agents, storage for the roles; opencode_probe and release_policy
+            # managed_env imports these lazily (agent_roles, omo_config, storage for the roles; opencode_probe and release_policy
             # for the controller agents, and their imports); a serve from the temp install root needs the closure, copied.
-            for name in ('native_agents.py', *STORAGE_MODULES, 'task_tools.py', 'ast_grep_tools.py', 'opencode_probe.py',
+            for name in ('agent_roles.py', 'omo_config.py', *STORAGE_MODULES, 'managed_mcp.py', 'ast_grep_tools.py', 'opencode_probe.py',
                          'release_policy.py', 'ai_quota.py', 'github_api.py'):
                 shutil.copy2(ROOT / name, self.install_root / name)
             for name in ('runtime.lock.json', 'runtime', 'licenses'):

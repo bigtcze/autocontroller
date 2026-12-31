@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 
+import agent_roles
 import ai_quota
 import managed_runtime
 import storage
@@ -82,8 +83,8 @@ def release_decision_ref(state_home: Path, config: dict) -> str | None:
         _raw, managed = managed_runtime.read_managed_config(Path(state_home).parent)
     except (managed_runtime.ManagedRuntimeError, storage.StorageError, OSError, ValueError, TypeError):
         return None
-    default = managed.get("model")
-    return str(default) if _split_model_ref(default) else None
+    default = agent_roles.normalise_default_model(managed.get("model"))
+    return default if _split_model_ref(default) else None
 
 
 def _release_model_identity(state_home: Path, config: dict) -> tuple[str,str,str] | None:
@@ -155,7 +156,7 @@ def _managed_identities(managed: dict) -> tuple[set[ai_quota.Model], set[str]] |
     """
     models: set[ai_quota.Model] = set()
     agents: set[str] = set()
-    default = managed.get("model")
+    default = agent_roles.normalise_default_model(managed.get("model"))
     if default is not None:
         identities = _config_identities(default)
         if identities is None:
@@ -191,7 +192,7 @@ def _applied(state_home: Path, rows: dict) -> bool:
         record = managed_runtime.live_server_record(install)
     except managed_runtime.ManagedRuntimeError:
         return False
-    if managed_runtime.roles_digest(rows) != record.get("roles_sha256"):
+    if managed_runtime.served_roles_digest(install, rows) != record.get("roles_sha256"):
         return False
     providers_loaded = managed_runtime.read_json_object(install / "state" / managed_runtime.PROVIDERS_LOADED)
     return managed_runtime.pending_providers(managed_runtime.providers_digest(install), record,
@@ -265,7 +266,8 @@ def required_models(state_home: Path, config: dict, adapter: ProbeAdapter, paid_
                 required.add(marker)
             roots.append(session_id)
         if roots:
-            required |= adapter.session_tree_models(roots, configured_agents, bool(managed.get("model")),
+            required |= adapter.session_tree_models(roots, configured_agents,
+                                                    agent_roles.normalise_default_model(managed.get("model")) is not None,
                                                     frozenset(required))
         return required
     except (managed_runtime.ManagedRuntimeError, storage.StorageError, sqlite3.Error, OSError, ValueError,

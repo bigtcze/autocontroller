@@ -366,6 +366,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/omo-effective": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Omo Effective Get */
+        get: operations["omo_effective_get_api_v1_omo_effective_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/omo-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Omo Settings Get */
+        get: operations["omo_settings_get_api_v1_omo_settings_get"];
+        /** Omo Settings Put */
+        put: operations["omo_settings_put_api_v1_omo_settings_put"];
+        post?: never;
+        /** Omo Settings Reset */
+        delete: operations["omo_settings_reset_api_v1_omo_settings_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/onboarding": {
         parameters: {
             query?: never;
@@ -1550,6 +1586,54 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /**
+         * OmoEffectiveOut
+         * @description The effective OMO configuration (omo_effective): per role, the version pair and pending. The global settings are
+         *     the saved document (GET omo-settings), not repeated here.
+         */
+        OmoEffectiveOut: {
+            /** Notice */
+            notice?: string | null;
+            /** Pending */
+            pending?: boolean | string | null;
+            /** Problem */
+            problem?: string | null;
+            /** Roles */
+            roles: {
+                [key: string]: components["schemas"]["OmoRoleRowOut"];
+            } | null;
+            /** Versions */
+            versions: {
+                [key: string]: string | null;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OmoRoleRowOut
+         * @description One role's effective OMO row (omo_effective). Model and variant are the stored row or the managed default; a
+         *     None temperature, skills or mcps means OMO's default applies (the UI says so, not 'none').
+         */
+        OmoRoleRowOut: {
+            /** Catalog Warning */
+            catalog_warning: string | null;
+            /** Mcp Warning */
+            mcp_warning?: string | null;
+            /** Mcps */
+            mcps: string[] | null;
+            /** Model */
+            model: string | null;
+            /** Skills */
+            skills: string[] | null;
+            /** Source */
+            source: string;
+            /** Temperature */
+            temperature: number | null;
+            /** Variant */
+            variant: string | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** OnboardingIn */
         OnboardingIn: {
             /**
@@ -1581,6 +1665,42 @@ export interface components {
             unit: {
                 [key: string]: unknown;
             };
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * OperatorRevisionIn
+         * @description The revision the client read, for a reset (DELETE).
+         */
+        OperatorRevisionIn: {
+            /** Revision */
+            revision: string;
+        };
+        /**
+         * OperatorSettingsIn
+         * @description The OMO operator settings document and the revision the client read. The document's keys and values are checked
+         *     by omo_config.validate_operator (the one allow-list): this model only takes a JSON object, so no schema is repeated.
+         */
+        OperatorSettingsIn: {
+            /** Revision */
+            revision: string;
+            /** Settings */
+            settings: {
+                [key: string]: unknown;
+            };
+        };
+        /** OperatorSettingsOut */
+        OperatorSettingsOut: {
+            /** Present */
+            present: boolean;
+            /** Problem */
+            problem?: string | null;
+            /** Revision */
+            revision: string;
+            /** Settings */
+            settings: {
+                [key: string]: unknown;
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -3725,6 +3845,202 @@ export interface operations {
             };
             /** @description `runtime_unavailable` (the runtime is not reachable), `runtime_not_ready` (it answers but its catalog is still loading; retry) or `auth_unavailable`. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    omo_effective_get_api_v1_omo_effective_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OmoEffectiveOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    omo_settings_get_api_v1_omo_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorSettingsOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    omo_settings_put_api_v1_omo_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperatorSettingsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorSettingsOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+        };
+    };
+    omo_settings_reset_api_v1_omo_settings_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OperatorRevisionIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OperatorSettingsOut"];
+                };
+            };
+            /** @description No valid session cookie (`unauthenticated`). */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `csrf_failed` (missing or wrong X-CSRF-Token) or `bad_origin`. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `conflict`, `busy` or `refused`: the management layer refused the change. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `json_required`: mutations need application/json. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorOut"];
+                };
+            };
+            /** @description `invalid_request` (a body or path field failed validation; `detail` names the fields only) or `invalid_settings`. */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

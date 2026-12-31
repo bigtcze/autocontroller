@@ -36,8 +36,8 @@ import state_copy as sc  # noqa: E402
 import storage  # noqa: E402
 
 OLD_TAG, NEW_TAG = 'v1.1.0', 'v1.2.0'
-# Programs the previous release did not ship. The new onboarding.py imports native_agents at startup.
-NEW_ONLY_FILES = ('native_agents.py', 'task_tools.py', 'ast_grep_tools.py')
+# Programs the previous release did not ship. The new onboarding.py imports agent_roles at startup.
+NEW_ONLY_FILES = ('agent_roles.py', 'omo_config.py', 'managed_mcp.py', 'ast_grep_tools.py')
 # A directory the previous release did not ship: the new release's program dirs carry it, the old set does not.
 NEW_ONLY_DIR = 'newdir'
 NEW_ONLY = (*NEW_ONLY_FILES, NEW_ONLY_DIR)
@@ -251,11 +251,11 @@ class RealTreeRouteTest(unittest.TestCase):
                 self.assertTrue((case.install / storage.TRANSITION_RECORD).exists())
                 self.assertTrue((case.install / storage.ROLLBACK_INCOMING).exists())
                 if label == 'just after onboarding.py':
-                    # The reason the route exists: the new onboarding.py imports native_agents at startup, and this
+                    # The reason the route exists: the new onboarding.py imports agent_roles at startup, and this
                     # install does not have it yet, so the installed command cannot start to recover.
                     proc = case.run_onboarding(case.install / 'onboarding.py', case.install)
                     self.assertNotEqual(proc.returncode, 0, 'the mixed install\'s onboarding.py started')
-                    self.assertIn('native_agents', proc.stderr)
+                    self.assertIn('agent_roles', proc.stderr)
                     self.assertTrue((case.install / storage.TRANSITION_RECORD).exists(), 'the failed start changed nothing')
                 proc = case.run_onboarding(case.extracted / 'onboarding.py', case.extracted)
                 self.assert_restored(case, proc)

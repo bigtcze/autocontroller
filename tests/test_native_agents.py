@@ -1,83 +1,242 @@
-"""Derived native-agent definitions and the effective-agent verifier (issue #118). Offline: no server."""
+"""The controller's agent-role contract (issue #346): role names, the expected live resolution, and the verifier.
+
+The five roles are defined by oh-my-opencode-slim (OMO), not by the controller. These tests prove the controller
+checks what OMO resolves (mode, the stored model and variant, the controller's append text) and never defines a role.
+Offline: no server.
+"""
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
-import native_agents as na
+import agent_roles as ar
+import wrapper_loader
 
 LOCATION = '?location[directory]=%2Fexample%2Frepo'
 
 
 def expected_for(role_models=None):
-    return na.derived_agents(role_models or {})
+    return ar.expected_roles(role_models or {})
 
 
 def payload_of(expected, role):
-    """What the server reports for a role that matches its derived definition."""
+    """What the server reports for a role that matches its expected resolution."""
     want = expected[role]
     provider, _, model_id = (want.get('model') or 'fixture/fixture').partition('/')
-    return {'id': role, 'mode': want['mode'], 'system': want['prompt'],
+    return {'id': role, 'mode': want['mode'], 'system': 'OMO default prompt\n' + want['append'],
             'model': {'providerID': provider, 'id': model_id, 'variant': want.get('variant')}}
 
 
-class DerivedAgentsTests(unittest.TestCase):
-    def test_unset_roles_have_no_model_or_variant_keys(self):
-        agents = expected_for()
-        for role in na.ROLES:
-            self.assertNotIn('model', agents[role])
-            self.assertNotIn('variant', agents[role])
+class ExpectedRolesTests(unittest.TestCase):
+    def test_unset_roles_expect_no_model_without_a_managed_default(self):
+        expected = expected_for()
+        for role in ar.ROLES:
+            self.assertNotIn('model', expected[role])
+            self.assertNotIn('variant', expected[role])
+
+    def test_unset_roles_expect_the_managed_default_model_and_no_variant(self):
+        # Letter A: the managed default is what an unset role must resolve to, never another role's model or variant.
+        expected = ar.expected_roles({'explorer': {'model': 'openai/mini', 'variant': 'low'}}, 'example-provider/default')
+        self.assertEqual(expected['explorer'], {'mode': 'subagent', 'append': ar.APPEND_PROMPTS['explorer'],
+                                                'model': 'openai/mini', 'variant': 'low'})
+        self.assertEqual(expected['fixer']['model'], 'example-provider/default')
+        self.assertIsNone(expected['fixer']['variant'])
+        with self.assertRaises(ValueError):
+            ar.expected_roles({}, 'no-slash-default')
+
+    def test_a_hash_variant_managed_default_splits_into_model_and_variant(self):
+        # Issue #346: the managed config accepts `provider/model#variant` (docs/RUNTIME.md). OpenCode splits it,
+        # so the verifier expects the model and the default's own variant, and a bad variant is refused, not crashed.
+        expected = ar.expected_roles({'explorer': {'model': 'openai/mini', 'variant': 'low'}}, 'example-provider/default#high')
+        self.assertEqual((expected['fixer']['model'], expected['fixer']['variant']), ('example-provider/default', 'high'))
+        self.assertEqual(expected['explorer']['variant'], 'low')
+        self.assertEqual(ar.split_default_model('example-provider/default'), ('example-provider/default', None))
+        for bad in ('example-provider/default#', 'example-provider/default#a b', 'no-slash#high', '#high'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ar.expected_roles({}, bad)
 
     def test_database_rows_set_model_and_variant_only_for_their_role(self):
-        agents = expected_for({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'},
-                               'fixer': {'model': 'openai/gpt-5-mini', 'variant': None}})
-        self.assertEqual({k: agents['oracle'][k] for k in ('model', 'variant')},
+        expected = expected_for({'oracle': {'model': 'openai/gpt-5', 'variant': 'high'},
+                                 'fixer': {'model': 'openai/gpt-5-mini', 'variant': None}})
+        self.assertEqual({k: expected['oracle'][k] for k in ('model', 'variant')},
                          {'model': 'openai/gpt-5', 'variant': 'high'})
-        self.assertEqual(agents['fixer']['model'], 'openai/gpt-5-mini')
-        self.assertNotIn('variant', agents['fixer'])
-        self.assertNotIn('model', agents['explorer'])
+        # A model with no variant expects no variant, so an inherited variant is a mismatch, not silently accepted.
+        self.assertEqual(expected['fixer']['model'], 'openai/gpt-5-mini')
+        self.assertIsNone(expected['fixer']['variant'])
+        self.assertNotIn('model', expected['explorer'])
 
-    def test_builtins_that_compete_with_the_roles_are_disabled(self):
-        agents = expected_for()
-        for name in ('build', 'general', 'explore', 'plan'):
-            self.assertEqual(agents[name], {'disable': True})
-
-    def test_orchestrator_may_delegate_only_to_the_four_roles(self):
-        perm = expected_for()['orchestrator']['permission']
-        self.assertEqual(perm['subagent'], {'*': 'deny', 'fixer': 'allow', 'oracle': 'allow',
-                                            'designer': 'allow', 'explorer': 'allow'})
-
-    def test_subagents_cannot_spawn_subagents(self):
-        agents = expected_for()
+    def test_each_role_has_its_oms_mode(self):
+        expected = expected_for()
+        self.assertEqual(expected['orchestrator']['mode'], 'primary')
         for role in ('fixer', 'oracle', 'designer', 'explorer'):
-            self.assertEqual(agents[role]['permission']['subagent'], 'deny', role)
-            self.assertEqual(agents[role]['mode'], 'subagent', role)
+            self.assertEqual(expected[role]['mode'], 'subagent', role)
 
-    def test_oracle_and_explorer_are_read_only(self):
-        agents = expected_for()
-        for role in ('oracle', 'explorer'):
-            for tool in ('edit', 'write', 'patch'):
-                self.assertEqual(agents[role]['permission'][tool], 'deny', f'{role}.{tool}')
+    def test_the_controller_has_no_role_prompt_or_permission_definitions(self):
+        # Issue #346: OMO owns the prompts and permissions. The module keeps only the append texts, never a prompt table.
+        self.assertFalse(hasattr(ar, 'PROMPTS'))
+        self.assertFalse(hasattr(ar, 'PERMISSIONS'))
+        self.assertFalse(hasattr(ar, 'derived_agents'))
 
-    def test_every_role_prompt_points_at_the_repository_agents_file(self):
-        for role in na.ROLES:
-            self.assertIn('AGENTS.md', na.PROMPTS[role], role)
+    def test_every_append_text_points_at_the_repository_agents_file(self):
+        for role in ar.ROLES:
+            self.assertIn('AGENTS.md', ar.APPEND_PROMPTS[role], role)
 
-    def test_every_role_prompt_states_that_a_background_shell_timeout_is_ignored(self):
-        # Issue #314: the controller plugin drops a background `timeout`; every role's prompt says so (AGENTS_RULE).
-        for role in na.ROLES:
-            self.assertIn('`timeout` on a `background: true` shell command is ignored', na.PROMPTS[role], role)
+    def test_the_shared_host_rule_is_stated_once_in_the_orchestrator_append_and_passed_on(self):
+        # Correction C: the orchestrator appends it once and tells it to pass it on; the work prompt does not repeat it.
+        self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS['orchestrator'])
+        self.assertIn('include the shared-host rule explicitly in every subagent assignment'.lower(),
+                      ar.APPEND_PROMPTS['orchestrator'].lower())
+        # Shell-capable roles carry the shared-host rule in their own append (oracle keeps shell, issue #346 item 2).
+        for role in ('fixer', 'designer', 'oracle'):
+            self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS[role], role)
+        self.assertNotIn('mktemp', ar.APPEND_PROMPTS['explorer'])
 
-    def test_invalid_stored_values_are_refused_when_derived(self):
+    def test_the_checkout_restriction_reaches_every_writing_role_and_the_work_prompt(self):
+        # Issue #346: fixer and designer write files, so they carry the checkout rule in their own append.
+        for role in ('fixer', 'designer'):
+            self.assertIn(ar.CHECKOUT_RULE, ar.APPEND_PROMPTS[role], role)
+        self.assertNotIn('worktree', ar.APPEND_PROMPTS['explorer'].lower())
+
+    def test_test_diagnostics_reach_every_role_that_runs_checks_and_only_adds_what_omo_does_not_state(self):
+        # Issue #346: the roles that run checks (fixer, designer, and the orchestrator that delegates them) carry
+        # the controller's diagnostics; the wording is the gap OMO's prompts do not state.
+        for role in ('orchestrator', 'fixer', 'designer', 'oracle'):
+            self.assertIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS[role], role)
+        for phrase in ('real exit status', 'sensitive output local', 'partial output', 'minor and pre-existing',
+                       'proportional'):
+            self.assertIn(phrase, ar.TEST_DIAGNOSTICS, phrase)
+        # Only the orchestrator delegates, so only its append states the delegated validation scope and results.
+        self.assertIn('When you delegate validation, state its scope and the results already available',
+                      ar.APPEND_PROMPTS['orchestrator'])
+        self.assertNotIn('delegate validation', ar.TEST_DIAGNOSTICS)
+        self.assertNotIn('delegate validation', ar.APPEND_PROMPTS['fixer'])
+        # Oracle keeps shell (issue #346 item 2), so it carries the diagnostics; explorer has no shell and no checks.
+        self.assertIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS['oracle'])
+        self.assertNotIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS['explorer'])
+
+    def test_only_roles_with_a_shell_tool_are_told_about_the_background_timeout(self):
+        # Issue #314: the controller plugin drops a background `timeout`. Shell-capable roles (oracle keeps shell as
+        # v2.0.1 had it, issue #346) are told the rule; explorer has no shell.
+        for role in ('orchestrator', 'fixer', 'designer', 'oracle'):
+            self.assertIn(ar.SHELL_RULE, ar.APPEND_PROMPTS[role], role)
+        self.assertNotIn(ar.SHELL_RULE, ar.APPEND_PROMPTS['explorer'])
+        self.assertNotIn('shell', ar.APPEND_PROMPTS['explorer'].lower().replace('shell tool', ''))
+
+    def test_the_oracle_append_carries_the_outcome_contract_verbatim_and_the_orchestrator_does_not_repeat_it(self):
+        # Issue #344/#346: the orchestrator's contract reaches it once, in the work prompt (its final-review brief).
+        self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['oracle'])
+        self.assertNotIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['orchestrator'])
+
+    def test_invalid_stored_values_are_refused(self):
         with self.assertRaises(ValueError):
             expected_for({'fixer': {'model': 'no-slash', 'variant': None}})
         with self.assertRaises(ValueError):
             expected_for({'fixer': {'model': 'a/b', 'variant': 'bad variant'}})
 
 
+class NormalisedDefaultTests(unittest.TestCase):
+    """One normaliser for every consumer, so a padded or blank default means what the runtime means."""
+
+    def test_padded_and_blank_defaults_normalise_as_the_runtime_reads_them(self):
+        self.assertEqual(ar.normalise_default_model(' example-provider/default '), 'example-provider/default')
+        self.assertIsNone(ar.normalise_default_model('  '))
+        self.assertIsNone(ar.normalise_default_model(''))
+        self.assertIsNone(ar.normalise_default_model(None))
+        self.assertIsNone(ar.normalise_default_model(3))
+
+    def test_a_padded_default_is_the_split_default_for_every_unset_role(self):
+        want = ar.expected_roles({}, ar.normalise_default_model(' example-provider/default#high '))['fixer']
+        self.assertEqual((want['model'], want['variant']), ('example-provider/default', 'high'))
+
+    def test_a_blank_default_leaves_every_role_unassigned(self):
+        self.assertEqual(ar.unassigned_roles({}, {'model': '   '}), list(ar.ROLES))
+
+    def test_a_split_refusal_never_echoes_the_operator_value(self):
+        secret = 'no-slash-SECRET-VALUE'
+        with self.assertRaises(ValueError) as ctx:
+            ar.split_default_model(secret)
+        self.assertNotIn('SECRET', str(ctx.exception))
+        self.assertIn('not provider/model[#variant]', str(ctx.exception))
+
+
+class GuardDefaultTests(unittest.TestCase):
+    """The guard's verifier reads the same normalised default as the runtime, so a padded or blank
+    managed default does not refuse a guarded run that the runtime would start."""
+
+    def setUp(self):
+        # guard_api binds the temporary AUTONOMY_PROJECT_ROOT when it is imported. Drop the guard modules before and
+        # after each test (as wrapper_loader does) so none stays in sys.modules bound to a deleted directory.
+        wrapper_loader._drop_guard_modules()
+        self.addCleanup(wrapper_loader._drop_guard_modules)
+
+    def _run_guard(self, managed_model):
+        import os
+        from unittest import mock
+        import managed_runtime
+        # guard_api reads AUTONOMY_PROJECT_ROOT when it is first imported. A temporary root stands in for it.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'guard-test'}):
+            import guard_admission
+            return self._guard_with(guard_admission, managed_runtime, managed_model)
+
+    def _guard_with(self, guard_admission, managed_runtime, managed_model):
+        from unittest import mock
+        rows = {}
+        seen = {}
+        real_expected = ar.expected_roles
+
+        def capture(role_models, default_model=None):
+            seen['default'] = default_model
+            return real_expected(role_models, default_model)
+
+        def fake_verify(read, query, expected):
+            seen['expected'] = expected
+            return []
+
+        with mock.patch.object(guard_admission.guard_api, 'DB_PATH', '/nonexistent/controller.db'), \
+                mock.patch.object(guard_admission.guard_api, 'ROOT', Path('/nonexistent')), \
+                mock.patch.object(guard_admission.storage, 'read_role_models_checked', return_value=rows), \
+                mock.patch.object(managed_runtime, 'read_managed_config',
+                                  return_value=(None, {'model': managed_model})), \
+                mock.patch.object(ar, 'expected_roles', side_effect=capture), \
+                mock.patch.object(ar, 'verify_agents', side_effect=fake_verify):
+            guard_admission.verify_native_agents()
+        return seen
+
+    def test_a_padded_managed_default_passes_the_guard_with_the_split_default(self):
+        seen = self._run_guard(' example-provider/default#high ')
+        self.assertEqual(seen['default'], 'example-provider/default#high')
+        self.assertEqual((seen['expected']['fixer']['model'], seen['expected']['fixer']['variant']),
+                         ('example-provider/default', 'high'))
+
+    def test_a_blank_managed_default_is_no_default_and_refuses_as_unassigned_like_the_runtime(self):
+        import os
+        from unittest import mock
+        import managed_runtime
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'guard-test'}):
+            import guard_admission
+            with self.assertRaises(guard_admission.RoleUnassigned):
+                self._guard_with(guard_admission, managed_runtime, '   ')
+
+
+class UnassignedRolesTests(unittest.TestCase):
+    def test_a_managed_default_model_leaves_no_role_unassigned(self):
+        self.assertEqual(ar.unassigned_roles({}, {'model': 'example-provider/default'}), [])
+
+    def test_no_default_and_no_rows_leaves_every_role_unassigned(self):
+        self.assertEqual(ar.unassigned_roles({}, {}), list(ar.ROLES))
+        self.assertEqual(ar.unassigned_roles({}, {'model': '  '}), list(ar.ROLES))
+        self.assertEqual(ar.unassigned_roles({}, {'model': 3}), list(ar.ROLES))
+
+    def test_only_roles_with_a_model_row_are_assigned(self):
+        rows = {'orchestrator': {'model': 'a/b'}, 'fixer': {'model': None}}
+        self.assertEqual(ar.unassigned_roles(rows, {}), [r for r in ar.ROLES if r != 'orchestrator'])
+
+
 class VerifierTests(unittest.TestCase):
     def setUp(self):
         self.expected = expected_for({'oracle': {'model': 'fixture/fixture-alt', 'variant': 'high'}})
-        self.live = {role: payload_of(self.expected, role) for role in na.ROLES}
+        self.live = {role: payload_of(self.expected, role) for role in ar.ROLES}
         self.sleeps = []
 
     def verify(self, read):
@@ -88,14 +247,12 @@ class VerifierTests(unittest.TestCase):
             self.sleeps.append(seconds)
             now[0] += seconds
 
-        return na.verify_agents(read, LOCATION, self.expected, sleep=sleep, clock=lambda: now[0])
+        return ar.verify_agents(read, LOCATION, self.expected, sleep=sleep, clock=lambda: now[0])
 
     def reader(self, live, calls=None):
         def read(path):
             if calls is not None:
                 calls.append(path)
-            if path == f'/api/agent{LOCATION}':
-                return []
             role = path.split('/')[3].split('?')[0]
             return live.get(role)
         return read
@@ -104,12 +261,12 @@ class VerifierTests(unittest.TestCase):
         calls = []
         self.assertEqual(self.verify(self.reader(self.live, calls)), [])
         self.assertEqual(self.sleeps, [], 'a matching server is never polled')
-        self.assertEqual(len(calls), len(na.ROLES))
+        self.assertEqual(len(calls), len(ar.ROLES))
         self.assertTrue(all(LOCATION in c for c in calls), 'every read targets the explicit location')
 
     def test_a_cold_404_is_polled_every_half_second_until_it_matches(self):
         calls = []
-        cold = {'fixer': 3}  # three cold answers, then the role loads
+        cold = {'fixer': 3}
 
         def read(path):
             calls.append(path)
@@ -120,7 +277,7 @@ class VerifierTests(unittest.TestCase):
             return self.live.get(role)
 
         self.assertEqual(self.verify(read), [])
-        self.assertEqual(self.sleeps, [na.READY_POLL_SECONDS] * 3)
+        self.assertEqual(self.sleeps, [ar.READY_POLL_SECONDS] * 3)
         self.assertEqual(sum(1 for c in calls if c.startswith('/api/agent/fixer')), 4)
 
     def test_a_cold_404_that_never_loads_fails_closed_at_the_ten_second_deadline(self):
@@ -129,8 +286,8 @@ class VerifierTests(unittest.TestCase):
         calls = []
         problems = self.verify(self.reader(live, calls))
         self.assertEqual(problems, ['explorer: not resolved on the server'])
-        self.assertEqual(na.READY_DEADLINE_SECONDS, 10.0)
-        self.assertLessEqual(sum(self.sleeps), na.READY_DEADLINE_SECONDS, 'never sleeps past the shared deadline')
+        self.assertEqual(ar.READY_DEADLINE_SECONDS, 10.0)
+        self.assertLessEqual(sum(self.sleeps), ar.READY_DEADLINE_SECONDS, 'never sleeps past the shared deadline')
         self.assertGreater(sum(1 for c in calls if c.startswith('/api/agent/explorer')), 2, 'polled, not single-read')
 
     def test_a_present_wrong_value_is_reported_at_once_and_never_polled(self):
@@ -144,19 +301,23 @@ class VerifierTests(unittest.TestCase):
     def test_a_wrong_model_is_reported(self):
         live = copy.deepcopy(self.live)
         live['oracle']['model']['id'] = 'other'
-        problems = self.verify(self.reader(live))
-        self.assertIn('oracle: model fixture/other != fixture/fixture-alt', problems)
+        self.assertIn('oracle: model fixture/other != fixture/fixture-alt', self.verify(self.reader(live)))
 
-    def test_a_wrong_mode_or_prompt_is_reported(self):
+    def test_a_role_resolved_from_another_plugin_without_the_append_is_reported(self):
+        # The controller's append text is the proof that OMO loaded this role with the controller's rules.
+        live = copy.deepcopy(self.live)
+        live['designer']['system'] = 'something else'
+        self.assertEqual(self.verify(self.reader(live)),
+                         ['designer: the controller append text is not in the effective system prompt'])
+
+    def test_a_wrong_mode_is_reported(self):
         live = copy.deepcopy(self.live)
         live['orchestrator']['mode'] = 'subagent'
-        live['designer']['system'] = 'something else'
         problems = self.verify(self.reader(live))
         self.assertTrue(any(p.startswith('orchestrator: mode') for p in problems), problems)
-        self.assertIn('designer: system prompt differs from the derived definition', problems)
 
     def test_role_mismatches_are_empty_for_a_matching_payload(self):
-        self.assertEqual(na.role_mismatches('oracle', self.live['oracle'], self.expected['oracle']), [])
+        self.assertEqual(ar.role_mismatches('oracle', self.live['oracle'], self.expected['oracle']), [])
 
 
 if __name__ == '__main__':
