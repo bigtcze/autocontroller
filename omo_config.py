@@ -110,8 +110,9 @@ def _valid_skills(value: Any) -> bool:
 def _valid_mcps(value: Any) -> bool:
     # OMO list syntax: server names and `*`, with `!name` to remove one. A name may be OMO's `context7` or `gh_grep`:
     # `disabled_mcps` keeps OMO's remote servers off, and an operator's own server with that name is assignable.
-    # A deny that would remove the controller's own search is refused (see _removes_controller_mcp): OMO's parseList
-    # takes the deny over the allow, so `!ast_grep` or `!*` would drop the search that every subagent must keep.
+    # A deny of the controller's own server is refused (see _removes_controller_mcp). The search itself does not depend
+    # on `mcps` (the `ast_grep_*` permission is allowed for every role), but a deny of `ast_grep` or `*` in `mcps` takes
+    # the server away from the role's OMO list, which the controller does not allow an operator to do silently.
     # An empty list is refused (EMPTY_REFUSED): the one value that says "no MCP server beyond the controller's search" is
     # `["ast_grep"]`, and an empty field in the editor reads as OMO's default (inherit) instead.
     return _is_string_list(value) and len(value) > 0 and not _removes_controller_mcp(value)
@@ -120,8 +121,10 @@ def _valid_mcps(value: Any) -> bool:
 def _removes_controller_mcp(items: list[str]) -> bool:
     """True when an OMO `mcps` list would deny a controller server (CONTROLLER_MCPS): `!<name>` or `!*` for it.
 
-    OMO's parseList (dist/server/chunks, `matchesListFilter`) returns nothing for a name that is in `deny`, and for every
-    name when `*` is denied, so any such entry removes the controller's search from the role.
+    OMO's parseList (dist/chunks/plugin-xe6pg6gw.js, `matchesListFilter`) drops a denied name, and every name when `*` is
+    denied. That removes the server from the role's OMO `mcps` list. It does not remove the controller's search: the
+    `ast_grep_*` permission is in every role's map, and OMO writes its `<server>_*` rule only for a key that is absent
+    (fillMcpPermissionKeys). The refusal stays because an operator's deny of the controller's own server is never silent.
     """
     denied = {item[1:] for item in items if item.startswith('!')}
     return '*' in denied or any(name in denied for name in CONTROLLER_MCPS)

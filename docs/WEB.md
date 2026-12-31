@@ -304,7 +304,7 @@ per-role temperature, skills and MCP servers, and those globals. The editor neve
   The server checks every value again.
 - A name in `mcps` that is not a configured server is shown as a warning on its role. An empty MCP field inherits OMO's
   default for the role, and clearing a saved field restores that inheritance. A list of `!ast_grep` (or `!*`) is
-  refused, because it would remove the controller's search.
+  refused: the controller's search does not depend on `mcps`, but a deny of the controller's own server is never silent.
 
 Writes take the same gates as a role write: a version transition pending (`409 busy`), a held `lifecycle.lock` or the
 onboarding lock (`409 busy`), and an atomic private (0600) write, so concurrent saves never leave a partial file.

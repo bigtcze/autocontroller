@@ -2087,6 +2087,11 @@ class OperatorMcpAssignmentTests(_Base):
         results = self._execute_results(requests)
         self.assertEqual(len(results), 1)
         self.assertIn("Unknown tool 'exa.echo_fixture'", results[0], 'exa is not granted to an inheriting role')
+        # Issue #352: the explorer has no `mcps` override, so the controller search must come from the `ast_grep_*`
+        # permission alone. It is offered in the explorer's own first request.
+        self.assertTrue(requests, 'the explorer ran')
+        offered = {t['function']['name'] for t in requests[0]['body'].get('tools', [])}
+        self.assertIn('ast_grep_search', offered, 'an inheriting subagent is offered the controller search')
 
     def test_clearing_an_assignment_removes_the_server_from_the_role_after_a_restart(self):
         # Issue #352: the fixer's `exa` assignment is cleared (the operator saves a blank field). After the runtime
