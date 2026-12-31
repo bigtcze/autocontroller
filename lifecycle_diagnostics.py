@@ -214,7 +214,8 @@ def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocke
     if retry_wait:
         return f'no action: task retry waits until {retry_wait["until"]}'
     if backoff_wait:
-        return f'no action: worker backs off until {backoff_wait["until"]}'
+        held = f'; parked {"; ".join(parked)}' if parked else ''
+        return f'no action: worker backs off until {backoff_wait["until"]}{held}'
     if quota_blocked and task and task.get('phase') in lifecycle_projects.RECOVERY_STATUS_PHASES:
         return 'no action: waiting for the shared AI availability check'
     if recovery:
@@ -328,7 +329,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
         progress['newest_notice'] = {'message': scrub(str(newest.get('message', '')))[:lifecycle_projects.STATUS_REASON_LIMIT],
                                      **lifecycle_projects._age(newest.get('at'), now)}
     problems = []
-    if disabled and (task is not None or marker is not None):
+    if disabled and (task is not None or marker is not None or parked):
         problems.append('project disabled with unfinished work')
     if marker is not None and execution['guard'] == 'not running':
         problems.append('pending marker without a live guard process')

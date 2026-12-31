@@ -22,6 +22,11 @@ def clear_agent_completion(checkpoint: dict):
     checkpoint.pop("agent_completed_phase", None)
 
 
+def holds_red_main(checkpoint: dict) -> bool:
+    """Main CI failed and this task owns its repair: before the repair PR (phase repair) and after it (repairing)."""
+    return bool(checkpoint.get("repairing")) or checkpoint.get("phase") == "repair"
+
+
 class Tasks:
     """Changes of the owned task: start, defer, restore, migrate and complete."""
     LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
@@ -35,7 +40,7 @@ class Tasks:
     def hand_off_checkout(self, key: str, checkpoint: dict, *, label: str = "deferred", pr_head: str = "") -> bool:
         """True when the owned task's checkout may be released for a parked hand-off (issue #185, issue #349).
 
-        Never for a repairing task, a dirty, detached or unpushed checkout, or a marker that is not settled. A settled
+        Never while the task holds a red-main repair, for a dirty, detached or unpushed checkout, or a marker that is not settled. A settled
         marker must release first. The checkout is cleaned up only when every check passes. ``label`` names the
         hand-off in the notice when the cleanup fails. ``pr_head`` is the task's PR head SHA when one exists: after a
         squash merge the remote branch is deleted, so the upstream is gone; a checkout whose HEAD is exactly that
@@ -44,7 +49,7 @@ class Tasks:
         branch, dirty = self.checkout.checkout_state()
         head = self.checkout.checkout_head() if pr_head else None
         pushed = bool(pr_head) and head == pr_head
-        safe = (not checkpoint.get("repairing") and not dirty and bool(branch)
+        safe = (not holds_red_main(checkpoint) and not dirty and bool(branch)
                 and (pushed or not self.checkout.unpushed_work())
                 and not (self.state.has_marker() and not self.execution.settled_pending()))
         if safe and self.execution.settled_pending():

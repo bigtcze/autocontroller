@@ -186,7 +186,8 @@ Plain `update` and `apply` do not drain (#338). They stop the controller at once
 
 - deletes that project's entry from `config.json`;
 - restarts the service, or disables it when no project remains;
-- refuses while that project has an unfinished cycle, unless `--force` is given.
+- refuses while that project has an unfinished cycle or a parked task (issue #349), unless `--force` is given.
+  With `--delete-local-data`, `--force` drops a parked task, but still refuses an owned task or an unreleased execution.
 
 The checkout, GitHub state and memory are kept. Memory is never deleted by `remove`.
 

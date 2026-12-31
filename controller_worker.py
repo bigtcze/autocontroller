@@ -190,10 +190,12 @@ class ProjectWorker:
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         """One pass of the owned task, then the stall watch (issue #349) when the same task is still owned.
 
-        The watch also assesses a pass that raised ControllerError; the exception still propagates. An active agent
-        never reaches this method (one_iteration routes it to its deadline).
+        The watch also assesses a pass that raised ControllerError. The exception propagates unless the watch parked
+        the task: a worker backoff would then hold the other work the park freed. An active agent never reaches this
+        method (one_iteration routes it to its deadline).
         """
         self._paused = False
+        assessing = bool(self.state.load_checkpoint().get("ci_assessing"))
         try:
             self._advance(kind, number, url, item, observed=observed)
         except STALL_EXEMPT_ERRORS:
@@ -201,8 +203,11 @@ class ProjectWorker:
         except controller_base.ControllerError as exc:
             # A pass that raises every poll is never assessed otherwise: assess it, then re-raise the
             # original unchanged. A watch failure is logged and never masks the pass's own error.
-            self._watch_after_error(kind, number, exc)
-            raise
+            if not self._watch_after_error(kind, number, exc):
+                raise
+            self.state.notice(f"stall-parked-error:{kind}:{number}",
+                              f"{kind}:{number} parked after a raising pass: {str(exc)[:200]}", warning=True)
+            return
         if self._paused or self.state.stop.is_set():
             if self._paused:
                 self.progress.restart_window()  # an intentional pause is not a stall: the window restarts on resume
@@ -210,21 +215,24 @@ class ProjectWorker:
         checkpoint = self.state.load_checkpoint()
         if not checkpoint or (checkpoint.get("kind"), checkpoint.get("number")) != (kind, number):
             return
+        if checkpoint.get("ci_assessing") and not assessing:
+            return  # this pass only routed a CI-wait assessment: assess after the pass that runs it
         self.progress.watch(kind, number, checkpoint, self._last_pr)
 
-    def _watch_after_error(self, kind: str, number: int, exc: Exception) -> None:
-        """Assess the owned task after a raising pass; the blocker names the last error. Never raises."""
+    def _watch_after_error(self, kind: str, number: int, exc: Exception) -> bool:
+        """Assess the owned task after a raising pass; the blocker names the last error. True when parked. Never raises."""
         try:
             checkpoint = self.state.load_checkpoint()
             if checkpoint and (checkpoint.get("kind"), checkpoint.get("number")) == (kind, number):
                 self.progress.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
                 try:
-                    self.progress.watch(kind, number, checkpoint, self._last_pr)
+                    return self.progress.watch(kind, number, checkpoint, self._last_pr)
                 finally:
                     self.progress.last_error = ""  # one-shot: a later normal pass never names this error
         except Exception as watch_exc:  # the original error is what propagates; the watch failure is only logged
             self.state.notice(f"stall-watch-error:{kind}:{number}", f"stall watch failed after a pass error: {watch_exc}",
                               warning=True)
+        return False
 
     def _advance(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self._last_pr = None

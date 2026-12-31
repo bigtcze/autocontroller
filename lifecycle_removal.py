@@ -268,7 +268,8 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
         busy = in_flight(target / 'state', name)
         if busy and not force:
             raise lifecycle_base.LifecycleError(f'{repo} has an in-flight cycle ({", ".join(busy)}); let it finish or use --force')
-        if busy and delete_local_data:
+        # A parked task holds no execution and no checkout work (check_deletable still guards that), so --force may drop it.
+        if busy and delete_local_data and busy != ['parked task']:
             # Deleting state/projects/<name> would destroy the cycle files that --force keeps.
             raise lifecycle_base.LifecycleError('--delete-local-data cannot run while a cycle is in flight')
         directory = entry.get('directory')
@@ -288,7 +289,8 @@ def remove(target: Path, repo_arg: str, *, environ, yes: bool = False, force: bo
         try:
             # --force keeps a cycle's files, but never lets --delete-local-data remove the checkout under one:
             # the post-drain re-check therefore runs whenever local data would be deleted, even with --force.
-            if (not force or delete_local_data) and in_flight(target / 'state', name):
+            left = in_flight(target / 'state', name) if not force or delete_local_data else []
+            if left and not (force and left == ['parked task']):
                 raise lifecycle_base.LifecycleError(f'{repo} started an in-flight cycle while draining; nothing was changed')
             if delete_local_data:
                 check_deletable(directory, repo, root)
