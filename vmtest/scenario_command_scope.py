@@ -48,9 +48,9 @@ OWN_OOM_LINE = "killed by the kernel OOM killer at its own memory limit"
 SHARED_OOM_LINE = "killed by the kernel OOM killer under memory pressure from a parent slice or the host"
 HOLD_SECONDS = 6  # the held command's lifetime; the step waits for it to end
 AGGREGATE_HOLD_SECONDS = 4
-# Job-budget worst case for this step (seconds at scale 1), read by tests/test_vm_harness.py. The step stops at the first
-# failing call, so each blocking call counts once at its own timeout: the route calls and the wrapper calls, the held
-# and group polls, the restart, the fixed sleeps and the journal read.
+# Job-budget worst case for this step (seconds at scale 1), read by tests/test_vm_harness.py. As in the other scenario
+# steps, it counts the bounded waits (route and wrapper calls, polls, restart, fixed sleeps, journal read), each once at
+# its own timeout, and not the short SSH probes between them.
 _CALL_TIMEOUT = 60  # each route and wrapper call runs for seconds
 _RESTART_TIMEOUT = 120
 _GROUP_TRIES = 60  # 0.5 s apart

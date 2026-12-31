@@ -8,6 +8,8 @@ import hashlib
 import io
 import json
 import os
+import pty
+import select
 import shutil
 import signal
 import stat
@@ -1599,40 +1601,54 @@ class CommandScopeTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     def _hangup_outcome(self, env, tag):
-        """Start an interactive shell with a foreground and a background job, SIGHUP its group, and report what is left:
-        the return code, whether the foreground echo ran, and whether each job is still alive afterwards."""
+        """Start a login shell on a real pty, as the OpenCode PTY does (`-l`), with a foreground and a background job,
+        close the terminal, and report what is left: the shell's status, whether the line after the foreground job ran,
+        and which jobs are still alive."""
         bg_pid = self.base / f'{tag}-bg.pid'
         fg_pid = self.base / f'{tag}-fg.pid'
-        script = f'sleep 300 & echo $! > {bg_pid}; echo $$ > {fg_pid}; sleep 300; echo after-fg\n'
-        proc = subprocess.Popen([str(SHELL)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, env=env, start_new_session=True)
+        after = self.base / f'{tag}-after'
+        script = (f"sleep 300 & echo $! > {bg_pid}\n"
+                  f"sh -c 'echo $$ > {fg_pid}; exec sleep 300'; echo ran > {after}\n")
+        shell, master = pty.fork()
+        if shell == 0:
+            try:
+                os.execve(str(SHELL), [str(SHELL), '-l'], env)
+            finally:
+                os._exit(127)
+        status = None
         try:
-            proc.stdin.write(script)
-            proc.stdin.flush()
+            os.write(master, script.encode())
             deadline = time.monotonic() + 20
-            while not (bg_pid.exists() and fg_pid.exists()) and time.monotonic() < deadline:
+            while not all(p.exists() and p.read_text().strip() for p in (bg_pid, fg_pid)):
+                self.assertLess(time.monotonic(), deadline, f'{tag}: the interactive shell did not start its jobs')
+                if select.select([master], [], [], 0.05)[0]:
+                    os.read(master, 4096)
+            os.close(master)
+            master = None
+            while time.monotonic() < deadline:
+                done, code = os.waitpid(shell, os.WNOHANG)
+                if done:
+                    status = os.waitstatus_to_exitcode(code)
+                    break
                 time.sleep(0.05)
-            self.assertTrue(bg_pid.exists() and fg_pid.exists(), f'{tag}: the interactive shell did not start its jobs')
-            os.killpg(proc.pid, signal.SIGHUP)
-            out, _ = proc.communicate(timeout=20)
             alive = []
-            for path in (bg_pid, fg_pid):
+            for name, path in (('background', bg_pid), ('foreground', fg_pid)):
                 pid = int(path.read_text().strip())
-                gone = False
                 for _ in range(100):
                     try:
                         os.kill(pid, 0)
                     except ProcessLookupError:
-                        gone = True
                         break
                     time.sleep(0.05)
-                if not gone:
-                    alive.append(path.name)
-            return proc.returncode, 'after-fg' in out, alive
+                else:
+                    alive.append(name)
+            return status, after.exists(), alive
         finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            if master is not None:
+                os.close(master)
+            if status is None:
+                os.kill(shell, signal.SIGKILL)
+                os.waitpid(shell, 0)
             for path in (bg_pid, fg_pid):
                 if path.exists():
                     try:
@@ -1641,16 +1657,16 @@ class CommandScopeTests(unittest.TestCase):
                         pass
 
     def test_a_hangup_to_an_interactive_shell_ends_its_jobs_exactly_as_unscoped(self):
-        # PTY hangup: the foreground job and the background job must end after SIGHUP to the shell's group, with the
-        # same return code and the same survivors (none) as an unscoped bash. The scope has no supervisor in this path.
+        # Closing the PTY must end the foreground and background jobs, with the same shell status and the same
+        # survivors (none) as an unscoped shell. The scope has no supervisor in this path.
         if not os.path.isdir('/sys/fs/cgroup'):
             self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
         self._write_accounting('oom 0\noom_kill 0\n', 'oom 0\noom_kill 0\n')
         scoped = self._hangup_outcome(self._supervised_env(), 'scoped')
         unscoped = self._hangup_outcome(self._env(owner=None), 'unscoped')
         self.assertEqual(scoped, unscoped)
-        self.assertEqual(scoped[2], [], 'a job survived the hangup')
-        self.assertFalse(scoped[1], 'the foreground echo ran after the hangup')
+        self.assertIsNotNone(scoped[0], 'the shell did not exit on hangup')
+        self.assertEqual(scoped[1:], (False, []), 'the hangup left a job running or let the command line continue')
 
     def test_the_owner_variable_is_removed_before_systemd_run_so_the_command_cannot_inherit_it(self):
         self._run('echo ran')
