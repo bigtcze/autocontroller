@@ -30,7 +30,9 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   hand-off (every phase), otherwise it keeps ownership and names the blocker (issue #349). Paid work (code, repair) keeps
   ownership on a long retry; deterministic waits (ci, merge, postmerge) keep polling. Healthy long waits (an unfinished run
   for the exact merged commit, a legitimate CI wait) are never interrupted for elapsed time, and intentional pauses
-  (quota, unassigned roles, unavailable standard, deferral) restart the window without counting a stall.
+  (quota, unassigned roles, unavailable standard for phases that need an agent; deferral for all) restart the window
+  without counting a stall. A block is never terminal: each due retry runs one more pass before the next assessment. A
+  merge held by branch protection is named as such and retried within an hour.
 - **Release policy** (`release_policy.py`): stable SemVer, feature-release approval
   bound to tag+SHA from the controller's account, technical maintenance cadence after
   verified Renovate updates, native tag-triggered publication verification. One

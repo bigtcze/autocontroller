@@ -200,7 +200,7 @@ class TaskReads(Reads):
         return (row[1], int(row[2]), row[3])
 
     def parked_subjects(self, project: str) -> set[tuple[str, int]]:
-        """(kind, number) of the unfinished imported parked tasks (owned=0) of ``project``."""
+        """(kind, number) of the unfinished parked tasks (owned=0, imported or stall-parked) of ``project``."""
         rows = self._conn().execute(
             "SELECT t.kind, t.number FROM tasks t JOIN projects p ON p.id = t.project_id "
             "WHERE p.name = ? AND p.removed_at IS NULL AND t.owned = 0 AND t.finished_at IS NULL", (project,)).fetchall()

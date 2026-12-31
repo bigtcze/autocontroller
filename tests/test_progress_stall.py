@@ -9,6 +9,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import controller_base
@@ -257,23 +258,18 @@ class IneffectiveRecoveryTests(StallCase):
         self.assertEqual(self.w.state.load_checkpoint(), {}, 'the owned slot is released to the parked task')
         self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2], 'a stall hand-off, not a legacy one')
 
-    def test_a_restored_blocked_task_parks_again_without_a_paid_pass(self):
-        """A blocked task restored unchanged is re-assessed before any agent pass: it parks again, no paid run."""
-        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
+    def test_a_restored_task_that_stays_blocked_parks_again_with_a_longer_retry(self):
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'), \
+                patch.object(self.w.gates, 'ci_wait_due', return_value=False):
             self.stage('ci')
-            self.cycle()
-            for _ in range(controller_progress.MAX_STALLED_WINDOWS):
-                self.wait_out()
+            for _ in range(controller_progress.MAX_STALLED_WINDOWS + 1):
                 self.cycle()
-            self.assertEqual(self.agent_calls, 0, 'a pending CI wait runs no agent: nothing paid so far')
-            self.wait_out()  # the retry backoff is due and the window has expired
+                self.wait_out()
+            first = self.w.state.retry_map()['issue:11']['failures']
             self.assertIsNotNone(self.w.tasks.restore_parked(), 'a due stall hand-off restores')
-            self.assertTrue(self.w.progress.expired_blocked())
-            calls_before = self.agent_calls
             self.cycle()
-        self.assertEqual(self.agent_calls, calls_before, 'the restored unchanged task is watched before any paid pass')
-        self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2],
-                             'it parks again without a paid run')
+        self.assertEqual(self.w.state.load_checkpoint(), {}, 'it parks again after one unchanged pass')
+        self.assertGreater(self.w.state.retry_map()['issue:11']['failures'], first)
 
 
 class ProgressResetsAssessmentTests(StallCase):
@@ -305,15 +301,37 @@ class ProgressResetsAssessmentTests(StallCase):
 
 class LegitimateWorkTests(StallCase):
     def test_a_legitimate_ci_wait_verdict_restarts_the_window_without_a_stall(self):
-        self.stage('ci', ci_wait_findings='2026-12-10T00:00Z legitimate: stability window 2 of 3 days remain')
-        self.cycle()
-        self.wait_out()
-        self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2] or 0, 0,
-                         'a legitimate CI wait restarts the window and never counts a stall')
+        self.stage('ci', ci_wait_findings='2026-12-10T00:00Z legitimate: stability window 2 of 3 days remain',
+                   ci_wait_sha=SHA, ci_wait_since=self.clock.now, ci_assess_after=self.clock.now + WINDOW)
+        with patch.object(controller_github, 'pr_ci_state', return_value='pending'), \
+                patch.object(self.w.gates, 'ci_wait_due', return_value=False):  # no newer assessment is recorded
+            self.cycle()
+            self.wait_out()
+            self.cycle()
+            self.assertEqual(self.stored()[2], 0, 'a legitimate CI wait restarts the window and never counts a stall')
+            self.wait_out(2)  # the old verdict no longer excuses the wait
+            self.cycle()
+        self.assertEqual(self.stored()[2], 1, 'a stale verdict counts a stall')
+
+    def test_a_protection_blocked_merge_is_named_and_retried_soon(self):
+        self.pr['mergeable_state'] = 'blocked'
+
+        def refuse(argv, **kwargs):
+            if argv[:3] == ['gh', 'pr', 'merge']:
+                raise controller_base.ControllerError('protected')
+            return ''
+
+        controller_github.command.side_effect = refuse
+        self.stage('merge', ready_sha=SHA)
+        for _ in range(controller_progress.MAX_STALLED_WINDOWS + 1):
+            self.cycle()
+            self.wait_out()
+        entry = self.w.state.retry_map()['issue:11']
+        self.assertIn('branch protection blocks the merge', entry['reason'])
+        self.assertLessEqual(entry['until'], self.clock.now + WINDOW)
 
     def test_a_running_active_agent_is_never_watched(self):
-        """Finding 7: an active execution is routed by one_iteration to its deadline, never to the stall watch."""
+        """An active execution is routed by one_iteration to its deadline, never to the stall watch."""
         self.stage('code', ready_sha=None)
         self.w.state.save_checkpoint({'kind': 'issue', 'number': 11, 'url': URL, 'phase': 'code', 'pr_number': 21})
         observed = {'state': 'active', 'evidence': {}, 'text': ''}
@@ -387,7 +405,7 @@ class ParkedTurnsTests(StallCase):
                          'completed', 'the unblocked parked ci task completes')
 
     def test_parked_ci_assessment_restores_as_ci_without_a_paid_call(self):
-        """Finding 2: a parked CI-wait assessment restores as ci, without assessment feedback, and runs no paid pass."""
+        """A parked CI-wait assessment restores as ci, without assessment feedback, and runs no paid pass."""
         with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
             self.stage('code', ci_assessing=True, ci_wait_sha=SHA, ci_wait_since=0.0, ci_assess_after=0.0,
                        review_feedback='assessment text')
@@ -497,29 +515,30 @@ class StallRestoreTests(StallCase):
             self.assertEqual(self.w.state.load_checkpoint(), {}, 'the unchanged code task is parked')
             self.assertEqual(self.w.tasks.restore_parked().get('phase'), 'code', 'the due code hand-off restores')
             calls = self.agent_calls
-            self.assertGreater(calls, 0)
             self.cycle()
-        self.assertEqual(self.agent_calls, calls, 'the restored unchanged code task reparks with no paid call')
-        self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2], 'it is parked again')
+            self.assertEqual(self.agent_calls, calls + 1, 'a due retry runs one pass: a block is never terminal')
+            self.assertEqual(self.w.state.load_checkpoint(), {}, 'still unchanged: parked again')
+            self.wait_out()
+            self.w.tasks.restore_parked()
+            self.pr['draft'] = False  # the obstacle clears
+            self.cycle()
+        self.assertEqual(self.w.state.load_checkpoint().get('phase'), 'ci', 'the recovered task proceeds')
 
-    def test_operator_recovery_clears_a_stall_block(self):
-        self.stage('code')
-        with self.w.state.db.write() as tx:
-            tx.save_progress(self.w.state.name, 0.0, '["m"]', controller_progress.MAX_STALLED_WINDOWS)
-        self.assertTrue(self.w.progress.expired_blocked())
-        self.w.requests._resume_same_task('n' * 32, 'resume')
-        self.assertFalse(self.w.progress.expired_blocked(), 'the requested attempt is not swallowed by the old block')
+    def test_a_parked_task_is_not_restored_before_its_retry_is_due(self):
+        self._park_stall_row(12, until=time.time() + WINDOW)  # parked_head reads the real clock
+        self.assertIsNone(self.w.state.db.parked_head(self.w.state.name))
 
 
 class RealGitHandOffTests(StallCase):
-    """Finding 3 with real git: a clean pushed task branch, squash merged, remote branch deleted and pruned."""
+    """Real git: a clean pushed task branch, squash merged, remote branch deleted and pruned."""
 
     def _git(self, *args, cwd):
         return subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
     def test_a_squash_merged_clean_checkout_is_handed_off(self):
-        root = Path(tempfile.mkdtemp(prefix='gitscn-', dir='/tmp/opencode'))
-        self.addCleanup(lambda: subprocess.run(['rm', '-rf', str(root)]))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
         origin, work = root / 'origin.git', root / 'work'
         self._git('init', '-q', '--bare', str(origin), cwd=root)
         self._git('init', '-q', '-b', 'main', str(work), cwd=root)
@@ -560,7 +579,7 @@ class RealGitHandOffTests(StallCase):
 
 class PauseTests(StallCase):
     def test_pause_time_does_not_count_as_stall_time(self):
-        """Finding 10: an intentional quota pause restarts the window on resume; the pause never counts a stall."""
+        """An intentional quota pause restarts the window on resume; the pause never counts a stall."""
         self.stage('ci')
         with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
             self.cycle()
@@ -570,6 +589,17 @@ class PauseTests(StallCase):
                     self.cycle()
             self.assertEqual(self.stored()[2] or 0, 0, 'an intentional pause never counts a stalled window')
             self.assertTrue(self.w.state.load_checkpoint(), 'the paused task keeps its ownership')
+
+
+class QuotaTests(StallCase):
+    def test_a_quota_block_does_not_postpone_an_ai_free_wait(self):
+        self.pr.update(state='closed', merged_at='2026-12-29T22:19:00Z', merge_commit_sha=MERGE)
+        self.stage('postmerge', ready_sha=SHA, merge_commit=MERGE)
+        self.cycle()
+        with patch.object(self.w.state, 'quota_blocked', return_value=True):
+            self.wait_out()
+            self.cycle()
+        self.assertEqual(self.stored()[2], 1, 'postmerge needs no AI, so the missing run is still assessed')
 
 
 class NormalCompletionTests(StallCase):

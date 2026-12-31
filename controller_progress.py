@@ -26,6 +26,7 @@ WINDOW_SECONDS = controller_gates.CI_WAIT_ASSESS_SECONDS
 MAX_STALLED_WINDOWS = 3
 HISTORY_LIMIT = 32
 LOCAL_PHASES = ("code", "repair")  # paid phases: a blocked one waits a long retry; the others keep polling if kept
+AI_FREE_PHASES = ("merge", "postmerge")  # they go on under a quota block or unassigned roles, so those do not pause them
 
 
 def _effective_phase(checkpoint: dict) -> str:
@@ -53,7 +54,7 @@ class Progress:
         self.checkout = checkout
         self.tasks = tasks
         self.execution = execution
-        self.last_error = ""  # the error of the pass that just raised, named in the blocker (finding 6)
+        self.last_error = ""  # the error of the pass that just raised, named in the blocker
 
     def _local(self, checkpoint: dict, pr: dict | None) -> list | None:
         """Unpushed or dirty checkout state for code and repair; None when there is none or it is unreadable."""
@@ -78,6 +79,9 @@ class Progress:
             return bool(sha) and controller_github.main_ci_verdict(
                 self.state.repo, str(sha), self.state.required_workflow) == "pending"
         if phase == "ci":
+            # ci_assess_after is one window after the last assessment; a verdict older than two windows is stale.
+            if self.last_error or time.time() >= float(checkpoint.get("ci_assess_after") or 0) + WINDOW_SECONDS:
+                return False
             last = str(checkpoint.get("ci_wait_findings") or "").rsplit(" | ", 1)[-1]
             parts = last.split(" ", 1)
             return len(parts) == 2 and parts[1].startswith("legitimate:")
@@ -119,12 +123,21 @@ class Progress:
         self._save(now, history, stalls)
         return "blocked" if stalls >= MAX_STALLED_WINDOWS else "stalled"
 
+    @staticmethod
+    def _protected(checkpoint: dict, pr: dict | None) -> bool:
+        """An external gate: GitHub branch protection (a review or rule) holds the merge."""
+        return (checkpoint.get("phase") == "merge" and (pr or {}).get("state") == "open"
+                and controller_github.mergeable_state(pr or {}) == "blocked")
+
     def _blocker(self, checkpoint: dict, pr: dict | None) -> str:
         if checkpoint.get("phase") == "postmerge":
             sha = str(checkpoint.get("merge_commit") or (pr or {}).get("merge_commit_sha") or "")
             return (f"required workflow {self.state.required_workflow} has no push run for merged commit {sha[:12]} "
                     "(missing, not unfinished)")
         head = str(((pr or {}).get("head") or {}).get("sha") or "")
+        if self._protected(checkpoint, pr):
+            return (f"GitHub branch protection blocks the merge of PR #{(pr or {}).get('number')} at head {head[:12]} "
+                    "(a required review or rule is not satisfied)")
         text = f"phase {checkpoint.get('phase')} made no progress on PR #{(pr or {}).get('number')} at head {head[:12]}"
         if self.last_error:
             text += f"; last pass error {self.last_error}"
@@ -137,6 +150,7 @@ class Progress:
             return False
         # The parked checkpoint restores as a plain resume: no agent completion. A CI-wait assessment is parked as the
         # ci phase with its wait state and no assessment feedback, so restore never runs a paid code pass for it.
+        protected = self._protected(checkpoint, pr)
         controller_tasks.clear_agent_completion(checkpoint)
         if _effective_phase(checkpoint) == "ci":
             checkpoint.update(phase="ci", retry_same_task=True)
@@ -145,7 +159,7 @@ class Progress:
         self.state.save_checkpoint(checkpoint)
         failures = min(8, int(self.state.retry_map().get(key, {}).get("failures", 0)) + 1)
         delay = min(int(self.state.global_cfg.get("retry_max_seconds", 14400)),
-                    max(WINDOW_SECONDS, 120 * 2 ** (failures - 1)))
+                    WINDOW_SECONDS if protected else max(WINDOW_SECONDS, 120 * 2 ** (failures - 1)))
         with self.state.db.write() as tx:
             tx.park_task(self.state.name)
             tx.set_retry(self.state.name, kind, number, failures=failures, until=time.time() + delay, reason=reason[:500])
@@ -153,45 +167,43 @@ class Progress:
                           warning=True)
         return True
 
-    def watch(self, kind: str, number: int, checkpoint: dict, pr: dict | None) -> bool:
-        """Assess after a pass. True when the task is blocked and must not run another pass now (parked or held)."""
+    def watch(self, kind: str, number: int, checkpoint: dict, pr: dict | None) -> None:
+        """Assess after a pass and act on a blocked task: park it, or keep ownership and name the blocker.
+
+        A block is never terminal: each due retry runs one more pass before the task is assessed again.
+        """
         if self.state.stop.is_set():
-            return False
+            return
         key = f"{kind}:{number}"
         entry = self.state.retry_map().get(key, {})
-        intentional = (self.state.quota_blocked() or self.state.roles_unassigned_reason()
-                       or self.tasks.standard_unavailable(kind, number)
-                       or (entry.get("deferred") and float(entry.get("until", 0)) > time.time()))
+        agent_paused = _effective_phase(checkpoint) not in AI_FREE_PHASES and (
+            self.state.quota_blocked() or self.state.roles_unassigned_reason()
+            or self.tasks.standard_unavailable(kind, number))
+        intentional = agent_paused or (entry.get("deferred") and float(entry.get("until", 0)) > time.time())
         if intentional:
             self.restart_window()  # an intentional wait is not a stall: the window restarts, the stalled count is kept
-            return False
+            return
         verdict = self.observe(checkpoint, pr)
         if verdict in ("progress", "waiting", "legitimate"):
-            return False
+            return
         reason = self._blocker(checkpoint, pr)
         if verdict == "stalled":
             self.state.notice(f"stalled:{key}", f"{key} stalled: {reason}; reassessing next window", warning=True)
-            return False
+            return
         blocked = f"{reason}, {MAX_STALLED_WINDOWS} stalled windows"
         if not (checkpoint.get("repairing") or self.tasks.is_bootstrap(kind, number)) and self._park(
                 kind, number, key, checkpoint, blocked, pr):
-            return True
-        # A settled marker kept with ownership holds its completed pass: retries never re-run it (finding 3).
+            return
+        # A settled marker kept with ownership holds its completed pass: retries never re-run it.
         hold = self.state.has_marker() and self.execution.settled_pending()
         if _effective_phase(checkpoint) in LOCAL_PHASES:
             # Paid work (code, repair) waits a long retry before its next pass; ownership is kept.
             self.state.retry(key, f"stall blocked: {blocked}", min_seconds=WINDOW_SECONDS, hold_settled=hold)
             self.state.notice(f"blocked:{key}", f"{key} blocked after {MAX_STALLED_WINDOWS} stalled windows: {reason}; "
                               "ownership kept, the next pass waits for the retry", warning=True)
-            return True
+            return
         # A deterministic wait (ci, merge, postmerge) keeps polling: no paid run, and the run may still appear.
         if hold:
             self.state.retry(key, f"stall blocked: {blocked}", min_seconds=WINDOW_SECONDS, hold_settled=True)
         self.state.notice(f"blocked:{key}", f"{key} blocked after {MAX_STALLED_WINDOWS} stalled windows: {reason}; "
                           "ownership kept, polling continues", warning=True)
-        return False
-
-    def expired_blocked(self) -> bool:
-        """True for a blocked task whose window has expired: it is re-assessed before any paid pass."""
-        since, _, stalls = self.state.db.load_progress(self.state.name)
-        return int(stalls or 0) >= MAX_STALLED_WINDOWS and since is not None and time.time() - float(since) >= WINDOW_SECONDS

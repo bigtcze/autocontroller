@@ -100,7 +100,7 @@ def _project(doc: dict, repo: str) -> dict:
 
 
 def in_flight(state: Path, name: str) -> list[str]:
-    """Unfinished work that removal would strand: an owned unfinished task or an unreleased execution.
+    """Unfinished work that removal would strand: an owned or parked unfinished task, or an unreleased execution.
 
     Without controller.db the legacy cycle files are still authoritative (fail-closed guard, nothing is persisted).
     """
@@ -117,6 +117,8 @@ def in_flight(state: Path, name: str) -> list[str]:
         busy = []
         if store.load_checkpoint(name):
             busy.append('unfinished task')
+        if store.parked_subjects(name):
+            busy.append('parked task')
         if store.load_marker(name) is not None:
             busy.append('wrapper execution')
         return busy

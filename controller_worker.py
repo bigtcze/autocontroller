@@ -190,24 +190,16 @@ class ProjectWorker:
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         """One pass of the owned task, then the stall watch (issue #349) when the same task is still owned.
 
-        Exceptions propagate. The watch runs only after a normal return: an active agent never reaches it.
+        The watch also assesses a pass that raised ControllerError; the exception still propagates. An active agent
+        never reaches this method (one_iteration routes it to its deadline).
         """
         self._paused = False
-        checkpoint = self.state.load_checkpoint()
-        if (checkpoint and (checkpoint.get("kind"), checkpoint.get("number")) == (kind, number)
-                and checkpoint.get("phase", "code") in controller_progress.LOCAL_PHASES
-                and not self.state.has_marker() and self.progress.expired_blocked()
-                and not (kind == "issue" and controller_github.issue_state(self.state.repo, number) == "closed")):
-            # Only paid work (code, repair) is re-assessed before its pass. Deterministic phases run their pass first,
-            # so a restored ci or merge task can still complete, and a finished execution (marker) is read first (#349).
-            if self.progress.watch(kind, number, checkpoint, self.gates.related_pr(kind, number, checkpoint)):
-                return
         try:
             self._advance(kind, number, url, item, observed=observed)
         except STALL_EXEMPT_ERRORS:
             raise
         except controller_base.ControllerError as exc:
-            # A pass that raises every poll never reaches the watch otherwise (finding 6): assess it, then re-raise the
+            # A pass that raises every poll is never assessed otherwise: assess it, then re-raise the
             # original unchanged. A watch failure is logged and never masks the pass's own error.
             self._watch_after_error(kind, number, exc)
             raise
@@ -839,7 +831,7 @@ class ProjectWorker:
                 return self.execution.enforce_pending_deadline()
         blocked=self.state.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
-            if checkpoint:
+            if checkpoint and checkpoint.get("phase") not in controller_progress.AI_FREE_PHASES:
                 self.progress.restart_window()  # a quota block is an intentional wait: the stall window restarts (#349)
             if checkpoint and checkpoint.get("phase") in QUOTA_RECONCILED_PHASES:
                 # Reconciled below, through the same retry gate; no agent session can start there.

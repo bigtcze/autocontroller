@@ -155,7 +155,7 @@ class Tasks:
         return cp
 
     def restore_parked(self):
-        """Promote one imported parked task to the owned slot, once the checkout is neutral and nothing else owns it.
+        """Promote one parked task (imported, or stall-parked and due) once the checkout is neutral and nothing owns it.
 
         Mirrors the removed migrate_legacy_blockers gating: no owned checkpoint, no pending marker, neutral checkout.
         The promotion and its ``legacy_restored`` flag are one transaction; the restored task is checked against GitHub
@@ -173,7 +173,7 @@ class Tasks:
             if promoted is None:
                 return None
             promoted.pop("revision", None)  # read-only in the checkpoint dict, rejected by tx.save_checkpoint
-            stall = head is not None and head[2] is not None
+            stall = head[2] is not None
             if not stall:
                 tx.save_checkpoint(self.state.name, {**promoted, "legacy_restored": True})
             else:
