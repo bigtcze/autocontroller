@@ -1425,6 +1425,102 @@ class ShellGuardTests(unittest.TestCase):
         self.assertNotIn('client-secret', result.stdout)
 
 
+class CommandScopeTests(unittest.TestCase):
+    """Issue #362: with an owner, the command is handed to systemd-run as a scope bound to the owner. A fake systemd-run
+    records its argv and the command's owner variable and does not run anything, so the tests do not depend on the
+    host's cgroup. The scope's cgroup checks and the OOM and exit reporting need the real kernel and systemd
+    (see docs/VM_TESTING.md)."""
+
+    OWNER = 'autocontroller-runtime.service'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.log = self.base / 'argv.log'
+        shim = self.base / 'bin'
+        shim.mkdir()
+        fake = shim / 'systemd-run'
+        fake.write_text(
+            '#!/bin/bash\n'
+            'if [[ "$1" == --version ]]; then echo "systemd ${FAKE_SYSTEMD_RUN_VERSION-257} (test)"; exit 0; fi\n'
+            'if [[ -n "${FAKE_SYSTEMD_RUN_FAIL-}" ]]; then echo "Failed to connect to user bus" >&2; exit 1; fi\n'
+            'printf "%s\\0" "$@" > "$FAKE_SYSTEMD_RUN_LOG"\n'
+            'printf "owner=%s\\n" "${AUTOCONTROLLER_COMMAND_OWNER-unset}" >> "$FAKE_SYSTEMD_RUN_LOG.env"\n',
+            encoding='utf-8')
+        fake.chmod(0o755)
+        self.path = f'{shim}:{os.environ.get("PATH", "/usr/bin:/bin")}'
+
+    def _run(self, command, owner=OWNER, extra=None):
+        env = {'PATH': self.path, 'HOME': '/tmp/state/rt-home', 'FAKE_SYSTEMD_RUN_LOG': str(self.log)}
+        if owner is not None:
+            env['AUTOCONTROLLER_COMMAND_OWNER'] = owner
+        env.update(extra or {})
+        return subprocess.run([str(SHELL), '-c', command], env=env, capture_output=True, text=True,
+                              timeout=30, check=False)
+
+    def _argv(self):
+        return self.log.read_bytes().decode().split('\0')[:-1]
+
+    def test_without_an_owner_systemd_run_is_not_called(self):
+        result = self._run('echo plain', owner=None)
+        self.assertEqual((result.returncode, result.stdout), (0, 'plain\n'), result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_with_an_owner_the_command_is_a_scope_bound_to_the_owner_in_the_commands_slice(self):
+        result = self._run('echo ran')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self._argv()
+        self.assertEqual(argv[:3], ['--user', '--scope', '--quiet'])
+        self.assertIn('--collect', argv)
+        self.assertIn('--slice=autocontroller-commands.slice', argv)
+        self.assertIn('--description=AutoController managed command', argv)
+        self.assertIn('BindsTo=' + self.OWNER, argv)
+        self.assertIn('After=' + self.OWNER, argv)
+        self.assertIn('TimeoutStopSec=10', argv)
+        units = [a for a in argv if a.startswith('--unit=')]
+        self.assertEqual(len(units), 1)
+        self.assertRegex(units[0], r'^--unit=autocontroller-command-[0-9a-f-]+\.scope$')
+
+    def test_the_owner_variable_is_removed_before_systemd_run_so_the_command_cannot_inherit_it(self):
+        self._run('echo ran')
+        self.assertIn('owner=unset', Path(str(self.log) + '.env').read_text(encoding='utf-8'))
+
+    def test_the_command_text_never_reaches_the_unit_name_or_description(self):
+        self._run('echo SENTINEL-7f3a')
+        self.assertFalse([a for a in self._argv() if a.startswith(('--unit=', '--description=')) and 'SENTINEL' in a])
+
+    def test_an_owner_that_is_not_a_service_unit_name_fails_closed(self):
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', owner='evil; rm -rf x')
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_a_failing_user_manager_fails_closed_and_the_command_does_not_run(self):
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_FAIL': '1'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('user bus', result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_systemd_older_than_254_fails_closed_because_argv_would_be_expanded(self):
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_VERSION': '252'})
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn('254', result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_missing_systemd_run_fails_closed_and_the_command_does_not_run(self):
+        marker = self.base / 'ran'
+        env = {'PATH': str(self.base / 'empty'), 'HOME': '/tmp/state/rt-home',
+               'AUTOCONTROLLER_COMMAND_OWNER': self.OWNER}
+        result = subprocess.run(['/bin/bash', str(SHELL), '-c', f'touch {marker}'], env=env, capture_output=True,
+                                text=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertFalse(marker.exists())
+
+
 class UnitFileTests(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / 'autocontroller-runtime.service').read_text(encoding='utf-8')
@@ -1438,6 +1534,9 @@ class UnitFileTests(unittest.TestCase):
                      'UMask=0077', 'NoNewPrivileges=true', 'WantedBy=default.target'):
             with self.subTest(line=line):
                 self.assertIn(f'\n{line}\n', self.text)
+
+    def test_names_itself_as_the_command_scope_owner(self):
+        self.assertIn('\nEnvironment=AUTOCONTROLLER_COMMAND_OWNER=%n\n', self.text)
 
     def test_does_not_depend_on_the_v2_service(self):
         self.assertNotIn('opencode-v2', self.text)

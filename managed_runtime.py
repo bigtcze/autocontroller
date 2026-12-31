@@ -91,6 +91,9 @@ RESTORED_ENV = ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'X
 SERVER_ENV_ALLOW = frozenset({
     # ENV_STATE (a path, not a credential) lets managed-runtime-shell find the private tool-env file.
     'AUTOCONTROLLER_RUNTIME_STATE',
+    # The owning unit name (set by autocontroller-runtime.service). managed-runtime-shell puts each command in a scope
+    # bound to it (issue #362) and unsets it, so no command inherits it.
+    'AUTOCONTROLLER_COMMAND_OWNER',
     'PATH', 'LANG', 'TZ', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TEMP', 'TMP',
     'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',

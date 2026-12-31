@@ -69,4 +69,69 @@ unset OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_SERVER_PASSWORD OPENC
 unset AUTOCONTROLLER_RUNTIME_STATE
 unset tool_env
 
-exec /bin/bash "$@"
+# Issue #362: when autocontroller-runtime.service owns this shell (AUTOCONTROLLER_COMMAND_OWNER=%n, set only by that
+# unit), the command runs in a transient user scope outside the service cgroup, under autocontroller-commands.slice.
+# The variable is removed first, so the command never inherits it. Without it the shell behaves as before.
+owner="${AUTOCONTROLLER_COMMAND_OWNER-}"
+unset AUTOCONTROLLER_COMMAND_OWNER
+if [[ -z "$owner" ]]; then
+  exec /bin/bash "$@"
+fi
+
+# Runs inside the scope (a bash -c string, so only the command's own arguments are data). It stays alive while the
+# command runs, so the scope's cgroup is still readable afterwards. A per-command OOM kill is the scope's own memory.max
+# (memory.events.local `oom`); an OOM kill counted only in memory.events is pressure from a parent slice, shared with
+# other commands. A kill is reported on stderr and forces a nonzero status, even when the command swallowed it.
+supervise() {
+  local cg dir rc=0 local_oom slice_before slice_after
+  # systemd-run gives the command INVOCATION_ID; it is not the command's environment.
+  unset INVOCATION_ID
+  cg="$(sed -n 's/^0:://p' /proc/self/cgroup)"
+  dir="/sys/fs/cgroup$cg"
+  slice_dir="${dir%/*}"
+  if [[ ! -r "$dir/memory.max" ]]; then
+    echo "managed-runtime-shell: the command scope has no memory controller; the command was not run" >&2
+    exit 70
+  fi
+  # The slice's oom_kill counter is cumulative and shared: only its change during this command counts.
+  slice_before="$(awk '$1 == "oom_kill" { print $2 }' "$slice_dir/memory.events" 2>/dev/null)"
+  # Foreground, so the terminal, stdin and signals reach the command as they do without the scope (a background job
+  # would get /dev/null as stdin). A SIGTERM to the supervisor is delivered to the scope's processes by systemd.
+  /bin/bash "$@" && rc=0 || rc=$?
+  local_oom="$(awk '$1 == "oom" { print $2 }' "$dir/memory.events.local" 2>/dev/null)"
+  slice_after="$(awk '$1 == "oom_kill" { print $2 }' "$slice_dir/memory.events" 2>/dev/null)"
+  if [[ "${local_oom:-0}" -gt 0 ]]; then
+    echo "managed-runtime-shell: the command was killed by the kernel OOM killer at its own memory limit (per-command scope)" >&2
+  else
+    # Shared pressure is reported, never blamed on this command: its status is kept.
+    if (( ${slice_after:-0} > ${slice_before:-0} )); then
+      echo "managed-runtime-shell: the shared command slice ran out of memory during this command; a process was killed, and the offending command is not identified" >&2
+    fi
+    exit "$rc"
+  fi
+  (( rc == 0 )) && rc=137
+  exit "$rc"
+}
+
+if ! [[ "$owner" =~ ^[A-Za-z0-9@:._-]+\.service$ ]]; then
+  echo "managed-runtime-shell: AUTOCONTROLLER_COMMAND_OWNER is not a service unit name; the command was not run" >&2
+  exit 70
+fi
+# Without systemd-run, or with no user manager reachable, systemd-run itself fails and the command does not start.
+command -v systemd-run >/dev/null 2>&1 || {
+  echo "managed-runtime-shell: systemd-run is required for owned commands; the command was not run" >&2
+  exit 70
+}
+systemd_version="$(systemd-run --version 2>/dev/null | awk 'NR == 1 { print $2 }')"
+# Below systemd 254, systemd-run expands $NAME in argv: the command text (and the supervisor below) would not reach bash
+# unchanged. Refuse rather than run a mangled command (see docs/RUNTIME.md, "Command memory scopes").
+if ! [[ "$systemd_version" =~ ^[0-9]+$ ]] || (( systemd_version < 254 )); then
+  echo "managed-runtime-shell: owned commands need systemd 254 or newer (found: ${systemd_version:-none}); the command was not run" >&2
+  exit 70
+fi
+# The supervisor is one fixed string; the command text stays in "$@" only.
+exec systemd-run --user --scope --quiet --collect \
+  "--unit=autocontroller-command-$(</proc/sys/kernel/random/uuid).scope" \
+  --slice=autocontroller-commands.slice --description='AutoController managed command' \
+  -p "BindsTo=$owner" -p "After=$owner" -p TimeoutStopSec=10 -p OOMPolicy=continue --expand-environment=no \
+  -- /bin/bash -c "$(declare -f supervise)"$'\n''supervise "$@"' autocontroller-command "$@"

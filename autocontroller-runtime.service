@@ -13,6 +13,8 @@ UMask=0077
 NoNewPrivileges=true
 Environment=PYTHONUNBUFFERED=1
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Owner of the per-command scopes (issue #362): managed-runtime-shell binds each command scope to this unit.
+Environment=AUTOCONTROLLER_COMMAND_OWNER=%n
 
 [Install]
 WantedBy=default.target
