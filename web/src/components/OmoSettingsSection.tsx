@@ -96,13 +96,9 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
       if (skillList) {
         entry.skills = skillList;
       }
-      // An empty field is "OMO default" (key omitted), except when the stored list is `[]`: that is "none" (only
-      // ast_grep), a different and valid value that an unrelated save must keep (issue #346).
       const mcpList = listOf(draft.mcps);
       if (mcpList) {
         entry.mcps = mcpList;
-      } else if (Array.isArray(agents[role]?.mcps) && (agents[role].mcps as unknown[]).length === 0 && draft.mcps.trim() === '') {
-        entry.mcps = [];
       }
       if (Object.keys(entry).length > 0) {
         nextAgents[role] = entry;
@@ -231,7 +227,7 @@ export function OmoSettingsSection({ csrfToken }: { csrfToken: string | null }) 
                     <Table.Td>{row?.temperature ?? t('omo.omoDefault')}</Table.Td>
                     <Table.Td>{row?.skills?.join(', ') || t('omo.omoDefault')}</Table.Td>
                     <Table.Td>
-                      {row?.mcps ? (row.mcps.join(', ') || t('omo.none')) : t('omo.omoDefault')}
+                      {row?.mcps?.join(', ') || t('omo.omoDefault')}
                       {row?.mcp_warning ? <Text size="xs" c="orange">{row.mcp_warning}</Text> : null}
                     </Table.Td>
                   </Table.Tr>

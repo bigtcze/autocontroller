@@ -405,7 +405,7 @@ export const en = {
     temperature: 'Temperature',
     skills: 'Skills',
     mcps: 'MCP servers',
-    mcpsHint: 'Comma-separated server names, or !name to remove one. A name the runtime does not have is ignored. ast_grep is always kept and cannot be removed.',
+    mcpsHint: 'Comma-separated server names, or !name to remove one. Leave empty for OMO\'s default. For no server beyond ast_grep, write ast_grep. A name the runtime does not have is ignored.',
     noModel: 'No model',
     none: 'none',
     omoDefault: 'OMO default',

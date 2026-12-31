@@ -87,9 +87,20 @@ class OperatorSettingsTests(unittest.TestCase):
 
     def test_an_empty_skills_list_is_refused_because_omo_would_deny_every_skill(self):
         # Item 6: OMO's getSkillPermissionsForAgent takes `[]` as "no skills" and denies all of them, which the view
-        # (OMO default) would not show. An empty mcps list is OMO's "no servers", which the generated doc states.
-        with self.assertRaisesRegex(oc.OperatorSettingsError, 'agents.fixer.skills'):
+        # (OMO default) would not show. The refusal says what to write instead.
+        with self.assertRaisesRegex(oc.OperatorSettingsError, 'agents.fixer.skills.*omit skills'):
             oc.validate_operator({'agents': {'fixer': {'skills': []}}})
+
+    def test_an_empty_mcps_list_is_refused_and_ast_grep_alone_is_the_way_to_say_no_server(self):
+        # `[]` and `["ast_grep"]` give a role the same servers (generated_doc appends the search to either), so `[]` only
+        # made an empty editor field mean "none" when it means OMO's default. The one way to say "no server" is ast_grep.
+        with self.assertRaisesRegex(oc.OperatorSettingsError, r'agents\.fixer\.mcps.*ast_grep'):
+            oc.validate_operator({'agents': {'fixer': {'mcps': []}}})
+        for doc in ({'agents': {'fixer': {'mcps': ['ast_grep']}}}, {'agents': {'fixer': {'mcps': ['*', '!exa']}}}):
+            with self.subTest(doc=doc):
+                oc.validate_operator(doc)
+        self.assertEqual(oc.generated_doc({}, oc.validate_operator({'agents': {'fixer': {'mcps': ['ast_grep']}}}))
+                         ['agents']['fixer']['mcps'], ['ast_grep'])
 
     def test_a_refusal_never_carries_an_absolute_path_in_its_detail(self):
         # Item 4: the web layer shows `detail`, which must not name the state directory.

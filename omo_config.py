@@ -107,8 +107,8 @@ def _valid_temperature(value: Any) -> bool:
 
 
 def _valid_skills(value: Any) -> bool:
-    # An empty list is refused: OMO's getSkillPermissionsForAgent takes `[]` as a list of no skills and denies every
-    # skill, while the view would show "OMO default" for it. Omit the key to keep OMO's default.
+    # An empty list is refused (EMPTY_REFUSED): OMO's getSkillPermissionsForAgent takes `[]` as a list of no skills and
+    # denies every skill, while the view would show "OMO default" for it.
     return _is_string_list(value) and len(value) > 0
 
 
@@ -117,7 +117,9 @@ def _valid_mcps(value: Any) -> bool:
     # `disabled_mcps` keeps OMO's remote servers off, and an operator's own server with that name is assignable.
     # A deny that would remove the controller's own search is refused (see _removes_controller_mcp): OMO's parseList
     # takes the deny over the allow, so `!ast_grep` or `!*` would drop the search that every subagent must keep.
-    return _is_string_list(value) and not _removes_controller_mcp(value)
+    # An empty list is refused (EMPTY_REFUSED): it gives the same servers as `["ast_grep"]`, the one value that says
+    # "no MCP server beyond the controller's search", and an empty field in the editor reads as OMO's default instead.
+    return _is_string_list(value) and len(value) > 0 and not _removes_controller_mcp(value)
 
 
 def _removes_controller_mcp(items: list[str]) -> bool:
@@ -142,6 +144,11 @@ def _removes_controller_mcp(items: list[str]) -> bool:
 # controller owns roles), companion, autoUpdate, presets, multiplexer, tmux, webfetch and fallback (retries spend model
 # quota without the controller's accounting).
 AGENT_OPTIONS = {'temperature': _valid_temperature, 'skills': _valid_skills, 'mcps': _valid_mcps}
+# Per-role keys whose empty list is refused, with what the operator should write instead. The refusal names the key.
+EMPTY_REFUSED = {
+    'skills': 'omit skills to keep the OMO default, or name at least one skill',
+    'mcps': 'omit mcps to keep the OMO default, or write ["ast_grep"] for no server beyond the controller search',
+}
 ALLOWED: dict[str, Any] = {
     'disabled_hooks': lambda v: isinstance(v, list) and all(item in OMO_HOOKS for item in v),
     'disabled_skills': _is_string_list,
@@ -188,6 +195,8 @@ def _agents_problem(agents: Any) -> str | None:
             if key not in AGENT_OPTIONS:
                 return (f'operator settings key agents.{role}.{key} is not an allowed option '
                         f'(allowed: {", ".join(sorted(AGENT_OPTIONS))})')
+            if key in EMPTY_REFUSED and opts[key] == []:
+                return f'operator settings value for agents.{role}.{key} is an empty list; {EMPTY_REFUSED[key]}'
             if not AGENT_OPTIONS[key](opts[key]):
                 return f'operator settings value for agents.{role}.{key} is not valid'
     return None
