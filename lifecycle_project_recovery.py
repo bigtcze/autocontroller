@@ -70,40 +70,52 @@ def recovery_paths(state_dir: Path, name: str) -> tuple[Path, Path]:
     return folder / RECOVERY_REQUEST, folder / RECOVERY_RESULT
 
 
+def _recovery_request_problem(raw: bytes) -> tuple[dict | None, str | None]:
+    """(request, None) for a strictly valid request body; (None, reason) otherwise. Never raises.
+
+    Every reason is a literal, authored string, so no caller ever shows text taken from an exception. The raise-based
+    validator and the reader both use this, so they cannot disagree on a reason.
+    """
+    if len(raw) > RECOVERY_MAX_BYTES or not raw:
+        return None, 'recovery request has an invalid size'
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, 'recovery request is not valid JSON'
+    if not isinstance(doc, dict) or set(doc) != set(RECOVERY_REQUEST_KEYS) or doc.get('schema') != 1:
+        return None, 'recovery request has an unexpected shape'
+    if not isinstance(doc['nonce'], str) or not NONCE.fullmatch(doc['nonce']):
+        return None, 'recovery request nonce is malformed'
+    stamp = doc['requested_at']
+    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
+        return None, 'recovery request time is malformed'
+    task = doc['task']
+    if not isinstance(task, dict) or set(task) != set(RECOVERY_TASK_KEYS):
+        return None, 'recovery request task binding is malformed'
+    if task['kind'] not in RECOVERY_TASK_KINDS:
+        return None, 'recovery request task kind is not recoverable'
+    if not isinstance(task['number'], int) or isinstance(task['number'], bool) or task['number'] < 0 \
+            or not isinstance(task['started'], (int, float)) or isinstance(task['started'], bool):
+        return None, 'recovery request task binding is malformed'
+    execution = doc['execution']
+    if execution is not None and (not isinstance(execution, dict) or set(execution) != set(RECOVERY_EXECUTION_KEYS)):
+        return None, 'recovery request execution binding is malformed'
+    if execution is not None:
+        if not isinstance(execution['session_id'], (str, type(None))) or not isinstance(execution['title'], (str, type(None))) \
+                or not isinstance(execution['started'], (int, float, type(None))) or isinstance(execution['started'], bool):
+            return None, 'recovery request execution binding is malformed'
+    return doc, None
+
+
 def validate_recovery_request(raw: bytes) -> dict:
     """Strict shape check of a request file. Raises LifecycleError with a bounded, secret-free reason.
 
     Only the keys the worker binds to are accepted; anything else is malformed. The task identity is the
     checkpoint's kind, number and started value, so a re-created task with the same number never matches.
     """
-    if len(raw) > RECOVERY_MAX_BYTES or not raw:
-        raise lifecycle_base.LifecycleError('recovery request has an invalid size')
-    try:
-        doc = json.loads(raw.decode('utf-8'))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        raise lifecycle_base.LifecycleError('recovery request is not valid JSON') from exc
-    if not isinstance(doc, dict) or set(doc) != set(RECOVERY_REQUEST_KEYS) or doc.get('schema') != 1:
-        raise lifecycle_base.LifecycleError('recovery request has an unexpected shape')
-    if not isinstance(doc['nonce'], str) or not NONCE.fullmatch(doc['nonce']):
-        raise lifecycle_base.LifecycleError('recovery request nonce is malformed')
-    stamp = doc['requested_at']
-    if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
-        raise lifecycle_base.LifecycleError('recovery request time is malformed')
-    task = doc['task']
-    if not isinstance(task, dict) or set(task) != set(RECOVERY_TASK_KEYS):
-        raise lifecycle_base.LifecycleError('recovery request task binding is malformed')
-    if task['kind'] not in RECOVERY_TASK_KINDS:
-        raise lifecycle_base.LifecycleError('recovery request task kind is not recoverable')
-    if not isinstance(task['number'], int) or isinstance(task['number'], bool) or task['number'] < 0 \
-            or not isinstance(task['started'], (int, float)) or isinstance(task['started'], bool):
-        raise lifecycle_base.LifecycleError('recovery request task binding is malformed')
-    execution = doc['execution']
-    if execution is not None and (not isinstance(execution, dict) or set(execution) != set(RECOVERY_EXECUTION_KEYS)):
-        raise lifecycle_base.LifecycleError('recovery request execution binding is malformed')
-    if execution is not None:
-        if not isinstance(execution['session_id'], (str, type(None))) or not isinstance(execution['title'], (str, type(None))) \
-                or not isinstance(execution['started'], (int, float, type(None))) or isinstance(execution['started'], bool):
-            raise lifecycle_base.LifecycleError('recovery request execution binding is malformed')
+    doc, problem = _recovery_request_problem(raw)
+    if doc is None:
+        raise lifecycle_base.LifecycleError(problem)
     return doc
 
 
@@ -127,11 +139,8 @@ def read_recovery_request(state_dir: Path, name: str) -> tuple[dict | None, str 
             raw = handle.read(RECOVERY_MAX_BYTES + 1)
     except OSError:
         return None, 'request unreadable'
-    try:
-        return validate_recovery_request(raw), None
-    except lifecycle_base.LifecycleError as exc:
-        # The validator's messages are authored and name the rejected field; they stay as written.
-        return None, str(exc)
+    # The reason comes back as data from the shared helper, not from a caught exception (see _recovery_request_problem).
+    return _recovery_request_problem(raw)
 
 
 def write_recovery_result(state_dir: Path, name: str, nonce: str | None, status: str, message: str, *,
