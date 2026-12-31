@@ -421,12 +421,13 @@ def step_command_scopes(ctx) -> str:
             # The stop also stopped the controller (Requires=); starting the runtime alone does not bring it back.
             ssh_out(ctx, "tester", ["systemctl", "--user", "start", RUNTIME_SERVICE, SERVICE], timeout=_CALL_TIMEOUT)
         else:
-            # Wait for the runtime's own restart (Restart=on-failure, RestartSec=10). `is-active` with two units passes if
-            # either is active, so the controller is checked on its own after this loop.
+            # Wait for the runtime's own restart (Restart=on-failure, RestartSec=10) and for the controller that
+            # Requires= it to be active again. Two separate is-active calls: one call with two units passes if either is.
             _sh(
                 ctx,
                 f"i=0; while [ $i -lt {_ACTIVE_TRIES} ]; do "
-                f"systemctl --user is-active --quiet {RUNTIME_SERVICE} && break; sleep 1; i=$((i + 1)); done",
+                f"systemctl --user is-active --quiet {RUNTIME_SERVICE} && "
+                f"systemctl --user is-active --quiet {SERVICE} && break; sleep 1; i=$((i + 1)); done",
                 timeout=_ACTIVE_TIMEOUT,
             )
         require(user_unit_state(ctx, RUNTIME_SERVICE) == "active", f"{action}: the runtime did not return active")
