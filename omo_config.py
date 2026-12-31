@@ -122,9 +122,10 @@ def _removes_controller_mcp(items: list[str]) -> bool:
     """True when an OMO `mcps` list would deny a controller server (CONTROLLER_MCPS): `!<name>` or `!*` for it.
 
     OMO's parseList (dist/server/chunks/plugin-rxtdfewa.js, `matchesListFilter`) drops a denied name, and every name
-    when `*` is denied. That removes the server from the role's OMO `mcps` list. It does not remove the controller's search: the
-    `ast_grep_*` permission is in every role's map, and OMO writes its `<server>_*` rule only for a key that is absent
-    (fillMcpPermissionKeys). The refusal stays because an operator's deny of the controller's own server is never silent.
+    when `*` is denied. That removes the server from the role's OMO `mcps` list. It does not remove the controller's
+    search: the `ast_grep_*` permission is in every role's map, and OMO writes its `<server>_*` rule only for a key that
+    is absent (fillMcpPermissionKeys). The refusal stays because an operator's deny of the controller's own server is
+    never silent.
     """
     denied = {item[1:] for item in items if item.startswith('!')}
     return '*' in denied or any(name in denied for name in CONTROLLER_MCPS)

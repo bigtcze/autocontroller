@@ -283,8 +283,8 @@ effect after Apply, the same as other pending changes. The page sets no default 
 the runtime generates it (`omo_config.generated_doc`, the same generator the runtime writes from): the role's model and
 variant, whether the model is the role's own or the managed default, temperature, skills and MCP servers. A role with
 no MCP override shows "OMO default" in its MCP cell, because the controller copies no list and the effective list is
-OMO's to resolve. The controller's `ast_grep` search is offered to every role regardless of that cell. Below the table, the installed version pair from `runtime.lock.json`
-(opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks and disabled skills) and an editor for the allow-listed values:
+OMO's to resolve. The controller's `ast_grep` search is offered to every role regardless of that cell. Below the table,
+the installed version pair from `runtime.lock.json` (opencode and oh-my-opencode-slim) is shown. The section also has global settings (disabled hooks and disabled skills) and an editor for the allow-listed values:
 per-role temperature, skills and MCP servers, and those globals. The editor never offers a model, variant, prompt or permission; those stay with the role rows.
 
 - A saved change is pending until Apply restarts the runtime, the same as a role change. The page shows the pending

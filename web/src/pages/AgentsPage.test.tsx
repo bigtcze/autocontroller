@@ -235,8 +235,7 @@ describe('AI Agents OMO settings (issue #346)', () => {
     // Orchestrator, fixer, designer and explorer use the managed default; oracle is pinned by a role row.
     expect(within(section).getAllByText('managed default', { exact: false })).toHaveLength(4);
     expect(within(section).getByText('0.2')).toBeTruthy();
-    // Issue #352: no role has an MCP override, so every MCP cell reads as OMO's default (none is copied from OMO).
-    // Each role's MCP cell (the last cell of its row) reads as OMO's default: no list is shown for a role with no override.
+    // Issue #352: each role's MCP cell (the last cell of its row) reads as OMO's default, since no list is copied.
     for (const name of ['Orchestrator', 'Oracle', 'Fixer', 'Designer', 'Explorer']) {
       const row = within(section).getByRole('row', { name: new RegExp(name) });
       const cells = within(row).getAllByRole('cell');
