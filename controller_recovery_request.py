@@ -196,6 +196,8 @@ class RecoveryRequests:
                 tx.save_checkpoint(self.state.name,{k: v for k, v in checkpoint.items() if k != "revision"})
                 tx.set_recovery(self.state.name,None)
                 tx.clear_retry(self.state.name,checkpoint["kind"],int(checkpoint["number"]))
+                # The operator asked for another attempt: a stall block (issue #349) must not swallow it.
+                tx.save_progress(self.state.name,None,None,None)
                 tx.set_backoff(self.state.name,failures=0,until=0.0,reason="")
         except (storage.StorageError,sqlite3.Error,OSError,ValueError,TypeError,KeyError) as exc:
             # The old execution is already stopped (and its root retired when one existed): never claim it was kept.

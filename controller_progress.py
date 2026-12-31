@@ -55,8 +55,8 @@ class Progress:
         self.execution = execution
         self.last_error = ""  # the error of the pass that just raised, named in the blocker (finding 6)
 
-    def _local(self, checkpoint: dict) -> list | None:
-        """Task-branch checkout state for code and repair; None when unreadable (no evidence, never an error)."""
+    def _local(self, checkpoint: dict, pr: dict | None) -> list | None:
+        """Unpushed or dirty checkout state for code and repair; None when there is none or it is unreadable."""
         if checkpoint.get("phase") not in LOCAL_PHASES:
             return None
         try:
@@ -64,8 +64,10 @@ class Progress:
             head = self.checkout.checkout_head()
         except controller_base.ControllerError:
             return None
-        if branch == self.state.base_branch and not dirty:
-            return None  # the neutral base checkout is not task evidence (finding 5)
+        # A clean base checkout, or a clean checkout of the pushed PR head, adds nothing to the PR facts. So the mark
+        # is the same before and after a hand-off returns the checkout to the base branch.
+        if not dirty and (branch == self.state.base_branch or head == ((pr or {}).get("head") or {}).get("sha")):
+            return None
         return [branch, dirty, head]
 
     def _legitimate(self, checkpoint: dict, pr: dict | None) -> bool:
@@ -97,7 +99,7 @@ class Progress:
         restarts the window. ``since`` is therefore the time of the most recent new mark (or restart).
         """
         now = time.time()
-        mark = progress_mark(checkpoint, pr, self._local(checkpoint))
+        mark = progress_mark(checkpoint, pr, self._local(checkpoint, pr))
         since, history_json, stalls = self.state.db.load_progress(self.state.name)
         history = json.loads(history_json) if history_json else []
         stalls = int(stalls or 0)

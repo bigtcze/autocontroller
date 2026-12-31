@@ -196,9 +196,10 @@ class ProjectWorker:
         checkpoint = self.state.load_checkpoint()
         if (checkpoint and (checkpoint.get("kind"), checkpoint.get("number")) == (kind, number)
                 and checkpoint.get("phase", "code") in controller_progress.LOCAL_PHASES
-                and self.progress.expired_blocked()):
+                and not self.state.has_marker() and self.progress.expired_blocked()
+                and not (kind == "issue" and controller_github.issue_state(self.state.repo, number) == "closed")):
             # Only paid work (code, repair) is re-assessed before its pass. Deterministic phases run their pass first,
-            # so a restored ci or merge task can still complete (issue #349).
+            # so a restored ci or merge task can still complete, and a finished execution (marker) is read first (#349).
             if self.progress.watch(kind, number, checkpoint, self.gates.related_pr(kind, number, checkpoint)):
                 return
         try:

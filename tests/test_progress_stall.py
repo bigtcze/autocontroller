@@ -484,18 +484,31 @@ class StallRestoreTests(StallCase):
 
     def test_an_unchanged_restored_code_task_reparks_without_a_paid_pass(self):
         """A blocked code task restored unchanged is watched before any paid pass: it parks again, no agent run."""
-        with patch.object(controller_github, 'pr_ci_state', return_value='pending'):
-            self.stage('code', ready_sha=None)
-            self.cycle()
-            for _ in range(controller_progress.MAX_STALLED_WINDOWS):
-                self.wait_out()
+        # The agent left the checkout on its pushed task branch; the hand-off's cleanup returns it to the base branch.
+        branch = ['feature']
+        self.w.checkout.checkout_state.side_effect = lambda: (branch[0], False)
+        self.w.checkout.cleanup_checkout.side_effect = lambda: branch.__setitem__(0, 'main')
+        self.pr['draft'] = True  # a draft PR keeps the task in the paid code phase
+        with patch.object(self.w.checkout, 'checkout_head', return_value=SHA):
+            self.stage('code')
+            for _ in range(controller_progress.MAX_STALLED_WINDOWS + 1):
                 self.cycle()
-            self.wait_out()
-            self.assertIsNotNone(self.w.tasks.restore_parked(), 'the due code hand-off restores')
+                self.wait_out()
+            self.assertEqual(self.w.state.load_checkpoint(), {}, 'the unchanged code task is parked')
+            self.assertEqual(self.w.tasks.restore_parked().get('phase'), 'code', 'the due code hand-off restores')
             calls = self.agent_calls
+            self.assertGreater(calls, 0)
             self.cycle()
         self.assertEqual(self.agent_calls, calls, 'the restored unchanged code task reparks with no paid call')
         self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2], 'it is parked again')
+
+    def test_operator_recovery_clears_a_stall_block(self):
+        self.stage('code')
+        with self.w.state.db.write() as tx:
+            tx.save_progress(self.w.state.name, 0.0, '["m"]', controller_progress.MAX_STALLED_WINDOWS)
+        self.assertTrue(self.w.progress.expired_blocked())
+        self.w.requests._resume_same_task('n' * 32, 'resume')
+        self.assertFalse(self.w.progress.expired_blocked(), 'the requested attempt is not swallowed by the old block')
 
 
 class RealGitHandOffTests(StallCase):
