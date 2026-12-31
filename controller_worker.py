@@ -190,12 +190,16 @@ class ProjectWorker:
         self._paused = False
         checkpoint = self.state.load_checkpoint()
         if (checkpoint and (checkpoint.get("kind"), checkpoint.get("number")) == (kind, number)
+                and checkpoint.get("phase", "code") in controller_progress.LOCAL_PHASES
                 and self.progress.expired_blocked()):
-            # A blocked task whose window expired is re-assessed before any paid pass: an unchanged one parks again.
+            # Only paid work (code, repair) is re-assessed before its pass. Deterministic phases run their pass first,
+            # so a restored ci or merge task can still complete (issue #349).
             if self.progress.watch(kind, number, checkpoint, self.gates.related_pr(kind, number, checkpoint)):
                 return
         self._advance(kind, number, url, item, observed=observed)
         if self._paused or self.state.stop.is_set():
+            if self._paused:
+                self.progress.restart_window()  # an intentional pause is not a stall: the window restarts on resume
             return  # a paused role or model is never a failure, and a drain ends the pass (issue #349)
         if self.state.has_marker() and not self.execution.settled_pending():
             return  # an active or unresolved agent execution is healthy work: never assessed for elapsed time (issue #349)
@@ -809,6 +813,8 @@ class ProjectWorker:
                 return self.execution.enforce_pending_deadline()
         blocked=self.state.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
+            if checkpoint:
+                self.progress.restart_window()  # a quota block is an intentional wait: the stall window restarts (#349)
             if checkpoint and checkpoint.get("phase") in QUOTA_RECONCILED_PHASES:
                 # Reconciled below, through the same retry gate; no agent session can start there.
                 pass

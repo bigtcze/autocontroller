@@ -365,7 +365,7 @@ Schema 5 adds `quota_probe.failures`: the number of consecutive unsuccessful ava
 
 Schema 7 adds the nullable `project_runtime.standard_issue` and `project_runtime.standard_target` columns (issue #129): the project's upgrade Issue and the version it targets. They are separate from the `bootstrap_*` proof.
 
-Schema 9 adds the nullable `tasks.progress_mark`, `progress_since`, `progress_history` (a bounded JSON list of seen marks) and `progress_stalls` columns (issue #349). They are written only through the progress save, never through a whole-checkpoint save, which would clear them.
+Schema 9 adds the nullable `tasks.progress_since`, `progress_history` (a bounded JSON list of seen marks) and `progress_stalls` columns (issue #349). They are written only through the progress save, never through a whole-checkpoint save, which would clear them.
 
 Schema 8 adds `quota_models.retired_generation`, `retired_reason` and `retired_at` (issue #306). A model block whose model the effective configuration no longer requires is retired at the generation the coordinator snapshotted, with the fixed reason `required-models-excluded`. The retirement is kept apart from `cleared`, so it is never a probe success. Retirement only applies while no legacy or unresolved block exists.
 

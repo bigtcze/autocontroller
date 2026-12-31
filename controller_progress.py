@@ -17,6 +17,7 @@ import hashlib
 import json
 import time
 
+import controller_base
 import controller_gates
 import controller_github
 import controller_tasks
@@ -29,11 +30,17 @@ POLL_ONLY_PHASES = ("merge", "postmerge")
 LOCAL_PHASES = ("code", "repair")
 
 
-def progress_mark(checkpoint: dict, pr: dict | None, local: list | None) -> str:
-    """Hash of the effective phase, the PR and (code and repair) the checkout state."""
+def _effective_phase(checkpoint: dict) -> str:
+    """The phase the task waits in: a CI-wait assessment is the ci phase, though it is stored as code."""
     phase = checkpoint.get("phase", "code")
     if phase == "code" and checkpoint.get("ci_assessing"):
-        phase = "ci"  # an assessment of the CI wait is the ci phase
+        return "ci"
+    return phase
+
+
+def progress_mark(checkpoint: dict, pr: dict | None, local: list | None) -> str:
+    """Hash of the effective phase, the PR and (code and repair) the checkout state."""
+    phase = _effective_phase(checkpoint)
     pr = pr or {}
     parts = [phase, pr.get("number"), (pr.get("head") or {}).get("sha"), bool(pr.get("draft")), pr.get("state"),
              bool(pr.get("merged_at")), local]
@@ -49,53 +56,65 @@ class Progress:
         self.tasks = tasks
 
     def _local(self, checkpoint: dict) -> list | None:
+        """Task-branch checkout state for code and repair; None when unreadable (no evidence, never an error)."""
         if checkpoint.get("phase") not in LOCAL_PHASES:
             return None
-        branch, dirty = self.checkout.checkout_state()
-        head = controller_github.command(["git", "-C", str(self.state.directory), "rev-parse", "HEAD"]).strip()
+        try:
+            branch, dirty = self.checkout.checkout_state()
+            head = self.checkout.checkout_head()
+        except controller_base.ControllerError:
+            return None
+        if branch == self.state.base_branch and not dirty:
+            return None  # the neutral base checkout is not task evidence (finding 5)
         return [branch, dirty, head]
 
     def _legitimate(self, checkpoint: dict, pr: dict | None) -> bool:
         """A wait working as designed: an unfinished run for the exact merged commit, or a legitimate CI-wait verdict."""
-        if checkpoint.get("phase") == "postmerge":
+        phase = _effective_phase(checkpoint)
+        if phase == "postmerge":
             sha = checkpoint.get("merge_commit") or (pr or {}).get("merge_commit_sha")
             return bool(sha) and controller_github.main_ci_verdict(
                 self.state.repo, str(sha), self.state.required_workflow) == "pending"
-        if checkpoint.get("phase") == "ci":
+        if phase == "ci":
             last = str(checkpoint.get("ci_wait_findings") or "").rsplit(" | ", 1)[-1]
             parts = last.split(" ", 1)
             return len(parts) == 2 and parts[1].startswith("legitimate:")
         return False
 
-    def _save(self, mark: str, since: float, history: list[str], stalls: int) -> None:
+    def _save(self, since: float, history: list[str], stalls: int) -> None:
         with self.state.db.write() as tx:
-            tx.save_progress(self.state.name, mark, since, json.dumps(history[-HISTORY_LIMIT:]), stalls)
+            tx.save_progress(self.state.name, since, json.dumps(history[-HISTORY_LIMIT:]), stalls)
 
-    def _stored_mark(self) -> str | None:
-        return self.state.db.load_progress(self.state.name)[0]
+    def restart_window(self) -> None:
+        """Start a fresh window now, keeping the stalled count and the seen marks (an intentional pause or wait)."""
+        _, history_json, stalls = self.state.db.load_progress(self.state.name)
+        self._save(time.time(), json.loads(history_json) if history_json else [], int(stalls or 0))
 
     def observe(self, checkpoint: dict, pr: dict | None) -> str:
-        """Record one pass and return its verdict: progress, waiting, legitimate, stalled or blocked. Never acts."""
+        """Record one pass and return its verdict: progress, waiting, legitimate, stalled or blocked. Never acts.
+
+        The window runs from the last NEW mark only: a seen mark, even a different one, is not progress and never
+        restarts the window. ``since`` is therefore the time of the most recent new mark (or restart).
+        """
         now = time.time()
         mark = progress_mark(checkpoint, pr, self._local(checkpoint))
-        _, since, history_json, stalls = self.state.db.load_progress(self.state.name)
+        since, history_json, stalls = self.state.db.load_progress(self.state.name)
         history = json.loads(history_json) if history_json else []
         stalls = int(stalls or 0)
         if mark not in history:
-            self._save(mark, now, history + [mark], 0)
+            self._save(now, history + [mark], 0)
             return "progress"
-        if mark != self._stored_mark() or since is None:
-            # A seen mark that differs from the last observed one starts its own window: it is not progress.
-            self._save(mark, now, history, stalls)
+        if since is None:
+            self._save(now, history, stalls)
             return "waiting"
         if now - float(since) < WINDOW_SECONDS:
             return "waiting"
         if self._legitimate(checkpoint, pr):
-            self._save(mark, now, history, 0)
+            self._save(now, history, 0)
             return "legitimate"
         # One stalled window per evaluation; the window restarts with the count.
         stalls += 1
-        self._save(mark, now, history, stalls)
+        self._save(now, history, stalls)
         return "blocked" if stalls >= MAX_STALLED_WINDOWS else "stalled"
 
     def _blocker(self, checkpoint: dict, pr: dict | None) -> str:
@@ -110,8 +129,12 @@ class Progress:
         """Hand the owned task off with retry backoff when the checkout allows it. False keeps ownership."""
         if not self.tasks.hand_off_checkout(key, checkpoint, label="stall-parked"):
             return False
-        # The parked checkpoint restores as a plain resume: no agent completion, no CI assessment in flight.
+        # The parked checkpoint restores as a plain resume: no agent completion. A CI-wait assessment is parked as the
+        # ci phase with its wait state and no assessment feedback, so restore never runs a paid code pass for it.
         controller_tasks.clear_agent_completion(checkpoint)
+        if _effective_phase(checkpoint) == "ci":
+            checkpoint.update(phase="ci", retry_same_task=True)
+            checkpoint.pop("review_feedback", None)
         checkpoint.pop("ci_assessing", None)
         self.state.save_checkpoint(checkpoint)
         failures = min(8, int(self.state.retry_map().get(key, {}).get("failures", 0)) + 1)
@@ -126,14 +149,16 @@ class Progress:
 
     def watch(self, kind: str, number: int, checkpoint: dict, pr: dict | None) -> bool:
         """Assess after a pass. True when the task is blocked and must not run another pass now (parked or held)."""
-        if self.state.stop.is_set() or self.state.quota_blocked():
-            return False
-        if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind, number):
+        if self.state.stop.is_set():
             return False
         key = f"{kind}:{number}"
         entry = self.state.retry_map().get(key, {})
-        if entry.get("deferred") and float(entry.get("until", 0)) > time.time():
-            return False  # an unexpired external deferral is an intentional wait
+        intentional = (self.state.quota_blocked() or self.state.roles_unassigned_reason()
+                       or self.tasks.standard_unavailable(kind, number)
+                       or (entry.get("deferred") and float(entry.get("until", 0)) > time.time()))
+        if intentional:
+            self.restart_window()  # an intentional wait is not a stall: the window restarts, the stalled count is kept
+            return False
         verdict = self.observe(checkpoint, pr)
         if verdict in ("progress", "waiting", "legitimate"):
             return False
@@ -158,5 +183,5 @@ class Progress:
 
     def expired_blocked(self) -> bool:
         """True for a blocked task whose window has expired: it is re-assessed before any paid pass."""
-        _, since, _, stalls = self.state.db.load_progress(self.state.name)
+        since, _, stalls = self.state.db.load_progress(self.state.name)
         return int(stalls or 0) >= MAX_STALLED_WINDOWS and since is not None and time.time() - float(since) >= WINDOW_SECONDS

@@ -466,11 +466,11 @@ ALTER TABLE quota_models ADD COLUMN retired_reason TEXT CHECK (retired_reason IS
 ALTER TABLE quota_models ADD COLUMN retired_at REAL;
 """
 
-# Schema 9 (issue #349): the owned task's progress checkpoint, kept across polls and restarts. ``progress_mark`` is the
-# last observed progress mark, ``progress_since`` when that mark was first seen, ``progress_history`` a bounded JSON list
-# of recently seen marks, and ``progress_stalls`` the count of consecutive stalled windows. All nullable: no existing row changes.
+# Schema 9 (issue #349): the owned task's progress checkpoint, kept across polls and restarts. ``progress_since`` is when
+# the last NEW mark was seen (or the window restarted), ``progress_history`` a bounded JSON list of seen marks (a stall
+# hand-off sets it, which is how restore tells a stall-parked row from an imported one), and ``progress_stalls`` the count
+# of consecutive stalled windows. All nullable: no existing row changes.
 _SCHEMA_V9 = """
-ALTER TABLE tasks ADD COLUMN progress_mark TEXT;
 ALTER TABLE tasks ADD COLUMN progress_since REAL;
 ALTER TABLE tasks ADD COLUMN progress_history TEXT;
 ALTER TABLE tasks ADD COLUMN progress_stalls INTEGER CHECK (progress_stalls IS NULL OR progress_stalls >= 0);

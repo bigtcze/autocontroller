@@ -137,10 +137,10 @@ class StallCase(unittest.TestCase):
     def stored(self):
         """The task's progress columns whether it is owned or parked (load_progress reads owned rows only)."""
         row = self.w.state.db._conn().execute(
-            'SELECT t.progress_mark, t.progress_since, t.progress_history, t.progress_stalls FROM tasks t '
+            'SELECT t.progress_since, t.progress_history, t.progress_stalls FROM tasks t '
             'JOIN projects p ON p.id = t.project_id WHERE p.name = ? AND t.finished_at IS NULL ORDER BY t.id LIMIT 1',
             (self.w.state.name,)).fetchone()
-        return tuple(row) if row else (None, None, None, None)
+        return tuple(row) if row else (None, None, None)
 
     def cycle(self, kind='issue', number=11):
         cp = self.w.state.load_checkpoint()
@@ -164,7 +164,7 @@ class MissingPostmergeRunTests(StallCase):
         self.assertEqual(self.w.state.load_checkpoint().get('phase'), 'postmerge',
                          'postmerge keeps polling (deterministic wait): ownership is kept')
         self.assertIsNotNone(self.w.state.load_checkpoint().get('kind'))
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], controller_progress.MAX_STALLED_WINDOWS)
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], controller_progress.MAX_STALLED_WINDOWS)
         notice = self.w.state.db.load_notices(self.w.state.name)
         blocked = [v['message'] for k, v in notice.items() if k.startswith('blocked:issue:11')]
         self.assertTrue(blocked, 'the blocked state is reported')
@@ -177,11 +177,11 @@ class MissingPostmergeRunTests(StallCase):
         self.cycle()
         self.wait_out()
         self.cycle()  # one stalled window counted
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1)
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 1)
         self.restart()
         self.wait_out()
         self.cycle()  # the restarted process keeps counting: the window survived the restart
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 2)
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 2)
 
     def test_missing_run_is_distinct_from_an_unfinished_run_in_main_ci_verdict(self):
         """Missing and unfinished are different verdicts: only an unfinished run is legitimate waiting."""
@@ -191,7 +191,7 @@ class MissingPostmergeRunTests(StallCase):
         self.cycle()
         self.wait_out(3)
         self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 0,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 0,
                          'an unfinished run for the exact SHA is legitimate: the count stays at zero')
 
     def test_an_expired_missing_run_is_never_mistaken_for_a_finished_one(self):
@@ -213,7 +213,7 @@ class UnchangedPollsInAnotherPhaseTests(StallCase):
             self.cycle()
             self.wait_out()
             self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 1,
                          'an unchanged successful poll in the ci phase counts a stalled window after one hour')
 
     def test_repeated_observations_do_not_postpone_assessment(self):
@@ -222,11 +222,11 @@ class UnchangedPollsInAnotherPhaseTests(StallCase):
         for _ in range(3):
             self.clock.advance(WINDOW // 4)
             self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3] or 0, 0,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2] or 0, 0,
                          'polls inside one window never reset or postpone the window')
         self.clock.advance(WINDOW)
         self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 1,
                          'the window expires on schedule, however often the task is polled')
 
 
@@ -240,7 +240,7 @@ class IneffectiveRecoveryTests(StallCase):
                 self.wait_out()
                 self.cycle()
         # The third stalled window hands the task off: it is parked with a retry, never left looping.
-        self.assertEqual(self.stored()[3], controller_progress.MAX_STALLED_WINDOWS)
+        self.assertEqual(self.stored()[2], controller_progress.MAX_STALLED_WINDOWS)
         self.assertEqual(self.w.state.load_checkpoint(), {}, 'the owned slot is released to the parked task')
         self.assertIsNotNone(self.w.state.db.parked_head(self.w.state.name)[2], 'a stall hand-off, not a legacy one')
 
@@ -270,10 +270,10 @@ class ProgressResetsAssessmentTests(StallCase):
             self.cycle()
             self.wait_out()
             self.cycle()
-            self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1)
+            self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 1)
             self.pr['head']['sha'] = 'c' * 40  # a new head: a genuinely new mark
             self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 0,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 0,
                          'a mark not in history is progress: the stalled count resets')
 
     def test_a_previously_seen_mark_is_not_progress(self):
@@ -286,7 +286,7 @@ class ProgressResetsAssessmentTests(StallCase):
             self.cycle()  # seen before: not progress, its own window starts
             self.wait_out()
             self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3], 1,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2], 1,
                          'a mark seen before is not progress: it counts a stalled window once its window expires')
 
 
@@ -296,7 +296,7 @@ class LegitimateWorkTests(StallCase):
         self.cycle()
         self.wait_out()
         self.cycle()
-        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[3] or 0, 0,
+        self.assertEqual(self.w.state.db.load_progress(self.w.state.name)[2] or 0, 0,
                          'a legitimate CI wait restarts the window and never counts a stall')
 
     def test_a_running_active_agent_is_never_watched(self):

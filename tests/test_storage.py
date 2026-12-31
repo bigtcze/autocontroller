@@ -743,7 +743,7 @@ def drop_schema_eight(conn):
 
 def drop_schema_nine(conn):
     """The tasks progress columns of a database created before schema 9 (issue #349)."""
-    for column in ("progress_mark", "progress_since", "progress_history", "progress_stalls"):
+    for column in ("progress_since", "progress_history", "progress_stalls"):
         conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
 
 
