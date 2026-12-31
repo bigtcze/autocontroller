@@ -70,68 +70,77 @@ unset AUTOCONTROLLER_RUNTIME_STATE
 unset tool_env
 
 # Issue #362: when autocontroller-runtime.service owns this shell (AUTOCONTROLLER_COMMAND_OWNER=%n, set only by that
-# unit), the command runs in a transient user scope outside the service cgroup, under autocontroller-commands.slice.
-# The variable is removed first, so the command never inherits it. Without it the shell behaves as before.
+# unit), each command runs in a transient user scope under autocontroller-commands.slice. The scope is bound to the
+# owner (BindsTo=), so a runtime stop or restart stops it. The owner variable is removed before anything else runs,
+# and the command never inherits it. Without the variable the shell behaves as before: exec /bin/bash "$@".
 owner="${AUTOCONTROLLER_COMMAND_OWNER-}"
 unset AUTOCONTROLLER_COMMAND_OWNER
 if [[ -z "$owner" ]]; then
   exec /bin/bash "$@"
 fi
 
-# Runs inside the scope (a bash -c string, so only the command's own arguments are data). It stays alive while the
-# command runs, so the scope's cgroup is still readable afterwards. A per-command OOM kill is the scope's own memory.max
-# (memory.events.local `oom`); an OOM kill counted only in memory.events is pressure from a parent slice, shared with
-# other commands. A kill is reported on stderr and forces a nonzero status, even when the command swallowed it.
-supervise() {
-  local cg dir rc=0 local_oom slice_before slice_after
-  # systemd-run gives the command INVOCATION_ID; it is not the command's environment.
-  unset INVOCATION_ID
-  cg="$(sed -n 's/^0:://p' /proc/self/cgroup)"
-  dir="/sys/fs/cgroup$cg"
-  slice_dir="${dir%/*}"
-  if [[ ! -r "$dir/memory.max" ]]; then
-    echo "managed-runtime-shell: the command scope has no memory controller; the command was not run" >&2
-    exit 70
-  fi
-  # The slice's oom_kill counter is cumulative and shared: only its change during this command counts.
-  slice_before="$(awk '$1 == "oom_kill" { print $2 }' "$slice_dir/memory.events" 2>/dev/null)"
-  # Foreground, so the terminal, stdin and signals reach the command as they do without the scope (a background job
-  # would get /dev/null as stdin). A SIGTERM to the supervisor is delivered to the scope's processes by systemd.
-  /bin/bash "$@" && rc=0 || rc=$?
-  local_oom="$(awk '$1 == "oom" { print $2 }' "$dir/memory.events.local" 2>/dev/null)"
-  slice_after="$(awk '$1 == "oom_kill" { print $2 }' "$slice_dir/memory.events" 2>/dev/null)"
-  if [[ "${local_oom:-0}" -gt 0 ]]; then
-    echo "managed-runtime-shell: the command was killed by the kernel OOM killer at its own memory limit (per-command scope)" >&2
-  else
-    # Shared pressure is reported, never blamed on this command: its status is kept.
-    if (( ${slice_after:-0} > ${slice_before:-0} )); then
-      echo "managed-runtime-shell: the shared command slice ran out of memory during this command; a process was killed, and the offending command is not identified" >&2
-    fi
-    exit "$rc"
-  fi
+# The supervisor runs inside the scope as `bash -c SUPERVISOR autocontroller-command ARGS...`; the fixed text is the
+# only code, and the command's own arguments are data in "$@".
+#
+# Signals: a signal sent only to this supervisor's pid is not forwarded to the command. OpenCode cancels by signalling
+# the process group (SIGTERM, then SIGKILL after its timeout), and the command is in that group, so it receives the
+# signal itself. The supervisor traps TERM/INT/HUP to a no-op so it stays up until the command exits and reports its
+# status. A trap (not SIG_IGN) is reset to the default on exec, so the command gets default dispositions. The command
+# runs in the foreground: a background child of a non-interactive shell starts with SIGINT and SIGQUIT ignored.
+# A command that traps TERM to clean up runs its cleanup, and its status is kept.
+#
+# OOM: the scope's own memory.events.local `oom` > 0 means its own limit killed a process of this command. The scope's
+# memory.events `oom_kill` > 0 without local `oom` means a parent (slice or host) killed a process in this scope; that
+# pressure is not this command's limit, so it is reported without naming a cause. Either kill forces a nonzero status.
+# shellcheck disable=SC2016  # single quotes are deliberate: this is fixed code for the supervisor's bash, not expanded here
+SUPERVISOR='
+noop() { :; }
+trap noop TERM INT HUP
+# systemd-run sets INVOCATION_ID for the scope, so the value the caller had (or its absence) is restored here. The first
+# argument is "set:VALUE" or "unset", passed by the wrapper.
+case "$1" in
+  unset) unset INVOCATION_ID ;;
+  set:*) export INVOCATION_ID="${1#set:}" ;;
+esac
+shift
+cg="$(sed -n "s/^0:://p" /proc/self/cgroup)"
+dir="/sys/fs/cgroup$cg"
+if [[ ! -r "$dir/memory.events" ]]; then
+  echo "managed-runtime-shell: the command scope has no memory accounting; the command was not run" >&2
+  exit 70
+fi
+/bin/bash "$@"
+rc=$?
+own_oom="$(awk "\$1 == \"oom\" { print \$2 }" "$dir/memory.events.local" 2>/dev/null)"
+scope_kill="$(awk "\$1 == \"oom_kill\" { print \$2 }" "$dir/memory.events" 2>/dev/null)"
+if (( ${own_oom:-0} > 0 )); then
+  echo "managed-runtime-shell: the command was killed by the kernel OOM killer at its own memory limit (per-command scope)" >&2
   (( rc == 0 )) && rc=137
-  exit "$rc"
-}
-
+elif (( ${scope_kill:-0} > 0 )); then
+  echo "managed-runtime-shell: a process of this command was killed by the kernel OOM killer under memory pressure from a parent slice or the host; the command did not set that limit" >&2
+  (( rc == 0 )) && rc=137
+fi
+exit "$rc"
+'
 if ! [[ "$owner" =~ ^[A-Za-z0-9@:._-]+\.service$ ]]; then
   echo "managed-runtime-shell: AUTOCONTROLLER_COMMAND_OWNER is not a service unit name; the command was not run" >&2
   exit 70
 fi
-# Without systemd-run, or with no user manager reachable, systemd-run itself fails and the command does not start.
 command -v systemd-run >/dev/null 2>&1 || {
   echo "managed-runtime-shell: systemd-run is required for owned commands; the command was not run" >&2
   exit 70
 }
+# Version gates (systemd NEWS): OOMPolicy= on scopes needs 253 (252 rejects it). --expand-environment= exists from 254;
+# for --scope, expansion is off by default, so older systemd (no option) does not expand argv either.
 systemd_version="$(systemd-run --version 2>/dev/null | awk 'NR == 1 { print $2 }')"
-# Below systemd 254, systemd-run expands $NAME in argv: the command text (and the supervisor below) would not reach bash
-# unchanged. Refuse rather than run a mangled command (see docs/RUNTIME.md, "Command memory scopes").
-if ! [[ "$systemd_version" =~ ^[0-9]+$ ]] || (( systemd_version < 254 )); then
-  echo "managed-runtime-shell: owned commands need systemd 254 or newer (found: ${systemd_version:-none}); the command was not run" >&2
-  exit 70
+run_args=(--user --scope --quiet --collect
+  "--unit=autocontroller-command-$(</proc/sys/kernel/random/uuid).scope"
+  --slice=autocontroller-commands.slice --description='AutoController managed command'
+  -p "BindsTo=$owner" -p "After=$owner" -p TimeoutStopSec=10)
+if [[ "$systemd_version" =~ ^[0-9]+$ ]]; then
+  (( systemd_version >= 253 )) && run_args+=(-p OOMPolicy=continue)
+  (( systemd_version >= 254 )) && run_args+=(--expand-environment=no)
 fi
-# The supervisor is one fixed string; the command text stays in "$@" only.
-exec systemd-run --user --scope --quiet --collect \
-  "--unit=autocontroller-command-$(</proc/sys/kernel/random/uuid).scope" \
-  --slice=autocontroller-commands.slice --description='AutoController managed command' \
-  -p "BindsTo=$owner" -p "After=$owner" -p TimeoutStopSec=10 -p OOMPolicy=continue --expand-environment=no \
-  -- /bin/bash -c "$(declare -f supervise)"$'\n''supervise "$@"' autocontroller-command "$@"
+caller_invocation="unset"
+if [[ -n "${INVOCATION_ID+set}" ]]; then caller_invocation="set:${INVOCATION_ID}"; fi
+exec systemd-run "${run_args[@]}" -- /bin/bash -c "$SUPERVISOR" autocontroller-command "$caller_invocation" "$@"

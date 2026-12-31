@@ -20,8 +20,8 @@ from pathlib import Path
 from unittest import mock
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
-from vmtest import (baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_persist,
-                    scenario_upgrade)
+from vmtest import (baseline, cloudinit, fetch, harness, manifest, packages, qemu, runner, scenario_command_scope,
+                    scenario_persist, scenario_upgrade)
 from vmtest.runner import ScenarioAbort
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -444,7 +444,8 @@ class HarnessWiringTests(unittest.TestCase):
                  + 200 + 120 + 300                    # i repeated install
                  + 120 + 200 + 300 + 900              # k independence
                  + 300 + 900                          # k release fixture restart
-                 + 2 * (120 + 900 + 120 + 60))        # k web update and rollback launches
+                 + 2 * (120 + 900 + 120 + 60)         # k web update and rollback launches
+                 + scenario_command_scope.WAIT_SECONDS)  # l command scopes (issue #362)
         return waits * scale
 
     @staticmethod

@@ -503,6 +503,13 @@ class ManagedEnvTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_the_command_owner_reaches_the_server_env_so_the_unit_can_scope_commands(self):
+        # Issue #362: the unit's AUTOCONTROLLER_COMMAND_OWNER is on the server allow-list. Without it the shell would
+        # not see the owner and tool commands would run unscoped.
+        base = {'PATH': '/usr/bin', 'AUTOCONTROLLER_COMMAND_OWNER': 'autocontroller-runtime.service'}
+        env = mr.managed_env(base, self.root)
+        self.assertEqual(env['AUTOCONTROLLER_COMMAND_OWNER'], 'autocontroller-runtime.service')
+
     def test_isolates_home_xdg_and_opencode_config_and_records_originals(self):
         base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'XDG_DATA_HOME': '/home/example/.local/share',
                 'OPENCODE_CONFIG_DIR': '/home/example/.config/opencode', 'OPENCODE': '1',
@@ -1427,9 +1434,9 @@ class ShellGuardTests(unittest.TestCase):
 
 class CommandScopeTests(unittest.TestCase):
     """Issue #362: with an owner, the command is handed to systemd-run as a scope bound to the owner. A fake systemd-run
-    records its argv and the command's owner variable and does not run anything, so the tests do not depend on the
-    host's cgroup. The scope's cgroup checks and the OOM and exit reporting need the real kernel and systemd
-    (see docs/VM_TESTING.md)."""
+    records its argv, the owner variable and the INVOCATION_ID the command would get, and does not run anything, so the
+    tests do not depend on the host's cgroup. Cgroup membership, OOM reporting and cancellation need the real kernel and
+    systemd (docs/VM_TESTING.md)."""
 
     OWNER = 'autocontroller-runtime.service'
 
@@ -1482,6 +1489,41 @@ class CommandScopeTests(unittest.TestCase):
         self.assertEqual(len(units), 1)
         self.assertRegex(units[0], r'^--unit=autocontroller-command-[0-9a-f-]+\.scope$')
 
+    def test_systemd_255_gets_the_oom_policy_and_expansion_switch(self):
+        self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': '257'})
+        argv = self._argv()
+        self.assertIn('OOMPolicy=continue', argv)
+        self.assertIn('--expand-environment=no', argv)
+
+    def test_systemd_253_gets_the_oom_policy_but_no_expansion_switch_it_does_not_know(self):
+        self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': '253'})
+        argv = self._argv()
+        self.assertIn('OOMPolicy=continue', argv)
+        self.assertNotIn('--expand-environment=no', argv)
+
+    def test_systemd_252_runs_the_command_without_the_options_it_rejects_or_lacks(self):
+        # Debian 12 ships 252: it rejects OOMPolicy= on scopes and has no --expand-environment. The command still runs,
+        # in the same scope, with its argv unchanged (the systemd docs say scope argv is not expanded by default).
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_VERSION': '252'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self._argv()
+        self.assertNotIn('OOMPolicy=continue', argv)
+        self.assertNotIn('--expand-environment=no', argv)
+        self.assertIn('BindsTo=' + self.OWNER, argv)
+        self.assertIn('--slice=autocontroller-commands.slice', argv)
+
+    def test_the_callers_invocation_id_is_passed_to_the_supervisor_as_one_token(self):
+        # systemd-run sets INVOCATION_ID for the scope, so the wrapper passes the caller's value (or its absence) to the
+        # supervisor as one argv word: `set:VALUE` or `unset`. A value with spaces or a dollar sign stays one word.
+        self._run('echo ran', extra={'INVOCATION_ID': 'a $HOME b'})
+        self.assertIn('set:a $HOME b', self._argv())
+        env = {k: v for k, v in os.environ.items() if k != 'INVOCATION_ID'}
+        env.update({'PATH': self.path, 'HOME': '/tmp/state/rt-home', 'FAKE_SYSTEMD_RUN_LOG': str(self.log),
+                    'AUTOCONTROLLER_COMMAND_OWNER': self.OWNER})
+        subprocess.run([str(SHELL), '-c', 'echo ran'], env=env, capture_output=True, text=True, timeout=30, check=False)
+        self.assertIn('unset', self._argv())
+
     def test_the_owner_variable_is_removed_before_systemd_run_so_the_command_cannot_inherit_it(self):
         self._run('echo ran')
         self.assertIn('owner=unset', Path(str(self.log) + '.env').read_text(encoding='utf-8'))
@@ -1502,13 +1544,6 @@ class CommandScopeTests(unittest.TestCase):
         result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_FAIL': '1'})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('user bus', result.stderr)
-        self.assertFalse(marker.exists())
-
-    def test_a_systemd_older_than_254_fails_closed_because_argv_would_be_expanded(self):
-        marker = self.base / 'ran'
-        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_VERSION': '252'})
-        self.assertEqual(result.returncode, 70, result.stderr)
-        self.assertIn('254', result.stderr)
         self.assertFalse(marker.exists())
 
     def test_a_missing_systemd_run_fails_closed_and_the_command_does_not_run(self):

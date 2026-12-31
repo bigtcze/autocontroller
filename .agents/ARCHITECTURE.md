@@ -22,7 +22,7 @@
 | `autocontroller-web.service` | systemd user unit for the web service. Enabled and started by `install.sh` (outside `--install-only`), restarted by `update` (see `docs/WEB.md`) |
 | `memory.py` | Engram runtime manager and agent-facing learning adapter |
 | `managed_runtime.py` | Pinned OpenCode/Engram/ast-grep packages from `runtime.lock.json`: fetch, install, verify, isolated `serve`, and the client passthrough (`api`, `run`) |
-| `managed-runtime-shell` | Shell for OpenCode tool commands run by the managed runtime; restores the caller's non-credential environment from `tool-env` |
+| `managed-runtime-shell` | Shell for OpenCode tool commands run by the managed runtime; restores the caller's non-credential environment from `tool-env`; when the runtime owns it (`AUTOCONTROLLER_COMMAND_OWNER`), runs each command in a transient scope bound to the runtime unit (issue #362) |
 | `autocontroller-runtime.service` | systemd user unit for the managed OpenCode server. `install.sh` and `autocontroller add` enable and start it before `autocontroller.service`, which `Requires=` it. After an activation imports OMO roles, the controller asks systemd to restart it once (`--no-block`) so it serves them |
 | `runtime.lock.json` | Single source of truth for the pinned OpenCode, Engram and ast-grep versions, asset URLs, SHA256 and sizes |
 | `standards/`, `skills/` | Packaged trusted prompts/contracts |
