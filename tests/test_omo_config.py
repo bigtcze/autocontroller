@@ -97,8 +97,10 @@ class OperatorSettingsTests(unittest.TestCase):
             oc.validate_operator({'agents': {'fixer': {'skills': []}}})
 
     def test_an_empty_mcps_list_is_refused_and_ast_grep_alone_is_the_way_to_say_no_server(self):
-        # `[]` would be written as an empty OMO list (no `<server>_*` rule), which reads as OMO's default in an empty
-        # editor field. The one way to say "no server beyond the controller search" is `["ast_grep"]`, written as typed.
+        # `[]` would be written as an empty OMO list, so OMO's fillMcpPermissionKeys writes a `deny` for every server
+        # key the permission map lacks. The controller's own `ast_grep_*` key is already there (allowed), so only operator
+        # servers are denied. An empty editor field reads as OMO's default instead, so the refusal keeps the two apart.
+        # The one way to say "no server beyond the controller search" is `["ast_grep"]`.
         with self.assertRaisesRegex(oc.OperatorSettingsError, r'agents\.fixer\.mcps.*ast_grep'):
             oc.validate_operator({'agents': {'fixer': {'mcps': []}}})
         for doc in ({'agents': {'fixer': {'mcps': ['ast_grep']}}}, {'agents': {'fixer': {'mcps': ['*', '!exa']}}}):
@@ -250,7 +252,7 @@ class GeneratedDocTests(unittest.TestCase):
         self.assertEqual(doc['agents']['explorer']['mcps'], ['exa', 'ast_grep'])
         self.assertNotIn('mcps', doc['agents']['oracle'], 'an unassigned role inherits OMO default')
 
-    def test_clearing_mcps_restores_inheritance_while_other_options_keep_it(self):
+    def test_temperature_and_skills_alone_write_no_mcps_key_so_the_role_inherits(self):
         # Setting temperature or skills on a role with no `mcps` must not write one (issue #352).
         doc = oc.generated_doc({}, {'agents': {'explorer': {'temperature': 0.2, 'skills': ['codemap']}}})
         self.assertNotIn('mcps', doc['agents']['explorer'])

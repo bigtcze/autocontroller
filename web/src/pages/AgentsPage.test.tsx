@@ -236,8 +236,12 @@ describe('AI Agents OMO settings (issue #346)', () => {
     expect(within(section).getAllByText('managed default', { exact: false })).toHaveLength(4);
     expect(within(section).getByText('0.2')).toBeTruthy();
     // Issue #352: no role has an MCP override, so every MCP cell reads as OMO's default (none is copied from OMO).
-    expect(within(section).queryByText('context7, gh_grep, ast_grep')).toBeNull();
-    expect(within(section).getAllByText('OMO default').length).toBeGreaterThanOrEqual(5);
+    // Each role's MCP cell (the last cell of its row) reads as OMO's default: no list is shown for a role with no override.
+    for (const name of ['Orchestrator', 'Oracle', 'Fixer', 'Designer', 'Explorer']) {
+      const row = within(section).getByRole('row', { name: new RegExp(name) });
+      const cells = within(row).getAllByRole('cell');
+      expect(cells[cells.length - 1].textContent).toBe('OMO default');
+    }
     expect(within(section).getByText(/opencode 2\.5\.1, oh-my-opencode-slim 3\.0\.9/)).toBeTruthy();
     expect(within(section).getByText(/Saved settings are pending/)).toBeTruthy();
   });
@@ -334,12 +338,14 @@ describe('AI Agents OMO settings (issue #346)', () => {
   });
 
   it('an unrelated save leaves every stored value as it was, and clearing a saved MCP field omits mcps for that role only', async () => {
-    // A stored `mcps` list (here `["ast_grep"]`, no server beyond the controller search) and `temperature: 0` are valid.
-    // Saving an unrelated change must not drop them: a dropped `mcps` key gives the role OMO's default servers, and a
-    // dropped zero is a different value. An empty `mcps` is refused by the server, so it is not a stored value here.
+    // Stored overrides: the fixer has an `mcps` list and a temperature, the designer an `mcps` list only, the oracle a
+    // zero temperature. Saving an unrelated change must keep each of them: a dropped `mcps` key gives the role OMO's
+    // default servers, and a dropped zero is a different value. Only the fixer's MCP field is cleared, so only its
+    // `mcps` key is omitted and its temperature stays. An empty `mcps` is refused by the server, so it is never stored.
     const stored = {
       agents: {
-        fixer: { mcps: ['ast_grep'] },
+        fixer: { mcps: ['exa'], temperature: 0.3 },
+        designer: { mcps: ['ast_grep'] },
         oracle: { temperature: 0 },
       },
       disabled_hooks: [],
@@ -366,7 +372,8 @@ describe('AI Agents OMO settings (issue #346)', () => {
     const put = calls.find((c) => c.key === 'PUT /api/v1/omo-settings')!;
     const body = JSON.parse(String(put.body)) as { settings: Record<string, unknown> };
     const agents = body.settings.agents as Record<string, Record<string, unknown>>;
-    expect(agents.fixer).toBeUndefined();
+    expect(agents.fixer).toEqual({ temperature: 0.3 });
+    expect(agents.designer).toEqual({ mcps: ['ast_grep'] });
     expect(agents.oracle).toEqual({ temperature: 0 });
     expect(agents.explorer).toEqual({ skills: ['docs'] });
     expect(body.settings.disabled_skills).toEqual(['x']);
