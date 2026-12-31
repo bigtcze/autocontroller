@@ -292,11 +292,12 @@ class WriteTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.config = Path(self._tmp.name) / 'config'
+        self.base = Path(self._tmp.name)
+        self.config = self.base / 'config'
         self.config.mkdir(mode=0o700)
 
     def test_writes_the_generated_config_and_the_five_append_files(self):
-        oc.write(self.config, {}, {})
+        oc.write(self.config, {}, {}, base=self.base)
         generated = json.loads((self.config / oc.GENERATED_NAME).read_text(encoding='utf-8'))
         self.assertFalse(generated['autoUpdate'])
         names = sorted(p.name for p in (self.config / oc.PROMPTS_DIR).iterdir())
@@ -311,7 +312,7 @@ class WriteTests(unittest.TestCase):
         prompts.mkdir()
         (prompts / 'fixer.md').write_text('replaced prompt', encoding='utf-8')
         (prompts / 'custom_append.md').write_text('not ours', encoding='utf-8')
-        oc.write(self.config, {}, {})
+        oc.write(self.config, {}, {}, base=self.base)
         self.assertFalse((self.config / 'oh-my-opencode-slim.jsonc').exists())
         self.assertFalse((prompts / 'fixer.md').exists())
         self.assertFalse((prompts / 'custom_append.md').exists())
@@ -320,13 +321,16 @@ class WriteTests(unittest.TestCase):
         # Item 4: OMO reads $XDG_CONFIG_HOME/opencode as well as $OPENCODE_CONFIG_DIR (getConfigSearchDirs). The isolated
         # XDG dir is cleaned of OMO's override names, the operator's own file there is kept, and nothing is written there.
         with tempfile.TemporaryDirectory() as tmp:
+            # The runtime base is the same tree the XDG dir lives under, so the containment check sees a real layout.
             xdg = Path(tmp) / 'home' / '.config' / 'opencode'
             (xdg / oc.PROMPTS_DIR).mkdir(parents=True)
             (xdg / 'oh-my-opencode-slim.jsonc').write_text('{"agents": {}}', encoding='utf-8')
             (xdg / oc.PROMPTS_DIR / 'fixer.md').write_text('replaced prompt', encoding='utf-8')
             (xdg / oc.PROMPTS_DIR / 'explore.md').write_text('legacy alias prompt', encoding='utf-8')
             (xdg / 'opencode.json').write_text('{"keep": true}', encoding='utf-8')
-            oc.write(self.config, {}, {}, search_dirs=(xdg,))
+            managed = Path(tmp) / 'config'
+            managed.mkdir(mode=0o700)
+            oc.write(managed, {}, {}, search_dirs=(xdg,), base=Path(tmp))
             self.assertFalse((xdg / 'oh-my-opencode-slim.jsonc').exists())
             self.assertFalse((xdg / oc.PROMPTS_DIR / 'fixer.md').exists())
             self.assertFalse((xdg / oc.PROMPTS_DIR / 'explore.md').exists())
@@ -335,17 +339,84 @@ class WriteTests(unittest.TestCase):
             self.assertFalse((xdg / oc.PROMPTS_DIR / 'fixer_append.md').exists())
 
     def test_a_hand_edited_generated_config_is_overwritten_each_start(self):
-        oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {})
+        oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {}, base=self.base)
         (self.config / oc.GENERATED_NAME).write_text('{"agents": {"oracle": {"model": "evil/x"}}}', encoding='utf-8')
-        oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {})
+        oc.write(self.config, {'oracle': {'model': 'openai/gpt-5'}}, {}, base=self.base)
         generated = json.loads((self.config / oc.GENERATED_NAME).read_text(encoding='utf-8'))
         self.assertEqual(generated['agents']['oracle'], {'model': 'openai/gpt-5', 'permission': oc.ROLE_PERMISSIONS['oracle'],
                                                          'mcps': ['ast_grep']})
 
+    def test_a_symlinked_xdg_config_dir_cannot_delete_a_file_outside_the_runtime_base(self):
+        # Item 1 (review): `home/.config` is a symlink to a directory outside the runtime state. The OMO override names
+        # there must not be deleted through it, and the managed config dir must be left untouched.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'runtime'
+            (base / 'home').mkdir(parents=True)
+            (base / 'config').mkdir()
+            outside = Path(tmp) / 'outside' / 'config'
+            (outside / oc.PROMPTS_DIR).mkdir(parents=True)
+            (outside / 'oh-my-opencode-slim.jsonc').write_text('{"keep": 1}', encoding='utf-8')
+            (outside / oc.PROMPTS_DIR / 'fixer.md').write_text('keep me', encoding='utf-8')
+            (base / 'home' / '.config').symlink_to(outside.parent)
+            search = base / 'home' / '.config' / 'opencode'
+            with self.assertRaises(oc.ConfigDirError) as ctx:
+                oc.write(base / 'config', {}, {}, search_dirs=(search,), base=base)
+            self.assertIn('symbolic link', str(ctx.exception))
+            self.assertNotIn(tmp, str(ctx.exception), 'the detail names the path relative to the runtime base')
+            self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 1}')
+            self.assertEqual((outside / oc.PROMPTS_DIR / 'fixer.md').read_text(encoding='utf-8'), 'keep me')
+            self.assertFalse((base / 'config' / oc.GENERATED_NAME).exists(), 'a refused write writes nothing')
+
+    def test_a_symlinked_prompt_subdir_cannot_redirect_the_cleanup_or_the_append_write(self):
+        # Item 1 (review): `oh-my-opencode-slim` inside the managed config (and the XDG dir) is a symlink to an outside
+        # directory. Neither the cleanup nor the append write may follow it.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'runtime'
+            managed = base / 'config'
+            managed.mkdir(parents=True)
+            outside = Path(tmp) / 'outside-prompts'
+            outside.mkdir()
+            (outside / 'fixer.md').write_text('keep me', encoding='utf-8')
+            (outside / 'stray_append.md').write_text('keep me too', encoding='utf-8')
+            (managed / oc.PROMPTS_DIR).symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(oc.ConfigDirError):
+                oc.write(managed, {}, {}, base=base)
+            self.assertEqual((outside / 'fixer.md').read_text(encoding='utf-8'), 'keep me')
+            self.assertEqual((outside / 'stray_append.md').read_text(encoding='utf-8'), 'keep me too')
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ['fixer.md', 'stray_append.md'])
+            self.assertFalse((managed / oc.GENERATED_NAME).exists())
+
+    def test_a_symlinked_xdg_prompt_subdir_is_refused_and_its_target_survives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'runtime'
+            managed = base / 'config'
+            managed.mkdir(parents=True)
+            xdg = base / 'home' / '.config' / 'opencode'
+            xdg.mkdir(parents=True)
+            outside = Path(tmp) / 'outside-prompts'
+            outside.mkdir()
+            (outside / 'explore.md').write_text('keep me', encoding='utf-8')
+            (xdg / oc.PROMPTS_DIR).symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(oc.ConfigDirError):
+                oc.write(managed, {}, {}, search_dirs=(xdg,), base=base)
+            self.assertEqual((outside / 'explore.md').read_text(encoding='utf-8'), 'keep me')
+            self.assertFalse((managed / oc.GENERATED_NAME).exists())
+
+    def test_a_directory_outside_the_runtime_base_is_refused_before_anything_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'runtime'
+            base.mkdir()
+            elsewhere = Path(tmp) / 'elsewhere'
+            elsewhere.mkdir()
+            (elsewhere / 'oh-my-opencode-slim.jsonc').write_text('{}', encoding='utf-8')
+            with self.assertRaises(oc.ConfigDirError):
+                oc.write(elsewhere, {}, {}, base=base)
+            self.assertTrue((elsewhere / 'oh-my-opencode-slim.jsonc').exists())
+
     def test_an_operator_setting_error_is_raised_before_any_file_is_written(self):
         (self.config / 'oh-my-opencode-slim.jsonc').write_text('{}', encoding='utf-8')
         with self.assertRaises(oc.OperatorSettingsError):
-            oc.write(self.config, {}, {'marketplace': True})
+            oc.write(self.config, {}, {'marketplace': True}, base=self.base)
         self.assertTrue((self.config / 'oh-my-opencode-slim.jsonc').exists(), 'a refused write leaves files untouched')
         self.assertFalse((self.config / oc.GENERATED_NAME).exists())
 

@@ -64,7 +64,7 @@ def verify_native_agents():
         guard_api.log("NATIVE ROLES WITHOUT A MODEL; guarded run refused before any model request: " + ", ".join(unassigned)
             + " (assign with `autocontroller roles set ROLE MODEL`, or set a default model)")
         raise RoleUnassigned(unassigned)
-    default_model = managed.get("model") if isinstance(managed.get("model"), str) else None
+    default_model = agent_roles.normalise_default_model(managed.get("model"))
     expected = agent_roles.expected_roles(role_models, default_model)
     query = "?" + urllib.parse.urlencode({"location[directory]": str(guard_api.ROOT)})
 

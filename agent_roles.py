@@ -121,16 +121,28 @@ _VARIANT_RE = re.compile(r'[A-Za-z0-9_.-]{1,32}')
 _DEFAULT_MODEL_RE = re.compile(r'[^\s#]+/[^\s#]+')
 
 
+def normalise_default_model(value: object) -> str | None:
+    """The managed config's top-level `model` as the runtime uses it: stripped, and None when absent, blank or not a string.
+
+    Every consumer (the runtime's check, the verifier's expectation in onboarding and the guard, the generated config and
+    the web view) reads the default through this one function, so they agree on the same value.
+    """
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 def split_default_model(ref: str) -> tuple[str, str | None]:
     """A managed default `provider/model` or `provider/model#variant` as (model, variant), split as OpenCode splits it.
 
     The `#variant` form is the one the managed config may carry (docs/RUNTIME.md): the variant is the default's own.
     Raises ValueError only for a value the controller cannot split or write: no `/`, whitespace, an empty model or variant,
-    or a second `#`. Role rows are checked by _MODEL_RE and are not affected.
+    or a second `#`. The message does not echo the value (it is operator-edited text; callers name the reason). Role rows
+    are checked by _MODEL_RE and are not affected.
     """
     model, sep, variant = ref.partition('#')
     if not _DEFAULT_MODEL_RE.fullmatch(model) or (sep and not _VARIANT_RE.fullmatch(variant)):
-        raise ValueError(f'invalid managed default model: {ref!r}')
+        raise ValueError('invalid managed default model: not provider/model[#variant]')
     return model, (variant if sep else None)
 
 
@@ -140,8 +152,7 @@ def unassigned_roles(role_models: dict, managed_doc: dict) -> list[str]:
     A non-empty top-level `model` in the managed config is the default a role falls back to, so nothing is unassigned.
     Otherwise a role is assigned only by a row with a model. Pure: the caller reads both sources.
     """
-    default = managed_doc.get('model')
-    if isinstance(default, str) and default.strip():
+    if normalise_default_model(managed_doc.get('model')) is not None:
         return []
     return [role for role in ROLES if not (role_models.get(role) or {}).get('model')]
 

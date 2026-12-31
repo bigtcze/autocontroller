@@ -317,6 +317,37 @@ def _write_if_changed(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+class ConfigDirError(ValueError):
+    """A directory `write` would delete from or write into is not a real directory inside the runtime base.
+
+    Raised before anything is removed or written, so a symlinked ancestor (for example `home/.config` pointing outside
+    the runtime state) cannot redirect the deletion or the write to a file the controller does not own. Not an
+    OperatorSettingsError: the operator's settings are fine, the directory is not.
+    """
+
+
+def _real_dir_under(base: Path, path: Path) -> None:
+    """Require `path` to be a real directory, with no symlink from `base` (exclusive) down to it (item 1 of the review).
+
+    A missing `path` is allowed (it is created): only the components that exist must be real. `base` is the runtime
+    base the controller owns; `path` is under it. Raises ConfigDirError with the path relative to the base, not absolute.
+    """
+    base = Path(base)
+    path = Path(path)
+    try:
+        rel = path.relative_to(base)
+    except ValueError as exc:
+        raise ConfigDirError('an OMO config directory is outside the runtime state') from exc
+    current = base
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ConfigDirError(f'{current.relative_to(base)} is a symbolic link; replace it with a real directory '
+                                 'inside the runtime state, then start again (nothing was removed)')
+        if current.exists() and not current.is_dir():
+            raise ConfigDirError(f'{current.relative_to(base)} is not a directory; nothing was removed')
+
+
 def _remove(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -324,18 +355,28 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _check_search_dir(search_dir: Path, base: Path) -> None:
+    """Refuse a search dir, or a symlinked prompts subdir, that is not inside the runtime base (item 1).
+
+    A symlinked prompts subdir is refused because `is_dir()` follows it, so the cleanup would walk outside the base.
+    """
+    _real_dir_under(base, search_dir)
+    prompts = search_dir / PROMPTS_DIR
+    if prompts.is_symlink():
+        raise ConfigDirError(f'{prompts.relative_to(base)} is a symbolic link; replace it with a real directory, then '
+                             'start again (nothing was removed)')
+
+
 def _clean_search_dir(search_dir: Path) -> None:
     """Remove what OMO would read as an override from one of its config search dirs (issue #346 item 4).
 
     OMO reads `oh-my-opencode-slim.json[c]` and `oh-my-opencode-slim/<name>.md` (and `_append.md`) from every dir in
     getConfigSearchDirs: $OPENCODE_CONFIG_DIR and $XDG_CONFIG_HOME/opencode. Only those names are removed here; any other
-    file in the dir is the operator's, and is left alone.
+    file in the dir is the operator's, and is left alone. The caller has checked the dirs (_check_search_dir).
     """
     for name in STALE_CONFIG_NAMES:
         _remove(search_dir / name)
     prompts = search_dir / PROMPTS_DIR
-    if prompts.is_symlink() or (prompts.exists() and not prompts.is_dir()):
-        _remove(prompts)
     if prompts.is_dir():
         for entry in prompts.iterdir():
             if entry.name.endswith('.md') or entry.is_symlink():
@@ -343,25 +384,33 @@ def _clean_search_dir(search_dir: Path) -> None:
 
 
 def write(config_dir: Path, role_rows: dict, operator: dict, default_model: str | None = None, *,
-          search_dirs: tuple[Path, ...] = ()) -> None:
+          search_dirs: tuple[Path, ...] = (), base: Path) -> None:
     """Write the generated OMO config and append files into `config_dir`, removing anything else OMO would read.
 
     Removed: a `.jsonc` OMO config, every `<agent>.md` replacement prompt, and every `*_append.md` that is not one of
     the controller's five. The directory `oh-my-opencode-slim/` holds only the controller's append files afterwards.
     `search_dirs` are the other dirs OMO searches (the isolated XDG config dir): they are cleaned of OMO's override
     files and never written to, so a stale override there cannot replace a role's prompt.
+
+    `base` is the runtime base (required: no caller may skip the check). Every directory this function deletes from or
+    writes into must be a real directory with no symlink from `base` down to it, and the prompts subdirectories must not
+    be symlinks or files. All of that is checked before anything is removed or written; otherwise ConfigDirError is
+    raised and nothing changes.
     """
     config_dir = Path(config_dir)
     # Validate and build the document first: a refused operator setting writes nothing.
     text = json.dumps(generated_doc(role_rows, operator, default_model), indent=2, sort_keys=True) + '\n'
-    for other in search_dirs:
-        if Path(other) != config_dir:
-            _clean_search_dir(Path(other))
+    other_dirs = [Path(other) for other in search_dirs if Path(other) != config_dir]
+    _check_search_dir(config_dir, base)
+    for other in other_dirs:
+        _check_search_dir(other, base)
+    prompts = config_dir / PROMPTS_DIR
+    if prompts.exists() and not prompts.is_dir():
+        raise ConfigDirError(f'{prompts.name} in the managed config is not a directory; nothing was removed')
+    for other in other_dirs:
+        _clean_search_dir(other)
     for name in STALE_CONFIG_NAMES:
         _remove(config_dir / name)
-    prompts = config_dir / PROMPTS_DIR
-    if prompts.is_symlink() or (prompts.exists() and not prompts.is_dir()):
-        _remove(prompts)
     prompts.mkdir(mode=0o700, exist_ok=True)
     wanted = {f'{role}_append.md' for role in agent_roles.ROLES}
     for entry in prompts.iterdir():

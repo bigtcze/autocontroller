@@ -4969,7 +4969,7 @@ def _onboarding_agents_gate(install_root: Path) -> None:
     import storage
     rows = storage.read_role_models(install_root / 'state' / storage.DB_NAME)
     _raw, doc = _read_managed(install_root)
-    if isinstance(doc.get('model'), str) and doc['model'].strip():
+    if agent_roles.normalise_default_model(doc.get('model')) is not None:
         return
     unassigned = agent_roles.unassigned_roles(rows, doc)
     if unassigned:

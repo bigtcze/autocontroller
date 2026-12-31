@@ -883,6 +883,18 @@ class ManagedEnvTests(unittest.TestCase):
                 with self.assertRaises(mr.ManagedRuntimeError):
                     mr.managed_env({}, self.root)
 
+    def test_a_symlinked_home_config_is_refused_at_start_and_the_outside_override_survives(self):
+        # Item 1 (review): the isolated HOME's .config dir is a symlink to a directory outside the runtime state. The start
+        # must refuse with a mapped reason, and the OMO override outside must not be deleted.
+        outside = self.base / 'outside-config' / 'opencode'
+        outside.mkdir(parents=True)
+        (outside / 'oh-my-opencode-slim.jsonc').write_text('{"keep": 1}', encoding='utf-8')
+        home = mr.state_dir(self.root) / 'home'
+        (home / '.config').symlink_to(self.base / 'outside-config')
+        with self.assertRaisesRegex(mr.ManagedRuntimeError, 'managed OMO config directory refused'):
+            mr.managed_env({}, self.root)
+        self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 1}')
+
     def test_a_blank_or_padded_managed_default_is_judged_as_the_runtime_reads_it(self):
         # Item 2 (upgrade regression): v2.0.1 never checked the managed default, and its `_managed_default_model` reads it
         # stripped, with blank as no default. A blank or padded default that works must not stop the runtime.

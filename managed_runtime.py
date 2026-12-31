@@ -788,15 +788,13 @@ def check_config_doc(doc, name: str) -> None:
                   '(see docs/RUNTIME.md "Upgrading from a hand-edited mcp.ast_grep entry")')
     if 'update' in doc and doc['update'] != 'disable':
         _fail(f'managed runtime requires update "disable" in {name}')
-    # The default is judged the way _managed_default_model reads it (stripped; blank means no default), so this check and
-    # the generated config and the view see the same value.
-    default = doc.get('model')
-    if isinstance(default, str):
-        default = default.strip() or None
+    # The default is judged the way _managed_default_model reads it (normalise_default_model), so this check and the
+    # generated config, the verifier and the view see the same value.
+    default = _agent_roles().normalise_default_model(doc.get('model'))
     if default is not None:
         try:
-            _agent_roles().split_default_model(default if isinstance(default, str) else '')
-        except (TypeError, ValueError):
+            _agent_roles().split_default_model(default)
+        except ValueError:
             _fail(f'managed runtime refuses a default model that is not provider/model[#variant] in {name}')
 
 
@@ -838,7 +836,11 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
     try:
         settings = operator if operator is not None else omo.read_operator(base)
         # OMO also searches $XDG_CONFIG_HOME/opencode (the isolated home's config dir): its overrides are cleaned too.
-        omo.write(config_dir, rows, settings, default_model, search_dirs=(base / 'home' / '.config' / 'opencode',))
+        # `base` is the runtime base: every directory write touches must be a real directory inside it (item 1).
+        omo.write(config_dir, rows, settings, default_model, search_dirs=(base / 'home' / '.config' / 'opencode',),
+                  base=base)
+    except omo.ConfigDirError as exc:
+        _fail(f'managed OMO config directory refused: {exc}')
     except omo.OperatorSettingsError as exc:
         _fail(f'operator settings refused: {exc}')
     inline = {
@@ -892,8 +894,7 @@ def _managed_default_model(root: Path) -> str | None:
         _raw, doc = read_managed_config(Path(root))
     except ManagedRuntimeError:
         return None
-    default = doc.get('model')
-    return default.strip() if isinstance(default, str) and default.strip() else None
+    return _agent_roles().normalise_default_model(doc.get('model'))
 
 
 def _omo_config():

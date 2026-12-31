@@ -202,6 +202,27 @@ class RequiredModelsTests(unittest.TestCase):
                          {NEW, ("provider", "model-role", "default"), ("provider", "model-managed", "default"),
                           paid, ("provider", "model-release", "default")})
 
+    def test_a_blank_managed_default_is_no_default_so_an_unknown_session_model_fails_closed(self):
+        # Blank managed default (review item 2, quota site): the runtime has no default, so a running session whose model
+        # cannot be read must make the walk fail closed (None). `bool('  ')` is True, which would wrongly count a default.
+        self.set_roles("provider/model-new", None)
+        store = storage.Store(self.db)
+        try:
+            with store.write() as tx:
+                tx.set_role_model("orchestrator", None, None)
+        finally:
+            store.close()
+        self.api.add("ses_unknown", model=None, outcome=None)
+        self.execution("ses_unknown")
+        self.assertIsNone(self.collect(managed={"model": "   "}, config=self.config, paid=NEW))
+
+    def test_a_padded_managed_default_is_the_stripped_default_for_quota_identities(self):
+        # Padded default (review item 2, quota sites): the runtime starts with the stripped value, so the quota identity
+        # must be the stripped provider/model, not a split of the raw padded string.
+        managed = {"model": " provider/model-padded "}
+        self.assertEqual(self.collect(managed=managed, config=self.config, paid=NEW)
+                         >= {("provider", "model-padded", "default")}, True)
+
     def test_role_still_referencing_the_obsolete_model_retains_it(self):
         # Only one non-orchestrator role names OLD: no other source (orchestrator, managed, paid, release) supplies it.
         store = storage.Store(self.db)

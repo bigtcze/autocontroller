@@ -5,7 +5,9 @@ checks what OMO resolves (mode, the stored model and variant, the controller's a
 Offline: no server.
 """
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import agent_roles as ar
@@ -130,6 +132,84 @@ class ExpectedRolesTests(unittest.TestCase):
             expected_for({'fixer': {'model': 'no-slash', 'variant': None}})
         with self.assertRaises(ValueError):
             expected_for({'fixer': {'model': 'a/b', 'variant': 'bad variant'}})
+
+
+class NormalisedDefaultTests(unittest.TestCase):
+    """Item 2 (review): one normaliser for every consumer, so a padded or blank default means what the runtime means."""
+
+    def test_padded_and_blank_defaults_normalise_as_the_runtime_reads_them(self):
+        self.assertEqual(ar.normalise_default_model(' example-provider/default '), 'example-provider/default')
+        self.assertIsNone(ar.normalise_default_model('  '))
+        self.assertIsNone(ar.normalise_default_model(''))
+        self.assertIsNone(ar.normalise_default_model(None))
+        self.assertIsNone(ar.normalise_default_model(3))
+
+    def test_a_padded_default_is_the_split_default_for_every_unset_role(self):
+        want = ar.expected_roles({}, ar.normalise_default_model(' example-provider/default#high '))['fixer']
+        self.assertEqual((want['model'], want['variant']), ('example-provider/default', 'high'))
+
+    def test_a_blank_default_leaves_every_role_unassigned(self):
+        self.assertEqual(ar.unassigned_roles({}, {'model': '   '}), list(ar.ROLES))
+
+    def test_a_split_refusal_never_echoes_the_operator_value(self):
+        secret = 'no-slash-SECRET-VALUE'
+        with self.assertRaises(ValueError) as ctx:
+            ar.split_default_model(secret)
+        self.assertNotIn('SECRET', str(ctx.exception))
+        self.assertIn('not provider/model[#variant]', str(ctx.exception))
+
+
+class GuardDefaultTests(unittest.TestCase):
+    """Item 2 (review): the guard's verifier reads the same normalised default as the runtime, so a padded or blank
+    managed default does not refuse a guarded run that the runtime would start."""
+
+    def _run_guard(self, managed_model):
+        import os
+        from unittest import mock
+        import managed_runtime
+        # guard_api reads AUTONOMY_PROJECT_ROOT when it is first imported. A temporary root stands in for it.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'guard-test'}):
+            import guard_admission
+            return self._guard_with(guard_admission, managed_runtime, managed_model)
+
+    def _guard_with(self, guard_admission, managed_runtime, managed_model):
+        from unittest import mock
+        rows = {}
+        seen = {}
+        real_expected = ar.expected_roles
+
+        def capture(role_models, default_model=None):
+            seen['default'] = default_model
+            return real_expected(role_models, default_model)
+
+        def fake_verify(read, query, expected):
+            seen['expected'] = expected
+            return []
+
+        with mock.patch.object(guard_admission.guard_api, 'DB_PATH', '/nonexistent/controller.db'), \
+                mock.patch.object(guard_admission.guard_api, 'ROOT', Path('/nonexistent')), \
+                mock.patch.object(guard_admission.storage, 'read_role_models_checked', return_value=rows), \
+                mock.patch.object(managed_runtime, 'read_managed_config',
+                                  return_value=(None, {'model': managed_model})), \
+                mock.patch.object(ar, 'expected_roles', side_effect=capture), \
+                mock.patch.object(ar, 'verify_agents', side_effect=fake_verify):
+            guard_admission.verify_native_agents()
+        return seen
+
+    def test_a_padded_managed_default_passes_the_guard_with_the_split_default(self):
+        seen = self._run_guard(' example-provider/default#high ')
+        self.assertEqual(seen['default'], 'example-provider/default#high')
+        self.assertEqual((seen['expected']['fixer']['model'], seen['expected']['fixer']['variant']),
+                         ('example-provider/default', 'high'))
+
+    def test_a_blank_managed_default_is_no_default_and_refuses_as_unassigned_like_the_runtime(self):
+        import os
+        from unittest import mock
+        import managed_runtime
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {'AUTONOMY_PROJECT_ROOT': tmp, 'AUTONOMY_PROJECT_NAME': 'guard-test'}):
+            import guard_admission
+            with self.assertRaises(guard_admission.RoleUnassigned):
+                self._guard_with(guard_admission, managed_runtime, '   ')
 
 
 class UnassignedRolesTests(unittest.TestCase):

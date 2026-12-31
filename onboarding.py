@@ -173,7 +173,7 @@ def runtime_preflight(binary, directory=None, *, info=None):
     except managed_runtime.ManagedRuntimeError as exc:
         # An unreadable managed config is reported as one line, like the other onboarding refusals (no traceback).
         raise ValueError(f'The managed OpenCode config cannot be read: {exc}. {RUNTIME_HINT}') from exc
-    default_model = managed.get('model') if isinstance(managed.get('model'), str) else None
+    default_model = agent_roles.normalise_default_model(managed.get('model'))
     expected=agent_roles.expected_roles(storage.read_role_models(ROOT/'state'/storage.DB_NAME), default_model)
     problems=agent_roles.verify_agents(lambda path: _api_get(binary,path), query, expected)
     if problems:
