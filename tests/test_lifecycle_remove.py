@@ -203,6 +203,12 @@ class InFlightTest(RemoveBase):
         finally:
             store.close()
 
+    def test_a_parked_task_does_not_block_forced_local_data_deletion(self):
+        with mock.patch.object(lifecycle_removal, 'in_flight', return_value=['parked task']):
+            with self.assertRaisesRegex(lc.LifecycleError, 'parked task'):
+                self.remove(delete_local_data=True)
+            self.assertIn('deleted checkout', self.remove(force=True, delete_local_data=True)[0])
+
     def test_force_cannot_combine_with_local_data_deletion(self):
         self.seed_task(checkpoint={'phase': 'ci'})
         with self.assertRaisesRegex(lc.LifecycleError, 'cannot run while a cycle is in flight'):

@@ -30,6 +30,7 @@ import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import lifecycle as lc  # noqa: E402
 import lifecycle_engram  # noqa: E402
 import lifecycle_liveness  # noqa: E402
+import lifecycle_removal  # noqa: E402
 import lifecycle_program  # noqa: E402
 import lifecycle_projects  # noqa: E402
 import lifecycle_service  # noqa: E402
@@ -648,7 +649,7 @@ class PendingMigrationStatusTest(unittest.TestCase):
         conn.execute('PRAGMA user_version = 7')
         conn.commit()
         conn.close()
-        self.assertEqual(storage.SCHEMA_VERSION, 8)
+        self.assertEqual(storage.SCHEMA_VERSION, 9)
         self.assertEqual(lifecycle_projects.database_state(self.db), 'pending_migration')
         import management
         # The unit reads are stubbed as unreadable (None, what management.unit_state gives when systemctl cannot answer):
@@ -783,6 +784,18 @@ class ProjectDiagnosticsTest(unittest.TestCase):
         self.assertTrue(d['state'].startswith('RECOVERY_FAILED until '), d['state'])
         self.assertTrue(d['state'].endswith('(infra down)'), d['state'])
         self.assertTrue(d['next_step'].startswith('no action: task retry waits until'), d['next_step'])
+
+    def test_a_parked_task_is_named_with_its_blocker_not_reported_as_no_work(self):
+        db = self.register()
+        worker = SimpleNamespace(name=self.NAME, db=storage.Store(db))
+        self.addCleanup(worker.db.close)
+        with worker.db.write() as tx:
+            tx.save_checkpoint(self.NAME, {'kind': 'issue', 'number': 9, 'url': '', 'phase': 'postmerge'}, owned=False)
+        cdb.seed_retry(worker, 'issue:9', {'failures': 1, 'until': self.NOW + 600, 'reason': 'no push run'})
+        d = self.diagnostics()
+        self.assertIsNone(d['task'])
+        self.assertIn('parked issue:9 (no push run)', d['next_step'])
+        self.assertEqual(lifecycle_removal.in_flight(self.state, self.NAME), ['parked task'])
 
     def test_diagnostics_never_modify_controller_db(self):
         self.register()

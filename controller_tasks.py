@@ -22,6 +22,11 @@ def clear_agent_completion(checkpoint: dict):
     checkpoint.pop("agent_completed_phase", None)
 
 
+def holds_red_main(checkpoint: dict) -> bool:
+    """Main CI failed and this task owns its repair: before the repair PR (phase repair) and after it (repairing)."""
+    return bool(checkpoint.get("repairing")) or checkpoint.get("phase") == "repair"
+
+
 class Tasks:
     """Changes of the owned task: start, defer, restore, migrate and complete."""
     LEGACY_RELEASE_PHASES = ("release-approval", "release-publish", "release-verify")
@@ -31,6 +36,31 @@ class Tasks:
         self.checkout=checkout
         self.execution=execution
         self.gates=gates
+
+    def hand_off_checkout(self, key: str, checkpoint: dict, *, label: str = "deferred", pr_head: str = "") -> bool:
+        """True when the owned task's checkout may be released for a parked hand-off (issue #185, issue #349).
+
+        Never while the task holds a red-main repair, for a dirty, detached or unpushed checkout, or a marker that is not settled. A settled
+        marker must release first. The checkout is cleaned up only when every check passes. ``label`` names the
+        hand-off in the notice when the cleanup fails. ``pr_head`` is the task's PR head SHA when one exists: after a
+        squash merge the remote branch is deleted, so the upstream is gone; a checkout whose HEAD is exactly that
+        pushed head has no unpushed work (issue #349, #103).
+        """
+        branch, dirty = self.checkout.checkout_state()
+        head = self.checkout.checkout_head() if pr_head else None
+        pushed = bool(pr_head) and head == pr_head
+        safe = (not holds_red_main(checkpoint) and not dirty and bool(branch)
+                and (pushed or not self.checkout.unpushed_work())
+                and not (self.state.has_marker() and not self.execution.settled_pending()))
+        if safe and self.execution.settled_pending():
+            safe = self.execution.release_settled()
+        if safe:
+            try:
+                self.checkout.cleanup_checkout()
+            except controller_base.ControllerError as exc:
+                self.state.notice(f"task-deferred-keep:{key}", f"{key} {label}; checkout not handed off: {str(exc)[:200]}")
+                safe = False
+        return safe
 
     def defer_task(self, key: str, checkpoint: dict, deferral: tuple[float | None, str]) -> None:
         """Park a task for a reported external dependency (issue #185).
@@ -57,17 +87,7 @@ class Tasks:
         controller_github.gh_json("api","--method","POST",f"repos/{self.state.repo}/issues/{int(checkpoint['number'])}/comments","-f",f"body={body}")
         self.state.notice(f"task-deferred:{key}", f"{key} deferred for an external dependency; work resumes {when}", warning=False)
         retry_kwargs = dict(until=until, deferred=True, reason=f"deferred: {reason}")
-        branch, dirty = self.checkout.checkout_state()
-        safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.checkout.unpushed_work()
-                and not (self.state.has_marker() and not self.execution.settled_pending()))
-        if safe and self.execution.settled_pending():
-            safe = self.execution.release_settled()
-        if safe:
-            try:
-                self.checkout.cleanup_checkout()
-            except controller_base.ControllerError as exc:
-                self.state.notice(f"task-deferred-keep:{key}", f"{key} deferred; checkout not handed off: {str(exc)[:200]}")
-                safe = False
+        safe = self.hand_off_checkout(key, checkpoint)
         if not safe:
             # Keep ownership (repair obligation, marker or dirty/unpushed work); the retry still blocks AI until due.
             clear_agent_completion(checkpoint)
@@ -140,7 +160,7 @@ class Tasks:
         return cp
 
     def restore_parked(self):
-        """Promote one imported parked task to the owned slot, once the checkout is neutral and nothing else owns it.
+        """Promote one parked task (imported, or stall-parked and due) once the checkout is neutral and nothing owns it.
 
         Mirrors the removed migrate_legacy_blockers gating: no owned checkpoint, no pending marker, neutral checkout.
         The promotion and its ``legacy_restored`` flag are one transaction; the restored task is checked against GitHub
@@ -150,13 +170,24 @@ class Tasks:
             return None
         if not self.checkout.checkout_neutral():
             return None
+        head = self.state.db.parked_head(self.state.name)
+        if head is None:
+            return None  # no legacy row, and no stall row whose retry is due
         with self.state.db.write() as tx:
-            promoted = tx.promote_parked(self.state.name)
+            promoted = tx.promote_parked(self.state.name, head[0], head[1])
             if promoted is None:
                 return None
             promoted.pop("revision", None)  # read-only in the checkpoint dict, rejected by tx.save_checkpoint
-            tx.save_checkpoint(self.state.name, {**promoted, "legacy_restored": True})
+            stall = head[2] is not None
+            if not stall:
+                tx.save_checkpoint(self.state.name, {**promoted, "legacy_restored": True})
+            else:
+                tx.save_checkpoint(self.state.name, promoted)
         key = f"{promoted['kind']}:{promoted['number']}"
+        if stall:
+            self.state.notice(f"stall-restored:{key}", f"{key}: parked after a stall; its retry is due, resuming",
+                              warning=False)
+            return promoted
         self.state.notice(f"legacy-hold:{key}", f"{key}: legacy blocker hold reconciled into unified recovery", warning=False)
         return promoted
 

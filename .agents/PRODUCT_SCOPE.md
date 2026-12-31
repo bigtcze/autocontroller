@@ -25,7 +25,14 @@ Status: stable releases are published on GitHub (see the Releases page). Develop
   members only; persistent retry/quota backoff; agent obstacles retried as ordinary recovery (never terminal); a legitimate external dependency is deferred with a system comment and resumed when eligible (issue #185); a genuine human-input blocker gets one controller comment, other work continues, and an authorised reply (admin or write) or Issue change resumes it (issue #150); exact-SHA PR and merged-commit
   CI verification; repair PRs; Project status sync.
 - **Safe wrapper** (`opencode-project-safe.py`): runs one OpenCode session per
-  task, durable pending markers, crash/restart recovery of the owned session.
+  task, durable pending markers, crash/restart recovery of the owned session. An owned task whose passes succeed without
+  progress for an hour counts a stalled window; after three it is parked with retry backoff whenever its checkout allows a
+  hand-off (every phase except a red-main repair), otherwise it keeps ownership and names the blocker (issue #349). Paid work (code, repair) keeps
+  ownership on a long retry; deterministic waits (ci, merge, postmerge) keep polling. Healthy long waits (an unfinished run
+  for the exact merged commit, a legitimate CI wait) are never interrupted for elapsed time, and intentional pauses
+  (quota, unassigned roles, unavailable standard for phases that need an agent; deferral for all) restart the window
+  without counting a stall. A block is never terminal: each due retry runs one more pass before the next assessment. A
+  merge held by branch protection is named as such and retried within an hour.
 - **Release policy** (`release_policy.py`): stable SemVer, feature-release approval
   bound to tag+SHA from the controller's account, technical maintenance cadence after
   verified Renovate updates, native tag-triggered publication verification. One

@@ -205,7 +205,7 @@ def _pending_wait(stamp, now: float, **fields):
 
 
 def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocked: bool, recovery,
-               pending_request: bool = False) -> str:
+               pending_request: bool = False, parked=()) -> str:
     """One deterministic action line, from the first matching condition."""
     if problems:
         return NEXT_STEP_BY_PROBLEM.get(problems[0], 'see problems above')
@@ -214,11 +214,14 @@ def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocke
     if retry_wait:
         return f'no action: task retry waits until {retry_wait["until"]}'
     if backoff_wait:
-        return f'no action: worker backs off until {backoff_wait["until"]}'
+        held = f'; parked {"; ".join(parked)}' if parked else ''
+        return f'no action: worker backs off until {backoff_wait["until"]}{held}'
     if quota_blocked and task and task.get('phase') in lifecycle_projects.RECOVERY_STATUS_PHASES:
         return 'no action: waiting for the shared AI availability check'
     if recovery:
         return 'no action: a recovery record exists; the controller resumes it on its next pass'
+    if task is None and parked:
+        return f'no action: parked {"; ".join(parked)}; it resumes when its retry is due and the checkout is clean'
     if task is None:
         return 'no action: no unfinished task; the controller selects work on its next pass'
     return 'no action: the controller reconciles the unfinished task on its next pass'
@@ -293,6 +296,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
         runtime = store.load_runtime(name)
         backoff = store.load_backoff(name)
         notices = store.load_notices(name)
+        parked = store.parked_subjects(name)
     except (storage.StorageError, sqlite3.Error, ValueError, TypeError, KeyError):
         return _unavailable(base, 'unreadable')
     finally:
@@ -325,7 +329,7 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
         progress['newest_notice'] = {'message': scrub(str(newest.get('message', '')))[:lifecycle_projects.STATUS_REASON_LIMIT],
                                      **lifecycle_projects._age(newest.get('at'), now)}
     problems = []
-    if disabled and (task is not None or marker is not None):
+    if disabled and (task is not None or marker is not None or parked):
         problems.append('project disabled with unfinished work')
     if marker is not None and execution['guard'] == 'not running':
         problems.append('pending marker without a live guard process')
@@ -368,6 +372,11 @@ def project_diagnostics(target: Path, project: str, now: float | None = None, *,
                                                     'phase': recovery.get('phase'), 'task': recovery.get('task')},
         'problems': problems,
     })
+    parked_lines = []
+    for kind, number in sorted(parked):
+        key = f'{kind}:{number}'
+        reason = scrub(str((views['retries'].get(key) or {}).get('reason') or ''))[:lifecycle_projects.STATUS_REASON_LIMIT]
+        parked_lines.append(f'{key} ({reason})' if reason else key)
     base['next_step'] = _next_step(problems, task, retry_wait, backoff_wait, quota_blocked, recovery,
-                                   pending_request=pending_request is not None)
+                                   pending_request=pending_request is not None, parked=parked_lines)
     return base

@@ -185,7 +185,7 @@ class WorkerState:
             return 0
 
     def parked_keys(self) -> set[str]:
-        """``kind:number`` keys of the imported parked tasks; excluded from selection and Renovate until restored."""
+        """``kind:number`` keys of the parked tasks (imported or stall-parked); excluded from selection and Renovate until restored."""
         return {f"{kind}:{number}" for kind, number in self.db.parked_subjects(self.name)}
 
     def project_retry_due(self, key: str) -> bool:

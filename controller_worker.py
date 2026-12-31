@@ -24,6 +24,7 @@ import controller_recovery_request
 import controller_execution
 import controller_gates
 import controller_tasks
+import controller_progress
 import controller_selection
 import controller_release_decision
 import controller_release_facts
@@ -32,6 +33,11 @@ import controller_release_ticket
 import controller_standard
 import controller_release_publication
 import controller_release
+
+# A raising pass with these is never assessed by the stall watch (issue #349): throttling waits for GitHub, a recovery
+# or fatal stop is handled by its own path, and a drain ends the pass. Every other ControllerError is assessed.
+STALL_EXEMPT_ERRORS = (controller_base.GitHubRateLimited, controller_base.RecoveryInterrupted,
+                       controller_base.FatalWorkerError)
 
 # Longest pause for a pending Renovate PR's CI before backlog selection proceeds (issue #340). Measured from the first
 # hold; merges, new heads and polls do not extend it. A restart of the controller starts a new window.
@@ -62,6 +68,9 @@ class ProjectWorker:
         self.requests=controller_recovery_request.RecoveryRequests(self.state,self.mailbox,self.execution)
         self.gates=controller_gates.Gates(self.state,self.checkout)
         self.tasks=controller_tasks.Tasks(self.state,self.checkout,self.execution,self.gates)
+        self.progress=controller_progress.Progress(self.state,self.checkout,self.tasks,self.execution)
+        self._last_pr=None  # the PR the last pass read: the stall watch reuses it, never a new GitHub call (issue #349)
+        self._paused=False  # set by a PAUSE_EXIT pass: the stall watch never counts a paused pass (issue #349)
         self.selection=controller_selection.Selection(self.state,self.checkout,self.execution,self.tasks)
         self.decision=controller_release_decision.ReleaseDecision(self.state)
         self.facts=controller_release_facts.ReleaseFacts(self.state)
@@ -179,6 +188,54 @@ class ProjectWorker:
         return True
 
     def _cycle(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
+        """One pass of the owned task, then the stall watch (issue #349) when the same task is still owned.
+
+        The watch also assesses a pass that raised ControllerError. The exception propagates unless the watch parked
+        the task: a worker backoff would then hold the other work the park freed. An active agent never reaches this
+        method (one_iteration routes it to its deadline).
+        """
+        self._paused = False
+        assessing = bool(self.state.load_checkpoint().get("ci_assessing"))
+        try:
+            self._advance(kind, number, url, item, observed=observed)
+        except STALL_EXEMPT_ERRORS:
+            raise
+        except controller_base.ControllerError as exc:
+            # A pass that raises every poll is never assessed otherwise: assess it, then re-raise the
+            # original unchanged. A watch failure is logged and never masks the pass's own error.
+            if not self._watch_after_error(kind, number, exc):
+                raise
+            self.state.notice(f"stall-parked-error:{kind}:{number}",
+                              f"{kind}:{number} parked after a raising pass: {str(exc)[:200]}", warning=True)
+            return
+        if self._paused or self.state.stop.is_set():
+            if self._paused:
+                self.progress.restart_window()  # an intentional pause is not a stall: the window restarts on resume
+            return  # a paused role or model is never a failure, and a drain ends the pass (issue #349)
+        checkpoint = self.state.load_checkpoint()
+        if not checkpoint or (checkpoint.get("kind"), checkpoint.get("number")) != (kind, number):
+            return
+        if checkpoint.get("ci_assessing") and not assessing:
+            return  # this pass only routed a CI-wait assessment: assess after the pass that runs it
+        self.progress.watch(kind, number, checkpoint, self._last_pr)
+
+    def _watch_after_error(self, kind: str, number: int, exc: Exception) -> bool:
+        """Assess the owned task after a raising pass; the blocker names the last error. True when parked. Never raises."""
+        try:
+            checkpoint = self.state.load_checkpoint()
+            if checkpoint and (checkpoint.get("kind"), checkpoint.get("number")) == (kind, number):
+                self.progress.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+                try:
+                    return self.progress.watch(kind, number, checkpoint, self._last_pr)
+                finally:
+                    self.progress.last_error = ""  # one-shot: a later normal pass never names this error
+        except Exception as watch_exc:  # the original error is what propagates; the watch failure is only logged
+            self.state.notice(f"stall-watch-error:{kind}:{number}", f"stall watch failed after a pass error: {watch_exc}",
+                              warning=True)
+        return False
+
+    def _advance(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
+        self._last_pr = None
         self.execution.memory_gate()
         self.gates.phase_rejection=""
         key=f"{kind}:{number}"
@@ -207,6 +264,7 @@ class ProjectWorker:
                 and phase not in QUOTA_RECONCILED_PHASES):
             return
         pr=self.gates.related_pr(kind,number,checkpoint)
+        self._last_pr=pr
         if pr and pr.get("base",{}).get("ref") != self.state.base_branch:
             raise controller_base.ControllerError(f"{self.state.name} PR #{pr['number']} targets wrong base branch")
         if pr and pr.get("state") == "closed" and not pr.get("merged_at"):
@@ -354,6 +412,7 @@ class ProjectWorker:
                 rc,tail=self.execution.run_wrapper(prompt,kind,number,phase_rejection=self.gates.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
+                    self._paused=True
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     defer=self.execution.wrapper_failed()
@@ -377,6 +436,7 @@ class ProjectWorker:
                 controller_tasks.remember_agent_completion(checkpoint,"code")
                 self.state.save_checkpoint(checkpoint)
             pr=self.gates.related_pr(kind,number,checkpoint)
+            self._last_pr=pr
             # A replayed settled text of an already-served deferral is stale: only a fresh pass's text is new evidence.
             replayed=resuming_agent and self.state.deferral_served(key)
             deferral=None if checkpoint.get("ci_assessing") or replayed else controller_protocol.task_deferral(tail)
@@ -684,6 +744,7 @@ class ProjectWorker:
                 rc,tail=self.execution.run_wrapper(prompt,kind,number,phase="repair",phase_rejection=self.gates.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
+                    self._paused=True
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     if not self.execution.wrapper_failed():
@@ -778,6 +839,8 @@ class ProjectWorker:
                 return self.execution.enforce_pending_deadline()
         blocked=self.state.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
+            if checkpoint and checkpoint.get("phase") not in controller_progress.AI_FREE_PHASES:
+                self.progress.restart_window()  # a quota block is an intentional wait: the stall window restarts (#349)
             if checkpoint and checkpoint.get("phase") in QUOTA_RECONCILED_PHASES:
                 # Reconciled below, through the same retry gate; no agent session can start there.
                 pass

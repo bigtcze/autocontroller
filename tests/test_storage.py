@@ -738,6 +738,13 @@ def drop_schema_eight(conn):
     """The quota_models shape of a database created before schema 8 (issue #306 retirement columns)."""
     for column in ("retired_generation", "retired_reason", "retired_at"):
         conn.execute(f"ALTER TABLE quota_models DROP COLUMN {column}")
+    drop_schema_nine(conn)
+
+
+def drop_schema_nine(conn):
+    """The tasks progress columns of a database created before schema 9 (issue #349)."""
+    for column in ("progress_since", "progress_history", "progress_stalls"):
+        conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
 
 
 class RoleModelTests(unittest.TestCase):
