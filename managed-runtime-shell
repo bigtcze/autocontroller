@@ -112,15 +112,36 @@ fi
 /bin/bash "$@"
 rc=$?
 own_oom="$(awk "\$1 == \"oom\" { print \$2 }" "$dir/memory.events.local" 2>/dev/null)"
+own_kill="$(awk "\$1 == \"oom_kill\" { print \$2 }" "$dir/memory.events.local" 2>/dev/null)"
 scope_kill="$(awk "\$1 == \"oom_kill\" { print \$2 }" "$dir/memory.events" 2>/dev/null)"
-if (( ${own_oom:-0} > 0 )); then
-  echo "managed-runtime-shell: the command was killed by the kernel OOM killer at its own memory limit (per-command scope)" >&2
+# An `oom` event without an `oom_kill` is not a kill (no process was killed), so the own-limit verdict needs both.
+if (( ${own_oom:-0} > 0 && ${own_kill:-0} > 0 )); then
+  echo "managed-runtime-shell: a process of this command was killed by the kernel OOM killer at its own memory limit (per-command scope)" >&2
   (( rc == 0 )) && rc=137
 elif (( ${scope_kill:-0} > 0 )); then
   echo "managed-runtime-shell: a process of this command was killed by the kernel OOM killer under memory pressure from a parent slice or the host; the command did not set that limit" >&2
   (( rc == 0 )) && rc=137
 fi
 exit "$rc"
+'
+# shellcheck disable=SC2016  # single quotes are deliberate: fixed code for the interactive bash, not expanded here
+# Interactive shells (no -c, e.g. the OpenCode PTY): no supervisor. A supervisor that outlives the shell would sit between the
+# terminal and bash, so a hangup would not reach the shell's jobs as it does unscoped. This version restores INVOCATION_ID,
+# checks that the scope has memory accounting, then replaces itself with bash, so the shell is the scope's main process
+# with default signal handling. Nothing reports a per-command OOM kill in this mode (documented in docs/RUNTIME.md).
+SUPERVISOR_INTERACTIVE='
+case "$1" in
+  unset) unset INVOCATION_ID ;;
+  set:*) export INVOCATION_ID="${1#set:}" ;;
+esac
+shift
+cg="$(sed -n "s/^0:://p" /proc/self/cgroup)"
+dir="/sys/fs/cgroup$cg"
+if [[ ! -r "$dir/memory.events" ]]; then
+  echo "managed-runtime-shell: the command scope has no memory accounting; the shell was not run" >&2
+  exit 70
+fi
+exec /bin/bash "$@"
 '
 if ! [[ "$owner" =~ ^[A-Za-z0-9@:._-]+\.service$ ]]; then
   echo "managed-runtime-shell: AUTOCONTROLLER_COMMAND_OWNER is not a service unit name; the command was not run" >&2
@@ -140,7 +161,22 @@ run_args=(--user --scope --quiet --collect
 if [[ "$systemd_version" =~ ^[0-9]+$ ]]; then
   (( systemd_version >= 253 )) && run_args+=(-p OOMPolicy=continue)
   (( systemd_version >= 254 )) && run_args+=(--expand-environment=no)
+  # systemd 252 (source: scope.c, cgroup.c): any cgroup OOM event on a scope with MemoryAccounting on SIGKILLs the whole
+  # scope, the supervisor included, so the wrapper never reports the kill. MemoryAccounting=no removes that watch.
+  # Delegate=memory keeps the memory controller in the scope's cgroup (memory.events stays readable) without it, and
+  # MemoryMax= from the operator drop-in still applies. The command's own OOM kills are then reported by the wrapper.
+  (( systemd_version < 253 )) && run_args+=(-p MemoryAccounting=no -p Delegate=memory)
 fi
 caller_invocation="unset"
 if [[ -n "${INVOCATION_ID+set}" ]]; then caller_invocation="set:${INVOCATION_ID}"; fi
-exec systemd-run "${run_args[@]}" -- /bin/bash -c "$SUPERVISOR" autocontroller-command "$caller_invocation" "$@"
+# A `-c` argument means a command (OpenCode runs `<shell> -c <cmd>`): the supervisor reports its status and OOM evidence.
+# Anything else is an interactive shell (the PTY): it runs bash directly in the scope, with no supervisor.
+supervisor="$SUPERVISOR_INTERACTIVE"
+for arg in "$@"; do
+  case "$arg" in
+    -c) supervisor="$SUPERVISOR"; break ;;
+    -*) ;;
+    *) break ;;
+  esac
+done
+exec systemd-run "${run_args[@]}" -- /bin/bash -c "$supervisor" autocontroller-command "$caller_invocation" "$@"

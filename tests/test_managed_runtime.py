@@ -1554,6 +1554,17 @@ class CommandScopeTests(unittest.TestCase):
         self.assertNotIn('--expand-environment=no', argv)
         self.assertIn('BindsTo=' + self.OWNER, argv)
         self.assertIn('--slice=autocontroller-commands.slice', argv)
+        # 252 kills the whole scope on any cgroup OOM event when MemoryAccounting is on; the scope turns it off and
+        # delegates the memory controller so memory.events stays readable.
+        self.assertIn('MemoryAccounting=no', argv)
+        self.assertIn('Delegate=memory', argv)
+
+    def test_systemd_253_and_later_keep_memory_accounting_on_and_delegate_nothing_extra(self):
+        for version in ('253', '257'):
+            self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': version})
+            argv = self._argv()
+            self.assertNotIn('MemoryAccounting=no', argv, version)
+            self.assertNotIn('Delegate=memory', argv, version)
 
     def test_the_command_sees_the_callers_invocation_id_exactly_or_none_not_the_scopes(self):
         # systemd-run sets INVOCATION_ID for the scope (the fake sets scope-id); the supervisor restores the caller's
@@ -1563,6 +1574,83 @@ class CommandScopeTests(unittest.TestCase):
         self.assertEqual(kept.stdout, '[a $HOME b]\n', kept.stderr)
         absent = self._supervised(probe)
         self.assertEqual(absent.stdout, '[absent]\n', absent.stderr)
+
+    def test_an_interactive_shell_runs_bash_directly_in_the_scope_without_a_supervisor(self):
+        # No -c: the PTY path. The shell must be the scope's own bash (no supervisor process between it and the terminal).
+        if not os.path.isdir('/sys/fs/cgroup'):
+            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
+        self._write_accounting('oom 0\noom_kill 0\n', 'oom 0\noom_kill 0\n')
+        env = self._supervised_env()
+        result = subprocess.run([str(SHELL)], input='echo "[${INVOCATION_ID-absent}]"; echo "$$"\n', env=env,
+                                capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[absent]', result.stdout)
+
+    def test_an_interactive_shell_without_memory_accounting_is_refused(self):
+        marker = self.base / 'ran'
+        if not os.path.isdir('/sys/fs/cgroup'):
+            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
+        result = subprocess.run([str(SHELL)], input=f'touch {marker}\n', capture_output=True, text=True,
+                                env=self._env(extra={'FAKE_SYSTEMD_RUN_EXEC': '1',
+                                                     'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg)}),
+                                timeout=30, check=False)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn('no memory accounting', result.stderr)
+        self.assertFalse(marker.exists())
+
+    def _hangup_outcome(self, env, tag):
+        """Start an interactive shell with a foreground and a background job, SIGHUP its group, and report what is left:
+        the return code, whether the foreground echo ran, and whether each job is still alive afterwards."""
+        bg_pid = self.base / f'{tag}-bg.pid'
+        fg_pid = self.base / f'{tag}-fg.pid'
+        script = f'sleep 300 & echo $! > {bg_pid}; echo $$ > {fg_pid}; sleep 300; echo after-fg\n'
+        proc = subprocess.Popen([str(SHELL)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=env, start_new_session=True)
+        try:
+            proc.stdin.write(script)
+            proc.stdin.flush()
+            deadline = time.monotonic() + 20
+            while not (bg_pid.exists() and fg_pid.exists()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(bg_pid.exists() and fg_pid.exists(), f'{tag}: the interactive shell did not start its jobs')
+            os.killpg(proc.pid, signal.SIGHUP)
+            out, _ = proc.communicate(timeout=20)
+            alive = []
+            for path in (bg_pid, fg_pid):
+                pid = int(path.read_text().strip())
+                gone = False
+                for _ in range(100):
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        gone = True
+                        break
+                    time.sleep(0.05)
+                if not gone:
+                    alive.append(path.name)
+            return proc.returncode, 'after-fg' in out, alive
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            for path in (bg_pid, fg_pid):
+                if path.exists():
+                    try:
+                        os.kill(int(path.read_text().strip()), signal.SIGKILL)
+                    except (ProcessLookupError, ValueError):
+                        pass
+
+    def test_a_hangup_to_an_interactive_shell_ends_its_jobs_exactly_as_unscoped(self):
+        # PTY hangup: the foreground job and the background job must end after SIGHUP to the shell's group, with the
+        # same return code and the same survivors (none) as an unscoped bash. The scope has no supervisor in this path.
+        if not os.path.isdir('/sys/fs/cgroup'):
+            self.skipTest('the supervisor resolves its cgroup under /sys/fs/cgroup')
+        self._write_accounting('oom 0\noom_kill 0\n', 'oom 0\noom_kill 0\n')
+        scoped = self._hangup_outcome(self._supervised_env(), 'scoped')
+        unscoped = self._hangup_outcome(self._env(owner=None), 'unscoped')
+        self.assertEqual(scoped, unscoped)
+        self.assertEqual(scoped[2], [], 'a job survived the hangup')
+        self.assertFalse(scoped[1], 'the foreground echo ran after the hangup')
 
     def test_the_owner_variable_is_removed_before_systemd_run_so_the_command_cannot_inherit_it(self):
         self._run('echo ran')
@@ -1612,6 +1700,12 @@ class CommandScopeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 137, result.stderr)
         self.assertIn('at its own memory limit', result.stderr)
         self.assertNotIn('under memory pressure', result.stderr)
+
+    def test_an_oom_event_with_no_kill_keeps_the_status_and_prints_no_line(self):
+        # local `oom` 1 with local `oom_kill` 0: the limit was reached but no process was killed. Nothing is reported,
+        # and the command's own status is kept (0 here, not forced to 137).
+        result = self._supervised('true', local='oom 1\noom_kill 0\n', events='oom 1\noom_kill 0\n')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
 
     def test_a_parent_or_host_kill_prints_the_non_blaming_line_and_is_not_reported_as_own_limit(self):
         # The scope's oom_kill rose without its own oom: a parent slice or the host killed a process in this scope.
