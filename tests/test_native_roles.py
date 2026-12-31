@@ -177,7 +177,7 @@ class NativeRolePrompts(unittest.TestCase):
         self.assertNotIn('mktemp', p)
 
     def test_the_selection_prompt_does_not_repeat_the_shared_host_rule(self):
-        # Issue #346 item 4: the shared-host rule reaches the orchestrator once, in its append (SHARED_HOST_RULE).
+        # Issue #346: the shared-host rule reaches the orchestrator once, in its append (SHARED_HOST_RULE).
         p = controller_protocol.selection_prompt('org/project', [])
         self.assertNotIn('saturate', p)
         self.assertNotIn('mktemp', p)
@@ -339,7 +339,7 @@ class UnassignedRolesRule(unittest.TestCase):
 
 
 class V201StorageRowsReachTheConfigAndVerifier(unittest.TestCase):
-    """Issue #346 item 6: role rows written by the v2.0.1 storage code (tests/fixtures/release_v2_0_1) reach the generated
+    """Issue #346: role rows written by the v2.0.1 storage code (tests/fixtures/release_v2_0_1) reach the generated
     OMO config and the verifier expectation unchanged. The fixture's writer and the current reader share the row shape;
     this pins that the current reader and the generated config read those rows as the v2.0.1 writer stored them."""
 

@@ -1158,7 +1158,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIsNone(view['notice'])
 
     def test_a_v2_0_1_default_with_an_at_sign_is_shown_as_the_default_not_a_problem(self):
-        # Item 2: a managed default v2.0.1 ran (`provider/@cf/...`) is accepted by the runtime, so the view shows it as
+        # A managed default v2.0.1 ran (`provider/@cf/...`) is accepted by the runtime, so the view shows it as
         # the split model with the default source, the same value the generated config and the verifier use.
         config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
         config.parent.mkdir(parents=True, exist_ok=True)
@@ -1170,7 +1170,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(view['roles']['fixer']['source'], 'default')
 
     def test_an_unreadable_controller_database_is_a_problem_not_a_view_of_empty_rows(self):
-        # Issue #346 item 7: a database the controller cannot read must not show every role as the managed default. A file
+        # Issue #346: a database the controller cannot read must not show every role as the managed default. A file
         # that is not a SQLite database is the deterministic fault (no load, no timing).
         db = self.root / 'state' / storage.DB_NAME
         db.parent.mkdir(parents=True, exist_ok=True)
@@ -1181,7 +1181,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertNotIn(str(self.root), view['problem'], 'the problem names no absolute path')
 
     def test_an_unknown_mcp_name_and_the_upgrade_gap_are_warned_in_the_effective_view(self):
-        # Issue #346 item 6: OMO drops a name it does not know without a word. The view names it against the configured
+        # Issue #346: OMO drops a name it does not know without a word. The view names it against the configured
         # servers, and reports the v2.0.x gap when an operator server no subagent names is unreachable.
         config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
         config.parent.mkdir(parents=True, exist_ok=True)
@@ -1216,7 +1216,7 @@ class OperatorSettingsTests(unittest.TestCase):
                                                    'mcps': ['exa', 'ast_grep'], 'catalog_warning': None,
                                                    'mcp_warning': None})
         self.assertEqual(view['roles']['fixer']['source'], 'none', 'no row and no managed default')
-        # Issue #346 item 1: a managed default `provider/model#variant` shows the split model and variant, as OpenCode splits it.
+        # Issue #346: a managed default `provider/model#variant` shows the split model and variant, as OpenCode splits it.
         config = self.root / 'state' / 'runtime' / 'config' / 'opencode.json'
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps({'model': 'example-provider/default#high'}), encoding='utf-8')
@@ -1263,7 +1263,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIn("'not_allowed'", view['problem'])
 
     def test_a_stale_revision_is_a_conflict_and_the_first_save_is_kept(self):
-        # Item 2: two saves that read the same revision: the second is refused, so no update is lost.
+        # Two saves that read the same revision: the second is refused, so no update is lost.
         first = mgmt.operator_settings_read(self.root)['revision']
         mgmt.operator_settings_put(self.root, first, {'disabled_skills': ['a']})
         with self.assertRaises(mgmt.SettingsConflict):
@@ -1271,7 +1271,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(mgmt.operator_settings_read(self.root)['settings'], {'disabled_skills': ['a']})
 
     def test_a_save_while_another_process_holds_the_onboarding_lock_is_busy_and_writes_nothing(self):
-        # Item 2: the revision check and the write run under the onboarding lock, so a second writer cannot interleave
+        # The revision check and the write run under the onboarding lock, so a second writer cannot interleave
         # between the check and the write. A child process holds the real flock; the save is refused, nothing written.
         import subprocess
         import sys
@@ -1313,7 +1313,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
     def test_a_directory_at_the_path_is_reported_and_reset_removes_it_without_following(self):
-        # Item 3: an empty directory is reported as a problem (not read), and reset removes it with rmdir.
+        # An empty directory is reported as a problem (not read), and reset removes it with rmdir.
         self.path.mkdir()
         view = mgmt.operator_settings_read(self.root)
         self.assertIsNone(view['settings'])
@@ -1327,7 +1327,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertIsNone(after['problem'])
 
     def test_a_non_empty_directory_is_never_recursed_and_the_reset_reports_the_failure(self):
-        # Item 3: a directory with content is not deleted by a reset; the failure is reported, not hidden.
+        # A directory with content is not deleted by a reset; the failure is reported, not hidden.
         self.path.mkdir()
         (self.path / 'keep.txt').write_text('x', encoding='utf-8')
         view = mgmt.operator_settings_read(self.root)
@@ -1355,7 +1355,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
     def test_a_save_over_a_fifo_or_a_symlink_is_refused_as_a_mapped_error_and_nothing_is_opened(self):
-        # Item 3: a save never replaces or opens a FIFO or a link; only a reset removes them. The refusal is a SettingsError
+        # A save never replaces or opens a FIFO or a link; only a reset removes them. The refusal is a SettingsError
         # (422 invalid_settings through public_error), and its text names no absolute path.
         import os as _os
         _os.mkfifo(self.path)

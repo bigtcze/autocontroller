@@ -176,7 +176,7 @@ def validate_operator(doc: Any) -> dict:
 
 
 def _agents_problem(agents: Any) -> str | None:
-    """The first bad role, option or value in an `agents` value, named as `agents.<role>.<key>` (item 8); None if valid."""
+    """The first bad role, option or value in an `agents` value, named as `agents.<role>.<key>`; None if valid."""
     if not isinstance(agents, dict):
         return "operator settings value for 'agents' must be an object of roles"
     for role in sorted(agents):
@@ -224,7 +224,7 @@ def _mcp_reach(items: list[str], known: set[str]) -> set[str]:
 
 
 def mcp_warnings(operator: dict, configured: set[str], agents: dict) -> dict[str | None, list[str]]:
-    """Warnings for MCP names OMO would silently drop (item 6), against the servers the runtime really has.
+    """Warnings for MCP names OMO would silently drop, against the servers the runtime really has.
 
     `operator` is the validated operator settings; `agents` is the generated doc's `agents` (the effective `mcps` of each
     role, OMO's defaults included). `configured` is the managed `mcp.servers` names. OMO keeps a name only when it is a
@@ -326,8 +326,8 @@ class ConfigDirError(ValueError):
     """
 
 
-def _real_dir_under(base: Path, path: Path) -> None:
-    """Require `path` to be a real directory, with no symlink from `base` (exclusive) down to it (item 1 of the review).
+def real_dir_under(base: Path, path: Path) -> None:
+    """Require `path` to be a real directory, with no symlink from `base` (exclusive) down to it.
 
     A missing `path` is allowed (it is created): only the components that exist must be real. `base` is the runtime
     base the controller owns; `path` is under it. Raises ConfigDirError with the path relative to the base, not absolute.
@@ -356,11 +356,11 @@ def _remove(path: Path) -> None:
 
 
 def _check_search_dir(search_dir: Path, base: Path) -> None:
-    """Refuse a search dir, or a symlinked prompts subdir, that is not inside the runtime base (item 1).
+    """Refuse a search dir, or a symlinked prompts subdir, that is not inside the runtime base.
 
     A symlinked prompts subdir is refused because `is_dir()` follows it, so the cleanup would walk outside the base.
     """
-    _real_dir_under(base, search_dir)
+    real_dir_under(base, search_dir)
     prompts = search_dir / PROMPTS_DIR
     if prompts.is_symlink():
         raise ConfigDirError(f'{prompts.relative_to(base)} is a symbolic link; replace it with a real directory, then '
@@ -371,8 +371,9 @@ def _clean_search_dir(search_dir: Path) -> None:
     """Remove what OMO would read as an override from one of its config search dirs (issue #346 item 4).
 
     OMO reads `oh-my-opencode-slim.json[c]` and `oh-my-opencode-slim/<name>.md` (and `_append.md`) from every dir in
-    getConfigSearchDirs: $OPENCODE_CONFIG_DIR and $XDG_CONFIG_HOME/opencode. Only those names are removed here; any other
-    file in the dir is the operator's, and is left alone. The caller has checked the dirs (_check_search_dir).
+    getConfigSearchDirs: $OPENCODE_CONFIG_DIR and $XDG_CONFIG_HOME/opencode. The `.jsonc` form and the prompt files are
+    removed here (a `.json` here is shadowed by the generated one in $OPENCODE_CONFIG_DIR, which OMO reads first); any
+    other file in the dir is the operator's, and is left alone. The caller has checked the dirs (_check_search_dir).
     """
     for name in STALE_CONFIG_NAMES:
         _remove(search_dir / name)

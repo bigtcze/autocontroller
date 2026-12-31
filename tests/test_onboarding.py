@@ -103,7 +103,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual([x.args[0][-1] for x in cmd.call_args_list],['/api/info','/api/info'])
 
     def test_a_padded_managed_default_passes_the_preflight_as_the_runtime_reads_it(self):
-        # Item 2 (review): the preflight verifies with the stripped default, as the runtime starts with it. A padded
+        # The preflight verifies with the stripped default, as the runtime starts with it. A padded
         # default (' a/b ') must pass; the raw value would have expected a model no role resolves to.
         import json
         import agent_roles
@@ -130,7 +130,7 @@ class OnboardingTests(unittest.TestCase):
             o.runtime_preflight(o.ROOT/'managed_runtime.py', Path('/tmp/project'))
 
     def test_a_blank_managed_default_passes_the_preflight_as_no_default(self):
-        # Item 2 (review): a blank default is no default. The preflight must not treat '   ' as a model to verify.
+        # A blank default is no default. The preflight must not treat '   ' as a model to verify.
         import managed_runtime
         with patch.object(o.c, 'command', return_value='{"data": {"version": "%s"}}' % o.PINNED_OPENCODE_VERSION), \
                 patch.object(managed_runtime, 'read_managed_config', return_value=(None, {'model': '   '})), \
@@ -142,7 +142,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertIsNone(expected['fixer'].get('model'), 'a blank default expects no model, not the blank string')
 
     def test_an_unreadable_managed_config_is_one_refusal_not_a_traceback(self):
-        # Item 5: read_managed_config raises ManagedRuntimeError, an Exception that the __main__ handler does not catch.
+        # read_managed_config raises ManagedRuntimeError, an Exception that the __main__ handler does not catch.
         # The preflight maps it to a ValueError, which the handler prints as one line.
         import json
         import managed_runtime

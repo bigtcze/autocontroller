@@ -203,7 +203,7 @@ class RequiredModelsTests(unittest.TestCase):
                           paid, ("provider", "model-release", "default")})
 
     def test_a_blank_managed_default_is_no_default_so_an_unknown_session_model_fails_closed(self):
-        # Blank managed default (review item 2, quota site): the runtime has no default, so a running session whose model
+        # Blank managed default (quota): the runtime has no default, so a running session whose model
         # cannot be read must make the walk fail closed (None). `bool('  ')` is True, which would wrongly count a default.
         self.set_roles("provider/model-new", None)
         store = storage.Store(self.db)
@@ -217,7 +217,7 @@ class RequiredModelsTests(unittest.TestCase):
         self.assertIsNone(self.collect(managed={"model": "   "}, config=self.config, paid=NEW))
 
     def test_a_padded_managed_default_is_the_stripped_default_for_quota_identities(self):
-        # Padded default (review item 2, quota sites): the runtime starts with the stripped value, so the quota identity
+        # Padded default (quota): the runtime starts with the stripped value, so the quota identity
         # must be the stripped provider/model, not a split of the raw padded string.
         managed = {"model": " provider/model-padded "}
         identities = self.collect(managed=managed, config=self.config, paid=NEW)

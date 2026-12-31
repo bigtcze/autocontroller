@@ -391,7 +391,7 @@ class TreeVerificationTests(unittest.TestCase):
             mr.installed('oh-my-opencode-slim', self.root, verify=True)
 
     def test_the_run_gate_passes_the_intact_omo_tree_and_refuses_a_same_size_edit(self):
-        # Issue #346 item 7: `run` (including --standalone) verifies the OMO tree before any client passthrough.
+        # Issue #346: `run` (including --standalone) verifies the OMO tree before any client passthrough.
         mr._verify_omo_tree(self.root)
         target = self.tree / 'dist' / 'index.js'
         target.write_bytes(b'Q' * target.stat().st_size)
@@ -874,7 +874,7 @@ class ManagedEnvTests(unittest.TestCase):
     def test_refuses_plugins_and_non_disabled_update_in_managed_config(self):
         config = self.state / 'config'
         config.mkdir(parents=True, mode=0o700)
-        # Issue #346 item 1: a managed default that is not `provider/model[#variant]` is refused here, not at launch.
+        # Issue #346: a managed default that is not `provider/model[#variant]` is refused here, not at launch.
         for body in ('{"plugins": ["left-pad"]}', '{"plugin": ["x"]}', '{"update": "auto"}',
                      '// note\n{"plugin": ["x"]}', '{"update": "disable", "plugins": ["x"]}',
                      '{"model": "no-slash"}', '{"model": "example-provider/default#"}', '{"model": "a/b#high bad"}'):
@@ -884,7 +884,7 @@ class ManagedEnvTests(unittest.TestCase):
                     mr.managed_env({}, self.root)
 
     def test_a_symlinked_home_config_is_refused_at_start_and_the_outside_override_survives(self):
-        # Item 1 (review): the isolated HOME's .config dir is a symlink to a directory outside the runtime state. The start
+        # The isolated HOME's .config dir is a symlink to a directory outside the runtime state. The start
         # must refuse with a mapped reason, and the OMO override outside must not be deleted.
         outside = self.base / 'outside-config' / 'opencode'
         outside.mkdir(parents=True)
@@ -896,7 +896,7 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertEqual((outside / 'oh-my-opencode-slim.jsonc').read_text(encoding='utf-8'), '{"keep": 1}')
 
     def test_a_symlinked_config_dir_is_refused_before_any_chmod_or_write(self):
-        # Item 1 (review): `state/.../config` is a symlink outside the runtime. Nothing under it may be chmodded or
+        # `state/.../config` is a symlink outside the runtime. Nothing under it may be chmodded or
         # written, so the outside directory keeps its mode and its files.
         outside = self.base / 'outside-config'
         outside.mkdir()
@@ -922,7 +922,7 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertTrue((self.state / 'config' / 'opencode.json').is_file())
 
     def test_a_blank_or_padded_managed_default_is_judged_as_the_runtime_reads_it(self):
-        # Item 2 (upgrade regression): v2.0.1 never checked the managed default, and its `_managed_default_model` reads it
+        # Upgrade regression: v2.0.1 never checked the managed default, and its `_managed_default_model` reads it
         # stripped, with blank as no default. A blank or padded default that works must not stop the runtime.
         config = self.state / 'config'
         config.mkdir(parents=True, mode=0o700)
@@ -933,7 +933,7 @@ class ManagedEnvTests(unittest.TestCase):
                 self.assertEqual(mr._managed_default_model(self.root), model.strip() or None)
 
     def test_a_present_non_string_managed_default_is_refused_with_the_invalid_default_reason(self):
-        # Item 2 (review): a present, non-null `model` that is not a string was refused before fd39aa8 and must be again.
+        # A present, non-null `model` that is not a string stays refused.
         # A missing or null model, and a blank or padded string, stay accepted (covered by the tests around this one).
         for model in (3, [], {}, True):
             with self.subTest(model=model):
@@ -944,7 +944,7 @@ class ManagedEnvTests(unittest.TestCase):
         mr.check_config_doc({'model': None}, 'opencode.json')
 
     def test_a_default_v2_0_1_passed_to_opencode_is_accepted_and_split_consistently(self):
-        # Item 2 (upgrade regression): v2.0.1 never checked the managed default, so every value below ran there. The
+        # Upgrade regression: v2.0.1 never checked the managed default, so every value below ran there. The
         # split, the verifier's expectation, the generated config and the view must all accept it, with no ValueError.
         config = self.state / 'config'
         config.mkdir(parents=True, mode=0o700)

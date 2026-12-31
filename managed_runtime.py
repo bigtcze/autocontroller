@@ -586,7 +586,7 @@ def state_dir(root: Path = ROOT) -> Path:
     omo = _omo_config()
     try:
         for sub in (base / 'config', base / 'home'):
-            omo._real_dir_under(base, sub)
+            omo.real_dir_under(base, sub)
     except omo.ConfigDirError as exc:
         _fail(f'managed runtime directory refused: {exc}')
     for sub in (base, base / 'home', base / 'config', base / 'data', base / 'state', base / 'cache'):
@@ -851,7 +851,7 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
     try:
         settings = operator if operator is not None else omo.read_operator(base)
         # OMO also searches $XDG_CONFIG_HOME/opencode (the isolated home's config dir): its overrides are cleaned too.
-        # `base` is the runtime base: every directory write touches must be a real directory inside it (item 1).
+        # `base` is the runtime base: every directory write touches must be a real directory inside it.
         omo.write(config_dir, rows, settings, default_model, search_dirs=(base / 'home' / '.config' / 'opencode',),
                   base=base)
     except omo.ConfigDirError as exc:

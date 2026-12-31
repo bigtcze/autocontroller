@@ -52,7 +52,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(oc.validate_operator(doc), doc)
 
     def test_a_per_role_option_outside_the_allow_list_is_refused_by_name(self):
-        # Item 8: the refusal names the field as agents.<role>.<key>, so the operator sees which value to fix.
+        # The refusal names the field as agents.<role>.<key>, so the operator sees which value to fix.
         for doc, field in (({'agents': {'fixer': {'model': 'x/y'}}}, 'agents.fixer.model'),
                            ({'agents': {'fixer': {'variant': 'high'}}}, 'agents.fixer.variant'),
                            ({'agents': {'fixer': {'prompt': 'x'}}}, 'agents.fixer.prompt'),
@@ -85,13 +85,13 @@ class OperatorSettingsTests(unittest.TestCase):
             oc.validate_operator(['disabled_hooks'])
 
     def test_a_deny_of_the_controller_search_is_refused_by_name(self):
-        # Item 5: OMO's parseList drops a denied name even when it is also allowed, and `!*` denies every name.
+        # OMO's parseList drops a denied name even when it is also allowed, and `!*` denies every name.
         for mcps in (['!ast_grep'], ['*', '!ast_grep'], ['!*'], ['context7', '!ast_grep'], ['*', '!*']):
             with self.subTest(mcps=mcps), self.assertRaisesRegex(oc.OperatorSettingsError, 'agents.explorer.mcps'):
                 oc.validate_operator({'agents': {'explorer': {'mcps': mcps}}})
 
     def test_an_empty_skills_list_is_refused_because_omo_would_deny_every_skill(self):
-        # Item 6: OMO's getSkillPermissionsForAgent takes `[]` as "no skills" and denies all of them, which the view
+        # OMO's getSkillPermissionsForAgent takes `[]` as "no skills" and denies all of them, which the view
         # (OMO default) would not show. The refusal says what to write instead.
         with self.assertRaisesRegex(oc.OperatorSettingsError, 'agents.fixer.skills.*omit skills'):
             oc.validate_operator({'agents': {'fixer': {'skills': []}}})
@@ -108,7 +108,7 @@ class OperatorSettingsTests(unittest.TestCase):
                          ['agents']['fixer']['mcps'], ['ast_grep'])
 
     def test_a_refusal_never_carries_an_absolute_path_in_its_detail(self):
-        # Item 4: the web layer shows `detail`, which must not name the state directory.
+        # The web layer shows `detail`, which must not name the state directory.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / oc.OPERATOR_FILE
             path.mkdir()
@@ -124,7 +124,7 @@ class OperatorSettingsTests(unittest.TestCase):
             self.assertNotIn(tmp, caught.exception.detail)
 
     def test_an_unknown_mcp_name_is_reported_against_the_configured_servers(self):
-        # Item 6: OMO's parseList keeps only the servers it knows, so a name outside them is silently dropped.
+        # OMO's parseList keeps only the servers it knows, so a name outside them is silently dropped.
         doc = oc.validate_operator({'agents': {'explorer': {'mcps': ['docs', 'typo']}}})
         agents = oc.generated_doc({}, doc)['agents']
         warnings = oc.mcp_warnings(doc, {'docs'}, agents)
@@ -137,7 +137,7 @@ class OperatorSettingsTests(unittest.TestCase):
         self.assertEqual(oc.mcp_warnings(doc, {'docs'}, oc.generated_doc({}, doc)['agents']), {})
 
     def test_an_operator_server_no_subagent_names_is_reported_once_and_is_clear_once_a_role_names_it(self):
-        # Item 6: a subagent gets an operator server only when its effective mcps names it, so an unnamed server is
+        # A subagent gets an operator server only when its effective mcps names it, so an unnamed server is
         # unreachable. OMO's own default servers (context7, gh_grep) are not operator servers and are not reported.
         doc = oc.validate_operator({})
         warnings = oc.mcp_warnings(doc, {'docs', 'ast_grep', 'context7', 'gh_grep'}, oc.generated_doc({}, doc)['agents'])
@@ -318,7 +318,7 @@ class WriteTests(unittest.TestCase):
         self.assertFalse((prompts / 'custom_append.md').exists())
 
     def test_an_override_in_the_xdg_config_dir_OMO_also_searches_is_removed(self):
-        # Item 4: OMO reads $XDG_CONFIG_HOME/opencode as well as $OPENCODE_CONFIG_DIR (getConfigSearchDirs). The isolated
+        # OMO reads $XDG_CONFIG_HOME/opencode as well as $OPENCODE_CONFIG_DIR (getConfigSearchDirs). The isolated
         # XDG dir is cleaned of OMO's override names, the operator's own file there is kept, and nothing is written there.
         with tempfile.TemporaryDirectory() as tmp:
             # The runtime base is the same tree the XDG dir lives under, so the containment check sees a real layout.
@@ -347,7 +347,7 @@ class WriteTests(unittest.TestCase):
                                                          'mcps': ['ast_grep']})
 
     def test_a_symlinked_xdg_config_dir_cannot_delete_a_file_outside_the_runtime_base(self):
-        # Item 1 (review): `home/.config` is a symlink to a directory outside the runtime state. The OMO override names
+        # `home/.config` is a symlink to a directory outside the runtime state. The OMO override names
         # there must not be deleted through it, and the managed config dir must be left untouched.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / 'runtime'
@@ -368,7 +368,7 @@ class WriteTests(unittest.TestCase):
             self.assertFalse((base / 'config' / oc.GENERATED_NAME).exists(), 'a refused write writes nothing')
 
     def test_a_symlinked_prompt_subdir_cannot_redirect_the_cleanup_or_the_append_write(self):
-        # Item 1 (review): `oh-my-opencode-slim` inside the managed config (and the XDG dir) is a symlink to an outside
+        # `oh-my-opencode-slim` inside the managed config (and the XDG dir) is a symlink to an outside
         # directory. Neither the cleanup nor the append write may follow it.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / 'runtime'

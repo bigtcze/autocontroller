@@ -4501,7 +4501,7 @@ def _write_operator(install_root: Path, revision: str, document: dict | None) ->
                 _remove_operator_path(path, kind)
                 return
             if kind not in (None, 'file'):
-                # A symlink, directory or FIFO is never replaced by a save: only a reset removes it (item 3).
+                # A symlink, directory or FIFO is never replaced by a save: only a reset removes it.
                 raise SettingsError(f'operator settings path is {_OPERATOR_KIND_TEXT[kind]}; reset it to remove the path')
             _write_private(path, json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
     except lifecycle.LifecycleError as exc:

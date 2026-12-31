@@ -202,7 +202,7 @@ class NativeAgentTests(_Base):
         decision = [r for r in requests if 'decide' in json.dumps(r['body'].get('messages') or [])]
         self.assertTrue(decision, 'the decision agent reached the model')
         self.assertTrue(all(not r['body'].get('tools') for r in decision), 'a deny-all decision agent offers no tools')
-        # Issue #346 item 5: OMO must not inject into the controller's decision agent. Its system text carries no OMO
+        # Issue #346: OMO must not inject into the controller's decision agent. Its system text carries no OMO
         # role prompt, and the OMO orchestrator's marker is absent from it.
         for r in decision:
             system = '\n'.join(str(m.get('content', '')) for m in r['body'].get('messages') or []
@@ -246,7 +246,7 @@ class NativeAgentTests(_Base):
         self.rt.assert_fixture_paths_only(self)
 
     def test_orchestrator_continues_on_the_subagent_session_id_from_its_background_result(self):
-        # Issue #346 item 5: subagent returns a sessionID; the child's completion arrives as a <background-result> with
+        # Issue #346: subagent returns a sessionID; the child's completion arrives as a <background-result> with
         # that same sessionID, and the orchestrator's continuation carries the child's answer.
         self.rt.set_roles(self.ROLE_ROWS)
         self.rt.start()
@@ -344,7 +344,7 @@ class NativeAgentTests(_Base):
 
 
 class RoleModelMatrixTests(_Base):
-    """Issue #346 item 2: the model and variant each role's request carries, from the DB rows and the managed default.
+    """Issue #346: the model and variant each role's request carries, from the DB rows and the managed default.
     Each case delegates to one role through the orchestrator and reads the role's own agent request."""
 
     def _child_request(self, role, title):
@@ -384,7 +384,7 @@ class RoleModelMatrixTests(_Base):
         self.assertNotIn('temperature', orchestrator[0]['body'], 'a role without the setting sends no temperature')
 
     def test_a_setting_saved_through_the_management_api_is_pending_until_apply_restarts_the_runtime(self):
-        # Issue #346 item 10: the proof the operator sees. A save on a running runtime is pending (the live server was
+        # Issue #346: the proof the operator sees. A save on a running runtime is pending (the live server was
         # started with the old digest); Apply restarts the runtime the way it does (stop, then serve again), which clears
         # the pending state; and a NEW session's explorer request then carries the saved temperature. No real systemd:
         # the runtime is the isolated RealRuntime serve, and the save goes through the management layer Apply reads.
@@ -1155,7 +1155,7 @@ class ProbeRequestTests(_Base):
         body = probes[0]['body']
         self.assertFalse(body.get('tools'), 'the deny-all probe offers the model no tools')
         self.assertEqual(body['messages'][-1]['role'], 'user', 'the request does not end with an assistant prefill')
-        # Issue #346 item 5: with OMO loaded, no OMO role prompt or hook text reaches the quota probe.
+        # Issue #346: with OMO loaded, no OMO role prompt or hook text reaches the quota probe.
         system = '\n'.join(str(m.get('content', '')) for m in body['messages'] if m.get('role') == 'system')
         self.assertNotIn(OMO_ORCHESTRATOR_MARKER, system, 'no OMO orchestrator prompt reaches the probe')
         self.assertNotIn('phase-reminder', system, 'no OMO hook text reaches the probe')
@@ -1204,7 +1204,7 @@ class ServerEnvironmentTests(_Base):
     OMO_ENV = {'OH_MY_OPENCODE_SLIM_PRESET': 'poison-preset-117', 'OH_MY_OPENCODE_SLIM_DISABLE': 'poison-disable-117'}
 
     def test_inherited_omo_environment_variables_never_reach_the_server_or_tools(self):
-        # Issue #346 item 6: OMO reads these variables itself. The controller's settings file and generated config are
+        # Issue #346: OMO reads these variables itself. The controller's settings file and generated config are
         # the only sources of OMO state, so an inherited value must not reach the server or the tool environment.
         self.rt.env.update(self.OMO_ENV)
         info = self.rt.start()
@@ -1232,7 +1232,7 @@ class ServerEnvironmentTests(_Base):
 
 
 class OracleShellTests(_Base):
-    """Issue #346 item 2 (v2.0.1 parity): oracle keeps its `shell` for non-mutating diagnostics and reproducing checks.
+    """Issue #346 (v2.0.1 parity): oracle keeps its `shell` for non-mutating diagnostics and reproducing checks.
     It can review a committed candidate, and the edit tool is still refused. This is instruction plus snapshot-tree
     detection, not a sandbox: the shell itself is not restricted (docs/RUNTIME.md "Oracle shell")."""
 
@@ -1290,7 +1290,7 @@ class OracleShellTests(_Base):
 
 
 class ReadOnlyCodeModeTests(_Base):
-    """Issue #346 item 3: oracle's `execute` cannot reach a write-capable host tool, and the read-only host tool still
+    """Issue #346: oracle's `execute` cannot reach a write-capable host tool, and the read-only host tool still
     works. Each write call is the real "Unknown tool" result from the pinned server, not catalog text."""
 
     # (the call as written in execute, and the exact name the pinned server reports as unknown)
@@ -1331,7 +1331,7 @@ class ReadOnlyCodeModeTests(_Base):
 
 
 class OmoTreeGateTests(unittest.TestCase):
-    """Issue #346 item 7: a missing or tampered oh-my-opencode-slim tree, or an inactive plugin, fails closed before any
+    """Issue #346: a missing or tampered oh-my-opencode-slim tree, or an inactive plugin, fails closed before any
     paid run. The OMO tree is copied into the temp install root (default_state=True), so the checkout's runtime/ is
     never written; a checkout-rooted runtime would be a symlink into the checkout."""
 

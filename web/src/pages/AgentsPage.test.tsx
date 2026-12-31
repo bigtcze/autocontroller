@@ -258,7 +258,7 @@ describe('AI Agents OMO settings (issue #346)', () => {
   });
 
   it('a reset clears unsaved hook and skill edits, so the next valid file shows its stored values and a save does not write the typed ones', async () => {
-    // Item 6: the hook and skill fields keep unsaved text in component state. The file turns invalid while the page is
+    // The hook and skill fields keep unsaved text in component state. The file turns invalid while the page is
     // mounted (the editor is replaced by the reset notice), and a reset must clear that text. Otherwise the next valid
     // file would show the typed values and a save would write them back.
     // Driven by a 409 conflict: the page reloads the stored document, which the file has made invalid, while the typed
@@ -395,7 +395,7 @@ describe('AI Agents OMO settings (issue #346)', () => {
   });
 
   it('does not offer a save until the stored document has loaded, so an early click cannot erase it', async () => {
-    // Item 1: while the settings load, the editor is replaced by a loading state; nothing can be sent.
+    // While the settings load, the editor is replaced by a loading state; nothing can be sent.
     const { calls } = renderAgents({
       'GET /api/v1/roles': () => json(ROLES),
       'GET /api/v1/models': () => json({ models: [GPT, SONNET], source: 'cache' }),

@@ -46,7 +46,7 @@ class ExpectedRolesTests(unittest.TestCase):
             ar.expected_roles({}, 'no-slash-default')
 
     def test_a_hash_variant_managed_default_splits_into_model_and_variant(self):
-        # Issue #346 item 1: the managed config accepts `provider/model#variant` (docs/RUNTIME.md). OpenCode splits it,
+        # Issue #346: the managed config accepts `provider/model#variant` (docs/RUNTIME.md). OpenCode splits it,
         # so the verifier expects the model and the default's own variant, and a bad variant is refused, not crashed.
         expected = ar.expected_roles({'explorer': {'model': 'openai/mini', 'variant': 'low'}}, 'example-provider/default#high')
         self.assertEqual((expected['fixer']['model'], expected['fixer']['variant']), ('example-provider/default', 'high'))
@@ -93,13 +93,13 @@ class ExpectedRolesTests(unittest.TestCase):
         self.assertNotIn('mktemp', ar.APPEND_PROMPTS['explorer'])
 
     def test_the_checkout_restriction_reaches_every_writing_role_and_the_work_prompt(self):
-        # Issue #346 item 5: fixer and designer write files, so they carry the checkout rule in their own append.
+        # Issue #346: fixer and designer write files, so they carry the checkout rule in their own append.
         for role in ('fixer', 'designer'):
             self.assertIn(ar.CHECKOUT_RULE, ar.APPEND_PROMPTS[role], role)
         self.assertNotIn('worktree', ar.APPEND_PROMPTS['explorer'].lower())
 
     def test_test_diagnostics_reach_every_role_that_runs_checks_and_only_adds_what_omo_does_not_state(self):
-        # Issue #346 item 3: the roles that run checks (fixer, designer, and the orchestrator that delegates them) carry
+        # Issue #346: the roles that run checks (fixer, designer, and the orchestrator that delegates them) carry
         # the controller's diagnostics; the wording is the gap OMO's prompts do not state.
         for role in ('orchestrator', 'fixer', 'designer', 'oracle'):
             self.assertIn(ar.TEST_DIAGNOSTICS, ar.APPEND_PROMPTS[role], role)
@@ -124,7 +124,7 @@ class ExpectedRolesTests(unittest.TestCase):
         self.assertNotIn('shell', ar.APPEND_PROMPTS['explorer'].lower().replace('shell tool', ''))
 
     def test_the_oracle_append_carries_the_outcome_contract_verbatim_and_the_orchestrator_does_not_repeat_it(self):
-        # Issue #344/#346 item 4: the orchestrator's contract reaches it once, in the work prompt (its final-review brief).
+        # Issue #344/#346: the orchestrator's contract reaches it once, in the work prompt (its final-review brief).
         self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['oracle'])
         self.assertNotIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['orchestrator'])
 
@@ -136,7 +136,7 @@ class ExpectedRolesTests(unittest.TestCase):
 
 
 class NormalisedDefaultTests(unittest.TestCase):
-    """Item 2 (review): one normaliser for every consumer, so a padded or blank default means what the runtime means."""
+    """One normaliser for every consumer, so a padded or blank default means what the runtime means."""
 
     def test_padded_and_blank_defaults_normalise_as_the_runtime_reads_them(self):
         self.assertEqual(ar.normalise_default_model(' example-provider/default '), 'example-provider/default')
@@ -161,7 +161,7 @@ class NormalisedDefaultTests(unittest.TestCase):
 
 
 class GuardDefaultTests(unittest.TestCase):
-    """Item 2 (review): the guard's verifier reads the same normalised default as the runtime, so a padded or blank
+    """The guard's verifier reads the same normalised default as the runtime, so a padded or blank
     managed default does not refuse a guarded run that the runtime would start."""
 
     def setUp(self):
