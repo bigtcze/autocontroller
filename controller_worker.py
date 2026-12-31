@@ -34,6 +34,11 @@ import controller_standard
 import controller_release_publication
 import controller_release
 
+# A raising pass with these is never assessed by the stall watch (issue #349): throttling waits for GitHub, a recovery
+# or fatal stop is handled by its own path, and a drain ends the pass. Every other ControllerError is assessed.
+STALL_EXEMPT_ERRORS = (controller_base.GitHubRateLimited, controller_base.RecoveryInterrupted,
+                       controller_base.FatalWorkerError)
+
 # Longest pause for a pending Renovate PR's CI before backlog selection proceeds (issue #340). Measured from the first
 # hold; merges, new heads and polls do not extend it. A restart of the controller starts a new window.
 RENOVATE_CI_WAIT_SECONDS = 30 * 60
@@ -63,7 +68,7 @@ class ProjectWorker:
         self.requests=controller_recovery_request.RecoveryRequests(self.state,self.mailbox,self.execution)
         self.gates=controller_gates.Gates(self.state,self.checkout)
         self.tasks=controller_tasks.Tasks(self.state,self.checkout,self.execution,self.gates)
-        self.progress=controller_progress.Progress(self.state,self.checkout,self.tasks)
+        self.progress=controller_progress.Progress(self.state,self.checkout,self.tasks,self.execution)
         self._last_pr=None  # the PR the last pass read: the stall watch reuses it, never a new GitHub call (issue #349)
         self._paused=False  # set by a PAUSE_EXIT pass: the stall watch never counts a paused pass (issue #349)
         self.selection=controller_selection.Selection(self.state,self.checkout,self.execution,self.tasks)
@@ -196,17 +201,37 @@ class ProjectWorker:
             # so a restored ci or merge task can still complete (issue #349).
             if self.progress.watch(kind, number, checkpoint, self.gates.related_pr(kind, number, checkpoint)):
                 return
-        self._advance(kind, number, url, item, observed=observed)
+        try:
+            self._advance(kind, number, url, item, observed=observed)
+        except STALL_EXEMPT_ERRORS:
+            raise
+        except controller_base.ControllerError as exc:
+            # A pass that raises every poll never reaches the watch otherwise (finding 6): assess it, then re-raise the
+            # original unchanged. A watch failure is logged and never masks the pass's own error.
+            self._watch_after_error(kind, number, exc)
+            raise
         if self._paused or self.state.stop.is_set():
             if self._paused:
                 self.progress.restart_window()  # an intentional pause is not a stall: the window restarts on resume
             return  # a paused role or model is never a failure, and a drain ends the pass (issue #349)
-        if self.state.has_marker() and not self.execution.settled_pending():
-            return  # an active or unresolved agent execution is healthy work: never assessed for elapsed time (issue #349)
         checkpoint = self.state.load_checkpoint()
         if not checkpoint or (checkpoint.get("kind"), checkpoint.get("number")) != (kind, number):
             return
         self.progress.watch(kind, number, checkpoint, self._last_pr)
+
+    def _watch_after_error(self, kind: str, number: int, exc: Exception) -> None:
+        """Assess the owned task after a raising pass; the blocker names the last error. Never raises."""
+        try:
+            checkpoint = self.state.load_checkpoint()
+            if checkpoint and (checkpoint.get("kind"), checkpoint.get("number")) == (kind, number):
+                self.progress.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+                try:
+                    self.progress.watch(kind, number, checkpoint, self._last_pr)
+                finally:
+                    self.progress.last_error = ""  # one-shot: a later normal pass never names this error
+        except Exception as watch_exc:  # the original error is what propagates; the watch failure is only logged
+            self.state.notice(f"stall-watch-error:{kind}:{number}", f"stall watch failed after a pass error: {watch_exc}",
+                              warning=True)
 
     def _advance(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self._last_pr = None

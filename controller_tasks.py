@@ -32,15 +32,20 @@ class Tasks:
         self.execution=execution
         self.gates=gates
 
-    def hand_off_checkout(self, key: str, checkpoint: dict, *, label: str = "deferred") -> bool:
+    def hand_off_checkout(self, key: str, checkpoint: dict, *, label: str = "deferred", pr_head: str = "") -> bool:
         """True when the owned task's checkout may be released for a parked hand-off (issue #185, issue #349).
 
         Never for a repairing task, a dirty, detached or unpushed checkout, or a marker that is not settled. A settled
         marker must release first. The checkout is cleaned up only when every check passes. ``label`` names the
-        hand-off in the notice when the cleanup fails.
+        hand-off in the notice when the cleanup fails. ``pr_head`` is the task's PR head SHA when one exists: after a
+        squash merge the remote branch is deleted, so the upstream is gone; a checkout whose HEAD is exactly that
+        pushed head has no unpushed work (issue #349, #103).
         """
         branch, dirty = self.checkout.checkout_state()
-        safe = (not checkpoint.get("repairing") and not dirty and bool(branch) and not self.checkout.unpushed_work()
+        head = self.checkout.checkout_head() if pr_head else None
+        pushed = bool(pr_head) and head == pr_head
+        safe = (not checkpoint.get("repairing") and not dirty and bool(branch)
+                and (pushed or not self.checkout.unpushed_work())
                 and not (self.state.has_marker() and not self.execution.settled_pending()))
         if safe and self.execution.settled_pending():
             safe = self.execution.release_settled()
@@ -161,12 +166,10 @@ class Tasks:
         if not self.checkout.checkout_neutral():
             return None
         head = self.state.db.parked_head(self.state.name)
-        if head is not None and head[2] is not None:
-            # A stall hand-off (issue #349) is restored only when its retry is due, and never as a legacy restore.
-            if not self.state.project_retry_due(f"{head[0]}:{head[1]}"):
-                return None
+        if head is None:
+            return None  # no legacy row, and no stall row whose retry is due
         with self.state.db.write() as tx:
-            promoted = tx.promote_parked(self.state.name)
+            promoted = tx.promote_parked(self.state.name, head[0], head[1])
             if promoted is None:
                 return None
             promoted.pop("revision", None)  # read-only in the checkpoint dict, rejected by tx.save_checkpoint

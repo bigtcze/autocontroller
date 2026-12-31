@@ -25,9 +25,7 @@ import controller_tasks
 WINDOW_SECONDS = controller_gates.CI_WAIT_ASSESS_SECONDS
 MAX_STALLED_WINDOWS = 3
 HISTORY_LIMIT = 32
-# Deterministic waits keep polling: a hand-off would only hide the wait. Repairing and bootstrap tasks never hand off.
-POLL_ONLY_PHASES = ("merge", "postmerge")
-LOCAL_PHASES = ("code", "repair")
+LOCAL_PHASES = ("code", "repair")  # paid phases: a blocked one waits a long retry; the others keep polling if kept
 
 
 def _effective_phase(checkpoint: dict) -> str:
@@ -50,10 +48,12 @@ def progress_mark(checkpoint: dict, pr: dict | None, local: list | None) -> str:
 class Progress:
     """Records each owned pass and acts on an unchanged, expired window."""
 
-    def __init__(self, state, checkout, tasks):
+    def __init__(self, state, checkout, tasks, execution):
         self.state = state
         self.checkout = checkout
         self.tasks = tasks
+        self.execution = execution
+        self.last_error = ""  # the error of the pass that just raised, named in the blocker (finding 6)
 
     def _local(self, checkpoint: dict) -> list | None:
         """Task-branch checkout state for code and repair; None when unreadable (no evidence, never an error)."""
@@ -123,11 +123,15 @@ class Progress:
             return (f"required workflow {self.state.required_workflow} has no push run for merged commit {sha[:12]} "
                     "(missing, not unfinished)")
         head = str(((pr or {}).get("head") or {}).get("sha") or "")
-        return f"phase {checkpoint.get('phase')} made no progress on PR #{(pr or {}).get('number')} at head {head[:12]}"
+        text = f"phase {checkpoint.get('phase')} made no progress on PR #{(pr or {}).get('number')} at head {head[:12]}"
+        if self.last_error:
+            text += f"; last pass error {self.last_error}"
+        return text
 
-    def _park(self, kind: str, number: int, key: str, checkpoint: dict, reason: str) -> bool:
+    def _park(self, kind: str, number: int, key: str, checkpoint: dict, reason: str, pr: dict | None) -> bool:
         """Hand the owned task off with retry backoff when the checkout allows it. False keeps ownership."""
-        if not self.tasks.hand_off_checkout(key, checkpoint, label="stall-parked"):
+        pr_head = str(((pr or {}).get("head") or {}).get("sha") or "")
+        if not self.tasks.hand_off_checkout(key, checkpoint, label="stall-parked", pr_head=pr_head):
             return False
         # The parked checkpoint restores as a plain resume: no agent completion. A CI-wait assessment is parked as the
         # ci phase with its wait state and no assessment feedback, so restore never runs a paid code pass for it.
@@ -166,20 +170,24 @@ class Progress:
         if verdict == "stalled":
             self.state.notice(f"stalled:{key}", f"{key} stalled: {reason}; reassessing next window", warning=True)
             return False
-        if checkpoint.get("phase") in POLL_ONLY_PHASES:
-            # A deterministic wait keeps polling (no paid run): the run may still appear.
-            self.state.notice(f"blocked:{key}", f"{key} blocked after {MAX_STALLED_WINDOWS} stalled windows: {reason}; "
-                              "polling continues", warning=True)
-            return False
         blocked = f"{reason}, {MAX_STALLED_WINDOWS} stalled windows"
         if not (checkpoint.get("repairing") or self.tasks.is_bootstrap(kind, number)) and self._park(
-                kind, number, key, checkpoint, blocked):
+                kind, number, key, checkpoint, blocked, pr):
             return True
-        # Repairs and bootstrap never hand off; an unsafe checkout cannot. Ownership is kept and paid passes wait a window.
-        self.state.retry(key, f"stall blocked: {blocked}", min_seconds=WINDOW_SECONDS)
+        # A settled marker kept with ownership holds its completed pass: retries never re-run it (finding 3).
+        hold = self.state.has_marker() and self.execution.settled_pending()
+        if _effective_phase(checkpoint) in LOCAL_PHASES:
+            # Paid work (code, repair) waits a long retry before its next pass; ownership is kept.
+            self.state.retry(key, f"stall blocked: {blocked}", min_seconds=WINDOW_SECONDS, hold_settled=hold)
+            self.state.notice(f"blocked:{key}", f"{key} blocked after {MAX_STALLED_WINDOWS} stalled windows: {reason}; "
+                              "ownership kept, the next pass waits for the retry", warning=True)
+            return True
+        # A deterministic wait (ci, merge, postmerge) keeps polling: no paid run, and the run may still appear.
+        if hold:
+            self.state.retry(key, f"stall blocked: {blocked}", min_seconds=WINDOW_SECONDS, hold_settled=True)
         self.state.notice(f"blocked:{key}", f"{key} blocked after {MAX_STALLED_WINDOWS} stalled windows: {reason}; "
-                          "ownership kept, the next pass waits for the retry", warning=True)
-        return True
+                          "ownership kept, polling continues", warning=True)
+        return False
 
     def expired_blocked(self) -> bool:
         """True for a blocked task whose window has expired: it is re-assessed before any paid pass."""
