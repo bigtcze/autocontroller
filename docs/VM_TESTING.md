@@ -95,9 +95,8 @@ On KVM (scale 1), counting each bounded wait once (`tests/test_vm_harness.py` co
   with its web and readiness waits, and the rollback readiness wait. The numbers are named constants in
   `vmtest/scenario_upgrade.py`, which the budget test reads.
 
-Together that is 21530 s, about 359 min, including the command-scope step (1395 s worst case, see the table). The `vm`
-job limit is 360 min (the GitHub-hosted maximum), so the job has about 70 s to spare; the step is the largest single
-addition, and any longer step needs a budget change in `tests/test_vm_harness.py` (the job limit is not raised). Under TCG the scale is 3 and the boot budget 1800 s; TCG is not a CI option.
+Together that is 21050 s, about 351 min, including the command-scope step (915 s worst case, see the table). The `vm`
+job limit is 360 min (the GitHub-hosted maximum), so the job has about 9 min to spare. Under TCG the scale is 3 and the boot budget 1800 s; TCG is not a CI option.
 
 The budget test in `tests/test_vm_harness.py` reads the accelerator from the workflow and fails on `auto` or
 `tcg`. It requires exactly one harness call per scenario, each `--accel kvm`, and fails if a scenario is

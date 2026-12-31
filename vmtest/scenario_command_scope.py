@@ -48,15 +48,19 @@ SHARED_OOM_LINE = 'killed by the kernel OOM killer under memory pressure from a 
 HOLD_SECONDS = 6           # the held command's lifetime; the step waits for it to end
 AGGREGATE_HOLD_SECONDS = 4
 # Job-budget worst case for this step (seconds at scale 1), read by tests/test_vm_harness.py. The step stops at the first
-# failing call, so each blocking call counts once at its own timeout: the route calls and the wrapper calls (120 s
-# each), the held and cancel polls, the restart, and the fixed sleeps.
-_CALL_TIMEOUT = 120
-# Blocking SSH calls with a 120 s timeout: new session, cgroup route, stdin wrapper, own-limit wrapper, plain-137 wrapper,
-# aggregate wrappers, restart route, systemctl restart. The background route launches do not block the step.
-_BLOCKING_CALLS = 10                     # 8 above, plus the DELETE lookup (GET /api/shell) and the DELETE call
+# failing call, so each blocking call counts once at its own timeout: the route calls and the wrapper calls, the held
+# and group polls, the restart, the fixed sleeps and the journal read.
+_CALL_TIMEOUT = 60        # each route and wrapper call runs for seconds
+_RESTART_TIMEOUT = 120
+_GROUP_TRIES = 60          # 0.5 s apart
+_GROUP_TIMEOUT = 60
+_JOURNAL_TIMEOUT = 90
+# Blocking calls at _CALL_TIMEOUT: new session, cgroup route, stdin wrapper, own-limit wrapper, plain-137 wrapper,
+# aggregate wrappers, DELETE lookup (GET /api/shell), DELETE call, restart route. Background launches do not block.
+_BLOCKING_CALLS = 9
 _SLEEPS = 1 + 3 + 3 + 2                  # the 1 s, the DELETE and cancel 3 s starts, the 2 s after the restart
-_POLLS = (HOLD_SECONDS + 30) + 60        # held-command poll (bounded) and cancel-command poll (bounded)
-WAIT_SECONDS = _BLOCKING_CALLS * _CALL_TIMEOUT + _SLEEPS + _POLLS + 90   # + the journal read
+_POLLS = (HOLD_SECONDS + 30) + 2 * _GROUP_TIMEOUT   # held-command poll, DELETE and cancel group polls
+WAIT_SECONDS = _BLOCKING_CALLS * _CALL_TIMEOUT + _RESTART_TIMEOUT + _SLEEPS + _POLLS + _JOURNAL_TIMEOUT
 
 
 def _sh(ctx, script: str, timeout: float = 60) -> str:
@@ -68,7 +72,7 @@ def _launcher_argv(*args: str) -> str:
     return shlex.join([LAUNCHER, *args])
 
 
-def _route_post(ctx, session_id: str, message_id: str, command: str, timeout: float = 120) -> None:
+def _route_post(ctx, session_id: str, message_id: str, command: str, timeout: float = _CALL_TIMEOUT) -> None:
     """POST one command to the session shell route. The route returns when the command has finished."""
     body = json.dumps({'id': message_id, 'command': command})
     ssh_out(ctx, 'tester', ['sh', '-c', _launcher_argv('api', 'POST', f'/api/session/{session_id}/shell',
@@ -88,7 +92,7 @@ def _route_background(ctx, session_id: str, message_id: str, command: str, done_
 def _new_session(ctx) -> str:
     body = json.dumps({'title': 'vmtest-362'})
     raw = ssh_out(ctx, 'tester', ['sh', '-c', _launcher_argv('api', 'POST', '/api/session', '--data', body)],
-                  timeout=120)
+                  timeout=_CALL_TIMEOUT)
     session_id = json.loads(raw).get('data', {}).get('id', '')
     require(re.fullmatch(r'ses_[A-Za-z0-9]+', session_id), f'no session id from the runtime: {raw[:200]!r}')
     return session_id
@@ -105,7 +109,7 @@ def _run_in_scope(ctx, session_id: str, command: str, message_id: str, out_name:
 
 
 def _journal_has(ctx, text: str) -> bool:
-    out = ssh_out(ctx, 'tester', ['journalctl', '--user', '--no-pager', '-n', '20000', '-o', 'cat'], timeout=90)
+    out = ssh_out(ctx, 'tester', ['journalctl', '--user', '--no-pager', '-n', '20000', '-o', 'cat'], timeout=_JOURNAL_TIMEOUT)
     return text in out
 
 
@@ -139,11 +143,11 @@ def _group_members(ctx, pgid: str) -> int:
     return int(out.strip() or 0)
 
 
-def _wait_group_empty(ctx, pgid: str, tries: int = 120) -> None:
+def _wait_group_empty(ctx, pgid: str, tries: int = _GROUP_TRIES) -> None:
     """Wait, in one remote loop, until process group `pgid` has no members, at 0.5 s per try."""
     _sh(ctx, f'i=0; while [ $i -lt {tries} ]; do '
              f"n=$(for d in /proc/[0-9]*; do awk -v g={pgid} '$5 == g' \"$d/stat\" 2>/dev/null; done | wc -l); "
-             '[ "$n" -eq 0 ] && break; sleep 0.5; i=$((i + 1)); done', timeout=tries * 2 + 30)
+             '[ "$n" -eq 0 ] && break; sleep 0.5; i=$((i + 1)); done', timeout=_GROUP_TIMEOUT)
 
 
 _DELETE_MARK = 'vmtest-362-delete-marker'
@@ -214,7 +218,7 @@ def step_command_scopes(ctx) -> str:
 
     # 3. Exit status and stdin pass through the wrapper, called as the unit's environment calls it.
     proc = ctx.ssh.run('tester', ['env', f'AUTOCONTROLLER_COMMAND_OWNER={RUNTIME_SERVICE}', SHELL, '-c',
-                                  'read x; echo "$x|$PWD"; exit 42'], timeout=120, check=False, stdin=b'piped\n')
+                                  'read x; echo "$x|$PWD"; exit 42'], timeout=_CALL_TIMEOUT, check=False, stdin=b'piped\n')
     require(proc.returncode == 42, f'exit status {proc.returncode}, expected 42')
     require(b'piped|' in proc.stdout, f'stdin did not reach the command: {proc.stdout[-120:]!r}')
 
@@ -223,7 +227,7 @@ def step_command_scopes(ctx) -> str:
         # 4. Own-limit OOM: a 200 MiB child against a 64 MiB scope limit. Real stderr and exit status of the wrapper.
         oom = ctx.ssh.run('tester', ['env', f'AUTOCONTROLLER_COMMAND_OWNER={RUNTIME_SERVICE}', SHELL, '-c',
                                      'python3 -c "x=bytearray(200*1024*1024)"; echo after-oom'],
-                          timeout=120, check=False)
+                          timeout=_CALL_TIMEOUT, check=False)
         require(oom.returncode == 137, f'own-limit OOM: wrapper exit {oom.returncode}, expected 137')
         require(b'after-oom' in oom.stdout, 'the command did not run to its own end after the kill')
         require(OWN_OOM_LINE.encode() in oom.stderr, f'no own-limit OOM line on stderr: {oom.stderr[-200:]!r}')
@@ -232,7 +236,7 @@ def step_command_scopes(ctx) -> str:
 
         # 4b. A plain exit 137 with no kill evidence keeps its status and prints no OOM line.
         plain = ctx.ssh.run('tester', ['env', f'AUTOCONTROLLER_COMMAND_OWNER={RUNTIME_SERVICE}', SHELL, '-c',
-                                       'kill -KILL $$'], timeout=120, check=False)
+                                       'kill -KILL $$'], timeout=_CALL_TIMEOUT, check=False)
         require(plain.returncode == 137, f'plain 137: wrapper exit {plain.returncode}, expected 137')
         require(b'OOM killer' not in plain.stderr, f'plain 137 printed an OOM line: {plain.stderr[-200:]!r}')
 
@@ -245,7 +249,7 @@ def step_command_scopes(ctx) -> str:
         ctx.ssh.run('tester', ['env', f'AUTOCONTROLLER_COMMAND_OWNER={RUNTIME_SERVICE}', 'sh', '-c',
                                f'for i in 1 2 3 4 5; do ( {inner} > {GUEST_HOME}/vmtest-362-agg-$i.out 2>&1; '
                                f'echo "rc=$?" >> {GUEST_HOME}/vmtest-362-agg-$i.out ) & done; wait'],
-                    timeout=120, check=False)
+                    timeout=_CALL_TIMEOUT, check=False)
         outs = [_sh(ctx, f'cat {GUEST_HOME}/vmtest-362-agg-{i}.out 2>/dev/null') for i in range(1, 6)]
         require(all('rc=' in o for o in outs), f'an aggregate command did not finish: {[o[-120:] for o in outs]}')
         rcs = [re.search(r'rc=(\d+)', o).group(1) for o in outs]
@@ -298,7 +302,7 @@ def step_command_scopes(ctx) -> str:
                 f'sleep 600 </dev/null >/dev/null 2>&1 & echo $! > {GUEST_HOME}/vmtest-362-restart.pid')
     descendant = _sh(ctx, f'cat {GUEST_HOME}/vmtest-362-restart.pid 2>/dev/null').strip()
     require(descendant.isdigit(), f'the background descendant did not record its PID: {descendant!r}')
-    restart = ctx.ssh.run('tester', ['systemctl', '--user', 'restart', RUNTIME_SERVICE], timeout=120, check=False)
+    restart = ctx.ssh.run('tester', ['systemctl', '--user', 'restart', RUNTIME_SERVICE], timeout=_RESTART_TIMEOUT, check=False)
     require(restart.returncode == 0, f'restart of {RUNTIME_SERVICE} failed: {restart.stderr[-200:]!r}')
     _sh(ctx, 'sleep 2')
     require(not _pid_alive(ctx, descendant), 'the background descendant survived the runtime restart')
