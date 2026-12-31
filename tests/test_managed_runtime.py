@@ -8,11 +8,15 @@ import hashlib
 import io
 import json
 import os
+import pty
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -502,6 +506,13 @@ class ManagedEnvTests(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {mr.ENV_STATE: str(self.state)})
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_the_command_owner_reaches_the_server_env_so_the_unit_can_scope_commands(self):
+        # Issue #362: the unit's AUTOCONTROLLER_COMMAND_OWNER is on the server allow-list. Without it the shell would
+        # not see the owner and tool commands would run unscoped.
+        base = {'PATH': '/usr/bin', 'AUTOCONTROLLER_COMMAND_OWNER': 'autocontroller-runtime.service'}
+        env = mr.managed_env(base, self.root)
+        self.assertEqual(env['AUTOCONTROLLER_COMMAND_OWNER'], 'autocontroller-runtime.service')
 
     def test_isolates_home_xdg_and_opencode_config_and_records_originals(self):
         base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'XDG_DATA_HOME': '/home/example/.local/share',
@@ -1425,6 +1436,329 @@ class ShellGuardTests(unittest.TestCase):
         self.assertNotIn('client-secret', result.stdout)
 
 
+class CommandScopeTests(unittest.TestCase):
+    """Issue #362: with an owner, the command is handed to systemd-run as a scope bound to the owner. The fake systemd-run
+    records its argv and the owner variable. Most tests stop there and do not run the command. The supervisor tests
+    (`_supervised`) let the fake exec the supervisor, which reads memory accounting from a temp dir, so the exit status,
+    OOM classification, group signal and INVOCATION_ID restore run offline. Cgroup membership and real kernel OOM are
+    checked only in the VM step (docs/VM_TESTING.md)."""
+
+    OWNER = 'autocontroller-runtime.service'
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.log = self.base / 'argv.log'
+        self.cg = self.base / 'cg'
+        self.cg.mkdir()
+        shim = self.base / 'bin'
+        shim.mkdir()
+        fake = shim / 'systemd-run'
+        fake.write_text(
+            '#!/bin/bash\n'
+            'if [[ "$1" == --version ]]; then echo "systemd ${FAKE_SYSTEMD_RUN_VERSION-257} (test)"; exit 0; fi\n'
+            'if [[ -n "${FAKE_SYSTEMD_RUN_FAIL-}" ]]; then echo "Failed to connect to user bus" >&2; exit 1; fi\n'
+            'printf "%s\\0" "$@" > "$FAKE_SYSTEMD_RUN_LOG"\n'
+            'printf "owner=%s\\n" "${AUTOCONTROLLER_COMMAND_OWNER-unset}" >> "$FAKE_SYSTEMD_RUN_LOG.env"\n'
+            '# Exec mode: run what follows the first `--` as systemd-run would, with INVOCATION_ID set for the scope.\n'
+            'if [[ -n "${FAKE_SYSTEMD_RUN_EXEC-}" ]]; then\n'
+            '  while [[ "$1" != -- ]]; do shift; done\n'
+            '  shift\n'
+            '  export INVOCATION_ID=scope-id\n'
+            '  exec "$@"\n'
+            'fi\n',
+            encoding='utf-8')
+        fake.chmod(0o755)
+        # The supervisor reads its cgroup with `sed -n s/^0:://p /proc/self/cgroup`. This shim answers that one call with
+        # a path that resolves to self.cg (`/sys/fs/cgroup/../../..` + the temp dir), and runs the real sed otherwise.
+        sed = shim / 'sed'
+        sed.write_text('#!/bin/bash\n'
+                       'if [[ "$*" == "-n s/^0:://p /proc/self/cgroup" && -n "${FAKE_CGROUP_SUFFIX-}" ]]; then\n'
+                       '  echo "$FAKE_CGROUP_SUFFIX"; exit 0\n'
+                       'fi\n'
+                       'exec /bin/sed "$@"\n', encoding='utf-8')
+        sed.chmod(0o755)
+        self.path = f'{shim}:{os.environ.get("PATH", "/usr/bin:/bin")}'
+
+    def _env(self, owner=OWNER, extra=None):
+        env = {'PATH': self.path, 'HOME': '/tmp/state/rt-home', 'FAKE_SYSTEMD_RUN_LOG': str(self.log)}
+        if owner is not None:
+            env['AUTOCONTROLLER_COMMAND_OWNER'] = owner
+        env.update(extra or {})
+        return env
+
+    def _run(self, command, owner=OWNER, extra=None):
+        return subprocess.run([str(SHELL), '-c', command], env=self._env(owner, extra), capture_output=True, text=True,
+                              timeout=30, check=False)
+
+    def _write_accounting(self, events, local):
+        """The memory accounting the supervisor reads from its scope. None leaves a file absent."""
+        for name, text in (('memory.events', events), ('memory.events.local', local)):
+            if text is not None:
+                (self.cg / name).write_text(text, encoding='utf-8')
+
+    def _supervised_env(self, events='oom 0\noom_kill 0\n', local='oom 0\noom_kill 0\n', extra=None):
+        """Environment for a run where the fake systemd-run execs the supervisor, which reads self.cg as its scope."""
+        self._write_accounting(events, local)
+        return self._env(extra={'FAKE_SYSTEMD_RUN_EXEC': '1', 'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg),
+                                **(extra or {})})
+
+    def _supervised(self, command, events='oom 0\noom_kill 0\n', local='oom 0\noom_kill 0\n', extra=None):
+        return subprocess.run([str(SHELL), '-c', command], env=self._supervised_env(events, local, extra),
+                              capture_output=True, text=True, timeout=30, check=False)
+
+    def _argv(self):
+        return self.log.read_bytes().decode().split('\0')[:-1]
+
+    def test_without_an_owner_systemd_run_is_not_called(self):
+        result = self._run('echo plain', owner=None)
+        self.assertEqual((result.returncode, result.stdout), (0, 'plain\n'), result.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_with_an_owner_the_command_is_a_scope_bound_to_the_owner_in_the_commands_slice(self):
+        result = self._run('echo ran')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self._argv()
+        self.assertEqual(argv[:3], ['--user', '--scope', '--quiet'])
+        self.assertIn('--collect', argv)
+        self.assertIn('--slice=autocontroller-commands.slice', argv)
+        self.assertIn('--description=AutoController managed command', argv)
+        self.assertIn('BindsTo=' + self.OWNER, argv)
+        self.assertIn('After=' + self.OWNER, argv)
+        self.assertIn('TimeoutStopSec=10', argv)
+        units = [a for a in argv if a.startswith('--unit=')]
+        self.assertEqual(len(units), 1)
+        self.assertRegex(units[0], r'^--unit=autocontroller-command-[0-9a-f-]+\.scope$')
+
+    def test_systemd_255_gets_the_oom_policy_and_expansion_switch(self):
+        self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': '255'})
+        argv = self._argv()
+        self.assertIn('OOMPolicy=continue', argv)
+        self.assertIn('--expand-environment=no', argv)
+
+    def test_systemd_253_gets_the_oom_policy_but_no_expansion_switch_it_does_not_know(self):
+        self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': '253'})
+        argv = self._argv()
+        self.assertIn('OOMPolicy=continue', argv)
+        self.assertNotIn('--expand-environment=no', argv)
+
+    def test_systemd_252_runs_the_command_without_the_options_it_rejects_or_lacks(self):
+        # Debian 12 ships 252: it rejects OOMPolicy= on scopes and has no --expand-environment. The command still runs,
+        # in the same scope, with its argv unchanged (the systemd docs say scope argv is not expanded by default).
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_VERSION': '252'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self._argv()
+        self.assertNotIn('OOMPolicy=continue', argv)
+        self.assertNotIn('--expand-environment=no', argv)
+        self.assertIn('BindsTo=' + self.OWNER, argv)
+        self.assertIn('--slice=autocontroller-commands.slice', argv)
+        # 252 kills the whole scope on any cgroup OOM event when MemoryAccounting is on; the scope turns it off and
+        # delegates the memory controller so memory.events stays readable.
+        self.assertIn('MemoryAccounting=no', argv)
+        self.assertIn('Delegate=memory', argv)
+
+    def test_systemd_253_and_later_keep_memory_accounting_on_and_delegate_nothing_extra(self):
+        for version in ('253', '257'):
+            self._run('echo ran', extra={'FAKE_SYSTEMD_RUN_VERSION': version})
+            argv = self._argv()
+            self.assertNotIn('MemoryAccounting=no', argv, version)
+            self.assertNotIn('Delegate=memory', argv, version)
+
+    def test_the_command_sees_the_callers_invocation_id_exactly_or_none_not_the_scopes(self):
+        # systemd-run sets INVOCATION_ID for the scope (the fake sets scope-id); the supervisor restores the caller's
+        # value, including a value with spaces and a dollar sign, or removes it when the caller had none.
+        probe = 'echo "[${INVOCATION_ID-absent}]"'
+        kept = self._supervised(probe, extra={'INVOCATION_ID': 'a $HOME b'})
+        self.assertEqual(kept.stdout, '[a $HOME b]\n', kept.stderr)
+        absent = self._supervised(probe)
+        self.assertEqual(absent.stdout, '[absent]\n', absent.stderr)
+
+    def test_an_interactive_shell_in_the_scope_keeps_its_exit_status_and_invocation_id(self):
+        # No -c: the PTY path. The missing supervisor is covered by the hangup test below.
+        env = self._supervised_env()
+        result = subprocess.run([str(SHELL)], input='echo "[${INVOCATION_ID-absent}]"\n', env=env,
+                                capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('[absent]', result.stdout)
+
+    def test_an_interactive_shell_without_memory_accounting_is_refused(self):
+        marker = self.base / 'ran'
+        result = subprocess.run([str(SHELL)], input=f'touch {marker}\n', capture_output=True, text=True,
+                                env=self._env(extra={'FAKE_SYSTEMD_RUN_EXEC': '1',
+                                                     'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg)}),
+                                timeout=30, check=False)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn('no memory accounting', result.stderr)
+        self.assertFalse(marker.exists())
+
+    @staticmethod
+    def _alive(pid):
+        """A zombie is dead: an orphan stays one until an ancestor reaps it, which `tail` as PID 1 never does."""
+        try:
+            return Path(f'/proc/{pid}/stat').read_text(encoding='utf-8').rsplit(')', 1)[1].split()[0] != 'Z'
+        except OSError:
+            return False
+
+    def _hangup_outcome(self, env, tag):
+        """Start a login shell on a real pty, as the OpenCode PTY does (`-l`), with a foreground and a background job,
+        close the terminal, and report what is left: the shell's status, whether the line after the foreground job ran,
+        and which jobs are still alive."""
+        bg_pid = self.base / f'{tag}-bg.pid'
+        fg_pid = self.base / f'{tag}-fg.pid'
+        after = self.base / f'{tag}-after'
+        script = (f"sleep 300 & echo $! > {bg_pid}\n"
+                  f"sh -c 'echo $$ > {fg_pid}; exec sleep 300'; echo ran > {after}\n")
+        shell, master = pty.fork()
+        if shell == 0:
+            try:
+                os.execve(str(SHELL), [str(SHELL), '-l'], env)
+            finally:
+                os._exit(127)
+        status = None
+        try:
+            os.write(master, script.encode())
+            deadline = time.monotonic() + 20
+            while not all(p.exists() and p.read_text().strip() for p in (bg_pid, fg_pid)):
+                self.assertLess(time.monotonic(), deadline, f'{tag}: the interactive shell did not start its jobs')
+                if select.select([master], [], [], 0.05)[0]:
+                    os.read(master, 4096)
+            os.close(master)
+            master = None
+            while time.monotonic() < deadline:
+                done, code = os.waitpid(shell, os.WNOHANG)
+                if done:
+                    status = os.waitstatus_to_exitcode(code)
+                    break
+                time.sleep(0.05)
+            alive = []
+            for name, path in (('background', bg_pid), ('foreground', fg_pid)):
+                pid = int(path.read_text().strip())
+                for _ in range(100):
+                    if not self._alive(pid):
+                        break
+                    time.sleep(0.05)
+                else:
+                    alive.append(name)
+            return status, after.exists(), alive
+        finally:
+            if master is not None:
+                os.close(master)
+            if status is None:
+                os.kill(shell, signal.SIGKILL)
+                os.waitpid(shell, 0)
+            for path in (bg_pid, fg_pid):
+                if path.exists():
+                    try:
+                        os.kill(int(path.read_text().strip()), signal.SIGKILL)
+                    except (ProcessLookupError, ValueError):
+                        pass
+
+    def test_a_hangup_to_an_interactive_shell_ends_its_jobs_exactly_as_unscoped(self):
+        # Closing the PTY must end the foreground and background jobs, with the same shell status and the same
+        # survivors (none) as an unscoped shell. The scope has no supervisor in this path.
+        scoped = self._hangup_outcome(self._supervised_env(), 'scoped')
+        unscoped = self._hangup_outcome(self._env(owner=None), 'unscoped')
+        self.assertEqual(scoped, unscoped)
+        self.assertIsNotNone(scoped[0], 'the shell did not exit on hangup')
+        self.assertEqual(scoped[1:], (False, []), 'the hangup left a job running or let the command line continue')
+
+    def test_the_owner_variable_is_removed_before_systemd_run_so_the_command_cannot_inherit_it(self):
+        self._run('echo ran')
+        self.assertIn('owner=unset', Path(str(self.log) + '.env').read_text(encoding='utf-8'))
+
+    def test_the_command_text_never_reaches_the_unit_name_or_description(self):
+        self._run('echo SENTINEL-7f3a')
+        self.assertFalse([a for a in self._argv() if a.startswith(('--unit=', '--description=')) and 'SENTINEL' in a])
+
+    def test_an_owner_that_is_not_a_service_unit_name_fails_closed(self):
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', owner='evil; rm -rf x')
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_a_failing_user_manager_fails_closed_and_the_command_does_not_run(self):
+        marker = self.base / 'ran'
+        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_FAIL': '1'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('user bus', result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_missing_systemd_run_fails_closed_and_the_command_does_not_run(self):
+        marker = self.base / 'ran'
+        env = {'PATH': str(self.base / 'empty'), 'HOME': '/tmp/state/rt-home',
+               'AUTOCONTROLLER_COMMAND_OWNER': self.OWNER}
+        result = subprocess.run(['/bin/bash', str(SHELL), '-c', f'touch {marker}'], env=env, capture_output=True,
+                                text=True, timeout=30, check=False)
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertFalse(marker.exists())
+
+    # Supervisor: runs inside the scope (fake systemd-run exec) and reads its memory accounting from self.cg.
+
+    def test_exit_status_is_kept_and_a_kill_free_run_prints_nothing(self):
+        result = self._supervised('exit 42')
+        self.assertEqual((result.returncode, result.stderr), (42, ''))
+
+    def test_a_plain_137_with_no_kill_evidence_keeps_its_status_and_prints_no_oom_line(self):
+        # An unscoped command has no parent shell to report its death, so the supervisor adds no "Killed" line either.
+        result = self._supervised('echo own >&2; kill -KILL $$')
+        self.assertEqual((result.returncode, result.stderr), (137, 'own\n'))
+
+    def test_an_own_limit_kill_forces_137_and_prints_the_own_limit_line_even_when_the_command_exits_0(self):
+        result = self._supervised('true', local='oom 1\noom_kill 1\n', events='oom 1\noom_kill 1\n')
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertIn('at its own memory limit', result.stderr)
+        self.assertNotIn('under memory pressure', result.stderr)
+
+    def test_an_oom_event_with_no_kill_keeps_the_status_and_prints_no_line(self):
+        # local `oom` 1 with local `oom_kill` 0: the limit was reached but no process was killed. Nothing is reported,
+        # and the command's own status is kept (0 here, not forced to 137).
+        result = self._supervised('true', local='oom 1\noom_kill 0\n', events='oom 1\noom_kill 0\n')
+        self.assertEqual((result.returncode, result.stderr), (0, ''))
+
+    def test_a_parent_or_host_kill_prints_the_non_blaming_line_and_is_not_reported_as_own_limit(self):
+        # The scope's oom_kill rose without its own oom: a parent slice or the host killed a process in this scope.
+        result = self._supervised('true', events='oom 0\noom_kill 1\n', local='oom 0\noom_kill 0\n')
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertIn('under memory pressure from a parent slice or the host', result.stderr)
+        self.assertNotIn('at its own memory limit', result.stderr)
+
+    def test_a_command_without_memory_accounting_is_refused_and_does_not_run(self):
+        marker = self.base / 'ran'
+        # no memory.events in self.cg: the supervisor refuses before the command runs
+        result = self._run(f'touch {marker}', extra={'FAKE_SYSTEMD_RUN_EXEC': '1',
+                                                     'FAKE_CGROUP_SUFFIX': '/../../..' + str(self.cg)})
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn('no memory accounting', result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_a_group_sigterm_reaches_a_term_trapping_command_which_cleans_up_and_keeps_its_status(self):
+        # OpenCode signals the command's process group. The command runs in that group under the supervisor, so the
+        # TERM reaches it and its trap runs; the supervisor waits for it and keeps its status. The process group is
+        # started as its own session leader here, so the signal cannot reach this test process.
+        mark = self.base / 'cleaned'
+        ready = self.base / 'ready'
+        command = f"trap 'echo cleaned > {mark}; exit 5' TERM; touch {ready}; sleep 30 & wait"
+        env = self._supervised_env()
+        proc = subprocess.Popen([str(SHELL), '-c', command], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), 'the command did not start')
+            os.killpg(proc.pid, signal.SIGTERM)
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        self.assertEqual(proc.returncode, 5, err)
+        self.assertEqual(mark.read_text().strip(), 'cleaned')
+
+
 class UnitFileTests(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / 'autocontroller-runtime.service').read_text(encoding='utf-8')
@@ -1438,6 +1772,12 @@ class UnitFileTests(unittest.TestCase):
                      'UMask=0077', 'NoNewPrivileges=true', 'WantedBy=default.target'):
             with self.subTest(line=line):
                 self.assertIn(f'\n{line}\n', self.text)
+
+    def test_names_itself_as_the_command_scope_owner(self):
+        self.assertIn('\nEnvironment=AUTOCONTROLLER_COMMAND_OWNER=%n\n', self.text)
+
+    def test_stops_the_command_scopes_after_every_stop_restart_or_failure(self):
+        self.assertIn('\nExecStopPost=-/usr/bin/env systemctl --user stop "autocontroller-command-*.scope"\n', self.text)
 
     def test_does_not_depend_on_the_v2_service(self):
         self.assertNotIn('opencode-v2', self.text)
