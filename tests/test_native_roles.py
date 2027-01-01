@@ -101,7 +101,7 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertLess(correction, approve)
         self.assertIn('committed on a clean checkout, NOT pushed', p[initial:handoff])
         self.assertIn('runs after approval by design', agent_roles.APPEND_PROMPTS['oracle'])
-        self.assertIn('Commit (do not push), then run a new review turn of the new tree in the same oracle session', p[correction:approve])
+        self.assertIn('Commit (do not push), then run a new `oracle` review turn of the new tree', p[correction:approve])
         after = p[approve:]
         self.assertLess(after.index('complete required local verification'), after.index('open or update the draft PR'))
         self.assertLess(after.index('If it fails'), after.index('new oracle review turn of the new tree'))
@@ -118,13 +118,15 @@ class ReviewWorkflowContract(unittest.TestCase):
                 self.assertIn(phrase, append)
                 self.assertNotIn(phrase, self.prompt().lower())
 
-    def test_correction_loop_resumes_the_oracle_session_with_prior_reference_and_correction_diff(self):
+    def test_correction_loop_hands_over_the_prior_review_and_the_correction_diff(self):
+        # Issue #367 continuity (resume by sessionID, NEW only if the resume fails) lives only in the orchestrator append.
         p = self.prompt()
-        self.assertIn('new review turn of the new tree in the same oracle session', p)
-        self.assertIn('resumed by its sessionID', p)
+        self.assertIn('new `oracle` review turn of the new tree', p)
+        self.assertNotIn('resumed by its sessionID', p)
+        self.assertIn(agent_roles.ORACLE_CONTINUITY_RULE, agent_roles.APPEND_PROMPTS['orchestrator'])
         self.assertIn('previous oracle session reference', p)
         self.assertIn('git diff <reviewed head>..HEAD', p)
-        self.assertLess(p.index('fixer'), p.index('same oracle session'))
+        self.assertLess(p.index('fixer'), p.index('new `oracle` review turn of the new tree'))
 
     def test_transient_ci_rerun_keeps_the_approve_of_the_unchanged_tree(self):
         p = self.prompt()

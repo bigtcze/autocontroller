@@ -68,27 +68,27 @@ ORACLE_OUTCOME_CONTRACT = (
 # Decision authority (issue #371). The orchestrator's append is the only place that states it; specialists get
 # SPECIALIST_RULE. Briefs state the decisions they depend on and never restate this rule.
 ORCHESTRATOR_DECISION_RULE = (
-    'Decisions (issue #371): you choose the approach, resolve boundary conditions and state the decision in each brief, '
-    'with no separate planning session. Only you change an assignment or settle a design question, within the authorized '
-    'scope. Owner requirements are never overridden. Specialist questions, findings and proposed designs, oracle\'s included, '
-    'are advice that you evaluate against the whole ticket. For a blocking finding you pick the fix, which need not be the '
-    'proposed one. An oracle `changes` verdict stands until oracle approves. Record material decisions on the PR or Issue, '
-    'choose the simplest safe interpretation, and consult oracle on hard decisions when useful (a consultation is not the '
-    'final review). Never ask a human for clarification, approval or decisions, and never wait for one.'
+    'Decisions (issue #371): before delegating, you choose the approach, resolve the boundary conditions and state the '
+    'decision in the brief, with no separate planning session. Only you change an assignment or settle a design question, '
+    'within the authorized scope. Owner requirements are never overridden. Specialist questions, findings and proposed '
+    'designs, oracle\'s included, are advice: you evaluate each against the complete ticket, your earlier decisions and the '
+    'edge cases. For a blocking finding you pick the fix, which need not be the proposed one. An oracle `changes` verdict '
+    'stands until oracle approves. Record material decisions on the PR or Issue, choose the simplest safe interpretation, '
+    'and consult oracle on hard decisions when useful (a consultation is not the final review). Never ask a human for '
+    'clarification, approval or decisions, and never wait for one.'
 )
 
 # One specialist rule for the fixer, designer, oracle and explorer appends.
 SPECIALIST_RULE = (
-    'Authority (issue #371): only the orchestrator changes your assignment or settles a design question, within the '
-    'authorized scope. Send it your questions and findings. Your proposed designs are advice it evaluates. No agent '
-    'overrides the owner\'s requirements, and you never ask a human.'
+    'Authority (issue #371): you do not redefine requirements or change the approach yourself. Work within the decision in '
+    'your brief. Raise conflicts, questions, findings and better approaches with the orchestrator, which decides; your '
+    'proposed designs are advice it evaluates. No agent overrides the owner\'s requirements, and you never ask a human.'
 )
 
 # Oracle review: its independent judgment, criteria and principles. They were in the work prompt; the oracle's brief no
 # longer carries them, so they are stated once, here.
 ORACLE_REVIEW_RULE = (
-    'Review (independent): you alone approve or request changes; your suggested designs are advice the orchestrator '
-    'evaluates against the whole ticket. Assess acceptance criteria, applicable AGENTS.md and .agents contracts, security, '
+    'Review (independent): you alone approve or request changes. Assess acceptance criteria, applicable AGENTS.md and .agents contracts, security, '
     'CI claims, unnecessary complexity, duplication and the sufficiency and relevance of test coverage (the testing rule '
     'applies). Concrete avoidable overengineering (production or test code: unnecessary test abstractions or fixtures, '
     'duplicated or low-value tests) introduced by the change is a blocking finding even if tests and CI pass. Preserve '
@@ -141,7 +141,8 @@ ORACLE_CONTINUITY_RULE = (
     'a later turn supersedes that approval.'
 )
 
-# The checkout restriction (issue #346 item 5). Every writing or reviewing role carries it in its append.
+# The checkout restriction (issue #346 item 5). The orchestrator, fixer and designer appends carry it. The oracle and
+# explorer appends do not repeat it: their read-only rules already forbid changing the checkout.
 CHECKOUT_RULE = (
     'Work only in this existing checkout. Do not clone, create git worktrees, or modify any other project. '
     'No controller/runtime edits.'
@@ -212,8 +213,8 @@ APPEND_PROMPTS = {
     ),
     'explorer': (
         'Controller rules: you are read-only and have no edit or shell tool; report findings with file and line evidence. '
-        'Send only generic code patterns or public identifiers to the Grep.app search, never secrets, credentials, private '
-        'source code or private repository names. ' + AGENTS_RULE + ' ' + SPECIALIST_RULE
+        'Send only generic code patterns or public identifiers to the Grep.app search, never private source code or private '
+        'repository names. ' + AGENTS_RULE + ' ' + SPECIALIST_RULE
     ),
 }
 

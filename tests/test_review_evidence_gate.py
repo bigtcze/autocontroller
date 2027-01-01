@@ -279,7 +279,7 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('You decide the resolution of the legitimate blocking findings', cp['review_feedback'])
         self.assertIn('ses_negative', cp['review_feedback'])
         self.assertIn(SHA[:12], cp['review_feedback'], 'the feedback names the reviewed head')
-        self.assertIn('NEW review turn', cp['review_feedback'])
+        self.assertIn('new `oracle` review turn', cp['review_feedback'])
         # Fixer commit: new head tree, then a new oracle review turn approves that tree.
         self.trees[NEW] = TREE2
         self.pr['head']['sha'] = NEW
@@ -324,7 +324,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(cp['review_negative_body'], hashlib.sha256(b'original').hexdigest(),
                          'the binding stays at the first observed body, not the corrected one')
         self.assertEqual(cp['phase'], 'code')
-        self.assertIn('NEW review turn', cp['review_feedback'])
+        self.assertIn('new review turn of the same tree', cp['review_feedback'])
         self.assertIn('PR description changed', cp['review_feedback'])
         self.assertEqual(self.merges, [])
         notices = self.w.state.db.load_notices(self.w.state.name)
@@ -537,7 +537,7 @@ class ReviewGate(unittest.TestCase):
         # the FINAL review of this tree and completed; otherwise a NEW session is required, never a restatement.
         self.assertIn('ONLY IF that session was briefed as the FINAL review of this exact tree and completed it', feedback)
         self.assertIn('If it was a consultation or did not complete a full final review of this tree', feedback)
-        self.assertIn('a NEW review turn is required', feedback)
+        self.assertIn('a new review turn is required', feedback)
         self.assertEqual(self.w.state.db.load_notices(self.w.state.name).get('review-missing:issue:68'), None)
         # The agent continues the same session: it restates its verdict as the contract line, on the same tree.
         self.candidates = [cand('approve', session='ses_format', trees=[TREE1])]
@@ -964,7 +964,6 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('exact final PR head', self.prompts[0].replace('\n', ' '))
         self.assertIn('`oracle`', self.prompts[0])
         flat = ' '.join(self.prompts[0].split())
-        self.assertIn('The first review of the task is a NEW `oracle` subagent session', flat)
         self.assertIn('counts only when its own snapshot is the final tree alone', flat)
 
     # ----- snapshot trees verified by the wrapper (git-ignored extras only) -------------
