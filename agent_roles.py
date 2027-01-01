@@ -56,6 +56,23 @@ ORACLE_OUTCOME_CONTRACT = (
     'Write no other verdict line or token.'
 )
 
+# Oracle continuity (issue #367): one independent oracle session per task across correction rounds. The controller
+# judges each review turn of that session separately; this rule is the single source for every prompt that asks for it.
+ORACLE_CONTINUITY_RULE = (
+    'Oracle continuity (issue #367): keep one independent oracle session per task across correction rounds. '
+    'The first review of a task is a NEW `oracle` session. A correction review resumes that same session by its sessionID '
+    'with the `subagent` tool, as a new review turn, and its brief hands over the previously reviewed head and tree, the '
+    'findings and their resolution evidence, the correction diff, the current candidate tree, and the test and verifier '
+    'evidence. The controller evaluates each turn against its own snapshot, so a turn approves only the tree it saw alone. '
+    'If the resume fails (for example "not a child of the current session"), start a NEW oracle session instead, and give '
+    'it the prior findings and decisions. Never resume another task\'s reviewer, a session from another root, or a session that ran as any other agent '
+    '(for example `fixer`): such a session cannot approve. The '
+    'orchestrator records the session ID, the reviewed tree, the findings and the decisions on the PR or Issue. '
+    'A review turn rechecks the prior findings and the requirements they affect, including any regression a correction '
+    'introduced; it may challenge its own earlier conclusions and broaden its review when the evidence requires it. '
+    'Do not send a consultation to the review session after its approval: a later turn supersedes that approval.'
+)
+
 # The checkout restriction (issue #346 item 5). The work prompt states it for the orchestrator; the fixer and designer,
 # which write files, carry it in their append.
 CHECKOUT_RULE = (
@@ -79,7 +96,8 @@ TEST_DIAGNOSTICS = (
 APPEND_PROMPTS = {
     'orchestrator': (
         'Controller rules (they override OMO defaults where they differ): '
-        'final independent review is an `oracle` session started fresh after the last commit; its brief carries the '
+        'final independent review is an `oracle` review turn on the last commit: the first review of a task starts a NEW '
+        '`oracle` session, and a correction review resumes that session. Its brief carries the '
         'final-review output contract from the task prompt verbatim. '
         'Oracle decides review scope; you never write a review verdict yourself. ' + SHARED_HOST_RULE + ' '
         'Include the shared-host rule explicitly in every subagent assignment, including retries and reviews. '
@@ -97,6 +115,8 @@ APPEND_PROMPTS = {
         'for non-mutating diagnostics (for example `git diff`, `git log`, `git show`, `git rev-parse HEAD^{tree}`) and for '
         'reproducing checks that do not change the checkout. Otherwise inspect with read, glob, grep and ast_grep_search. '
         + AGENTS_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + SHELL_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
+        + ' In a resumed session, judge only the candidate tree named in this turn\'s brief; earlier turns are context, not approval. '
+        'Recheck the prior findings and the requirements they affect, including new regressions, and broaden when needed.'
     ),
     'designer': (
         'Controller rules: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel). '

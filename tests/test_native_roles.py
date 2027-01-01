@@ -101,13 +101,13 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertLess(correction, approve)
         self.assertIn('committed on a clean checkout, NOT pushed', p[initial:handoff])
         self.assertIn('runs after approval by design', p[handoff:correction])
-        self.assertIn('Commit (do not push), then start a NEW oracle session', p[correction:approve])
+        self.assertIn('Commit (do not push), then run a new review turn of the new tree in the same oracle session', p[correction:approve])
         after = p[approve:p.index('Consulting oracle on hard decisions', approve)]
         self.assertLess(after.index('complete required local verification'), after.index('open or update the draft PR'))
-        self.assertLess(after.index('If it fails'), after.index('fresh oracle review of the new tree'))
-        self.assertLess(after.index('fresh oracle review of the new tree'), after.index('before verification runs again'))
+        self.assertLess(after.index('If it fails'), after.index('new oracle review turn of the new tree'))
+        self.assertLess(after.index('new oracle review turn of the new tree'), after.index('before verification runs again'))
         ci_failed = controller_protocol.CI_FAILED_FEEDBACK
-        self.assertLess(ci_failed.index('a NEW `oracle` review of the new tree'), ci_failed.index('complete local verification'))
+        self.assertLess(ci_failed.index('a new `oracle` review turn of the new tree'), ci_failed.index('complete local verification'))
         self.assertLess(ci_failed.index('complete local verification'), ci_failed.index('it passes, push'))
 
     def test_oracle_brief_carries_the_review_principles(self):
@@ -117,12 +117,13 @@ class ReviewWorkflowContract(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, p.lower())
 
-    def test_correction_loop_requires_a_new_oracle_with_prior_reference_and_correction_diff(self):
+    def test_correction_loop_resumes_the_oracle_session_with_prior_reference_and_correction_diff(self):
         p = self.prompt()
-        self.assertIn('NEW oracle session for the new tree', p)
+        self.assertIn('new review turn of the new tree in the same oracle session', p)
+        self.assertIn('resumed by its sessionID', p)
         self.assertIn('previous oracle session reference', p)
         self.assertIn('git diff <reviewed head>..HEAD', p)
-        self.assertLess(p.index('fixer'), p.index('NEW oracle session'))
+        self.assertLess(p.index('fixer'), p.index('same oracle session'))
 
     def test_transient_ci_rerun_keeps_the_approve_of_the_unchanged_tree(self):
         p = self.prompt()

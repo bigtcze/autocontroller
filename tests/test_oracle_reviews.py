@@ -171,8 +171,89 @@ class OracleReviewsTests(unittest.TestCase):
         self.assertIn('parentID=ses_root', next(p for p in api.calls if p.startswith('/api/session?parentID=ses_root')))
         message_calls = [p for p in api.calls if p.endswith('/message') or '/message?' in p]
         self.assertTrue(message_calls)
-        self.assertTrue(all('type=assistant' in p and 'limit=200' in p for p in message_calls),
-                        'every message page asks for assistant messages only, with the same type on each cursor')
+        self.assertTrue(all('limit=200' in p and 'type=' not in p for p in message_calls),
+                        'every message page is unfiltered (user messages split turns), with the same query on each cursor')
+
+    def user(self, mid, created=1):
+        return {'id': mid, 'type': 'user', 'time': {'created': created}}
+
+    def test_user_messages_split_turns_one_candidate_each_newest_first(self):
+        # Newest first, as the API lists them: turn 2 (u2) is the latest, turn 1 (u1) is superseded by u2.
+        msgs = [dict(assistant('T2', 'T2'), finish='stop', id='a2', time={'completed': 30}),
+                self.user('u2'),
+                dict(assistant('T1', 'T1'), finish='stop', id='a1', time={'completed': 20}),
+                self.user('u1')]
+        cands = self.run_listing(self._oracle_api(msgs))['candidates']
+        self.assertEqual([c['turn'] for c in cands], ['u2', 'u1'])
+        self.assertEqual([c['superseded'] for c in cands], [False, True])
+        self.assertEqual([c['trees'] for c in cands], [['T2'], ['T1']])
+
+    def test_superseded_turn_uses_its_own_completion_time_and_is_never_active(self):
+        msgs = [dict(assistant('T2', 'T2'), finish='stop', id='a2', time={'completed': 30}),
+                self.user('u2', created=25),
+                dict(assistant('T1', 'T1'), finish='stop', id='a1', time={'completed': 20}),
+                self.user('u1', created=10)]
+        api = self._oracle_api(msgs)
+        api.active = {'ses_o'}
+        latest, superseded = self.run_listing(api)['candidates']
+        self.assertFalse(superseded['active'])
+        self.assertEqual(superseded['idle'], 20)
+        self.assertEqual(superseded['created'], 10)
+        self.assertEqual(superseded['outcome'], 'succeeded')
+        self.assertEqual(latest['created'], 25, 'the latest turn is also dated by its own user message')
+
+    def test_an_interrupted_superseded_turn_without_completion_time_is_not_ranked_as_running(self):
+        # Issue #367 item 2: turn 1 was interrupted (its last assistant message has no `completed`) and then resumed.
+        # Its idle must fall back to that message's creation time, so the turn is not treated as still running.
+        interrupted = dict(assistant('T1', 'T1'), id='a1', time={'created': 20})  # no `completed`
+        interrupted['finish'] = 'tool-calls'
+        msgs = [dict(assistant('T2', 'T2'), finish='stop', id='a2', time={'completed': 30}),
+                self.user('u2', created=25),
+                interrupted,
+                self.user('u1', created=10)]
+        latest, superseded = self.run_listing(self._oracle_api(msgs))['candidates']
+        self.assertEqual(superseded['idle'], 20, 'falls back to the message creation time, not None')
+        self.assertFalse(superseded['active'])
+        self.assertEqual(superseded['outcome'], 'incomplete', 'an interrupted turn never reports succeeded')
+
+    def test_a_later_user_message_without_a_reply_supersedes_the_earlier_turn(self):
+        msgs = [self.user('u2'),
+                dict(assistant('T1', 'T1'), finish='stop', id='a1', time={'completed': 20}),
+                self.user('u1')]
+        cands = self.run_listing(self._oracle_api(msgs))['candidates']
+        self.assertEqual([c['turn'] for c in cands], ['u2', 'u1'], 'the unanswered latest turn is listed')
+        self.assertEqual((cands[0]['trees'], cands[0]['snapshot_complete']), ([], False))
+        self.assertTrue(cands[1]['superseded'])
+
+    def test_a_session_that_ran_as_another_agent_is_not_oracle_only_on_any_turn(self):
+        for other in ('fixer', None):
+            msgs = [dict(assistant('T1', 'T1'), finish='stop', id='a2'), self.user('u2'),
+                    dict(assistant('T2', 'T2'), agent=other, id='a1'), self.user('u1')]
+            cands = self.run_listing(self._oracle_api(msgs))['candidates']
+            self.assertEqual([c['oracle_only'] for c in cands], [False, False], other)
+
+    def test_synthetic_and_idle_messages_do_not_split_a_turn(self):
+        msgs = [{'id': 'i1', 'type': 'idle', 'time': {'created': 9}},
+                {'id': 's1', 'type': 'synthetic', 'time': {'created': 8}},
+                dict(assistant('T1', 'T1'), finish='stop', id='a1', time={'completed': 7}),
+                self.user('u1')]
+        cands = self.run_listing(self._oracle_api(msgs))['candidates']
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]['turn'], 'u1')
+        self.assertFalse(cands[0]['superseded'])
+        self.assertEqual(cands[0]['trees'], ['T1'])
+
+    def test_session_without_any_user_message_is_one_turn_with_no_turn_id(self):
+        msgs = [dict(assistant('T1', 'T1'), finish='stop', id='a1')]
+        cands = self.run_listing(self._oracle_api(msgs))['candidates']
+        self.assertEqual(len(cands), 1)
+        self.assertIsNone(cands[0]['turn'])
+        self.assertFalse(cands[0]['superseded'])
+
+    def test_a_user_message_with_no_id_fails_closed(self):
+        msgs = [dict(assistant('T1', 'T1'), finish='stop'), {'type': 'user', 'time': {'created': 1}}]
+        with self.assertRaisesRegex(RuntimeError, 'Invalid user message id'):
+            self.run_listing(self._oracle_api(msgs))
 
     def test_title_and_directory_mismatch_roots_are_excluded(self):
         other_dir = str(Path(self.tmp).parent / 'other')

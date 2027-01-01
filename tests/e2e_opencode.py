@@ -503,7 +503,7 @@ def session_dir(session: dict) -> str | None:
 def _message_page(root: Path, sid: str, query: dict) -> int:
     """GET /api/session/<id>/message?type&limit&cursor: newest-first; `type` filters BEFORE pagination.
 
-    Accepts the query the wrapper sends (`type=assistant&limit=200`, then the same type with a cursor).
+    Accepts the query the wrapper sends (`limit=200`, then a cursor).
     An unknown `type` is refused, like the real API's enum.
     """
     if sid not in _locked(root)['sessions']:

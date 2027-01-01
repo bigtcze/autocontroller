@@ -44,7 +44,7 @@ def cand(verdict=None, tree=TREE1, **overrides):
     None models a session that emitted no outcome line. No default-positive outcome."""
     lines = [outcome_line(verdict, tree)] if verdict else []
     base = {'root': 'ses_root', 'session': 'ses_oracle', 'created': 1, 'idle': 2, 'outcome': 'succeeded',
-            'active': False, 'trees': [TREE1], 'snapshot_complete': True,
+            'active': False, 'trees': [TREE1], 'snapshot_complete': True, 'oracle_only': True,
             'final_finish': 'stop', 'outcome_lines': lines, 'last_line': lines[-1] if lines else None}
     base.update(overrides)
     return base
@@ -205,23 +205,22 @@ class ReviewGate(unittest.TestCase):
                 self.assertNotIn('review_evidence', self.cp())
                 self.assertEqual(self.merges, [])
 
-    def test_continued_oracle_session_across_trees_is_refused_and_asks_for_a_new_session(self):
-        # Live (N1): a continued oracle session accumulates snapshots [old tree, head tree]. It must never
-        # count as review of the head tree; the reason and feedback must say to start a NEW oracle session.
+    def test_mixed_tree_turn_is_refused_and_asks_for_a_new_review_turn(self):
+        # Live (N1), issue #367: a session turn whose snapshots accumulate [old tree, head tree] must never count as
+        # a review of the head tree alone. The reason and feedback are turn-scoped: a NEW review turn of the head tree.
         self.pr['head']['sha'] = SHA  # head tree is TREE1
         self.candidates = [cand(session='ses_continued', trees=[TREE2, TREE1])]
         self.checkpoint('ci')
         self.cycle()
         cp = self.cp()
-        self.assertNotIn('review_evidence', cp, 'a mixed-tree continued session is never accepted')
+        self.assertNotIn('review_evidence', cp, 'a mixed-tree turn is never accepted')
         self.assertEqual(cp['phase'], 'code')
         self.assertEqual(self.merges, [])
         reason = self.w.state.retry_map()['issue:68']['reason']
         self.assertIn('ses_continued', reason)
-        self.assertIn('continued across trees', reason)
-        self.assertIn('start a new oracle session', reason)
-        self.assertIn('a NEW `oracle` session', cp['review_feedback'])
-        self.assertIn('continued or resumed session', cp['review_feedback'])
+        self.assertIn('saw 1 other tree(s)', reason)
+        self.assertIn('start a NEW review turn on the head tree', reason)
+        self.assertIn('a NEW review turn', cp['review_feedback'])
 
     def test_c_wrapper_listing_failure_keeps_checkpoint_and_does_not_route_to_code(self):
         self.checkpoint('ci')
@@ -280,8 +279,8 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('Route the findings to `fixer`', cp['review_feedback'])
         self.assertIn('ses_negative', cp['review_feedback'])
         self.assertIn(SHA[:12], cp['review_feedback'], 'the feedback names the reviewed head')
-        self.assertIn('NEW `oracle` session', cp['review_feedback'])
-        # Fixer commit: new head tree, then a NEW oracle session approves that tree.
+        self.assertIn('NEW review turn', cp['review_feedback'])
+        # Fixer commit: new head tree, then a new oracle review turn approves that tree.
         self.trees[NEW] = TREE2
         self.pr['head']['sha'] = NEW
         self.candidates = [cand('changes', session='ses_negative'),
@@ -325,7 +324,7 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(cp['review_negative_body'], hashlib.sha256(b'original').hexdigest(),
                          'the binding stays at the first observed body, not the corrected one')
         self.assertEqual(cp['phase'], 'code')
-        self.assertIn('NEW `oracle` review', cp['review_feedback'])
+        self.assertIn('NEW review turn', cp['review_feedback'])
         self.assertIn('PR description changed', cp['review_feedback'])
         self.assertEqual(self.merges, [])
         notices = self.w.state.db.load_notices(self.w.state.name)
@@ -538,7 +537,7 @@ class ReviewGate(unittest.TestCase):
         # the FINAL review of this tree and completed; otherwise a NEW session is required, never a restatement.
         self.assertIn('ONLY IF that session was briefed as the FINAL review of this exact tree and completed it', feedback)
         self.assertIn('If it was a consultation or did not complete a full final review of this tree', feedback)
-        self.assertIn('a NEW `oracle` session is required', feedback)
+        self.assertIn('a NEW review turn is required', feedback)
         self.assertEqual(self.w.state.db.load_notices(self.w.state.name).get('review-missing:issue:68'), None)
         # The agent continues the same session: it restates its verdict as the contract line, on the same tree.
         self.candidates = [cand('approve', session='ses_format', trees=[TREE1])]
@@ -573,7 +572,7 @@ class ReviewGate(unittest.TestCase):
         feedback = ' '.join(cp['review_feedback'].split())
         self.assertNotIn('Continue oracle session', feedback)
         self.assertIn('A format-only clarification is offered only on the first missing-evidence observation at a head', feedback)
-        self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
+        self.assertIn('a NEW review turn is required, not a clarification', feedback)
         self.assertIn('BLOCKER', self.w.state.db.load_notices(self.w.state.name)['review-missing:issue:68']['message'])
         self.assertGreater(self.w.state.retry_map()['issue:68']['until'] - m.time.time(), 3000)
         self.assertEqual(self.merges, [])
@@ -595,7 +594,7 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('Continue oracle session', feedback)
         self.assertNotIn('Format-only clarification (not a finding)', feedback, 'no offer was made at this head')
         self.assertNotIn('already offered', feedback, 'the note must not claim an offer that never happened')
-        self.assertIn('a NEW `oracle` session is required, not a clarification', feedback)
+        self.assertIn('a NEW review turn is required, not a clarification', feedback)
         self.assertEqual(self.merges, [])
 
     def test_format_only_clarification_on_a_new_head_is_offered_again(self):
@@ -615,7 +614,7 @@ class ReviewGate(unittest.TestCase):
 
     def test_format_only_defects_that_are_not_clarifiable_get_no_offer(self):
         # Fail closed: duplicate lines, non-stop finish, an incomplete snapshot, a failed or running newest session,
-        # and a session continued across non-equivalent trees are never offered a clarification.
+        # and a turn whose snapshots saw non-equivalent other trees is never offered a clarification.
         variants = {
             'duplicate_lines': dict(outcome_lines=[outcome_line('approve', TREE1), outcome_line('approve', TREE1)]),
             'non_stop_finish': dict(final_finish='length'),
@@ -965,8 +964,8 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('exact final PR head', self.prompts[0].replace('\n', ' '))
         self.assertIn('`oracle`', self.prompts[0])
         flat = ' '.join(self.prompts[0].split())
-        self.assertIn('must be a NEW `oracle` subagent session started after the last commit', flat)
-        self.assertIn('a continued or resumed `oracle` session that also saw an earlier tree does not count', flat)
+        self.assertIn('The first review of the task is a NEW `oracle` subagent session', flat)
+        self.assertIn('counts only when that turn\'s own snapshot is the final tree alone', flat)
 
     # ----- snapshot trees verified by the wrapper (git-ignored extras only) -------------
     def test_equivalent_snapshot_tree_is_accepted_as_head_tree_for_approve(self):
@@ -1010,6 +1009,220 @@ class ReviewGate(unittest.TestCase):
         self.assertEqual(self.cp()['phase'], 'code')
         self.assertEqual(self.cp()['review_negative_session'], 'ses_neg')
         self.assertEqual(self.merges, [])
+
+    # ----- issue #367: review turns of one oracle session ---------------------------
+    # A turn is one candidate (session + turn). Turn t1 reviewed TREE1 and said changes (superseded by t2); turn t2, a
+    # resumed correction of the same session on the head tree TREE2 alone, approves. Only the turn's own snapshots decide.
+    def test_changes_then_resumed_fix_approve_on_same_session_merges_the_exact_head_sha(self):
+        self.pr['head']['sha'] = NEW  # head tree is TREE2
+        self.candidates = [
+            cand('approve', session='ses_turns', turn='t2', superseded=False, trees=[TREE2], tree=TREE2),
+            cand('changes', session='ses_turns', turn='t1', superseded=True, trees=[TREE1], tree=TREE1, idle=1),
+        ]
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1, 'the resumed turn approves the corrected head')
+        argv = self.merges[0]
+        self.assertEqual(argv[argv.index('--match-head-commit') + 1], NEW, 'the merge is pinned to the exact approved SHA')
+
+    def test_superseded_turn_approval_of_the_head_tree_is_not_accepted(self):
+        # A later turn on the same session exists (no reply yet, or a changed request): the earlier turn's approve on
+        # the head tree does not cover the head any more. It is refused; only a NEW review turn can approve.
+        self.candidates = [cand('approve', session='ses_turns', turn='t1', superseded=True, trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+        self.assertIn('has a later turn', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_a_listed_interrupted_turn_with_an_idle_time_does_not_block_a_later_approve(self):
+        # Issue #367 item 2, gate side: the listing gives an interrupted turn 1 on the head tree its creation time as
+        # `idle` (see test_oracle_reviews). The gate then ranks turn 1 as finished, and the later approving turn 2 wins.
+        # This does not prove the listing fix by itself; that is test_an_interrupted_superseded_turn_without_completion_time.
+        self.candidates = [
+            cand('approve', session='ses_turns', turn='t2', superseded=False, trees=[TREE1], tree=TREE1, idle=30),
+            cand(None, session='ses_turns', turn='t1', superseded=True, trees=[TREE1], tree=TREE1, idle=20,
+                 active=False, outcome='incomplete'),
+        ]
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1, 'the later approving turn merges; the interrupted one does not block it')
+        argv = self.merges[0]
+        self.assertEqual(argv[argv.index('--match-head-commit') + 1], SHA)
+
+    def test_a_newer_turn_with_no_snapshot_tree_fails_closed_over_an_older_approve(self):
+        # Issue #367 item 3: a newer candidate with no snapshot trees at all (another session interrupted before any
+        # complete snapshot) may be a review of this head the listing cannot attribute. It must not be outranked.
+        self.candidates = [cand('approve', session='ses_old', idle=2, trees=[TREE1]),
+                           cand(None, session='ses_empty', idle=9, trees=[], tree=None, outcome='incomplete',
+                                snapshot_complete=False, outcome_lines=[], last_line=None)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [], 'an older approve does not merge over a newer tree-less session')
+        self.assertNotIn('review_evidence', self.cp())
+        self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_a_newer_treeless_turn_does_not_hide_a_negative_and_a_later_same_body_approve_is_refused(self):
+        # A resume interrupted before its first complete snapshot leaves a newer turn with no tree. It blocks an older
+        # approve, but it must not discard a completed `changes`: the findings route and the body stays bound.
+        self.candidates = [cand('changes', session='ses_turns', turn='t1', superseded=True, idle=2, trees=[TREE1]),
+                           cand(None, session='ses_turns', turn='t2', superseded=False, idle=9, trees=[], tree=None,
+                                outcome='interrupted', snapshot_complete=False, outcome_lines=[], last_line=None)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_turns@t1')
+        self.assertIn('Route the findings to `fixer`', self.cp()['review_feedback'])
+        self.w.state.clear_retry('issue:68')
+        self.candidates = [cand('approve', session='ses_new', idle=12, trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci', **{k: v for k, v in self.cp().items() if k.startswith('review_negative_')})
+        self.cycle()
+        self.assertEqual(self.merges, [], 'an approve over the unchanged tree and description is refused')
+        self.assertIn('approve after a negative review', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_a_session_that_ran_as_another_agent_cannot_approve(self):
+        # A fixer resumed as oracle would otherwise approve its own work from a clean latest turn.
+        self.candidates = [cand('approve', session='ses_fix', turn='t2', superseded=False, oracle_only=False,
+                                trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+        self.assertIn('also ran as another agent', self.cp()['review_feedback'])
+
+    def test_changes_from_a_session_that_ran_as_another_agent_binds_and_asks_for_a_new_session(self):
+        self.candidates = [cand('changes', session='ses_fix', oracle_only=False, trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_fix')
+        self.assertIn('do not resume it', self.cp()['review_feedback'])
+
+    def test_a_resumed_unanswered_turn_with_the_previous_idle_time_still_blocks_a_later_started_approve(self):
+        # The resumed turn started after the other approve finished, but its session still shows the older idle time.
+        self.candidates = [cand('approve', session='ses_good', idle=30, created=20, trees=[TREE1], tree=TREE1),
+                           cand(None, session='ses_resumed', idle=10, created=40, trees=[], tree=None,
+                                snapshot_complete=False, outcome_lines=[], last_line=None)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_an_idle_less_treeless_inactive_session_created_before_a_good_approve_does_not_block_it(self):
+        # Issue #367 item 2: an inactive, tree-less session with no idle time used to rank as running forever. Ordered by
+        # its creation time, it is older than the approving session, so the approve wins and merges.
+        self.candidates = [
+            cand('approve', session='ses_good', idle=30, created=20, trees=[TREE1], tree=TREE1),
+            cand(None, session='ses_stale', idle=None, created=5, trees=[], tree=None, outcome='incomplete',
+                 active=False, snapshot_complete=False, outcome_lines=[], last_line=None),
+        ]
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1, 'an older tree-less session does not block the newer approve')
+        argv = self.merges[0]
+        self.assertEqual(argv[argv.index('--match-head-commit') + 1], SHA)
+
+    def test_an_idle_less_treeless_inactive_session_created_after_the_approve_still_blocks(self):
+        # The same session created AFTER the approve finished is newer: it is not outranked, so the gate refuses the approve.
+        self.candidates = [
+            cand('approve', session='ses_good', idle=30, created=20, trees=[TREE1], tree=TREE1),
+            cand(None, session='ses_late', idle=None, created=35, trees=[], tree=None, outcome='incomplete',
+                 active=False, snapshot_complete=False, outcome_lines=[], last_line=None),
+        ]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [], 'a newer tree-less session still blocks the older approve')
+        self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_a_legacy_plain_negative_binding_is_rebound_by_a_turn_negative_and_blocks_a_later_same_body_approve(self):
+        # Issue #367 item 1: a checkpoint written before the turn identity holds the plain session `ses` and body A. The
+        # first turn-bearing negative (ses@t2) on the changed body B is a new review: it rebinds to B. A later approve on
+        # the same tree with body B is then refused by B4 (the binding matches it), not accepted as the old negative.
+        self.pr['body'] = 'description B'
+        self.checkpoint('ci', review_negative_tree=TREE1, review_negative_session='ses',
+                        review_negative_body=hashlib.sha256(b'description A').hexdigest(),
+                        review_negative_seen_body=hashlib.sha256(b'description A').hexdigest())
+        self.candidates = [cand('changes', session='ses', turn='t2', superseded=False, trees=[TREE1], tree=TREE1)]
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses@t2')
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'description B').hexdigest(),
+                         'the turn-bearing negative rebinds to the body it reviewed')
+        self.w.state.clear_retry('issue:68')
+        self.candidates = [cand('approve', session='ses2', idle=9, trees=[TREE1], tree=TREE1)]
+        # Carry over the binding the gate itself wrote.
+        self.checkpoint('ci', **{k: v for k, v in self.cp().items() if k.startswith('review_negative_')})
+        self.cycle()
+        self.assertEqual(self.merges, [], 'an approve with the rebound body B on the same tree is refused')
+        self.assertIn('approve after a negative review', self.w.state.retry_map()['issue:68']['reason'])
+        self.assertNotIn('review_evidence', self.cp())
+
+    def test_approve_is_refused_when_the_tree_changed_since_the_approval(self):
+        # The approved turn saw TREE1; the PR head is now TREE2 and no turn covers it. The stored approve of TREE1 is
+        # stale and never merges the new head.
+        self.pr['head']['sha'] = NEW
+        self.checkpoint('ci', review_evidence=self.stored(SHA, TREE1))
+        self.candidates = [cand('approve', session='ses_old', turn='t1', trees=[TREE1], tree=TREE1)]
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+
+    def test_superseded_changes_on_the_head_tree_beats_an_older_approve(self):
+        # An older turn approved the head tree, then a later superseded turn of another session said changes on the
+        # same head tree. The newer covering turn decides: its negative evidence stands and blocks the merge.
+        self.candidates = [cand('approve', session='ses_old', idle=2, trees=[TREE1]),
+                           cand('changes', session='ses_new', turn='t9', superseded=True, idle=9, trees=[TREE1],
+                                tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_new@t9')
+
+    def test_same_session_re_review_of_a_corrected_description_is_a_new_review(self):
+        # A changes verdict on TREE1 with description A. The description is corrected to B and the same session runs a
+        # new turn that says changes again. The stored binding is per session@turn, so the new turn is a NEW review: it
+        # is routed with the corrected-description wording, not as the unchanged repeat BLOCKER.
+        self.pr['body'] = 'description A'
+        self.candidates = [cand('changes', session='ses_neg', turn='t1', superseded=True, trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        first = self.cp()['review_negative_session']
+        self.assertEqual(first, 'ses_neg@t1')
+        self.pr['body'] = 'description B'
+        self.candidates = [cand('changes', session='ses_neg', turn='t2', superseded=False, trees=[TREE1], tree=TREE1)]
+        # The first route parks the task in `code` with a 600 s retry. A later CI pass of the gate re-runs it: the
+        # test moves it back to `ci` and clears that retry, exactly as the scheduler would after the agent's pass.
+        self.w.state.clear_retry('issue:68')
+        self.checkpoint('ci', review_negative_tree=TREE1, review_negative_session='ses_neg@t1',
+                        review_negative_body=self.cp()['review_negative_body'],
+                        review_negative_seen_body=self.cp()['review_negative_seen_body'])
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_neg@t2')
+        # A new turn of the same session is a new review: the findings route to fixer (the description-changed wording
+        # is for a re-sighting of the SAME review, not for a new turn).
+        self.assertIn('Route the findings to `fixer`', self.cp()['review_feedback'])
+        self.assertIn('session ses_neg', self.cp()['review_feedback'], 'the feedback still names the plain session ID')
+
+    def test_a_new_session_approve_of_the_new_tree_merges_after_an_older_sessions_negative_on_another_tree(self):
+        # Issue #367: an older session said changes on TREE1. The head moves to TREE2 and the older session cannot cover it
+        # (its snapshot is another tree), so the gate waits for evidence. A NEW session approves TREE2 and the merge is
+        # pinned to the exact new head SHA. The older negative never covers TREE2.
+        self.pr['head']['sha'] = NEW  # head tree is TREE2
+        # The old session's snapshot is TREE1, a different tree from the head: its tree check says so.
+        old = cand('changes', session='ses_old', trees=[TREE1], tree=TREE1,
+                   tree_checks={TREE1: {'result': 'different', 'reason': 'different tree'}})
+        self.candidates = [old]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [], 'the old session on TREE1 never merges the head')
+        self.assertNotIn('review_evidence', self.cp(), 'no covering review of TREE2 yet')
+        self.assertIn('no oracle session covers head tree', self.w.state.retry_map()['issue:68']['reason'])
+        # The resume of ses_old failed; a NEW session reviews TREE2 and approves it.
+        new = cand('approve', session='ses_new', trees=[TREE2], tree=TREE2)
+        self.candidates = [old, new]
+        self.w.state.clear_retry('issue:68')
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1, 'the NEW session approve of the new tree merges')
+        argv = self.merges[0]
+        self.assertEqual(argv[argv.index('--match-head-commit') + 1], NEW, 'pinned to the exact new head SHA')
 
 
 if __name__ == '__main__':
