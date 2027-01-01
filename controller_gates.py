@@ -244,8 +244,11 @@ class Gates:
             return [tree_check(c, other) for other in c["trees"] if other != tree]
 
         def rank(c: dict) -> tuple:
-            still_running = c.get("active") is not False or number_of(c.get("idle")) <= 0
-            return (1 if still_running else 0, number_of(c.get("idle")), number_of(c.get("created")))
+            # A missing idle is 'still running' only for a candidate with snapshot trees (today's rule). A tree-less inactive
+            # candidate with no idle orders by its creation time, so it cannot block forever.
+            idle_missing = number_of(c.get("idle")) <= 0
+            still_running = c.get("active") is not False or (idle_missing and bool(c.get("trees")))
+            return (1 if still_running else 0, number_of(c.get("idle")) or number_of(c.get("created")), number_of(c.get("created")))
 
         listed = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("trees"), list)]
         normalized = {id(c): normalized_trees(c) for c in listed}
@@ -461,8 +464,8 @@ class Gates:
                            observation. Route with 600 s; the binding is set to the body this review covered.
 
         A B4 refusal reads only `review_negative_body`, so a new review's negative binds the body it reviewed.
-        A stored plain session (no turn, from before this identity) matches only that plain session, so an upgrade does
-        not rebind a body that a turn-scoped review already covered.
+        A legacy stored value (a plain session, from before this identity) never matches turn-bearing evidence: the first
+        turn-bearing negative after an upgrade is a new review and rebinds the body it reviewed.
         """
         tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
         # The review is identified by session AND turn: a later turn of the same session is a new review (a re-review
@@ -471,11 +474,10 @@ class Gates:
         review_key = f"{session}@{turn}" if turn else session
         same_tree = checkpoint.get("review_negative_tree") == tree
         # Same review = same session AND turn. A NEW turn of the same session is a new review (it reviews what the
-        # session was just asked, possibly after a description or code change), so it takes the new path. A stored value
-        # without a turn is a legacy plain session: it matches that session only, so a re-sighting after an upgrade does
-        # not rebind the body.
-        stored = checkpoint.get("review_negative_session")
-        same = same_tree and stored in (review_key, session)
+        # session was just asked, possibly after a description or code change), so it takes the new path. A legacy plain
+        # stored value never matches turn-bearing evidence, so the first turn-bearing negative after an upgrade is a new
+        # review: it rebinds the body it reviewed (fail closed for B4; an unchanged body is still the hourly BLOCKER).
+        same = same_tree and checkpoint.get("review_negative_session") == review_key
         # B7: the body to compare against is the one the previous REVIEW covered when the review is new, and the last
         # SIGHTING of the same review. Computed before the fields below are overwritten.
         prior_reviewed = checkpoint.get("review_negative_seen_body") if same else checkpoint.get("review_negative_body")

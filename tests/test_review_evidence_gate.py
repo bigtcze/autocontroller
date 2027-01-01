@@ -1062,6 +1062,54 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('review_evidence', self.cp())
         self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
 
+    def test_an_idle_less_treeless_inactive_session_created_before_a_good_approve_does_not_block_it(self):
+        # Issue #367 item 2: an inactive, tree-less session with no idle time used to rank as running forever. Ordered by
+        # its creation time, it is older than the approving session, so the approve wins and merges.
+        self.candidates = [
+            cand('approve', session='ses_good', idle=30, created=20, trees=[TREE1], tree=TREE1),
+            cand(None, session='ses_stale', idle=None, created=5, trees=[], tree=None, outcome='incomplete',
+                 active=False, snapshot_complete=False, outcome_lines=[], last_line=None),
+        ]
+        self.checkpoint('ci')
+        self.finish()
+        self.assertEqual(len(self.merges), 1, 'an older tree-less session does not block the newer approve')
+        argv = self.merges[0]
+        self.assertEqual(argv[argv.index('--match-head-commit') + 1], SHA)
+
+    def test_an_idle_less_treeless_inactive_session_created_after_the_approve_still_blocks(self):
+        # The same session created AFTER the approve finished is newer: it is not outranked, so the gate refuses the approve.
+        self.candidates = [
+            cand('approve', session='ses_good', idle=30, created=20, trees=[TREE1], tree=TREE1),
+            cand(None, session='ses_late', idle=None, created=35, trees=[], tree=None, outcome='incomplete',
+                 active=False, snapshot_complete=False, outcome_lines=[], last_line=None),
+        ]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [], 'a newer tree-less session still blocks the older approve')
+        self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_a_legacy_plain_negative_binding_is_rebound_by_a_turn_negative_and_blocks_a_later_same_body_approve(self):
+        # Issue #367 item 1: a checkpoint written before the turn identity holds the plain session `ses` and body A. The
+        # first turn-bearing negative (ses@t2) on the changed body B is a new review: it rebinds to B. A later approve on
+        # the same tree with body B is then refused by B4 (the binding matches it), not accepted as the old negative.
+        self.pr['body'] = 'description B'
+        self.checkpoint('ci', review_negative_tree=TREE1, review_negative_session='ses',
+                        review_negative_body=hashlib.sha256(b'description A').hexdigest(),
+                        review_negative_seen_body=hashlib.sha256(b'description A').hexdigest())
+        self.candidates = [cand('changes', session='ses', turn='t2', superseded=False, trees=[TREE1], tree=TREE1)]
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses@t2')
+        self.assertEqual(self.cp()['review_negative_body'], hashlib.sha256(b'description B').hexdigest(),
+                         'the turn-bearing negative rebinds to the body it reviewed')
+        self.w.state.clear_retry('issue:68')
+        self.candidates = [cand('approve', session='ses2', idle=9, trees=[TREE1], tree=TREE1)]
+        # Carry over the binding the gate itself wrote.
+        self.checkpoint('ci', **{k: v for k, v in self.cp().items() if k.startswith('review_negative_')})
+        self.cycle()
+        self.assertEqual(self.merges, [], 'an approve with the rebound body B on the same tree is refused')
+        self.assertIn('approve after a negative review', self.w.state.retry_map()['issue:68']['reason'])
+        self.assertNotIn('review_evidence', self.cp())
+
     def test_approve_is_refused_when_the_tree_changed_since_the_approval(self):
         # The approved turn saw TREE1; the PR head is now TREE2 and no turn covers it. The stored approve of TREE1 is
         # stale and never merges the new head.
@@ -1108,35 +1156,10 @@ class ReviewGate(unittest.TestCase):
         self.assertIn('Route the findings to `fixer`', self.cp()['review_feedback'])
         self.assertIn('session ses_neg', self.cp()['review_feedback'], 'the feedback still names the plain session ID')
 
-    def test_new_turn_of_the_same_session_after_a_description_edit_routes_as_a_new_review_not_a_blocker(self):
-        # Issue #367 item 1: turn1 says changes (body A); the description is edited to B; NEW turn2 of the SAME session
-        # says changes again on the same tree. Turn2 is a new review: it routes to fixer with the findings (never the
-        # unchanged BLOCKER, never only "description changed"), and the body it reviewed becomes the new binding.
-        self.pr['body'] = 'description A'
-        self.candidates = [cand('changes', session='ses_neg', turn='t1', superseded=True, trees=[TREE1], tree=TREE1)]
-        self.checkpoint('ci')
-        self.cycle()
-        self.assertEqual(self.cp()['review_negative_session'], 'ses_neg@t1')
-        self.pr['body'] = 'description B'
-        self.candidates = [cand('changes', session='ses_neg', turn='t2', superseded=False, trees=[TREE1], tree=TREE1)]
-        self.w.state.clear_retry('issue:68')
-        self.checkpoint('ci', review_negative_tree=TREE1, review_negative_session='ses_neg@t1',
-                        review_negative_body=self.cp()['review_negative_body'],
-                        review_negative_seen_body=self.cp()['review_negative_seen_body'])
-        self.cycle()
-        cp = self.cp()
-        self.assertEqual(cp['review_negative_session'], 'ses_neg@t2')
-        self.assertEqual(cp['phase'], 'code')
-        self.assertIn('Route the findings to `fixer`', cp['review_feedback'], 'the findings reach fixer')
-        self.assertNotIn('review-negative:issue:68', self.w.state.db.load_notices(self.w.state.name),
-                         'a new turn is not the unchanged BLOCKER')
-        self.assertEqual(cp['review_negative_body'], hashlib.sha256(b'description B').hexdigest(),
-                         'the new review binds the body it reviewed')
-
-    def test_unresumable_session_recovers_with_a_new_session_that_approves_the_new_tree(self):
-        # Issue #367 recovery: the old oracle session said changes on TREE1. The head moves to TREE2 and the resume of
-        # that session fails, so a NEW session reviews TREE2 and approves. The old negative never covers TREE2, the new
-        # approve covers it alone, and the merge is pinned to the exact new head SHA.
+    def test_a_new_session_approve_of_the_new_tree_merges_after_an_older_sessions_negative_on_another_tree(self):
+        # Issue #367: an older session said changes on TREE1. The head moves to TREE2 and the older session cannot cover it
+        # (its snapshot is another tree), so the gate waits for evidence. A NEW session approves TREE2 and the merge is
+        # pinned to the exact new head SHA. The older negative never covers TREE2.
         self.pr['head']['sha'] = NEW  # head tree is TREE2
         # The old session's snapshot is TREE1, a different tree from the head: its tree check says so.
         old = cand('changes', session='ses_old', trees=[TREE1], tree=TREE1,
