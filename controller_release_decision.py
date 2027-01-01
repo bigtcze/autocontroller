@@ -196,7 +196,7 @@ class ReleaseDecision:
                                pinned_model: str | None) -> tuple[str,str,str] | None:
         """Verify exact standalone scratch/session and retrieve the failed turn's native model evidence.
 
-        `pinned_model` is the provider/model ai_text passed with --model for this call (decision_model_ref).
+        `pinned_model` is the provider/model[#variant] ai_text passed with --model for this call (decision_model_ref).
         """
         try:
             quoted=urllib.parse.quote(session_id,safe="")
@@ -235,19 +235,17 @@ class ReleaseDecision:
                 session_model=session.get("model")
                 if isinstance(session_model,dict) and ai_quota.variant_of(session_model) is None:
                     return _MALFORMED_RELEASE_VARIANT
-                if ai_quota.ref_identity(session_model) is None:
+                session_identity=ai_quota.ref_identity(session_model)
+                if session_identity is None:
                     return None
-                if ai_quota.variant_of(session_model) != ai_quota.DEFAULT_VARIANT:
-                    # A valid non-default session variant is never attributed to the configured default model.
-                    return _MALFORMED_RELEASE_VARIANT
                 # Explicit --model pins this run, but only accept it after native session ownership is proven.
-                pinned=controller_quota._split_model_ref(pinned_model)
-                if pinned is None:
+                # A valid non-default session variant is attributed only when it is the pin's own variant.
+                pinned=controller_quota._exact_ref(pinned_model)
+                if session_identity[2]!=ai_quota.DEFAULT_VARIANT and (pinned is None or pinned[2]!=session_identity[2]):
+                    return _MALFORMED_RELEASE_VARIANT
+                if pinned is None or session_identity!=pinned:
                     return None
-                provider_id,model_id=pinned
-                if (session_model.get("providerID"),session_model.get("id")) != (provider_id,model_id):
-                    return None
-                identity=(provider_id,model_id,ai_quota.DEFAULT_VARIANT)
+                identity=pinned
             provider_id,model_id,variant=identity
             turn_id=idle.get("id")
             if not isinstance(turn_id,str) or not turn_id:
