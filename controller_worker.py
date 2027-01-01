@@ -40,7 +40,8 @@ STALL_EXEMPT_ERRORS = (controller_base.GitHubRateLimited, controller_base.Recove
                        controller_base.FatalWorkerError)
 
 # Longest pause for a pending Renovate PR's CI before backlog selection proceeds (issue #340). Measured from the first
-# hold; merges, new heads and polls do not extend it. A restart of the controller starts a new window.
+# hold, or from the latest successful Renovate delivery (issue #358); polls, merges and new heads do not extend it.
+# A restart of the controller starts a new window.
 RENOVATE_CI_WAIT_SECONDS = 30 * 60
 # Checkpoint phases that never start an agent session. While the shared quota is blocked an existing
 # checkpoint in these phases still reconciles (respecting its retry gate). code, repair and selection never do.
@@ -83,6 +84,7 @@ class ProjectWorker:
         self.interval=int(global_cfg.get("poll_seconds",300))
         self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan in a quota block (#230) or a paused selection (#340)
         # Issue #340: set by run_renovate when a due PR waits for CI; the in-memory window that holds backlog selection.
+        # Issue #358: a successful Renovate delivery sets the deadline to a fresh window (see _advance).
         self._renovate_pending=False
         self._renovate_wait_deadline: float | None=None  # monotonic; not persisted, so a restart starts a new window
         # Set only while this worker is idle because of a drain request (never inside an iteration).
@@ -703,6 +705,10 @@ class ProjectWorker:
                 return
             self.checkout.cleanup_checkout()
             self.tasks.complete_checkpoint(kind,number,item)
+            if kind=="renovate":
+                # Issue #358: the delivery (merged commit verified green) gives the project a fresh CI wait for the
+                # Renovate PRs still pending. Only this success renews the window; polls and new heads do not.
+                self._renovate_wait_deadline=time.monotonic()+RENOVATE_CI_WAIT_SECONDS
             return
 
         if phase == "repair":
@@ -963,15 +969,17 @@ class ProjectWorker:
                     if merged != idle.get("signature"):
                         self.selection.set_selector_idle(merged,float(idle["review_after"]))
                     self.state.notice("triage-idle","backlog unchanged after orchestrator no-action decision; polling GitHub only",warning=False)
+                    self.end_expired_renovate_window()
                     return self.idle_poll_seconds()
             # Issue #340: a pending Renovate PR gets a bounded window to finish CI before the next backlog Issue starts.
             hold=self.renovate_ci_hold()
             if hold is not None:
                 return hold
-            self._renovate_wait_deadline=None
+            self._renovate_wait_deadline=None  # selection proceeds: the window is over (issue #340)
             self.selection.select_next_issue(eligible)
             return self.next_cycle_delay()
-        self._renovate_wait_deadline=None  # no backlog to hold: the window is over (issue #340)
+        # No backlog to hold: the window is kept for the next backlog Issue, unless it expired with nothing pending.
+        self.end_expired_renovate_window()
         if release_ran:
             delay=self.release.release_poll_delay(release_before)
             if delay is not None:
@@ -980,11 +988,20 @@ class ProjectWorker:
         self.state.notice("idle",f"idle, polling every {seconds}s",warning=False)
         return seconds
 
+    def end_expired_renovate_window(self) -> None:
+        """Drop an expired Renovate CI window when no PR is pending (issue #358). Call after run_renovate in the same pass.
+
+        A live window is kept, and so is an expired one while a PR is pending: a poll must not give that PR a new wait.
+        """
+        if not self._renovate_pending and self._renovate_wait_deadline is not None and time.monotonic()>=self._renovate_wait_deadline:
+            self._renovate_wait_deadline=None
+
     def renovate_ci_hold(self) -> float | None:
         """Seconds to hold backlog selection for a pending Renovate PR, or None when selection may proceed (issue #340).
 
-        The window starts at the first hold and is not reset by merges, new heads, polls, agent work or a PR that
-        disappears and returns. The caller clears it when selection proceeds or when there is no backlog to hold.
+        The window starts at the first hold, or at a successful Renovate delivery (issue #358), and lasts
+        RENOVATE_CI_WAIT_SECONDS. Merges, new heads, polls and agent work do not restart it. The caller clears it when
+        selection proceeds.
         """
         if not self._renovate_pending:
             return None

@@ -1417,6 +1417,12 @@ class RenovateDeterministicMergeTests(E2EBase):
             self.addCleanup(patcher.stop)
         return now
 
+    def _deliver_on(self, worker, pr: int):
+        """Finish the delivery of `pr` on the same worker: the CI window lives on that instance (issue #358)."""
+        self.gh.set_run(R, self.gh.pr(R, pr)['merge_commit_sha'], 'completed', 'success')
+        worker.one_iteration()
+        self.assertIsNone(self.checkpoint())
+
     def test_pending_renovate_ci_holds_the_backlog_then_merges_when_green(self):
         pr = self._original(None)  # the required check has not been reported yet
         self._backlog()
@@ -1479,7 +1485,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertNotIn('selection:0', cdb.read_retries(self.restart()), 'the replaced selection leaves no retry behind (#340)')
 
     def test_paused_selection_does_not_rescan_renovate_prs_on_every_pass(self):
-        # Issue #340 (review): a paused selection keeps its checkpoint and retries every 15 s. The merge-only Renovate
+        # Issue #340: a paused selection keeps its checkpoint and retries every 15 s. The merge-only Renovate
         # scan in that resume path must be paced, or each pass lists every PR and reads its state again.
         self._original(self.PENDING)  # a stability-days wait: no hold, so the selection path runs
         self._backlog()
@@ -1497,7 +1503,7 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertEqual(self.checkpoint()['kind'], 'selection', 'the paused selection keeps its checkpoint')
 
     def test_repeatedly_deferred_agent_pr_cannot_starve_the_backlog_past_the_window(self):
-        # Issue #340 (review): a permanently pending PR and a failed PR whose agent defers for 20 minutes at a time must
+        # Issue #340: a permanently pending PR and a failed PR whose agent defers for 20 minutes at a time must
         # not keep re-arming the CI window. The backlog Issue has to be selected within one window of the first hold.
         self._original(self.PENDING_CI)
         failed = self._original(self.FAILED)
@@ -1525,6 +1531,214 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertIsNotNone(selected_at, 'the backlog was starved by the deferring agent PR')
         self.assertLessEqual(selected_at, limit + deferral,
                              'the backlog waits at most one bounded window plus one deferral')
+
+    def test_each_successful_renovate_delivery_renews_the_ci_wait_for_pending_prs(self):
+        # Issue #358 (Tendo): B waits for CI from minute 0 and A is delivered at minute 21. The original window would end at
+        # minute 30, but the delivery renews it to minute 51, so B's refresh and poll at minute 30 still hold the backlog.
+        # B turns green at minute 36 and is delivered first. A second pending PR then gets a window from that delivery.
+        pr_b = self._original(self.PENDING_CI)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the first hold starts
+        now[0] += 15 * 60
+        pr_a = self._original(self.GREEN, head=SHA_FIX, ref='renovate/a')
+        worker.one_iteration()  # minute 15: the merge alone does not renew the window
+        now[0] += 6 * 60
+        self._deliver_on(worker, pr_a)  # minute 21: the verified delivery renews it
+        now[0] += 9 * 60
+        self.gh.set_head(R, pr_b, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)])
+        self.gh.set_checks(R, pr_b, SHA_RENOVATE, self.PENDING_CI)
+        worker.one_iteration()  # minute 30: the pre-delivery window would have ended here
+        self.assertIsNone(self.checkpoint(), 'the minute-21 delivery keeps the backlog held past minute 30')
+        now[0] += 6 * 60
+        self.gh.set_checks(R, pr_b, SHA_RENOVATE, self.GREEN)
+        worker.one_iteration()  # minute 36: the eligible PR takes priority over the backlog
+        self.assertEqual((self.checkpoint()['number'], self.checkpoint()['phase']), (pr_b, 'postmerge'))
+        self.assertEqual(self.sessions('selection'), [])
+        self._deliver_on(worker, pr_b)  # minute 36: a second delivery
+        self._original(self.PENDING_CI, head=REPAIR_SHA, ref='renovate/c')
+        now[0] += 14 * 60
+        worker.one_iteration()  # minute 50: the second window is still open
+        self.assertIsNone(self.checkpoint())
+        now[0] += 10 * 60
+        worker.one_iteration()  # minute 60: past the first window's end (51), so only a second renewal holds it
+        self.assertIsNone(self.checkpoint())
+        now[0] += 6 * 60
+        worker.one_iteration()  # minute 66: the second window ends with no further delivery
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def test_without_another_delivery_the_ci_wait_expires_at_minute_51_and_an_empty_backlog_keeps_it(self):
+        # Issue #358: a minute-21 delivery ends its window at minute 51 despite polls and head refreshes. A poll with no
+        # backlog (minute 25) keeps the live window, so the Issue that returns then waits for minute 51, not a new window.
+        pr_b = self._original(self.PENDING_CI)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the first hold starts
+        now[0] += 15 * 60
+        pr_a = self._original(self.GREEN, head=SHA_FIX, ref='renovate/a')
+        worker.one_iteration()  # minute 15: the merge alone does not start the window
+        now[0] += 6 * 60
+        self._deliver_on(worker, pr_a)  # minute 21: the verified delivery starts it
+        now[0] += 4 * 60
+        self.gh.set_project_status('example-owner/1', issue, 'Done')
+        worker.one_iteration()  # minute 25: no backlog, so the live window is kept
+        self.gh.set_project_status('example-owner/1', issue, 'Backlog')
+        now[0] += 15 * 60
+        self.gh.set_head(R, pr_b, SHA_RENOVATE, [eg.renovate_commit(SHA_RENOVATE)])
+        self.gh.set_checks(R, pr_b, SHA_RENOVATE, self.PENDING_CI)
+        worker.one_iteration()  # minute 40: a refresh and a poll do not renew the window
+        self.assertIsNone(self.checkpoint(), 'the backlog waits for the minute-21 window, not a new one')
+        now[0] += 9 * 60
+        worker.one_iteration()  # minute 49: a merge-time window (ends at 45) would have expired already
+        self.assertIsNone(self.checkpoint())
+        now[0] += 2 * 60
+        worker.one_iteration()  # minute 51: the window expires and the backlog Issue is selected
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def test_an_expired_window_is_not_restarted_by_a_different_pending_pr(self):
+        # Issue #358: a delivery opens a window; PR X is pending inside it. After expiry X closes and a different PR Y is
+        # pending on the next pass. The window does not restart for Y, so selection proceeds at once.
+        pr = self._original(self.GREEN)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the merge
+        self._deliver_on(worker, pr)  # minute 0: delivery, the window runs to minute 30
+        pr_x = self._original(self.PENDING_CI, head=SHA_RENOVATE, ref='renovate/x')
+        now[0] += 5 * 60
+        worker.one_iteration()  # minute 5: X is pending, so the live window holds the backlog
+        self.assertIsNone(self.checkpoint())
+        self.assertEqual(self.sessions('selection'), [])
+        now[0] += 26 * 60
+        self.gh._txn(lambda d: d['repos'][R]['prs'][str(pr_x)].__setitem__('state', 'closed'))
+        self._original(self.PENDING_CI, head=sha('c5'), ref='renovate/y')
+        worker.one_iteration()  # minute 31: the window has expired; Y does not restart it
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+        self.assertEqual(len(self.sessions('selection')), 1)
+
+    def test_a_window_is_not_restarted_when_no_scan_completes_inside_it(self):
+        # Issue #358: a delivery at minute 21 opens a window to minute 51. The PR listing is rate limited from minute 22
+        # to minute 54, so no scan completes inside the window. X is still pending at minute 55: the expired window is not
+        # restarted, and the backlog proceeds at once.
+        self._original(self.PENDING_CI)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: X is pending and starts the first window to minute 30
+        self.assertIsNone(self.checkpoint())
+        now[0] += 21 * 60
+        pr_g = self._original(self.GREEN, head=SHA_FIX, ref='renovate/g')
+        worker.one_iteration()  # minute 21: G merges
+        self._deliver_on(worker, pr_g)  # minute 21: the delivery renews the window to minute 51
+        limited = ew.ctl.GitHubRateLimited('graphql', ew.ctl.time.time() + 600)
+        with unittest.mock.patch.object(controller_github, 'renovate_prs', side_effect=limited):
+            now[0] += 60
+            with self.assertRaises(ew.ctl.GitHubRateLimited):
+                worker.one_iteration()  # minute 22: the PR listing is rate limited
+            now[0] += 32 * 60
+            with self.assertRaises(ew.ctl.GitHubRateLimited):
+                worker.one_iteration()  # minute 54: still rate limited; no scan completes inside the window
+        now[0] += 60
+        worker.one_iteration()  # minute 55: X is pending; the window ran out at minute 51 and is not restarted
+        self.assertIsNotNone(self.checkpoint(), 'a window restarted at minute 55 holds the backlog')
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+        self.assertEqual(len(self.sessions('selection')), 1)
+
+    def test_an_idle_poll_with_nothing_pending_ends_an_expired_window(self):
+        # Issue #358: an unchanged idle poll with no Renovate PR pending ends an expired window. A different PR that turns
+        # pending later, with a board change, then gets its own full wait rather than the stale expired deadline.
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the backlog is triaged to no action, which stores the idle state
+        green = self._original(self.GREEN)
+        worker.one_iteration()  # minute 0: the merge
+        self._deliver_on(worker, green)  # minute 0: delivery, the window runs to minute 30
+        now[0] += 31 * 60
+        self.expire_retries('alpha')
+        worker.one_iteration()  # minute 31: unchanged idle poll, nothing pending: the expired window ends
+        self.assertEqual(len(self.sessions('selection')), 1)
+        self._original(self.PENDING_CI, head=sha('c5'), ref='renovate/y')
+        self.gh.set_project_status('example-owner/1', issue, 'Review')
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        self.expire_retries('alpha')
+        worker.one_iteration()  # minute 31: a board change wakes triage; Y is pending and gets a full wait
+        self.assertIsNone(self.checkpoint(), 'Y holds the backlog for its own full window')
+        now[0] += 30 * 60
+        worker.one_iteration()  # minute 61: Y's window has ended, so the backlog proceeds
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def test_an_idle_poll_with_a_pending_pr_keeps_an_expired_window(self):
+        # Issue #358: an unchanged idle poll with a Renovate PR still pending leaves an expired window in place. When the
+        # board then changes, the backlog proceeds at once, because the window has already run out.
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': 'AUTOCONTROLLER_NO_ACTION'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the backlog is triaged to no action, which stores the idle state
+        green = self._original(self.GREEN)
+        worker.one_iteration()  # minute 0: the merge
+        self._deliver_on(worker, green)  # minute 0: delivery, the window runs to minute 30
+        self._original(self.PENDING_CI, head=SHA_RENOVATE, ref='renovate/x')
+        now[0] += 31 * 60
+        self.expire_retries('alpha')
+        worker.one_iteration()  # minute 31: X is pending on an unchanged idle poll; the expired window is kept
+        self.assertEqual(len(self.sessions('selection')), 1)
+        self.gh.set_project_status('example-owner/1', issue, 'Review')
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        self.expire_retries('alpha')
+        worker.one_iteration()  # minute 31: the board changes; X is still pending, but its window has run out
+        self.assertIsNotNone(self.checkpoint(), 'a new window held the backlog for the still-pending PR')
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def test_an_empty_backlog_poll_with_a_pending_pr_keeps_an_expired_window(self):
+        # Issue #358: an empty-backlog poll must not give a still-pending PR a new wait. When an Issue arrives, it is
+        # selected at once, because the window has already run out.
+        green = self._original(self.GREEN)
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the merge, with no backlog Issue
+        self._deliver_on(worker, green)  # minute 0: delivery, the window runs to minute 30
+        self._original(self.PENDING_CI, head=SHA_RENOVATE, ref='renovate/x')
+        now[0] += 31 * 60
+        worker.one_iteration()  # minute 31: empty backlog with X pending; the expired window is kept
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        self.expire_retries('alpha')
+        worker.one_iteration()  # minute 31: the Issue arrives while X is still pending
+        self.assertIsNotNone(self.checkpoint(), 'a new window held the backlog for the still-pending PR')
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+
+    def test_selection_ends_the_window_so_a_later_pending_pr_gets_a_full_one(self):
+        # Issue #340/#358: backlog selection that proceeds inside a live window ends it. The late PR turns pending inside the
+        # old window (minute 26), so only the selection clear separates it from the old deadline: after selection, minute 31
+        # must hold the backlog for a full new window. Without the clear, the old window would expire at minute 30 and
+        # selection would proceed at minute 31 while the late PR is still pending.
+        pr = self._original(self.GREEN)
+        issue = self._backlog()
+        self.world.script('alpha', [{'output': f'AUTOCONTROLLER_SELECT_ISSUE #{issue}'}])
+        worker = self.world.worker('alpha')
+        now = self._clock()
+        worker.one_iteration()  # minute 0: the merge
+        self._deliver_on(worker, pr)  # minute 0: delivery, the window runs to minute 30
+        now[0] += 25 * 60
+        worker.one_iteration()  # minute 25: no PR is pending, so selection proceeds inside the live window
+        self.assertEqual((self.checkpoint()['kind'], self.checkpoint()['number']), ('issue', issue))
+        self.restart().state.finish_checkpoint('agent-exit-handoff')
+        self._original(self.PENDING_CI, head=sha('b4'), ref='renovate/late')
+        now[0] += 60
+        worker.one_iteration()  # minute 26: the late PR is pending inside the old window; the selection clear must hold it
+        now[0] += 5 * 60
+        worker.one_iteration()  # minute 31: past the old minute-30 deadline, which selection ended
+        self.assertIsNone(self.checkpoint(), 'a full new window holds the backlog for the late pending PR')
+        self.assertEqual(len(self.sessions('selection')), 1)
 
     def test_renovate_routes_separate_a_ci_wait_from_a_time_or_protection_wait(self):
         self.assertEqual(self._route(self._original(self.PENDING_CI)), 'pending')
