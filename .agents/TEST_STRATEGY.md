@@ -13,6 +13,8 @@ bash scripts/offline-tests.sh     # full hermetic suite: every group concurrentl
 bash scripts/offline-tests.sh settled  # one static group (scripts/test-groups.txt), same environment
 ```
 
+Order (issue #368). Before the independent `oracle` approves the exact committed tree, run only focused checks for the change, for example `python3 -m unittest tests.test_x.Class`; never the full suite, not in the background, not through an equivalent command and not split across agents. After approval, on a clean checkout, run the full suite once, before push, with the approved tree: `ORACLE_APPROVED_TREE=<tree from the approve line> bash scripts/offline-tests.sh` (`mise run ci` runs the same suite). In an OpenCode session (`OPENCODE_SESSION_ID` set) the runner refuses to start unless the checkout is clean and `ORACLE_APPROVED_TREE` equals `git rev-parse 'HEAD^{tree}'`; the check names the tree but does not verify the approve (see `docs/ARCHITECTURE.md`). Without `OPENCODE_SESSION_ID` (CI, terminals) there is no gate. A passing result is reused while the tree is unchanged.
+
 Stall detection (issue #349) is tested in `tests/test_progress_stall.py` on a controlled clock (`controller_progress.time`), with real SQLite state and only GitHub and the wrapper faked. The #103 missing-run regression must fail when only the controller wiring is reverted. One case uses real git (a squash-merged, pruned task branch) to prove the post-merge checkout hands off.
 
 Groups are whole modules, balanced from measured CI module times. Each CI `tests` job runs one group;

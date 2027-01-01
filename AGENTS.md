@@ -66,6 +66,12 @@ bash scripts/check-syntax.sh
 bash scripts/offline-tests.sh
 ```
 
+Order for agent work (issue #368): before the independent `oracle` approves the exact committed tree, run only focused
+checks for the change (`python3 -m unittest tests.<module>.<Class>`), never the full suite. After approval, on a clean
+checkout, run the full suite once before push: `ORACLE_APPROVED_TREE=<tree from the approve line> bash scripts/offline-tests.sh`.
+In an OpenCode session (`OPENCODE_SESSION_ID` set) the runner refuses unless the checkout is clean and that variable equals
+`git rev-parse 'HEAD^{tree}'`. Manual and CI runs are not gated.
+
 The web service tests also need its private venv: run `python3 management.py web-env install` once (network).
 They fail with that command when it is missing.
 

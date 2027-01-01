@@ -44,6 +44,15 @@ SHELL_RULE = (
     'with coreutils `timeout` inside the command.'
 )
 
+# The full-run order (issue #368). Only for roles with a shell tool; the orchestrator's final run happens after approval.
+FULL_RUN_RULE = (
+    'Before oracle approves the exact committed tree, run only a few focused checks directly related to the change. '
+    'Never start the project\'s full test or CI command (nor any set of runs that adds up to it): not in the background, '
+    'not through an equivalent command, not split across agents. After approval, the orchestrator has it run once on that '
+    'approved tree, before push; reuse a passing result while the tree is unchanged, and a changed tree needs a new approve '
+    'before it runs again. This overrides any OMO final-check or broad-suite step.'
+)
+
 # The final-review output contract (issue #171). controller_protocol.py's OUTCOME_LINE regex matches exactly the line it
 # names. It is appended to the oracle, and every final-review brief carries it verbatim. It overrides any other verdict
 # format a delegator requests.
@@ -102,25 +111,27 @@ APPEND_PROMPTS = {
         'Oracle decides review scope; you never write a review verdict yourself. ' + SHARED_HOST_RULE + ' '
         'Include the shared-host rule explicitly in every subagent assignment, including retries and reviews. '
         'When you delegate validation, state its scope and the results already available for that candidate. '
-        + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
+        + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE + ' ' + SHELL_RULE + ' ' + FULL_RUN_RULE
     ),
     'fixer': (
         'Controller rules: implement only the assigned scope and its relevant tests. ' + CHECKOUT_RULE + ' '
         + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' '
-        + AGENTS_RULE + ' ' + SHELL_RULE
+        + AGENTS_RULE + ' ' + SHELL_RULE + ' ' + FULL_RUN_RULE
     ),
     'oracle': (
         'Controller rules: you are read-only: you have no edit tool and must not change files through shell, which is '
         'instruction only, not a sandbox. Use shell only '
         'for non-mutating diagnostics (for example `git diff`, `git log`, `git show`, `git rev-parse HEAD^{tree}`) and for '
         'reproducing checks that do not change the checkout. Otherwise inspect with read, glob, grep and ast_grep_search. '
-        + AGENTS_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + SHELL_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
+        + AGENTS_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + SHELL_RULE + ' ' + FULL_RUN_RULE
+        + ' ' + ORACLE_OUTCOME_CONTRACT
         + ' In a resumed session, judge only the candidate tree named in this turn\'s brief; earlier turns are context, not approval. '
         'Recheck the prior findings and the requirements they affect, including new regressions, and broaden when needed.'
     ),
     'designer': (
         'Controller rules: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel). '
         + CHECKOUT_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + AGENTS_RULE + ' ' + SHELL_RULE
+        + ' ' + FULL_RUN_RULE
     ),
     'explorer': (
         'Controller rules: you are read-only and have no edit or shell tool; report findings with file and line evidence. '

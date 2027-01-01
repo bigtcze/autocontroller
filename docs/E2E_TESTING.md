@@ -12,7 +12,7 @@ what it simulates, and what has been verified against an actual service (nothing
 
 ## What runs, and how
 
-Run the whole offline suite (the required entry point):
+Run the whole offline suite (the required entry point; an OpenCode agent runs it only after oracle approval, see `docs/DEVELOPMENT.md`):
 
 ```sh
 bash scripts/offline-tests.sh

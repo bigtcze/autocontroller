@@ -136,7 +136,7 @@ Which layer ends a long shell command, checked on the pinned binary:
 1. Pick a stable upstream release. Download the Linux amd64 asset and confirm its SHA256 against the digest GitHub reports for it. For an npm tree, download the tarball from `https://registry.npmjs.org/<name>/-/<name>-<version>.tgz` and confirm its SHA256 and size against the registry's `dist` metadata.
 2. Extract the binary (or, for an npm tree, install it with `managed_runtime.py`'s tree extraction). Record the asset URL, archive SHA256 and size, the binary SHA256 and size, the tag and the tag's commit in `runtime.lock.json`. For an npm tree the binary SHA256 and size are the installed-tree pin (see "Npm package trees"). `runtime install` does not print them: it refuses a mismatch, so compute them from the installed tree (the same manifest `_tree_manifest` and `_tree_digest` build) and confirm with `runtime install` and `runtime verify`. Check the upstream license and update `licenses/<component>.txt` and [THIRD_PARTY.md](../THIRD_PARTY.md) if it changed.
 3. Run `python3 managed_runtime.py runtime fetch --out DIR`, then `runtime install --archives DIR` and `runtime verify`.
-4. Run the full suite (`mise run ci`). The real-runtime E2E suite runs the new binary and will expose changed CLI, API, event or tool contracts.
+4. Run the full suite (`mise run ci`; an agent runs it only after oracle approval of the committed tree, see `.agents/TEST_STRATEGY.md`, "Commands"). The real-runtime E2E suite runs the new binary and will expose changed CLI, API, event or tool contracts.
 5. Ship it as a normal reviewed PR. Engram data is migrated forward on the first start of the new version, and an older pinned Engram refuses to open newer data.
 
 ## Test coverage
