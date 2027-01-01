@@ -55,7 +55,8 @@ run = [
   "shfmt -d -i 2 -ci scripts/osv-pr-check.sh",
 ]
 
-# Fast, deterministic and offline: no full suite, no network, no web build. Use it before pushing.
+# Fast, deterministic and offline: no full suite, no network, no web build. Use it before review; it does not replace the
+# full run (`test`, `ci`), which runs once after approval on the approved tree (issue #368).
 [tasks.check]
 description = "Fast offline local check: syntax, lint and the format check (not the full suite; see `ci`)"
 depends = ["syntax", "lint", "format-check"]

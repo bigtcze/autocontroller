@@ -8,8 +8,9 @@ An Issue is the unit of work. It is done only when all hold:
    evidence (new or existing tests) that fails without the change; negative and
    security cases are covered where relevant. No new tests are required where
    existing coverage suffices or for documentation/prompt wording alone.
-3. `bash scripts/check-syntax.sh` and `bash scripts/offline-tests.sh` (or
-   `mise run ci`) pass locally with reported real output.
+3. Before the independent review (item 4) approves the exact committed tree, only focused checks run. After that approval,
+   on that clean tree and before push, `bash scripts/check-syntax.sh` and one full `bash scripts/offline-tests.sh` (or
+   `mise run ci`) pass with reported real output (`.agents/TEST_STRATEGY.md`, "Commands").
 4. An independent review (`oracle` subagent) assessed the real diff against the
    acceptance criteria and these contracts, including unnecessary complexity,
    duplication and test relevance; avoidable overengineering introduced by the

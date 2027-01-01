@@ -760,10 +760,113 @@ class OfflineRunnerTests(unittest.TestCase):
             (repo / 'tests' / f'{module}.py').write_text(body, encoding='utf-8')
         return repo
 
-    def _run(self, repo):
-        env = {**os.environ, 'TEST_JOBS': '3'}
-        return subprocess.run(['bash', 'scripts/offline-tests.sh'], cwd=repo, capture_output=True, text=True,
+    GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'offline-test',
+               'GIT_AUTHOR_EMAIL': 'offline-test@example.invalid', 'GIT_COMMITTER_NAME': 'offline-test',
+               'GIT_COMMITTER_EMAIL': 'offline-test@example.invalid'}
+
+    def _git(self, repo, *args):
+        return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True,
+                              env={**os.environ, **self.GIT_ENV}).stdout.strip()
+
+    def _repo(self, tmp, bodies):
+        """The fixture tree as a git repository with one commit: the agent gate reads its HEAD tree and status."""
+        import shutil
+        repo = self._tree(tmp, bodies)
+        shutil.copy(ROOT / '.gitignore', repo / '.gitignore')  # the runs write __pycache__ here, as in the checkout
+        self._git(repo, 'init', '-q')
+        self._git(repo, 'add', '-A')
+        self._git(repo, 'commit', '-q', '-m', 'fixture')
+        return repo
+
+    def _candidate(self, repo, name):
+        """A new candidate commit in the fixture repository; returns its tree SHA."""
+        (repo / 'candidate.txt').write_text(name, encoding='utf-8')
+        self._git(repo, 'add', '-A')
+        self._git(repo, 'commit', '-q', '-m', name)
+        return self._git(repo, 'rev-parse', 'HEAD^{tree}')
+
+    def _run(self, repo, args=(), *, session=False, tree=None):
+        # Hermetic: an ambient OPENCODE_SESSION_ID or ORACLE_APPROVED_TREE never reaches the runner unless asked for.
+        env = {k: v for k, v in os.environ.items() if k not in ('OPENCODE_SESSION_ID', 'ORACLE_APPROVED_TREE')}
+        env['TEST_JOBS'] = '3'
+        if session:
+            env['OPENCODE_SESSION_ID'] = 'ses_offline_test'
+        if tree is not None:
+            env['ORACLE_APPROVED_TREE'] = tree
+        return subprocess.run(['bash', 'scripts/offline-tests.sh', *args], cwd=repo, capture_output=True, text=True,
                               env=env, timeout=300)
+
+    @staticmethod
+    def _counting_module(path):
+        """A settled-group module whose one test appends a line to `path` (outside the checkout) per run."""
+        return ('import unittest\n\nclass Count(unittest.TestCase):\n    def test_count(self):\n'
+                f'        with open({str(path)!r}, "a", encoding="utf-8") as f:\n            f.write("run\\n")\n')
+
+    @staticmethod
+    def _runs(path):
+        return len(path.read_text(encoding='utf-8').splitlines()) if path.exists() else 0
+
+    def _gated_tree(self, tmp, counter):
+        return self._repo(tmp, {'test_e2e_memory_cli': self._counting_module(counter)})
+
+    def test_agent_session_full_run_needs_the_approved_tree_the_issue_359_sequence(self):
+        import tempfile
+        # Three candidates are rejected without approval: each refused attempt is zero runs. The fourth is approved
+        # and runs the full suite once.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            counter = Path(outside) / 'runs.txt'
+            repo = self._gated_tree(tmp, counter)
+            for n in range(3):
+                self._candidate(repo, f'rejected {n}')
+                proc = self._run(repo, session=True)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn('refused in an agent session', proc.stderr)
+                self.assertEqual(self._runs(counter), 0)
+            approved = self._candidate(repo, 'approved')
+            proc = self._run(repo, session=True, tree=approved)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(self._runs(counter), 1)
+
+    def test_a_stale_approved_tree_after_a_changed_candidate_is_refused(self):
+        import tempfile
+        # CI failure correction: the approve named the first candidate; the fix commits a new tree, so that approval is
+        # stale and the runner refuses until the new tree is approved.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            counter = Path(outside) / 'runs.txt'
+            repo = self._gated_tree(tmp, counter)
+            approved = self._candidate(repo, 'approved candidate')
+            self._candidate(repo, 'correction after CI failure')
+            proc = self._run(repo, session=True, tree=approved)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertEqual(self._runs(counter), 0)
+            proc = self._run(repo, session=True, tree=self._git(repo, 'rev-parse', 'HEAD^{tree}'))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(self._runs(counter), 1)
+
+    def test_a_dirty_checkout_is_refused_even_with_the_right_tree(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            counter = Path(outside) / 'runs.txt'
+            repo = self._gated_tree(tmp, counter)
+            (repo / 'scratch.txt').write_text('uncommitted\n', encoding='utf-8')
+            proc = self._run(repo, session=True, tree=self._git(repo, 'rev-parse', 'HEAD^{tree}'))
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn('not clean', proc.stderr)
+            self.assertEqual(self._runs(counter), 0)
+
+    def test_a_group_run_in_an_agent_session_is_gated_and_ungated_outside_one(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            counter = Path(outside) / 'runs.txt'
+            repo = self._gated_tree(tmp, counter)
+            proc = self._run(repo, ['settled'], session=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertEqual(self._runs(counter), 0)
+            # No OPENCODE_SESSION_ID: no gate, even on a dirty checkout with no approval (CI and terminals).
+            (repo / 'scratch.txt').write_text('uncommitted\n', encoding='utf-8')
+            proc = self._run(repo, ['settled'])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(self._runs(counter), 1)
 
     def test_all_groups_passing_exit_zero_with_a_summary_row_per_group(self):
         import tempfile

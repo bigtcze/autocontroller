@@ -9,6 +9,8 @@
 # each group finishes (completion order), followed by a summary. Exits non-zero if any group fails, crashes or runs
 # no tests.
 # With one argument, a group name from scripts/test-groups.txt: only that group's modules, verbose, one process.
+# An OpenCode agent session (OPENCODE_SESSION_ID set; its children inherit it) runs it only on a clean checkout whose
+# HEAD tree is ORACLE_APPROVED_TREE, the tree of the oracle's approve line (issue #368). Elsewhere there is no gate.
 # Usage: scripts/offline-tests.sh [GROUP]
 set -euo pipefail
 
@@ -23,6 +25,33 @@ fi
 if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'; then
   echo "offline tests require python3 >= 3.11; found: $(python3 --version 2>&1)" >&2
   exit 2
+fi
+
+# ----- agent-session gate (issue #368) ----------------------------------------------------------------------------------
+# Before the independent oracle approves the exact committed tree, an agent runs only focused tests. After approval the
+# full suite runs once, on that tree, with ORACLE_APPROVED_TREE set to the tree of the approve line. This checks that the
+# agent names HEAD's tree on a clean checkout; it does not check that an approve exists (docs/ARCHITECTURE.md). Git
+# errors fail closed. The refusal does not print the tree, so it cannot be copied blindly. Runs before the OPENCODE_*
+# variables are removed below, so the suite's own children still see the session and pass the same gate.
+if [[ -n "${OPENCODE_SESSION_ID:-}" ]]; then
+  agent_refuse() {
+    echo "offline tests refused in an agent session: $1" >&2
+    echo "Before oracle approves the committed tree, run only focused tests, for example: python3 -m unittest tests.test_x.Class" >&2
+    echo "After approval, on a clean checkout, run this once with ORACLE_APPROVED_TREE set to the tree in the approve line." >&2
+    exit 2
+  }
+  if ! status="$(git -C "$ROOT" status --porcelain 2>/dev/null)"; then
+    agent_refuse "cannot read the git checkout"
+  fi
+  if [[ -n "$status" ]]; then
+    agent_refuse "the checkout is not clean"
+  fi
+  if ! tree="$(git -C "$ROOT" rev-parse 'HEAD^{tree}' 2>/dev/null)"; then
+    agent_refuse "cannot read the HEAD tree"
+  fi
+  if [[ "${ORACLE_APPROVED_TREE:-}" != "$tree" ]]; then
+    agent_refuse "ORACLE_APPROVED_TREE does not name the HEAD tree"
+  fi
 fi
 
 # ----- no argument: run every group as a concurrent child --------------------------------------------------------
