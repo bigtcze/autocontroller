@@ -242,7 +242,7 @@ token patterns with no hits).
 2. Download it and compute its digest, using the algorithm listed in `images.json`
    (SHA-512 for Debian, SHA-256 for Ubuntu). Compare it with the vendor's published checksums.
 3. Update `url`, `algorithm`, `digest`, `format` and `os_release` in `vmtest/images.json`.
-4. Run `python3 -m vmtest.harness validate-manifest` and `bash scripts/offline-tests.sh`.
+4. Run `python3 -m vmtest.harness validate-manifest` and `bash scripts/offline-tests.sh` (an agent runs the full suite only after oracle approval of the committed tree, see `.agents/TEST_STRATEGY.md`, "Commands").
 5. Run the affected distro end to end and record the result in `docs/VALIDATION.md`.
 
 The cache is keyed by digest, so a changed pin never reuses an old file.

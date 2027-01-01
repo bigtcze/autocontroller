@@ -31,7 +31,8 @@ fi
 # Before the independent oracle approves the exact committed tree, an agent runs only focused tests. After approval the
 # full suite runs once, on that tree, with ORACLE_APPROVED_TREE set to the tree of the approve line. This checks that the
 # agent names HEAD's tree on a clean checkout; it does not check that an approve exists (docs/ARCHITECTURE.md). Git
-# errors fail closed. The refusal does not print the tree, so it cannot be copied blindly. Runs before the OPENCODE_*
+# errors fail closed. The refusal does not print the tree: the safeguard is the agent's explicit statement of which tree
+# was approved, not secrecy (AGENTS.md shows the command that prints it). Runs before the OPENCODE_*
 # variables are removed below, so the suite's own children still see the session and pass the same gate.
 if [[ -n "${OPENCODE_SESSION_ID:-}" ]]; then
   agent_refuse() {
