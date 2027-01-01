@@ -202,6 +202,20 @@ class OracleReviewsTests(unittest.TestCase):
         self.assertEqual(superseded['outcome'], 'succeeded')
         self.assertEqual(latest['created'], 1, 'the latest turn keeps the session-level created')
 
+    def test_an_interrupted_superseded_turn_without_completion_time_is_not_ranked_as_running(self):
+        # Issue #367 item 2: turn 1 was interrupted (its last assistant message has no `completed`) and then resumed.
+        # Its idle must fall back to that message's creation time, so the turn is not treated as still running.
+        interrupted = dict(assistant('T1', 'T1'), id='a1', time={'created': 20})  # no `completed`
+        interrupted['finish'] = 'tool-calls'
+        msgs = [dict(assistant('T2', 'T2'), finish='stop', id='a2', time={'completed': 30}),
+                self.user('u2', created=25),
+                interrupted,
+                self.user('u1', created=10)]
+        latest, superseded = self.run_listing(self._oracle_api(msgs))['candidates']
+        self.assertEqual(superseded['idle'], 20, 'falls back to the message creation time, not None')
+        self.assertFalse(superseded['active'])
+        self.assertEqual(superseded['outcome'], 'incomplete', 'an interrupted turn never reports succeeded')
+
     def test_a_later_user_message_without_a_reply_supersedes_the_earlier_turn(self):
         msgs = [self.user('u2'),
                 dict(assistant('T1', 'T1'), finish='stop', id='a1', time={'completed': 20}),

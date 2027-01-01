@@ -66,7 +66,10 @@ ORACLE_CONTINUITY_RULE = (
     'evidence. The controller evaluates each turn against its own snapshot, so a turn approves only the tree it saw alone. '
     'If the resume fails (for example "not a child of the current session"), start a NEW oracle session instead, and give '
     'it the prior findings and decisions. Never resume another task\'s reviewer or a session from another root. The '
-    'orchestrator records the session ID, the reviewed tree, the findings and the decisions on the PR or Issue.'
+    'orchestrator records the session ID, the reviewed tree, the findings and the decisions on the PR or Issue. '
+    'A review turn rechecks the prior findings and the requirements they affect, including any regression a correction '
+    'introduced; it may challenge its own earlier conclusions and broaden its review when the evidence requires it. '
+    'Do not send a consultation to the review session after its approval: a later turn supersedes that approval.'
 )
 
 # The checkout restriction (issue #346 item 5). The work prompt states it for the orchestrator; the fixer and designer,
@@ -93,8 +96,8 @@ APPEND_PROMPTS = {
     'orchestrator': (
         'Controller rules (they override OMO defaults where they differ): '
         'final independent review is an `oracle` review turn on the last commit: the first review of a task starts a NEW '
-        '`oracle` session, and a correction review resumes that session (see the continuity rule). Its brief carries the '
-        'final-review output contract from the task prompt verbatim. ' + ORACLE_CONTINUITY_RULE + ' '
+        '`oracle` session, and a correction review resumes that session. Its brief carries the '
+        'final-review output contract from the task prompt verbatim. '
         'Oracle decides review scope; you never write a review verdict yourself. ' + SHARED_HOST_RULE + ' '
         'Include the shared-host rule explicitly in every subagent assignment, including retries and reviews. '
         'When you delegate validation, state its scope and the results already available for that candidate. '
@@ -111,7 +114,8 @@ APPEND_PROMPTS = {
         'for non-mutating diagnostics (for example `git diff`, `git log`, `git show`, `git rev-parse HEAD^{tree}`) and for '
         'reproducing checks that do not change the checkout. Otherwise inspect with read, glob, grep and ast_grep_search. '
         + AGENTS_RULE + ' ' + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' ' + SHELL_RULE + ' ' + ORACLE_OUTCOME_CONTRACT
-        + ' In a resumed session, judge only the candidate tree named in this turn\'s brief; earlier turns are context, not approval.'
+        + ' In a resumed session, judge only the candidate tree named in this turn\'s brief; earlier turns are context, not approval. '
+        'Recheck the prior findings and the requirements they affect, including new regressions, and broaden when needed.'
     ),
     'designer': (
         'Controller rules: UI/UX work only (layout, styling, hierarchy, responsive behavior, animation, component feel). '

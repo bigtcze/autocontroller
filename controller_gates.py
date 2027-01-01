@@ -264,6 +264,11 @@ class Gates:
         for c in listed:
             if c is latest or rank(c) < rank(latest):
                 continue
+            if not c["trees"]:
+                # A newer session with no snapshot at all (for example interrupted before any complete snapshot) may be a
+                # review of this head that the listing could not attribute: fail closed, like an unverifiable tree.
+                return None, (f"newer oracle session {c.get('session')} has no snapshot tree to judge; "
+                              "not a qualifying review"), None
             for result, reason in non_head_checks(c):
                 if result == "unverifiable":
                     return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
@@ -446,14 +451,18 @@ class Gates:
                                        a new session's negative sets it to the body it reviewed).
           review_negative_seen_body    PR body hash at the last SIGHTING of any negative on this tree (B6/B7).
 
-        Classification, using the body the previous review or sighting covered:
-          unchanged        same tree and the body equals the body of the previous review (for a different session)
-                           or of its last sighting (for the same session). Nothing changed, so the hourly BLOCKER.
-          described_changed same tree and session, body differs from the last sighting. Route with 600 s and ask for a
-                           NEW oracle review of the corrected description. No BLOCKER.
-          new              a new tree, or a first observation. Route with 600 s; the binding is set.
+        A review is identified by session AND turn (`session@turn`). Classification, using the body the previous review
+        or sighting covered:
+          unchanged        same tree and the body equals the body of the previous review (when the review is new)
+                           or of its last sighting (the same review again). Nothing changed, so the hourly BLOCKER.
+          described_changed the same review re-sighted, body differs from its last sighting. Route with 600 s and ask for a
+                           NEW review turn of the corrected description. No BLOCKER.
+          new              a new tree, a new review (another session or a NEW turn of the same session), or a first
+                           observation. Route with 600 s; the binding is set to the body this review covered.
 
-        A B4 refusal reads only `review_negative_body`, so a new session's negative binds the body it reviewed.
+        A B4 refusal reads only `review_negative_body`, so a new review's negative binds the body it reviewed.
+        A stored plain session (no turn, from before this identity) matches only that plain session, so an upgrade does
+        not rebind a body that a turn-scoped review already covered.
         """
         tree, session = str(evidence.get("tree") or ""), str(evidence.get("session") or "")
         # The review is identified by session AND turn: a later turn of the same session is a new review (a re-review
@@ -461,17 +470,18 @@ class Gates:
         turn = str(evidence.get("turn") or "")
         review_key = f"{session}@{turn}" if turn else session
         same_tree = checkpoint.get("review_negative_tree") == tree
-        # The stored identity is session@turn. B5-B7 still compare the same SESSION (a new turn of it is the same
-        # conversation, so a description edit since its sighting is a change); a different session is a new review.
-        stored_session = str(checkpoint.get("review_negative_session") or "").partition("@")[0]
-        same = same_tree and stored_session == session
-        turn_changed = same_tree and checkpoint.get("review_negative_session") not in (None, review_key)
-        # B7: the body to compare against is the one the previous REVIEW covered for a different session, and the
-        # last SIGHTING for the same session. Computed before the fields below are overwritten.
+        # Same review = same session AND turn. A NEW turn of the same session is a new review (it reviews what the
+        # session was just asked, possibly after a description or code change), so it takes the new path. A stored value
+        # without a turn is a legacy plain session: it matches that session only, so a re-sighting after an upgrade does
+        # not rebind the body.
+        stored = checkpoint.get("review_negative_session")
+        same = same_tree and stored in (review_key, session)
+        # B7: the body to compare against is the one the previous REVIEW covered when the review is new, and the last
+        # SIGHTING of the same review. Computed before the fields below are overwritten.
         prior_reviewed = checkpoint.get("review_negative_seen_body") if same else checkpoint.get("review_negative_body")
         unchanged = same_tree and prior_reviewed == body_hash
         described_changed = same and not unchanged and checkpoint.get("review_negative_seen_body") not in (None, body_hash)
-        if not same or "review_negative_body" not in checkpoint or turn_changed:
+        if not same or "review_negative_body" not in checkpoint:
             # A new session (or first observation) reviewed the current body, so the binding is that body. A repeat
             # of the same session never moves it (B5), so a description edit after the negative stays a change.
             checkpoint["review_negative_body"] = body_hash

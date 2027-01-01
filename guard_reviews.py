@@ -197,7 +197,11 @@ def _turn_candidate(root_id, child, group, *, latest_turn, session_active, head_
         active = session_active
     else:
         created = ((user or {}).get("time") or {}).get("created")
-        idle = ((newest or {}).get("time") or {}).get("completed")
+        # A superseded turn is done at its last assistant message's completion. An interrupted message (no `completed`,
+        # then resumed) falls back to its creation time, so it is not ranked as still running; its outcome stays
+        # incomplete unless the message finished with `stop`.
+        last_times = (newest or {}).get("time") or {}
+        idle = last_times.get("completed") if last_times.get("completed") is not None else last_times.get("created")
         outcome = "succeeded" if newest is not None and newest.get("finish") == "stop" else "incomplete"
         active = False
     return {

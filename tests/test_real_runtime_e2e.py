@@ -635,6 +635,11 @@ class OracleReviewTests(_Base):
         self.assertEqual(evidence.returncode, 0, evidence.stderr)
         turns = [c for c in json.loads(evidence.stdout)['candidates'] if c['session'] == child]
         self.assertEqual(len(turns), 2, f'one candidate per review turn of the resumed session: {turns}')
+        # Issue #367 D2: session `time.idle` and message `time.completed` are both epoch milliseconds on the pinned
+        # runtime (verified by probe), so the superseded turn's idle must come before the resumed turn's idle.
+        by_turn = {c['superseded']: c for c in turns}
+        self.assertLessEqual(by_turn[True]['idle'], by_turn[False]['idle'], 'turn 1 finished before the resumed turn 2')
+        self.assertGreater(by_turn[True]['idle'], 10**12, 'idle is epoch milliseconds, not seconds')
         self.assertEqual(len({c['turn'] for c in turns}), 2, 'the turns have distinct user messages')
         latest = next(c for c in turns if not c['superseded'])
         superseded = next(c for c in turns if c['superseded'])
