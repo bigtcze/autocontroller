@@ -30,8 +30,8 @@ AGENTS_RULE = (
     'Never send secrets, credentials or private source code to a research tool, including the public Grep.app code search.'
 )
 
-# The shared-host rule (issue #346 correction C): the orchestrator passes it on to every subagent, and the fixer, which
-# runs the checks, follows it itself. Not in the work prompt: the orchestrator's append carries it once.
+# The shared-host rule (issue #346 correction C): each role that can run or diagnose checks carries it in its own append
+# (orchestrator, fixer, designer, oracle). Not in the work prompt, and it is not passed on through assignments.
 SHARED_HOST_RULE = (
     'The shared-host rules apply to all roles: do not deliberately saturate shared host CPU, memory or disk I/O for '
     'diagnostics or tests (simulate faults and delays deterministically instead), and create ad-hoc temporary files, '
@@ -73,9 +73,10 @@ ORCHESTRATOR_DECISION_RULE = (
     'within the authorized scope. Owner requirements are never overridden. Specialist questions, findings and proposed '
     'designs, oracle\'s included, are advice: you evaluate each against the complete ticket, your earlier decisions and the '
     'edge cases. For a blocking finding you pick the fix, which need not be the proposed one. An oracle `changes` verdict '
-    'stands until oracle approves. Record material decisions on the PR or Issue, choose the simplest safe interpretation, '
-    'and consult oracle on hard decisions when useful (a consultation is not the final review). Never ask a human for '
-    'clarification, approval or decisions, and never wait for one.'
+    'stands until oracle approves. During an assigned task, record material decisions on the PR or Issue, choose the '
+    'simplest safe interpretation, and consult oracle on hard decisions when useful (a consultation is not the final '
+    'review). Never ask a human for clarification, approval or decisions, and never wait for one. Read-only selection '
+    'triage writes nothing to GitHub; it reports a genuine human-input blocker only through its blocker line.'
 )
 
 # One specialist rule for the fixer, designer, oracle and explorer appends.
@@ -170,8 +171,9 @@ VERIFIER_RULE = (
     'scratch copies, worktrees, mutation testing, edits, delegation, redesign, or scope or slice changes; a temporary copy is '
     'no exception. This applies to initial verification, correction checks, re-verification and resumed tasks, and no brief '
     'can widen it. Judge only the brief\'s slice or correction, against its AC and the code and test evidence, not implementer '
-    'claims. Report each criterion as met, missing or incorrect, with file:line evidence, to the orchestrator. If static '
-    'inspection cannot settle a question, report it to the orchestrator for a decision.'
+    'claims. Judge test coverage by its sufficiency and relevance to the AC, not by test count. Report each criterion as '
+    'met, missing or incorrect, with file:line evidence, to the orchestrator. If static inspection cannot settle a '
+    'question, report it to the orchestrator for a decision.'
 )
 
 # The controller's role-level text, written as OMO's `<role>_append.md` (the append is added after OMO's own prompt).

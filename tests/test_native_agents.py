@@ -93,7 +93,7 @@ class ExpectedRolesTests(unittest.TestCase):
             self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS[role], role)
         self.assertNotIn('mktemp', ar.APPEND_PROMPTS['explorer'])
 
-    def test_the_checkout_restriction_reaches_every_writing_role_and_the_work_prompt(self):
+    def test_the_checkout_restriction_reaches_every_writing_role_and_not_the_read_only_ones(self):
         # Issue #346: fixer and designer write files, so they carry the checkout rule in their own append.
         for role in ('fixer', 'designer'):
             self.assertIn(ar.CHECKOUT_RULE, ar.APPEND_PROMPTS[role], role)
@@ -138,6 +138,8 @@ class ExpectedRolesTests(unittest.TestCase):
         self.assertIn(ar.ORCHESTRATOR_DECISION_RULE, ar.APPEND_PROMPTS['orchestrator'])
         self.assertIn('you pick the fix, which need not be the proposed one', ar.ORCHESTRATOR_DECISION_RULE)
         self.assertIn('Never ask a human', ar.ORCHESTRATOR_DECISION_RULE)
+        # Read-only selection triage is the exception: it writes nothing to GitHub and reports only its blocker line.
+        self.assertIn('Read-only selection triage writes nothing to GitHub', ar.ORCHESTRATOR_DECISION_RULE)
         self.assertNotIn(ar.ORCHESTRATOR_DECISION_RULE, ar.APPEND_PROMPTS['oracle'])
         self.assertIn('you alone approve or request changes', ar.ORACLE_REVIEW_RULE)
         self.assertIn('The decision in your brief never limits your verdict', ar.APPEND_PROMPTS['oracle'])

@@ -26,7 +26,7 @@ REVIEW_MIGRATION_NOTE = ("Migrated from the former standalone review stage. Reco
                          "current PR and any previous reviewer findings in its history/"
                          "session logs. Perform a fresh independent `oracle` review "
                          "inside the main orchestrator workflow, resolving real blockers "
-                         "through `fixer` before returning.")
+                         "before returning.")
 LEGACY_CHECKPOINT_DROP = ("settled_blocker", "agent_blocked_reason", "reviewed_sha", "reviewed_at")
 RESTORE_DROP = ("ready_sha", "review_evidence", "retry_same_task", "agent_completed_phase")
 TASK_KINDS = ("selection", "issue", "renovate", "maintenance")

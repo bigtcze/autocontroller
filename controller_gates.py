@@ -446,7 +446,7 @@ class Gates:
     def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).
 
-        Returns to the agent (fixer) on the task's exact PR (a repair PR for a red-main repair). A repeat of the
+        Returns to the orchestrator on the task's exact PR (a repair PR for a red-main repair), which decides the resolution. A repeat of the
         same negative over unchanged evidence is a BLOCKER with a one-hour retry.
 
         State (all four `review_negative_*` fields are per tree; the checkpoint is popped on approve):
