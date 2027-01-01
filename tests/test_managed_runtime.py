@@ -549,9 +549,10 @@ class ManagedEnvTests(unittest.TestCase):
         (config / 'opencode.json').write_text(json.dumps(doc), encoding='utf-8')
         env = mr.managed_env({'PATH': '/usr/bin'}, self.root)
         self.assertEqual(json.loads(env['AUTOCONTROLLER_STARTUP_MCP']), ['exa', 'legacy_one', 'off'])
-        # An unreadable managed config gives the plugin no list ("null"): operator servers are refused, not allowed.
+        # An unreadable managed config is refused before the list is read: managed_env raises, so no env is written.
         (config / 'opencode.json').write_text('{not json', encoding='utf-8')
-        self.assertEqual(mr._startup_mcp_env(self.root), 'null')
+        with self.assertRaises(mr.ManagedRuntimeError):
+            mr.managed_env({'PATH': '/usr/bin'}, self.root)
 
     def test_server_env_is_an_allow_list_without_provider_or_cloud_credentials(self):
         base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
@@ -1806,3 +1807,4 @@ class UnitFileTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

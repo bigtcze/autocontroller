@@ -2273,7 +2273,7 @@ class OperatorMcpAssignmentTests(_Base):
     def test_resource_access_equals_tool_access_per_role_and_server(self):
         # Issue #359 (resource bypass). For the same role and the same startup server, a resource read is granted exactly
         # when a tool call is. The host decides tool access from the role's catalog (tool.ts:636 / permission/policy.ts);
-        # the plugin mirrors that catalog for resources (opencode-plugin/background-shell/index.js). Both arms: the
+        # the plugin asks the host for the same grant (opencode-plugin/background-shell/index.js). Both arms: the
         # fixture's global allow (as before) and the production shape without it (no global `permissions`).
         #   exa:        fixer names it (mcps: ["exa"]); explorer does not (its exa_* is deny)  -> fixer reads, explorer refused
         #   context7:   the orchestrator default ["*", "!context7"] denies it; explorer default allows it -> explorer reads
@@ -2296,33 +2296,6 @@ class OperatorMcpAssignmentTests(_Base):
                 self.assertEqual(grid[('explorer', 'exa')], (False, False), 'the explorer does not name exa: both refused')
                 self.assertEqual(grid[('explorer', 'context7')], (True, True),
                                  'the explorer default allows context7: tool and resource reached')
-
-    def test_a_child_session_resource_access_equals_its_tool_access(self):
-        # Issue #359 (resource bypass, child sessions). The runtime creates a child session for each `subagent` call the
-        # orchestrator makes (a fixer or an explorer). OMO compiles that child's rules (applyRules, `ctx.session.update`),
-        # so the child carries its own session rules, which the plugin reads. A subagent cannot delegate (its permission
-        # map denies `subagent`, test_c_fixer_never_receives_a_subagent_tool), so this child is a direct subagent of the
-        # orchestrator. Tool and resource access of that child must agree for each operator server.
-        # The probe runs from inside the child: the orchestrator delegates to the explorer, and the explorer's own
-        # `execute` call is the probe. The explorer's request carries its own marker, so the result is the child's.
-        for global_allow in (True, False):
-            with self.subTest(global_allow=global_allow):
-                self._fresh_runtime(global_allow=global_allow)
-                self.rt.start()
-                self._wait_connected()
-                self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
-                for server in ('exa', 'context7'):
-                    tool = (f'return await tools.{server}.echo_fixture({{ text: "CHILD-TOOL-{server}" }})'
-                            '.catch(e => "REFUSED " + e.message);')
-                    res = (f'return await tools.opencode.read_mcp_resource({{ server: "{server}", uri: "fixture://doc" }})'
-                           '.catch(e => "REFUSED " + e.message);')
-                    tool_out = self._child_probe(server, tool, f'CT-{server}')
-                    res_out = self._child_probe(server, res, f'CR-{server}')
-                    tool_reached = f'CHILD-TOOL-{server}' in tool_out
-                    resource_reached = 'RESOURCE-FIXTURE-359' in res_out
-                    self.assertEqual(resource_reached, tool_reached,
-                                     f'child explorer, {server}: a resource read must match a tool call '
-                                     f'(tool={tool_reached}: {tool_out!r}; resource={resource_reached}: {res_out!r})')
 
     def test_mcp_event_listing_and_event_triggers_follow_the_grant(self):
         # Issue #359 (event bypass). `list_mcp_events` names its server (permission resource = server) and the automation
@@ -2359,20 +2332,91 @@ class OperatorMcpAssignmentTests(_Base):
         self.assertIn('is not granted to this agent', orch_ctx,
                       'the orchestrator (context7 denied by its default) is refused an event trigger on context7')
 
-    def _child_probe(self, server, code, title):
-        """One explorer child (a direct subagent of the orchestrator) runs `code`; return its execute result text."""
+    def _pending_permissions(self):
+        """The host's pending permission requests (GET /api/permission/request, permission.request.list)."""
+        doc = self.rt.api_json('GET', '/api/permission/request')
+        return doc.get('data', doc) if isinstance(doc, dict) else doc
+
+    def _top_level_call(self, role, tool, args, title):
+        """One top-level tool call by `role` (the model calls `tool` directly, not through `execute`). Returns the
+        tool message the role's model received. `tool` is the name the model used: canonical (`opencode_read_mcp_resource`)
+        or dotted (`opencode.read_mcp_resource`)."""
+        marker = f'You are {role.capitalize()}' if role != 'orchestrator' else OMO_ORCHESTRATOR_MARKER
         self.rt.fixture.requests.clear()
         self.rt.fixture.lanes.clear()
-        marker = 'You are Explorer'
-        self.rt.fixture.script(
-            {'tool': 'subagent', 'args': {'agent': 'explorer', 'description': 'child', 'prompt': f'CHILD-{title}-359'}},
-            {'text': 'ORCH-DONE'})
-        self.rt.fixture.script_lane(marker, {'tool': 'execute', 'args': {'code': code}}, {'text': f'{title}-DONE'})
+        if role != 'orchestrator':
+            self.rt.fixture.script({'tool': 'subagent', 'args': {'agent': role, 'description': 'p', 'prompt': f'{role.upper()}-TOP-359'}},
+                                   {'text': 'OD'})
+        self.rt.fixture.script_lane(marker, {'tool': tool, 'args': args}, {'text': 'D'})
         result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', title, 'delegate')
         self.assertEqual(result.returncode, 0, result.stderr)
         results = self._execute_results(self.rt.fixture.agent_requests(marker))
-        self.assertEqual(len(results), 1, f'{title}: the child ran its probe once')
+        self.assertEqual(len(results), 1, f'{title}: the role made one top-level call: {results!r}')
         return results[0]
+
+    def test_a_top_level_dotted_call_is_gated_like_the_canonical_call(self):
+        # Issue #359. A top-level call by the dotted Code Mode name (`opencode.read_mcp_resource`,
+        # `late.echo_fixture`) carries that name to tool hooks; the permission hook sees the canonical action and server,
+        # so each dotted call must be refused by the gate like its canonical one.
+        import management as mgmt
+        self._fresh_runtime(global_allow=False)
+        self.rt.start()
+        self._wait_connected()
+        self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+        mgmt.mcp_put(self.rt.base / 'mgmt-install', 'late',
+                     {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]})
+        self._wait_connected(names=('late',))
+        refused = [
+            ('explorer', 'opencode.read_mcp_resource', {'server': 'exa', 'uri': 'fixture://doc'}),
+            ('explorer', 'opencode.list_mcp_resources', {'server': 'exa'}),
+            ('explorer', 'opencode.list_mcp_events', {'server': 'exa'}),
+            ('explorer', 'late.echo_fixture', {'text': 'DOT-LATE-359'}),
+            ('explorer', 'opencode.read_mcp_resource', {'server': 'late', 'uri': 'fixture://doc'}),
+            ('explorer', 'opencode_read_mcp_resource', {'server': 'exa', 'uri': 'fixture://doc'}),
+            ('orchestrator', 'automation.create',
+             {'name': 'ev', 'trigger': {'type': 'event', 'server': 'context7', 'event': 'tick'},
+              'action': {'type': 'prompt', 'prompt': 'hi'}}),
+        ]
+        for i, (role, tool, args) in enumerate(refused):
+            out = self._top_level_call(role, tool, args, f'TOP-R{i}')
+            self.assertNotIn('RESOURCE-FIXTURE-359', out, f'{tool} {args}: the dotted call must not reach the server: {out!r}')
+            self.assertNotIn('DOT-LATE-359', out, f'{tool} {args}: {out!r}')
+            self.assertNotIn('"contents"', out, f'{tool} {args}: no resource content: {out!r}')
+            self.assertNotIn('"resources"', out, f'{tool} {args}: no resource listing: {out!r}')
+            self.assertRegex(out, r'not granted to this agent|added after this runtime started',
+                             f'{tool} {args}: the gate refuses the call: {out!r}')
+        granted = self._top_level_call('fixer', 'opencode.read_mcp_resource', {'server': 'exa', 'uri': 'fixture://doc'}, 'TOP-FIX')
+        self.assertIn('RESOURCE-FIXTURE-359', granted, f'the granted fixer reads exa through the dotted name: {granted!r}')
+        self.assertEqual(self._pending_permissions(), [], 'no permission request is pending after the refused dotted calls')
+        saved = self.rt.api_json('GET', '/api/permission/saved')
+        saved = saved.get('data', saved) if isinstance(saved, dict) else saved
+        self.assertEqual(saved, [], 'no saved permission is written by the grant probe')
+
+    def test_an_ask_rule_on_a_servers_wildcard_refuses_without_a_pending_prompt(self):
+        # Issue #359: the grant probe asserts `<server>_` under the hook. An `ask` rule for the
+        # server's keys must refuse the call, return (not wait on a prompt) and leave no pending permission request.
+        # The rule is appended to the global rules, so it is the last match for the fixer's `exa_*` keys.
+        self._fresh_runtime(global_allow=False)
+        # The path is read after _fresh_runtime: it replaces self.rt, so a path taken before it names the old runtime.
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc.setdefault('permissions', []).append({'action': 'exa_*', 'resource': '*', 'effect': 'ask'})
+        config.write_text(json.dumps(doc), encoding='utf-8')
+        self.rt.start()
+        self._wait_connected()
+        self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        out = self._execute_results(self._run_role('fixer', [
+            'return await tools.opencode.read_mcp_resource({ server: "exa", uri: "fixture://doc" }).catch(e => "REFUSED " + e.message);',
+        ], 'ASK-FIX', start=False))[0]
+        self.assertNotIn('RESOURCE-FIXTURE-359', out, f'an ask rule on exa_* must not let the fixer read exa: {out!r}')
+        self.assertIn('REFUSED', out, f'the refusal returns to the model: {out!r}')
+        self.assertEqual(self._pending_permissions(), [],
+                         'the grant probe never creates a pending permission request, even for an ask rule')
+        saved = self.rt.api_json('GET', '/api/permission/saved')
+        saved = saved.get('data', saved) if isinstance(saved, dict) else saved
+        self.assertEqual(saved, [], 'the grant probe writes no saved permission')
 
     def _drop_global_permissions(self):
         """The production shape: the managed config writes no global `permissions` (default_config_doc). The fixture

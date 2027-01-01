@@ -3606,6 +3606,10 @@ def patch_settings(install_root: Path, revision: str, changes) -> dict:
 # server without a restart, so MCP writes never call /api/location/reload and never change providers_digest.
 
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,62}')
+# A new server may not take a built-in tool prefix: the background-shell plugin matches a tool key by server prefix (#359).
+_MCP_BUILTIN_PREFIXES = frozenset({'opencode', 'automation', 'generate'})
+
+
 def _mcp_reserved() -> frozenset:
     """The MCP server names the managed runtime owns (managed_runtime.MANAGED_MCP_NAMES, single-sourced)."""
     import managed_runtime
@@ -4006,6 +4010,9 @@ def mcp_put(install_root: Path, name: str, body) -> dict:
         current = servers.get(name)
         if current is None:
             _mcp_name(name)
+            # Only a new add is refused: an existing server with such a name stays editable and the install still starts.
+            if name in _MCP_BUILTIN_PREFIXES:
+                raise McpError(f'the name "{name}" is reserved: it is the prefix of a built-in tool')
             mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
             if name in _mcp_legacy_names(mcp):
                 raise McpError(f'{name} is a legacy entry: edit it in advanced JSON')

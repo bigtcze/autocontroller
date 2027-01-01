@@ -907,11 +907,9 @@ STARTUP_MCP_ENV = 'AUTOCONTROLLER_STARTUP_MCP'
 
 
 def _startup_mcp_env(root: Path) -> str:
-    """JSON list of the managed `mcp.servers` names at start, or "null" when the managed config cannot be read."""
-    try:
-        _raw, doc = read_managed_config(Path(root))
-    except ManagedRuntimeError:
-        return 'null'
+    """JSON list of the managed `mcp.servers` names at start. managed_env ran _check_config first, so an unreadable managed
+    config raised there and never reaches this read."""
+    _raw, doc = read_managed_config(Path(root))
     mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
     servers = mcp.get('servers') if isinstance(mcp.get('servers'), dict) else {}
     # Legacy flat `mcp.<name>` entries are operator servers too (management._mcp_legacy_names), so they count.
