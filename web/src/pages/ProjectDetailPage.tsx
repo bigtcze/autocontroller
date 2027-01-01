@@ -9,8 +9,9 @@ import { ErrorState, LoadingState } from '../components/StateViews';
 import { Notice } from '../components/Notice';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { ProjectState, StatusBadge, StatusLabel } from '../components/StatusBadge';
+import { describeCode, showsState, waitCodes, workLabel, type Activity } from '../components/activity';
 import { Fact, Facts, PageHeader, Row, RowList, Section, Timestamp } from '../components/PageLayout';
-import { phaseText } from '../components/ProjectStatus';
+import { ActivityLabel, phaseText, ProjectStatus } from '../components/ProjectStatus';
 
 type BacklogItem = { number: number; title: string; url: string; status: string; task: unknown };
 
@@ -93,12 +94,7 @@ export function ProjectDetailPage() {
               disabled={recoveryBlocked} color="orange" />
           </>
         )} />
-      {projectState !== undefined || recoveryBlocked ? (
-        <Group justify="space-between" align="flex-start" gap="sm">
-          {projectState !== undefined ? <ProjectState value={projectState} /> : null}
-          {recoveryBlocked ? <Text size="xs" c="dimmed" ml="auto">{reasons.join(' ')}</Text> : null}
-        </Group>
-      ) : null}
+      {recoveryBlocked ? <Text size="xs" c="dimmed" ta="right">{reasons.join(' ')}</Text> : null}
 
       {notice ? <Notice tone={notice.tone}>{notice.text}</Notice> : null}
       {pending ? <Notice tone="info">{t('project.recoveryQueued')}</Notice> : null}
@@ -108,7 +104,12 @@ export function ProjectDetailPage() {
         </Notice>
       ) : null}
 
-      {diagnose ? <DiagnosisView query={diagnostics} /> : null}
+      {/* What the project does now, whether or not that work is in the backlog below. */}
+      <Section title={t('activity.title')}>
+        <ProjectStatus project={listed} state={projectState ?? listed.state} full />
+      </Section>
+
+      {diagnose ? <DiagnosisView query={diagnostics} activity={listed.activity} /> : null}
 
       <Section title={t('project.backlog')}>
         <Stack gap="sm">
@@ -145,7 +146,7 @@ export function ProjectDetailPage() {
 }
 
 /** Friendly diagnosis render: state, task, session, waiting, problems and the next step. Read-only. */
-function DiagnosisView({ query }: { query: ReturnType<typeof useDiagnostics> }) {
+function DiagnosisView({ query, activity }: { query: ReturnType<typeof useDiagnostics>; activity?: Activity | null }) {
   const { t } = useTranslation();
   if (query.isPending) {
     return <LoadingState />;
@@ -156,6 +157,12 @@ function DiagnosisView({ query }: { query: ReturnType<typeof useDiagnostics> }) 
   const data = query.data as Record<string, unknown>;
   const problems = Array.isArray(data.problems) ? data.problems.map(String) : [];
   const task = data.task as Record<string, unknown> | null | undefined;
+  // A selection has no work item yet (never "#0"), and a Renovate PR is never written as an Issue.
+  const taskText = task ? [
+    workLabel(typeof task.kind === 'string' ? task.kind : null, typeof task.number === 'number' ? task.number : null, t),
+    task.phase ? phaseText(String(task.phase), t) : null,
+  ].filter(Boolean).join(' ') : '';
+  const state = String(data.state ?? '');
   const execution = data.execution as Record<string, unknown> | null | undefined;
   const waiting = data.waiting as Record<string, unknown> | undefined;
   const waits = ([['task_retry', t('project.waitTaskRetry')], ['worker_backoff', t('project.waitWorkerBackoff')]] as const)
@@ -164,23 +171,33 @@ function DiagnosisView({ query }: { query: ReturnType<typeof useDiagnostics> }) 
       return wait ? [{ key, label, until: String(wait.until ?? '') }] : [];
     });
 
+  // Waits the activity names beyond the two above, so the diagnosis never says "nothing is waiting" under a hold.
+  const otherWaits = waitCodes(activity).filter((code) => !waits.some((wait) => wait.key === code));
+
   return (
     <Section title={t('project.diagnosisTitle')}>
       <Stack gap="sm">
         <Text size="xs" c="dimmed">{t('project.diagnosisNote')}</Text>
         <Facts>
-          <Fact label={t('project.state')}><ProjectState value={String(data.state ?? '')} /></Fact>
+          <Fact label={t('project.state')}>
+            <Stack gap={4} align="flex-start">
+              {showsState(state, activity) ? <ProjectState value={state} /> : null}
+              {activity ? <ActivityLabel code={activity.code} /> : null}
+            </Stack>
+          </Fact>
           <Fact label={t('project.task')}>
-            <Text size="sm">{task ? `#${String(task.number ?? '')} ${phaseText(String(task.phase ?? ''), t)}` : t('project.noTask')}</Text>
+            <Text size="sm">{taskText || t('project.noTask')}</Text>
           </Fact>
           <Fact label={t('project.execution')}>
             {execution?.status ? <StatusBadge kind="execution" value={String(execution.status)} />
               : <Text size="sm">{t('project.noExecution')}</Text>}
           </Fact>
           <Fact label={t('project.waiting')}>
-            {waits.length === 0 ? <Text size="sm">{t('project.noWaiting')}</Text> : waits.map((wait) => (
+            {waits.length === 0 && otherWaits.length === 0 ? <Text size="sm">{t('project.noWaiting')}</Text> : null}
+            {waits.map((wait) => (
               <Text key={wait.key} size="sm">{wait.label}: <Timestamp value={wait.until} /></Text>
             ))}
+            {otherWaits.map((code) => <Text key={code} size="sm">{describeCode(code, t).label}</Text>)}
           </Fact>
         </Facts>
         <Text size="sm"><b>{t('project.problems')}:</b> {problems.length ? problems.join('; ') : t('project.noProblems')}</Text>

@@ -223,7 +223,7 @@ def _next_step(problems: list[str], task, retry_wait, backoff_wait, quota_blocke
     if task is None and parked:
         return f'no action: parked {"; ".join(parked)}; it resumes when its retry is due and the checkout is clean'
     if task is None:
-        return 'no action: no unfinished task; the controller selects work on its next pass'
+        return 'no action: no unfinished task; the controller selects work when nothing holds it'
     return 'no action: the controller reconciles the unfinished task on its next pass'
 
 

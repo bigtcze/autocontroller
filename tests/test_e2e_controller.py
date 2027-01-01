@@ -22,6 +22,7 @@ from controller_db import ensure_db, read_quota
 import controller_db as cdb
 import controller_github  # noqa: E402
 import controller_state  # noqa: E402
+import controller_activity  # noqa: E402
 import controller_release  # noqa: E402
 import controller_release_decision  # noqa: E402
 import controller_worker  # noqa: E402
@@ -43,6 +44,11 @@ def sha(seed: str) -> str:
 class E2EBase(unittest.TestCase):
     # Subclasses set True to run the controller through the REAL safe wrapper (see World).
     real_wrapper = False
+
+    def record_codes(self, name: str = 'alpha') -> list[str]:
+        """The codes of the activity record the last pass published (the file the status reader reads)."""
+        path = self.world.state / 'projects' / name / controller_activity.FILE
+        return [item['code'] for item in json.loads(path.read_text(encoding='utf-8'))['items']]
 
     def setUp(self):
         # Defense in depth: remove ambient controller/OpenCode/Engram variables for the whole test,
@@ -994,12 +1000,16 @@ class ReleaseWhileBugWorkTests(E2EBase):
                                'session': 'ses_oracle_bug', 'outcome': 'approve'},
              'output': 'Orchestrator: fixer completed; oracle reviewed'},
         ])
-        self.drive('alpha', 2)
+        self.drive('alpha', 1)
+        self.assertIn('release_held', self.record_codes())  # issue #357: the open bug holds the release
+        self.drive('alpha', 1)
         self.assertTrue(self.sessions('code'), 'the bug work session must run while the request is pending')
+
         self.assertEqual(self._coord()['request']['id'], request_a, 'the pending request is untouched by the work')
         self.assertEqual(self._coord()['phase'], 'approval', 'the approval wait does not block the work')
         self.assertEqual(len(ai), ai_before_work, 'the work session is the scripted agent, not a release AI call')
         self.assertEqual(open_release_calls, [], 'release is suspended while engineering work is open')
+
 
         # The bug PR passes its gate and merges. That merge is the main move from A to B.
         pr = next(p for p in self.gh.read()['repos'][R]['prs'].values()
@@ -1917,6 +1927,43 @@ class RenovateDeterministicMergeTests(E2EBase):
         self.assertEqual(self._merge_body(pr), self.SQUASH_DEFAULT + self.OPERATOR_LINE + '\n')
         self.assertEqual(self._merge_body(pr).count(self.OPERATOR_LINE), 1)
 
+
+class ActivityRecordThroughOneIterationTests(E2EBase):
+    """Issue #357 defect 10: the real worker's pass publishes the activity record that the reader sees, with no mocked
+    `_cycle`. The record is read from the state directory the way project_activity reads it."""
+
+    GREEN = RenovateDeterministicMergeTests.GREEN
+    PENDING = RenovateDeterministicMergeTests.PENDING
+    PENDING_CI = RenovateDeterministicMergeTests.PENDING_CI
+    _original = RenovateDeterministicMergeTests._original
+    _finish_green_main = RenovateDeterministicMergeTests._finish_green_main
+
+    def setUp(self):
+        super().setUp()
+        self.world.add_project('alpha', R, 1)
+        env = unittest.mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ('GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL'):
+            os.environ.pop(key, None)
+
+    def test_standalone_renovate_pr_through_merge_and_pending_then_green_main_ci(self):
+        pr = self._original(self.GREEN)
+        self.drive('alpha', 1)
+        self.assertEqual(self.checkpoint()['phase'], 'postmerge')
+        self.drive('alpha', 1)  # main CI still queued: the pass after the merge names it
+        self.assertIn('renovate_main_ci', self.record_codes())
+        self.assertNotIn('renovate_merge_blocked', self.record_codes())  # it merged: nothing refused it
+        self._finish_green_main(pr)
+        self.assertNotIn('renovate_main_ci', self.record_codes())
+        self.assertIsNone(self.checkpoint())
+
+    def test_pending_renovate_pr_with_no_backlog_is_named_not_idle(self):
+        pr = self._original(self.PENDING_CI)
+        self.drive('alpha', 1)
+        self.assertNotIn('idle', self.record_codes())
+        self.assertIn('renovate_pr_checks', self.record_codes())
+        self.assertEqual(self.gh.pr(R, pr)['state'], 'open')
 
 class QuotaBlockedReconcileTests(E2EBase):
     """The shared AI availability gate is closed. Checkpoints in ci/merge/postmerge still reconcile (no agent session);

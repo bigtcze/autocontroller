@@ -284,6 +284,37 @@ class ReleaseSummaryOut(_Out):
     number: int | None = None
 
 
+class ActivityWorkOut(_Out):
+    kind: str | None = None
+    number: int | None = None
+    title: str | None = None
+    url: str | None = None
+
+
+class ActivityBlockerOut(_Out):
+    code: str
+    kind: str | None = None
+    number: int | None = None
+    title: str | None = None
+    url: str | None = None
+    since: str | None = None
+    until: str | None = None
+    reason: str | None = None
+
+
+class ActivityOut(_Out):
+    """What the project is doing and what holds it (issue #357). Times are ISO-8601 UTC; session_id is null until
+    session evidence is read."""
+    code: str
+    evidence: Literal['session', 'worker', 'state']
+    work: ActivityWorkOut | None = None
+    since: str | None = None
+    until: str | None = None
+    reason: str | None = None
+    session_id: str | None = None
+    blockers: list[ActivityBlockerOut] = []
+
+
 class ProjectOut(_Out):
     name: str
     repo: str | None
@@ -291,6 +322,7 @@ class ProjectOut(_Out):
     state: str
     task: TaskSummaryOut | None = None
     release: ReleaseSummaryOut | None = None
+    activity: ActivityOut | None = None
 
 
 class ProjectsOut(_Out):
@@ -1091,7 +1123,8 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     @app.get(f'{API_PREFIX}/projects', dependencies=[Depends(_require_session)], response_model=ProjectsOut,
              responses={**ERR_UNAUTH, **ERR_RUNTIME})
     def projects_route():
-        return {'projects': _call(mgmt.projects, root)}
+        # Issue #357 step 4: only this route reads the runtime session evidence (status() and diagnostics do not).
+        return {'projects': _call(mgmt.projects, root, sessions=True)}
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)],
              response_model=dict[str, Any], responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_BUSY, **ERR_BODY})

@@ -148,6 +148,7 @@ class ReleasePublication:
         coord["tag"] = tag
         if target is not None and target != main:
             self.state.notice("release-tag-collision", f"tag {tag} already exists at {target[:12]}, not {main[:12]}; refusing")
+            self.state.activity.note("release_tag_collision", detail=f"tag {tag} exists at {target[:12]}, main is {main[:12]}")
             coord["tag"] = None
             self.ticket.save_release_state(state)
             return
@@ -265,6 +266,7 @@ class ReleasePublication:
         ci = controller_github.main_ci_state(self.state.repo, coord["candidate"], self.state.required_workflow)
         if ci != "passed":
             self.state.notice("release-qualify-ci", f"{self.state.required_workflow} on candidate {coord['candidate'][:12]} is {ci}; waiting", warning=False)
+            self.state.activity.note("release_qualify_pending", detail=f"{self.state.required_workflow} on candidate is {ci}")
             if ci == "pending":
                 self.release_wait_on_ci()
             return
@@ -277,6 +279,7 @@ class ReleasePublication:
         run_id, pending, errors = releases.qualification_run(self.state.repo, workflow, coord["candidate"], jobs, controller_github.gh_json)
         if errors:
             self.state.notice("release-qualify-read", "qualification state unreadable; waiting: " + "; ".join(errors))
+            self.state.activity.note("release_qualify_pending", detail="qualification state unreadable: " + "; ".join(errors))
             return
         q = coord["qualification"]
         if run_id is None:
@@ -287,12 +290,15 @@ class ReleasePublication:
             failed_id, failed_errors = releases.failed_qualification_run(self.state.repo, workflow, coord["candidate"], controller_github.gh_json)
             if failed_errors:
                 self.state.notice("release-qualify-read", "qualification failure state unreadable; waiting: " + "; ".join(failed_errors))
+                self.state.activity.note("release_qualify_pending", detail="qualification failure state unreadable: " + "; ".join(failed_errors))
                 return
             if failed_id is not None:
                 # Never re-dispatch for a failed SHA: one repair Issue, then wait for main to change.
                 self.workflow.ensure_repair_issue(viewer, coord["candidate"], failed_id, workflow)
                 self.state.notice(f"release-qualify-failed:{coord['candidate']}",
                             f"qualification failed for {coord['candidate'][:12]} (run {failed_id}); repair Issue admitted", period=86400)
+                self.state.activity.note("release_qualify_failed", url=f"https://github.com/{self.state.repo}/actions/runs/{failed_id}",
+                                         detail=f"qualification failed for {coord['candidate'][:12]}")
                 return
             dispatched = q.get("dispatched_at") if q.get("sha") == coord["candidate"] else None
             if dispatched and time.time() - float(dispatched) < 6 * 3600:
@@ -312,6 +318,7 @@ class ReleasePublication:
                     self.ticket.save_release_state(state)
                 raise
             self.state.notice("release-qualify-dispatch", f"dispatched {workflow} for {coord['candidate'][:12]}", warning=False)
+            self.state.activity.note("release_qualify_pending", detail=f"dispatched {workflow} for {coord['candidate'][:12]}")
             self.release_wait_on_ci()
             return
         q.update(sha=coord["candidate"], run_id=run_id)
@@ -375,6 +382,8 @@ class ReleasePublication:
             return
         self.state.notice(f"release-approval:{tag}",
                     f"OWNER APPROVAL REQUIRED for {tag} at {sha[:12]}: see GitHub Issue #{number}", period=86400)
+        self.state.activity.note("release_approval", kind="issue", number=number, detail=f"approval for {tag} at {sha[:12]}",
+                                 url=f"https://github.com/{self.state.repo}/issues/{number}")
 
     def approval_granted(self, comments: list[dict], request: dict | None, tag: str, sha: str, viewer: dict) -> bool:
         """Approval is judged against the persisted request record (id, created_at, tag, sha).

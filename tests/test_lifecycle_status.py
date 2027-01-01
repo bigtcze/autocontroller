@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import lifecycle as lc  # noqa: E402
+import lifecycle_diagnostics  # noqa: E402
 import lifecycle_engram  # noqa: E402
 import lifecycle_liveness  # noqa: E402
 import lifecycle_removal  # noqa: E402
@@ -616,6 +617,15 @@ class StatusTest(unittest.TestCase):
         joined = ' '.join(lines)
         self.assertIn('rollback/incoming: present (an earlier transition did not finish; recover it with '
                       '`onboarding.py update --recover --install-root', joined)
+
+
+class NextStepDuringHoldTest(unittest.TestCase):
+    """Defect 9: the idle action line names what selects work, not a pass that will always select it."""
+
+    def test_no_task_line_does_not_promise_selection_on_the_next_pass(self):
+        line = lifecycle_diagnostics._next_step([], None, None, None, False, None)
+        self.assertNotIn("on its next pass", line)
+        self.assertIn("when nothing holds it", line)
 
 
 class PendingMigrationStatusTest(unittest.TestCase):

@@ -6,6 +6,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -35,7 +36,25 @@ class _ActivityUnknown(Exception):
 
 
 def _runtime_get(url: str, password: str, path: str, budget: list, deadline: float | None = None) -> dict:
-    """One read-only GET to the loopback runtime. Shares the request budget; any failure raises _ActivityUnknown."""
+    """One read-only GET whose `data` is an object (a single session or the active map). Raises _ActivityUnknown
+    otherwise. List reads use _runtime_list, which shares the same bounded core."""
+    data = _runtime_core(url, password, path, budget, deadline)
+    if not isinstance(data, dict):
+        raise _ActivityUnknown('unexpected answer')
+    return data
+
+
+def _runtime_list(url: str, password: str, path: str, budget: list, deadline: float | None = None) -> list:
+    """One read-only GET whose `data` is a list (child rows, message pages). Raises _ActivityUnknown otherwise."""
+    data = _runtime_core(url, password, path, budget, deadline)
+    if not isinstance(data, list):
+        raise _ActivityUnknown('unexpected list')
+    return data
+
+
+def _runtime_core(url: str, password: str, path: str, budget: list, deadline: float | None = None):
+    """The bounded loopback GET both reads share: request budget, per-request and shared deadline, no proxy, a 1 MiB
+    read cap, and no retry. Returns the reply's `data` of any JSON type. Any failure raises _ActivityUnknown."""
     if budget[0] <= 0:
         raise _ActivityUnknown('request budget exhausted')
     timeout = ACTIVITY_TIMEOUT
@@ -56,10 +75,9 @@ def _runtime_get(url: str, password: str, path: str, budget: list, deadline: flo
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, UnicodeDecodeError, RecursionError,
             http.client.HTTPException) as exc:
         raise _ActivityUnknown(exc.__class__.__name__) from None
-    data = doc.get('data') if isinstance(doc, dict) else None
-    if not isinstance(data, dict):
+    if not isinstance(doc, dict) or 'data' not in doc:
         raise _ActivityUnknown('unexpected answer')
-    return data
+    return doc['data']
 
 
 def session_active(marker: dict, root: Path, deadline: float | None = None) -> bool | None:
@@ -232,3 +250,120 @@ def _proc_owner(entry: Path):
         return 'gone'
     except OSError:
         return None
+
+
+# Issue #357 step 4: runtime session evidence of a pending marker. It lives here, with session_active and the bounded
+# _runtime_get it shares: only lifecycle modules may import a lifecycle part, and the read-only runtime probes belong
+# together. It never writes, never signals a process and never raises; a failed or over-budget read is None.
+# Runtime shapes: GET /api/session/active -> {data: {id: {status}}}; GET /api/session?parentID=<id>&limit=N -> child rows
+# with parentID and agent; GET /api/session/<id>/message?order=desc&limit=N -> newest-first messages whose `content`
+# tool parts carry name and state {status, input}. A shell tool is a name containing "bash" or "shell".
+MESSAGE_PAGE = 5  # small: 20 messages with tool output can exceed the 1 MiB read cap of _runtime_core
+CHILD_PAGE = 50
+_SHELL_TOOL_WORDS = ("bash", "shell")
+# A test runner is the command's own program: the first words of a command, optionally behind `cd <dir> &&` or an
+# environment assignment. A word such as "pytest" inside `echo pytest` or `grep unittest` is not a test run.
+_PREFIX = r"^(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:[A-Z_][A-Z0-9_]*=\S*\s+)*"
+_TEST_RUNNER = re.compile(
+    _PREFIX + r"(?:"
+    r"pytest|python3?\s+-m\s+(?:unittest|pytest)\b|"
+    r"npm\s+(?:test|run\s+test)\b|(?:npx\s+)?vitest\b|"
+    r"mise\s+run\s+test\b|"
+    r"go\s+test\b|cargo\s+test\b|make\s+test\b"
+    r")"
+)
+
+
+class Evidence:
+    """One verdict from the runtime. ``code`` is None when the root is confirmed but shows no finer work: the phase
+    decides. ``reason`` names the agent or the test run. ``session_id`` is the confirmed session the verdict came from."""
+
+    def __init__(self, code: str | None, reason: str | None, session_id: str):
+        self.code = code
+        self.reason = reason
+        self.session_id = session_id
+
+
+def is_test_run(command: str) -> bool:
+    """True when a shell command is, by its own program, a test run. Anything else is not claimed as one."""
+    return bool(_TEST_RUNNER.match((command or "").strip()))
+
+
+def _rows(data: list) -> list[dict]:
+    return [row for row in data if isinstance(row, dict)]
+
+
+def _children(url: str, password: str, root: str, budget: list, deadline: float | None) -> list[dict]:
+    """The direct children of ``root``, from the parentID list, one bounded page. A row that does not name ``root``
+    as its parent is refused, as the probe does."""
+    path = f"/api/session?parentID={quote(root, safe='')}&limit={CHILD_PAGE}"
+    rows = _rows(_runtime_list(url, password, path, budget, deadline))
+    children = []
+    for row in rows:
+        if not isinstance(row.get("id"), str) or not row["id"] or row.get("parentID") != root:
+            raise _ActivityUnknown("invalid child session")
+        children.append(row)
+    return children
+
+
+def _messages(url: str, password: str, session_id: str, budget: list, deadline: float | None) -> list[dict]:
+    path = f"/api/session/{quote(session_id, safe='')}/message?order=desc&limit={MESSAGE_PAGE}"
+    return _rows(_runtime_list(url, password, path, budget, deadline))
+
+
+def _running_shell_command(messages: list[dict]) -> str | None:
+    """The command of the newest running shell tool part, or None. Only a running part counts; a finished one is not
+    work in progress."""
+    for message in messages:
+        parts = message.get("content") if isinstance(message.get("content"), list) else []
+        for part in parts:
+            if not isinstance(part, dict) or part.get("type") != "tool":
+                continue
+            name = part.get("name") if isinstance(part.get("name"), str) else ""
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            if state.get("status") != "running":
+                continue
+            if not any(word in name.lower() for word in _SHELL_TOOL_WORDS):
+                continue
+            tool_input = state.get("input") if isinstance(state.get("input"), dict) else {}
+            command = tool_input.get("command")
+            return command if isinstance(command, str) else ""
+    return None
+
+
+def task_session(marker: dict, root: Path, *, deadline: float | None = None) -> Evidence | None:
+    """The runtime-confirmed session evidence of a pending marker, or None.
+
+    None means: no marker session, no live endpoint, the root is not confirmed active, or a read failed or ran out of
+    budget or time. The caller then keeps the checkpoint phase, with evidence 'state' or 'worker', never a guess.
+    """
+    import managed_runtime
+    session_id = marker.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        url, password = managed_runtime.live_endpoint(Path(root))
+    except Exception:
+        return None
+    budget = [ACTIVITY_REQUESTS]
+    try:
+        active = _runtime_get(url, password, "/api/session/active", budget, deadline)
+        if session_id not in active:
+            return None  # not confirmed active: never inferred from the marker alone
+        children = _children(url, password, session_id, budget, deadline)
+        # Only an active child is work in progress. A finished child session is not shown as running.
+        running = [child for child in children if child["id"] in active]
+        oracle = next((c["id"] for c in running if c.get("agent") == "oracle"), None)
+        if oracle is not None:
+            return Evidence("task_oracle_review", "an oracle review session is running", oracle)
+        agents = [c for c in running if isinstance(c.get("agent"), str) and c.get("agent")]
+        if agents:
+            return Evidence("task_delegated", f"a {agents[0]['agent']} subagent is running", agents[0]["id"])
+        messages = _messages(url, password, session_id, budget, deadline)
+    except _ActivityUnknown:
+        return None
+    command = _running_shell_command(messages)
+    if command is not None and is_test_run(command):
+        return Evidence("task_local_tests", "a running shell command is a test run", session_id)
+    # The confirmed root shows no finer work: the phase decides, and the session is confirmed active.
+    return Evidence(None, None, session_id)

@@ -154,6 +154,14 @@
   font-weight: 600;
 }
 .status[data-tone='active'] { background-color: var(--ac-active-bg); color: var(--ac-active); }
+.status[data-tone='waiting'], .status[data-tone='unknown'] {
+  padding: 0 0.5rem 0 0.375rem;
+  border: 1px solid var(--ac-muted);
+  border-radius: var(--mantine-radius-sm);
+  font-weight: 600;
+  color: var(--mantine-color-text);
+}
+.status[data-tone='unknown'] { border-style: dashed; white-space: normal; overflow-wrap: anywhere; }
 .status[data-tone='attention'] { background-color: var(--ac-attention-bg); color: var(--ac-attention); }
 .status[data-tone='danger'] { background-color: var(--ac-danger-bg); color: var(--ac-danger); }
 /* A filled dot is healthy, a hollow one idle, stopped or unknown. */
@@ -186,3 +194,12 @@
   cursor: pointer;
 }
 .longToggle[aria-expanded='true'] svg { transform: rotate(180deg); }
+
+/* Project activity (components/ProjectStatus.tsx): the wide column of a project row, aligned with the name at the top. */
+.activity { flex: 3 1 22rem; min-width: 0; }
+.row:has(.activity) { align-items: flex-start; padding-block: 0.625rem; }
+.wrap { overflow-wrap: anywhere; }
+/* Waits behind the current step: a dashed rule and plain text keep them apart from active work. */
+.background { border-inline-start: 2px dashed var(--ac-muted); padding-inline-start: 0.625rem; }
+.background ul { list-style: none; margin: 0; padding: 0; }
+.background li + li { margin-top: 0.375rem; }

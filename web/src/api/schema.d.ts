@@ -1080,6 +1080,70 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** ActivityBlockerOut */
+        ActivityBlockerOut: {
+            /** Code */
+            code: string;
+            /** Kind */
+            kind?: string | null;
+            /** Number */
+            number?: number | null;
+            /** Reason */
+            reason?: string | null;
+            /** Since */
+            since?: string | null;
+            /** Title */
+            title?: string | null;
+            /** Until */
+            until?: string | null;
+            /** Url */
+            url?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * ActivityOut
+         * @description What the project is doing and what holds it (issue #357). Times are ISO-8601 UTC; session_id is null until
+         *     session evidence is read.
+         */
+        ActivityOut: {
+            /**
+             * Blockers
+             * @default []
+             */
+            blockers?: components["schemas"]["ActivityBlockerOut"][];
+            /** Code */
+            code: string;
+            /**
+             * Evidence
+             * @enum {string}
+             */
+            evidence: "session" | "worker" | "state";
+            /** Reason */
+            reason?: string | null;
+            /** Session Id */
+            session_id?: string | null;
+            /** Since */
+            since?: string | null;
+            /** Until */
+            until?: string | null;
+            work?: components["schemas"]["ActivityWorkOut"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ActivityWorkOut */
+        ActivityWorkOut: {
+            /** Kind */
+            kind?: string | null;
+            /** Number */
+            number?: number | null;
+            /** Title */
+            title?: string | null;
+            /** Url */
+            url?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** ApplyLaunchOut */
         ApplyLaunchOut: {
             /** Started */
@@ -1711,6 +1775,7 @@ export interface components {
         };
         /** ProjectOut */
         ProjectOut: {
+            activity?: components["schemas"]["ActivityOut"] | null;
             /** Enabled */
             enabled: boolean;
             /** Name */

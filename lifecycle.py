@@ -33,7 +33,7 @@ from lifecycle_base import (
     LIFECYCLE_LOCK, LifecycleError, ONBOARDING_LOCK, RECOVER_HINT, _lifecycle_lock_held, confirm, locked, operation,
     refuse_agent, refuse_while_transition_pending,
 )
-from lifecycle_liveness import STATUS_PROBE_SECONDS, guard_liveness
+from lifecycle_liveness import STATUS_PROBE_SECONDS, guard_liveness, task_session  # noqa: F401 (management re-exports)
 from lifecycle_database import open_current_store, write_role
 from lifecycle_program import installed_program, installed_version
 from lifecycle_projects import (

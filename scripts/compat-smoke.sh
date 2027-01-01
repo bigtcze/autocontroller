@@ -55,12 +55,12 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 sys.path.insert(0, str(ROOT))  # onboarding.py imports its sibling modules by name
-for name in ('bootstrap_policy', 'release_policy', 'github_api', 'lifecycle_base', 'lifecycle_liveness',
+for name in ('bootstrap_policy', 'release_policy', 'github_api', 'project_activity', 'lifecycle_base', 'lifecycle_liveness',
              'lifecycle_database', 'lifecycle_program', 'lifecycle_projects', 'lifecycle_release', 'lifecycle_service',
              'lifecycle_snapshot', 'lifecycle_legacy', 'lifecycle_project_recovery', 'lifecycle_engram', 'lifecycle_units',
              'lifecycle_diagnostics', 'lifecycle_removal', 'lifecycle_transition', 'lifecycle', 'release_artifacts', 'memory',
              'controller_base', 'controller_github', 'controller_protocol', 'controller_config', 'controller_quota',
-             'controller_activation', 'controller_state', 'controller_checkout', 'controller_stall',
+             'controller_activation', 'controller_activity', 'controller_state', 'controller_checkout', 'controller_stall',
              'controller_recovery', 'controller_recovery_request', 'controller_execution',
              'controller_gates', 'controller_tasks', 'controller_progress', 'controller_standard', 'controller_selection',
              'controller_release_decision', 'controller_release_facts', 'controller_release_workflow',

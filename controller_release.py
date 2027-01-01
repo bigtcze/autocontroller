@@ -74,6 +74,7 @@ class ReleaseCoordinator:
         ci = controller_github.main_ci_state(self.state.repo, main, self.state.required_workflow)
         if ci != "passed":
             self.state.notice("release-main-ci", f"{self.state.required_workflow} on main {main[:12]} is {ci}; release waits for it to pass", warning=False)
+            self.state.activity.note("release_main_ci", detail=f"{self.state.required_workflow} on main is {ci}")
             return
         facts = self.facts.release_facts(baseline, baseline_sha, main, idle=True)
         if facts is None:
@@ -86,6 +87,7 @@ class ReleaseCoordinator:
         error = releases.gate_decision(outcome, facts)
         if error:
             self.state.notice("release-gate", f"release decision {outcome} rejected by policy gate: {error}")
+            self.state.activity.note("release_policy_rejected", detail=f"{outcome}: {error}")
             return
         if outcome == "NO_RELEASE":
             return
@@ -106,6 +108,7 @@ class ReleaseCoordinator:
         error = releases.gate_decision(outcome, facts)
         if error:
             self.state.notice("release-gate", f"release decision {outcome} rejected by policy gate: {error}")
+            self.state.activity.note("release_policy_rejected", detail=f"{outcome}: {error}")
             return
         if outcome == "NO_RELEASE":
             return

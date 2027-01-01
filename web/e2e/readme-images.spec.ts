@@ -34,14 +34,39 @@ const engram: Schemas['EngramOut'] = {
 
 const unit = (state: string): Schemas['UnitSummaryOut'] => ({ state, sub: state === 'active' ? 'running' : 'dead', restarts: 0 });
 
+type Activity = NonNullable<Schemas['ProjectOut']['activity']>;
+type Blocker = NonNullable<Activity['blockers']>[number];
+
+const minutesAgo = (minutes: number) => new Date(FIXED_NOW.getTime() - minutes * 60_000).toISOString();
+const activity = (code: string, extra: Partial<Activity> = {}): Activity => ({ code, evidence: 'worker', ...extra });
+const issue = (repo: string, number: number) => ({ kind: 'issue', number, url: `https://github.com/example-owner/${repo}/issues/${number}` });
+
+const renovate = {
+  kind: 'renovate', number: 58, title: 'Update dependency vite to v8.4.6',
+  url: 'https://github.com/example-owner/web-client/pull/58',
+};
+const question: Blocker = {
+  code: 'awaiting_input', ...issue('billing-api', 291), reason: 'Which payment region should the export use?',
+  since: minutesAgo(600),
+};
+
 // Representative project states the backend really emits (lifecycle_projects.project_state). `name` is the short
 // config name; `repo` is the owner/repo. Every project has a repo: the controller reads entry["repo"] for each one,
 // including disabled projects (storage_import.py requires a string repo).
 const projects: Schemas['ProjectOut'][] = [
-  { name: 'billing-api', repo: 'example-owner/billing-api', state: 'RUNNING', enabled: true },
-  { name: 'web-client', repo: 'example-owner/web-client', state: 'VERIFYING', enabled: true },
-  { name: 'mobile-app', repo: 'example-owner/mobile-app', state: 'RECOVERING', enabled: true },
-  { name: 'docs-site', repo: 'example-owner/docs-site', state: 'DUE', enabled: true },
+  {
+    name: 'billing-api', repo: 'example-owner/billing-api', state: 'RUNNING', enabled: true,
+    activity: activity('task_implementation', { work: issue('billing-api', 286), since: minutesAgo(38), blockers: [question] }),
+  },
+  {
+    name: 'web-client', repo: 'example-owner/web-client', state: 'VERIFYING', enabled: true,
+    activity: activity('renovate_pr_checks', { work: renovate, since: minutesAgo(6) }),
+  },
+  {
+    name: 'mobile-app', repo: 'example-owner/mobile-app', state: 'RECOVERING', enabled: true,
+    activity: activity('task_repair', { work: issue('mobile-app', 40), since: minutesAgo(12) }),
+  },
+  { name: 'docs-site', repo: 'example-owner/docs-site', state: 'IDLE', enabled: true, activity: activity('idle') },
   { name: 'legacy-importer', repo: 'example-owner/legacy-importer', state: 'DISABLED', enabled: false },
 ];
 // WAITING is not in this fixture, although the controller writes it: the Overview images are compared pixel for pixel

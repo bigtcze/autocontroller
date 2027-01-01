@@ -796,7 +796,8 @@ def _unit_summary(values: dict | None) -> dict:
     return {'state': values['ActiveState'], 'sub': values['SubState'], 'restarts': values['NRestarts']}
 
 
-def projects(install_root: Path, now: float | None = None, deadline: float | None = None) -> list[dict]:
+def projects(install_root: Path, now: float | None = None, deadline: float | None = None,
+             sessions: bool = False) -> list[dict]:
     """Configured projects with the derived lifecycle state (lifecycle.project_state).
 
     An unreadable database, or a schema older than the reader gate (#301: pending migration), lists each project as
@@ -804,6 +805,8 @@ def projects(install_root: Path, now: float | None = None, deadline: float | Non
 
     `deadline` is one monotonic instant for every project's activity probe in this read (see lifecycle.status_state).
     Without one, this call gets its own single budget, still shared by all its projects.
+    `sessions` (issue #357, step 4) enables the runtime session evidence of each pending marker. Only GET projects asks
+    for it: status() and the troubleshooting document keep it off, so they make no runtime activity read.
     """
     import lifecycle
     import storage
@@ -817,6 +820,7 @@ def projects(install_root: Path, now: float | None = None, deadline: float | Non
     store, _problem = lifecycle._open_status_store(install_root / 'state' / storage.DB_NAME)
     scrub = _failure_scrub(install_root)
     quota_blocked = lifecycle._quota_blocked(store) if store is not None else False
+    drain = _drain_requested(install_root)
     out = []
     try:
         for entry in entries:
@@ -833,9 +837,12 @@ def projects(install_root: Path, now: float | None = None, deadline: float | Non
                                                quota_blocked=quota_blocked, now=now, scrub=scrub, deadline=deadline)
             task = _store_read(store, 'load_checkpoint', name) if store is not None and not disabled else None
             release = _store_read(store, 'load_release', name) if store is not None else None
+            activity = _project_activity_view(store, install_root, name, task, now, drain, scrub,
+                                              deadline if sessions else None) if store is not None and not disabled else None
             out.append({'name': name, 'repo': _text(entry.get('repo')), 'enabled': not disabled, 'state': state,
                         'task': _task_view(task) if task else None,
-                        'release': _release_summary(release) if release else None})
+                        'release': _release_summary(release) if release else None,
+                        'activity': activity})
     finally:
         if store is not None:
             store.close()
@@ -2532,8 +2539,9 @@ def _normalize_session(doc: dict, project: str, secrets=()) -> dict:
     model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
     title, title_cut = _cap(doc.get('title'), secrets, 500)
     # The controller's guarded title: "<project> <kind> #<n> [guard:<a>-<b>]". Parsed only from a configured project.
+    # Only an Issue title carries a ticket (issue #357): a Renovate PR number or a selection is never shown as one.
     ticket = None
-    match = re.search(r'#(\d+)\s+\[guard:\d+-\d+\]$', title or '')
+    match = re.search(r'^\S+ issue #(\d+)\s+\[guard:\d+-\d+\]$', title or '')
     if match:
         ticket = int(match.group(1))
     cost = doc.get('cost')
@@ -5321,8 +5329,55 @@ def project_backlog(install_root: Path, name: str) -> dict:
 
 
 def _task_view(task: dict) -> dict:
-    return {'kind': task.get('kind'), 'number': task.get('number'), 'phase': task.get('phase'),
+    # A selection has no Issue yet: its checkpoint number (0 or null) is never shown (issue #357: never Issue #0).
+    number = None if task.get('kind') == 'selection' else task.get('number')
+    return {'kind': task.get('kind'), 'number': number, 'phase': task.get('phase'),
             'url': _text(task.get('url')), 'pr_number': task.get('pr_number')}
+
+
+def _drain_requested(install_root: Path) -> bool:
+    """A live drain request (controller_activation.drain_requested). Read-only; a failure reads as no drain."""
+    import controller_activation
+    import controller_base
+    try:
+        return bool(controller_activation.drain_requested(install_root / 'state'))
+    except (OSError, ValueError, controller_base.ControllerError):
+        return False
+
+
+def _project_activity_view(store, install_root: Path, name: str, task: dict | None, now: float,
+                           drain: bool, scrub=str, deadline: float | None = None) -> dict:
+    """GET projects `activity` (issue #357, steps 2 and 4): one view from the worker's live record and the controller.db
+    facts this read already opens. The runtime session evidence is read only when `deadline` is given (GET projects
+    passes the shared status deadline; status() never does) and only for a pending marker of an owned task."""
+    import project_activity
+    import lifecycle
+    marker = _store_read(store, 'load_marker', name)
+    session = None
+    if deadline is not None and marker is not None and task:
+        session = lifecycle.task_session(marker, install_root, deadline=deadline)
+    views = {'record': project_activity.live_record(install_root / 'state', name, now=now),
+             'checkpoint': task, 'drain': drain, 'scrub': scrub,
+             'release': _store_read(store, 'load_release', name),
+             'retries': _store_read(store, 'load_retries', name) or {},
+             'backoff': _store_read(store, 'load_backoff', name) or {},
+             'blockers': _store_read(store, 'load_blockers', name) or {},
+             'cooldowns': _github_cooldowns(store),
+             'quota_blocked': lifecycle._quota_blocked(store),
+             'marker': marker is not None,
+             'session': session}
+    try:
+        return project_activity.project_activity(views, now=now)
+    except (KeyError, TypeError, ValueError):
+        return {'code': 'unknown', 'evidence': 'state', 'work': None, 'since': None, 'until': None,
+                'reason': None, 'session_id': None, 'blockers': []}
+
+
+def _github_cooldowns(store) -> dict:
+    """The shared GitHub cooldowns from controller.db's budget record. Empty when unreadable."""
+    doc = _store_read(store, 'load_budget') or {}
+    cooldowns = doc.get('cooldowns') if isinstance(doc, dict) else None
+    return cooldowns if isinstance(cooldowns, dict) else {}
 
 
 def _current_task(install_root: Path, name: str) -> dict:

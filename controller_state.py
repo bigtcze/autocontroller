@@ -17,6 +17,7 @@ import controller_github
 import controller_config
 import controller_quota
 import controller_activation
+import controller_activity
 
 
 class WorkerState:
@@ -47,6 +48,8 @@ class WorkerState:
         self.update_repository=str(global_cfg.get("update_repository","bigtcze/autocontroller"))
         self.bootstrap_issue=int(cfg.get("bootstrap_issue",0))
         self.standard_version=str(cfg.get("standard_version",bootstrap.VERSION))
+        # Issue #357: the per-pass activity record. Release and task components note their waits through it.
+        self.activity=controller_activity.Activity(self)
 
     def close(self):
         """Close this worker's controller.db handles: its Store and its quota coordinator's Store."""
