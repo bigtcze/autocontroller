@@ -118,7 +118,7 @@ the controller never calls `item-add`.
 
 ## 5. Defects found and fixed by this work
 
-Each fix has a regression test that fails on the unfixed code.
+Each fix has a behavioral regression test for the reported defect.
 
 | Defect | Fix | Regression test |
 | --- | --- | --- |

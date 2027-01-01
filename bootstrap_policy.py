@@ -8,7 +8,7 @@ from typing import Any
 
 # Version of the packaged standards/GOLDEN_STANDARD.md, independent of the application version. Raise it only when the
 # standard's requirements change, together with the title and marker rule in that file.
-VERSION = '2'
+VERSION = '3'
 MARKER = '.agents/STANDARD_VERSION'
 ROOT = Path(__file__).resolve().parent
 REQUIRED = ('AGENTS.md', '.agents/CHARTER.md', '.agents/PRODUCT_SCOPE.md',
