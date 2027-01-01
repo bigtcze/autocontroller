@@ -1,8 +1,9 @@
 // Controller-owned OpenCode server plugin (issue #314, issue #359). Dependency-free: it runs in the pinned OpenCode server
 // as a local directory plugin, loaded only through the managed inline config (managed_runtime.managed_env).
 //
-// 1. (#314) OpenCode treats the `timeout` of a `shell` call with `background: true` as a hard kill deadline for the job.
-//    This removes that deadline for background calls only. Foreground calls are not changed.
+// 1. (#314) OpenCode treats the `timeout` of a `shell` call with `background: true` as a hard kill deadline for the job, so a
+//    model-chosen timeout kills a legitimate long-running command. The controller already bounds background jobs (the cycle
+//    deadline, cancellation and the stall guard), so this removes the per-call deadline for background calls only.
 //
 // 2. (#359) The evaluate hook (permission.evaluate) receives the canonical action and the server in `resources` for every
 //    spelling of a call, so a dotted Code Mode name is judged like its canonical call. An operator server is refused when
@@ -21,6 +22,9 @@ const RESOURCE_READ = "opencode_read_mcp_resource";
 const RESOURCE_LIST = "opencode_list_mcp_resources";
 const SERVER_ACTIONS = new Set([RESOURCE_READ, RESOURCE_LIST, "opencode_list_mcp_events", "opencode_watch_mcp_event"]);
 
+// Host permission actions that are not MCP tools, so a server named like their prefix never claims them.
+const HOST_ACTIONS = new Set(["external_directory", "machine_forward", "artifact_publish"]);
+
 // The server a tool key belongs to: the longest name whose `<sanitised>_` prefix the key starts with. The managed names
 // take part, so an operator server `ast` never claims `ast_grep_*`.
 function ownerOf(action, names) {
@@ -31,19 +35,17 @@ function ownerOf(action, names) {
   return best;
 }
 
-// The operator servers a permission request reaches. A skill id is `<server>:<name>` for an MCP skill
-// (plugin/mcp-skill.ts) and has no server prefix for a local one.
+// The operator servers a permission request reaches. A resource is `<server>:<uri>`; an MCP skill id is `<server>:<name>`
+// with `/` and `\\` of the server percent-encoded (plugin/mcp-skill.ts `label`). A local skill matches no server.
 function reachedServers(event, operators) {
   const { action, resources } = event;
-  let reached;
-  if (action === RESOURCE_READ) reached = resources.map((resource) => resource.split(":")[0]);
-  else if (action === "skill") reached = resources.filter((id) => id.includes(":")).map((id) => id.split(":")[0]);
-  else if (SERVER_ACTIONS.has(action)) reached = resources;
-  else {
-    const owner = ownerOf(action, [...operators, ...MANAGED]);
-    reached = owner === undefined ? [] : [owner];
-  }
-  return reached.filter((name) => operators.includes(name));
+  const prefixed = (label) => operators.filter((name) => resources.some((resource) => resource.startsWith(label(name) + ":")));
+  if (action === RESOURCE_READ) return prefixed((name) => name);
+  if (action === "skill") return prefixed((name) => name.replace(/[/\\]/g, encodeURIComponent));
+  if (SERVER_ACTIONS.has(action)) return operators.filter((name) => resources.includes(name));
+  if (HOST_ACTIONS.has(action)) return [];
+  const owner = ownerOf(action, [...operators, ...MANAGED]);
+  return operators.includes(owner) ? [owner] : [];
 }
 
 const RESTART = 'To grant it, run "autocontroller apply" (or "autocontroller start" if the runtime is not running).';

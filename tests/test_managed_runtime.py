@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -549,6 +550,16 @@ class ManagedEnvTests(unittest.TestCase):
         (config / 'opencode.json').write_text(json.dumps(doc), encoding='utf-8')
         env = mr.managed_env({'PATH': '/usr/bin'}, self.root)
         self.assertEqual(json.loads(env['AUTOCONTROLLER_STARTUP_MCP']), ['exa', 'legacy_one', 'off'])
+        # The server loads opencode.jsonc too, so its servers are startup servers, not later additions.
+        (config / 'opencode.jsonc').write_text('// more\n{"mcp": {"servers": {"corp": {"type": "local", "command": ["x"]}}}}',
+                                               encoding='utf-8')
+        env = mr.managed_env({'PATH': '/usr/bin'}, self.root)
+        self.assertEqual(json.loads(env['AUTOCONTROLLER_STARTUP_MCP']), ['corp', 'exa', 'legacy_one', 'off'])
+        (config / 'opencode.jsonc').unlink()
+        # The plugin keeps its own copy of the controller's server names.
+        plugin = (ROOT / 'opencode-plugin' / 'background-shell' / 'index.js').read_text(encoding='utf-8')
+        copy = re.search(r'const MANAGED = new Set\((\[[^\]]*\])\)', plugin).group(1)
+        self.assertEqual(set(json.loads(copy)), set(mr.MANAGED_MCP_NAMES))
         # An unreadable managed config is refused before the list is read: managed_env raises, so no env is written.
         (config / 'opencode.json').write_text('{not json', encoding='utf-8')
         with self.assertRaises(mr.ManagedRuntimeError):
@@ -1807,4 +1818,3 @@ class UnitFileTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-

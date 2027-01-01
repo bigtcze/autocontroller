@@ -44,14 +44,17 @@ Therefore:
   A server changed under a name configured at start keeps its grant (measured). A name configured at start, then removed and
   re-added, was not measured.
   Limits. The orchestrator's `!context7` default holds only while the managed config has no global `permissions` allow: such an
-  allow is appended after the role rules and wins by last match, so it grants every denied server. The production config writes
-  none. MCP skills (`<server>:<name>`, action `skill`) are gated by the server prefix of their id; this was not measured. The
-  plugin does not gate MCP server instructions or prompts. The plugin follows the OpenCode version pinned in
-  `runtime.lock.json`; a change to the host's evaluate hook needs the plugin updated with it. If the plugin's setup fails,
-  OpenCode drops its hooks and nothing is refused; the real-runtime tests fail if setup breaks.
-  The management API refuses a new server named `opencode`, `automation` or `generate`, because its tool keys would share a
-  prefix with a built-in tool. An existing server with such a name is kept, and an agent not granted it may be refused the
-  built-in tools with that prefix.
+  allow is appended after the role rules and wins by last match, so it grants the orchestrator's session every server its role
+  denies (the explorer and fixer child sessions stayed refused in the measured grid). The production config writes none. MCP
+  skills are gated by the server prefix of their id (not measured), but the host's `skill` tool looks up a `<server>:<uri>`
+  before it asks for permission, so an agent not granted a server can make the runtime send it that URI (from source). The
+  plugin does not gate MCP server instructions or prompts. A tool key is attributed to the longest server name that prefixes
+  it, so overlapping names (`github` and `github_enterprise`) can be attributed to the wrong one. The plugin follows the
+  OpenCode version pinned in `runtime.lock.json`; a change to the host's evaluate hook needs the plugin updated with it. If the
+  plugin's setup fails, OpenCode drops its hooks and nothing is refused; the real-runtime tests fail if setup breaks.
+  The management API refuses a new server named `artifact`, `automation`, `external`, `generate`, `machine` or `opencode`,
+  because its tool keys would share a prefix with a built-in tool or action. An existing server with such a name is kept, and
+  an agent not granted it may be refused the built-in tools with that prefix.
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
 

@@ -405,7 +405,7 @@ export const en = {
     temperature: 'Temperature',
     skills: 'Skills',
     mcps: 'MCP servers',
-    mcpsHint: 'Comma-separated server names, or !name to remove one. Leave empty to inherit OMO\'s default for the role. The ast_grep structural search is always available to every role; write ast_grep alone for no server beyond it. A name the runtime does not have is ignored. A server added while the runtime is running reaches a role only after a restart: run autocontroller apply on the command line.',
+    mcpsHint: 'Comma-separated server names, or !name to remove one (a global permissions allow in the managed config overrides this for the orchestrator). Leave empty to inherit OMO\'s default for the role. The ast_grep structural search is always available to every role; write ast_grep alone for no server beyond it. A name the runtime does not have is ignored. A server added while the runtime is running reaches a role only after a restart: run autocontroller apply on the command line.',
     noModel: 'No model',
     none: 'none',
     omoDefault: 'OMO default',

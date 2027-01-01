@@ -3705,9 +3705,13 @@ class McpServerTests(unittest.TestCase):
         # refused on a NEW add only. An existing server with such a name is not refused (an install keeps starting).
         self.write_config({})
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
-            for name in ('opencode', 'automation', 'generate'):
-                with self.subTest(name=name), self.assertRaisesRegex(mgmt.McpError, 'built-in tool'):
-                    mgmt.mcp_put(self.root, name, {'type': 'local', 'command': ['x']})
+            for name in ('artifact', 'automation', 'external', 'generate', 'machine', 'opencode'):
+                entry = {'type': 'local', 'command': ['x']}
+                with self.subTest(name=name, path='server'), self.assertRaisesRegex(mgmt.McpError, 'built-in tool'):
+                    mgmt.mcp_put(self.root, name, entry)
+                revision = mgmt.mcp_config_read(self.root)['revision']
+                with self.subTest(name=name, path='advanced JSON'), self.assertRaisesRegex(mgmt.McpError, 'built-in tool'):
+                    mgmt.mcp_config_write(self.root, revision, {'servers': {name: entry}})
         self.write_config({'mcp': {'servers': {'automation': {'type': 'local', 'command': ['x']}}}})
         with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
             mgmt.mcp_put(self.root, 'automation', {'type': 'local', 'command': ['y']})

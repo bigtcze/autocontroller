@@ -897,7 +897,7 @@ def managed_env(base_env, root: Path = ROOT, *, write_tool_env: bool = False, ro
         'OPENCODE_CONFIG_CONTENT': json.dumps(inline, sort_keys=True),
         # (issue #359) The operator MCP servers configured when this process starts, disabled ones included. The
         # background-shell plugin refuses a tool of a server configured later, so a server added while running reaches
-        # no agent until the next start. A managed config that cannot be read gives the plugin no list: it fails closed.
+        # no agent until the next start.
         STARTUP_MCP_ENV: _startup_mcp_env(root),
     })
     return env
@@ -907,14 +907,21 @@ STARTUP_MCP_ENV = 'AUTOCONTROLLER_STARTUP_MCP'
 
 
 def _startup_mcp_env(root: Path) -> str:
-    """JSON list of the managed `mcp.servers` names at start. managed_env ran _check_config first, so an unreadable managed
-    config raised there and never reaches this read."""
-    _raw, doc = read_managed_config(Path(root))
-    mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
-    servers = mcp.get('servers') if isinstance(mcp.get('servers'), dict) else {}
-    # Legacy flat `mcp.<name>` entries are operator servers too (management._mcp_legacy_names), so they count.
-    legacy = [k for k in mcp if k not in ('servers', 'timeout') and k not in MANAGED_MCP_NAMES]
-    return json.dumps(sorted({str(name) for name in [*servers, *legacy]}))
+    """JSON list of the operator MCP server names at start, from both config files the server loads. managed_env ran
+    _check_config first, so an unreadable managed config raised there and never reaches this read."""
+    names = set()
+    for name in ('opencode.json', 'opencode.jsonc'):
+        path = runtime_base(Path(root)) / 'config' / name
+        if not path.is_file():
+            continue
+        mcp = json.loads(_strip_jsonc(path.read_text(encoding='utf-8'))).get('mcp')
+        if not isinstance(mcp, dict):
+            continue
+        if isinstance(mcp.get('servers'), dict):
+            names.update(mcp['servers'])
+        # Legacy flat `mcp.<name>` entries are operator servers too (management._mcp_legacy_names), so they count.
+        names.update(k for k in mcp if k not in ('servers', 'timeout') and k not in MANAGED_MCP_NAMES)
+    return json.dumps(sorted(names))
 
 
 def _agent_roles():
