@@ -90,11 +90,11 @@ def release_decision_ref(state_home: Path, config: dict) -> str | None:
 def _release_model_identity(state_home: Path, config: dict) -> tuple[str,str,str] | None:
     """The effective release model as the quota identity (provider, model, variant), or None to stay blocked.
 
-    The variant is the default: a release call never names one (release_decision_model forbids variants).
+    The ref is parsed by _exact_ref, as OpenCode splits `run --model`: a managed default `provider/model#variant` runs
+    that variant, so its identity carries the variant. Without `#` the variant is the default. release_decision_model
+    forbids a variant, and an orchestrator row's variant is not passed by the call, so both stay default.
     """
-    ref = release_decision_ref(state_home, config)
-    parts = _split_model_ref(ref)
-    return (parts[0], parts[1], ai_quota.DEFAULT_VARIANT) if parts else None
+    return _exact_ref(release_decision_ref(state_home, config))
 
 
 def _release_model_resolver(state_home: Path, config: dict):

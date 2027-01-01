@@ -2950,6 +2950,38 @@ class DecisionQuotaEvidence(DecisionCallIsToolless):
         provider, model, variant, _terminal = got
         self.assertEqual((provider, model, variant), ('acme', 'model-x', 'high'))
 
+    def test_session_fallback_attributes_only_the_pins_exact_triple(self):
+        # No assistant row, so the session model is the only identity. The pin is parsed as OpenCode splits --model.
+        scratch = self.tmp / 'scratch'
+        scratch.mkdir()
+        idle = [{'id': 'msg_idle', 'type': 'idle', 'outcome': 'failed', 'error': {'type': 'provider.rate-limit'}}]
+        def fallback(pin, session_model):
+            def api(directory, path):
+                if path.endswith('/message'):
+                    return {'data': idle}
+                return {'data': {'id': 'ses_1', 'location': {'directory': str(scratch)}, 'model': session_model}}
+            with mock.patch.object(controller_release_decision.ReleaseDecision, '_decision_api', side_effect=api):
+                return self.worker.decision._decision_native_quota(scratch, 'ses_1', 'provider.rate-limit', pin)
+        model = {'providerID': 'acme', 'id': 'model-x'}
+        high = {'providerID': 'acme', 'id': 'model-x', 'variant': 'high'}
+        malformed = controller_release_decision._MALFORMED_RELEASE_VARIANT
+        cases = (
+            ('acme/model-x#high', high, ('acme', 'model-x', 'high')),
+            ('acme/vendor/model-x#high', {**high, 'id': 'vendor/model-x'}, ('acme', 'vendor/model-x', 'high')),
+            ('acme/model-x', model, ('acme', 'model-x', 'default')),
+            ('acme/model-x#high', model, None),
+            ('acme/model-x#low', high, malformed),
+            ('acme/model-x', high, malformed),
+            (None, high, malformed),
+        )
+        for pin, session_model, want in cases:
+            with self.subTest(pin=pin, session=session_model):
+                got = fallback(pin, session_model)
+                if want is None or want is malformed:
+                    self.assertIs(got, want)
+                else:
+                    self.assertEqual(got[:3], want)
+
     def test_session_directory_mismatch_is_unresolved_with_no_model(self):
         # Native session location differs from the scratch directory: verification returns None.
         # A well-formed archived turn, so only the directory check can reject it.
@@ -3126,6 +3158,13 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         self.managed_mock.return_value = (None, {'model': 'example-provider/vendor/managed-slash'})
         self.assertEqual(self._resolve({}), ('example-provider', 'vendor/managed-slash', 'default'))
 
+    def test_managed_default_with_a_variant_resolves_to_the_exact_triple_the_call_runs(self):
+        # `run --model provider/model#high` runs variant high of `model` (OpenCode splits it). The identity is that
+        # triple, not the model `model#high` with the default variant. A slash in the model id still splits once.
+        cdb.clear_roles(self.db)
+        self.managed_mock.return_value = (None, {'model': 'example-provider/vendor/managed-pick#high'})
+        self.assertEqual(self._resolve({}), ('example-provider', 'vendor/managed-pick', 'high'))
+
     def test_unset_model_with_no_orchestrator_row_resolves_to_the_managed_default(self):
         cdb.clear_roles(self.db)
         self.managed_mock.return_value = (None, {'model': 'example-provider/managed-default'})
@@ -3175,13 +3214,11 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         cdb.assign_roles(self.db, model='example-provider/late-pick', roles=['orchestrator'])
         self.assertEqual(resolver(), ('example-provider', 'late-pick', 'default'))
 
-    def test_the_unset_model_block_clears_only_after_that_models_probe(self):
-        # End to end on the real coordinator: an unresolved release block with no configured model resolves to the
-        # orchestrator model, then needs that model's own probe to succeed before admission opens.
+    def _assert_unresolved_release_block_clears_through_its_probe(self, expected):
+        # End to end on the real coordinator: an unresolved release block resolves to the model the release call runs,
+        # then needs that exact triple's own probe to succeed before admission opens.
         import threading
         from ai_quota import QuotaCoordinator
-        cdb.clear_roles(self.db)
-        cdb.assign_roles(self.db, model='example-provider/orchestrator-pick', roles=['orchestrator'])
         now = [1000.0]
         coord = QuotaCoordinator(self.db, threading.Lock(), clock=lambda: now[0],
                                  session_id_factory=iter(f'ses_{i}' for i in range(1, 99)).__next__,
@@ -3191,13 +3228,26 @@ class ReleaseQuotaResolverModel(unittest.TestCase):
         coord.report_unresolved('release-decision:app', 'ses_1', ['ses_1'])
         adapter = _ProbeAdapter()
         self.assertEqual(coord.tick(adapter), 'submitted')
-        self.assertEqual({sub[0] for sub in adapter.submissions}, {self.MODEL})
+        self.assertEqual({sub[0] for sub in adapter.submissions}, {expected})
         self.assertTrue(coord.blocked(), 'the resolved model is only a pending probe: admission stays closed')
         sub = adapter.submissions[-1]
-        adapter.finish(sub, 'succeeded', response_provider=self.MODEL[0], response_model=self.MODEL[1],
-                       response_variant=self.MODEL[2], response_turn_id=sub[2])
+        adapter.finish(sub, 'succeeded', response_provider=expected[0], response_model=expected[1],
+                       response_variant=expected[2], response_turn_id=sub[2])
         self.assertEqual(coord.tick(adapter), 'cleared')
         self.assertFalse(coord.blocked())
+
+    def test_the_unset_model_block_clears_only_after_that_models_probe(self):
+        cdb.clear_roles(self.db)
+        cdb.assign_roles(self.db, model='example-provider/orchestrator-pick', roles=['orchestrator'])
+        self._assert_unresolved_release_block_clears_through_its_probe(self.MODEL)
+
+    def test_a_hash_variant_managed_default_block_clears_only_through_the_exact_triple_probe(self):
+        # The managed default `example-provider/orchestrator-pick#high` runs variant high of that model: the probe is
+        # sent, and must succeed, on exactly ('example-provider', 'orchestrator-pick', 'high').
+        cdb.clear_roles(self.db)
+        self.managed_mock.return_value = (None, {'model': 'example-provider/orchestrator-pick#high'})
+        self._assert_unresolved_release_block_clears_through_its_probe(
+            ('example-provider', 'orchestrator-pick', 'high'))
 
     def test_the_paid_resolver_never_resolves_a_release_block(self):
         # The release resolver is separate from the paid one: a configured paid model is not used for release.
