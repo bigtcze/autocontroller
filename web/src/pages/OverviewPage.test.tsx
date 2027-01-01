@@ -141,7 +141,93 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     const attention = await screen.findByRole('region', { name: 'Needs attention' });
     expect(within(attention).getByRole('link', { name: 'mobile-app' })).toBeTruthy();
     const current = screen.getByRole('region', { name: 'Current work' });
-    expect(within(current).getByText('No project is working normally right now. The items above need attention.')).toBeTruthy();
+    expect(within(current).getByText('No other project is working right now. The items above need attention.')).toBeTruthy();
+  });
+
+  it('shows a recovery state beside its repair, with the detail and next retry (#294 review)', async () => {
+    const later = new Date(Date.now() + 60 * MINUTE).toISOString();
+    const recovering = [
+      project('mobile-app', `RECOVERING until ${later} (GitHub search failed)`, activity('task_repair', {
+        work: { kind: 'issue', number: 41 }, since: ago(12),
+      })),
+      project('ledger', `RECOVERY_FAILED until ${later} (worker backoff)`, activity('task_repair', {
+        work: { kind: 'issue', number: 42 }, since: ago(5),
+      })),
+    ];
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(recovering)),
+      'GET /api/v1/projects': () => json({ projects: recovering }),
+    });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getByText('Recovering')).toBeTruthy();
+    expect(within(attention).getAllByText('Repairing')).toHaveLength(2);
+    expect(within(attention).getByText(/GitHub search failed/)).toBeTruthy();
+    expect(within(attention).getByText('Recovery failed')).toBeTruthy();
+    expect(within(attention).getByText(/worker backoff/)).toBeTruthy();
+  });
+
+  it('keeps a disabled project\'s state when it also reports an activity (#294 review)', async () => {
+    const list = [project('legacy-importer', 'DISABLED', activity('idle'), { enabled: false })];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const others = await screen.findByRole('region', { name: 'Other projects' });
+    expect(within(others).getByText('Disabled')).toBeTruthy();
+    expect(within(others).getByText('Idle')).toBeTruthy();
+  });
+
+  it('keeps a real wait or an unrecognised activity under other projects when an attention wait is shown (#294 review)', async () => {
+    const rateLimit = { code: 'github_rate_limit', reason: 'search: rate limit', until: null, kind: null, number: null,
+      title: null, url: null, since: null };
+    const list = [
+      project('ops', 'RUNNING', activity('backlog_unchanged', { blockers: [rateLimit] })),
+      project('ledger', 'RUNNING', activity('mystery_step', { blockers: [rateLimit] })),
+      project('docs', 'IDLE', activity('idle', { blockers: [rateLimit] })),
+    ];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const others = await screen.findByRole('region', { name: 'Other projects' });
+    expect(within(others).getByRole('link', { name: 'ops' })).toBeTruthy();
+    expect(within(others).getByText('Watching the backlog')).toBeTruthy();
+    expect(within(others).getByRole('link', { name: 'ledger' })).toBeTruthy();
+    expect(within(others).getByText('Unrecognised activity: mystery_step')).toBeTruthy();
+    // An idle primary that the state adds nothing to is left out: its attention wait is the project's row.
+    expect(within(others).queryByRole('link', { name: 'docs' })).toBeNull();
+    const attention = screen.getByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getAllByText('GitHub rate limit reached')).toHaveLength(3);
+  });
+
+  it('says no project is working when the only attention item is a release approval and the rest is idle (#294 review)', async () => {
+    const list = [
+      project('tendo', 'WAITING', activity('release_approval', {
+        reason: 'Release v1.3.0 waits for the owner', since: ago(90),
+        work: { kind: 'issue', number: 40, title: null, url: `${GITHUB}/issues/40` },
+        blockers: [{ code: 'release_approval', kind: 'issue', number: 40, title: null, url: `${GITHUB}/issues/40`,
+          reason: 'Release v1.3.0 waits for the owner', since: ago(90) }],
+      })),
+      project('docs-site', 'IDLE', activity('idle')),
+    ];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getByRole('link', { name: 'tendo' })).toBeTruthy();
+    const current = screen.getByRole('region', { name: 'Current work' });
+    expect(within(current).getByText('No project is working right now.')).toBeTruthy();
+    expect(screen.queryByText(/No other project/)).toBeNull();
+  });
+
+  it('shows a disabled project\'s owned task on its compact line when it has no activity (#294 review)', async () => {
+    const list = [project('legacy-importer', 'DISABLED', null, {
+      enabled: false, task: { kind: 'issue', number: 12, phase: 'code', pr_number: null },
+    })];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const others = await screen.findByRole('region', { name: 'Other projects' });
+    expect(within(others).getByRole('link', { name: 'Issue #12' }).getAttribute('href'))
+      .toBe(`https://github.com/example-owner/legacy-importer/issues/12`);
+    expect(within(others).getByText('Implementing')).toBeTruthy();
+    expect(within(others).getByText('Disabled')).toBeTruthy();
   });
 
   it('lists a project\'s background attention wait as its own row and never as idle', async () => {

@@ -119,7 +119,7 @@ Order: small modules with few errors first (`ast_grep_tools.py`, `release_artifa
 | End-to-end (`tests/test_e2e_*.py`) | Inside the regression suite | The real controller against stateful GitHub and agent doubles, through the real safe wrapper and `memory.cli()`. See [E2E_TESTING.md](E2E_TESTING.md) |
 | Onboarding simulation | Inside the regression suite | The real `onboarding.py` against fake `gh`, the stand-in managed launcher and `systemctl`, including fault injection. See [ONBOARDING_TESTING.md](ONBOARDING_TESTING.md) |
 | Compatibility smoke (`scripts/compat-smoke.sh`) | Clean Debian 12/13 and Ubuntu 24.04/26.04 containers, on every PR | Python version, module imports, `--help` entry points and the example config. It is not a systemd test |
-| README screenshots (`web/e2e/readme-images.spec.ts`) | `checks` job on every PR and `main` push (`required`); `mise run readme-images` locally | The built Overview at 1280x800 and 390x844 compared pixel for pixel with `docs/images`. See [README screenshots](#readme-screenshots) |
+| README screenshots (`web/e2e/readme-images.spec.ts`) | `checks` job on every PR and `main` push (`required`); `mise run readme-images` locally | The built Overview at 1280x1100 and 390x844 compared pixel for pixel with `docs/images`. See [README screenshots](#readme-screenshots) |
 | Full suite in containers | Release qualification only (`release.yml` with `full: true`) | The full offline suite in all four containers |
 | VM lifecycle (`vmtest/`) | Push to main, scheduled and manual, disposable VMs only | Install, systemd, lingering, Engram failure and recovery, reboot and Engram rollback. See [VM_TESTING.md](VM_TESTING.md) |
 

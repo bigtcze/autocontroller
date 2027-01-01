@@ -1,7 +1,7 @@
 // Overview's grouping of the projects (issue #294): what needs attention, what is working now, and every other project.
 // Pure, so the rules are tested without rendering. Words and tones come from components/activity.ts.
 import type { ProjectSummary } from '../api/client';
-import { codeEntry, splitActivity, type Activity, type Blocker } from '../components/activity';
+import { codeEntry, showsState, splitActivity, type Activity, type Blocker } from '../components/activity';
 
 /** Project states that need attention whatever the activity says. */
 const ATTENTION_STATES = new Set(['RECOVERING', 'RECOVERY_FAILED', 'UNVERIFIED']);
@@ -26,7 +26,13 @@ export type Item = {
   rank: number;
 };
 
-export type Overview = { attention: Item[]; current: Item[]; other: Item[] };
+export type Overview = {
+  attention: Item[];
+  current: Item[];
+  other: Item[];
+  /** Whether a primary row in attention is itself work (a blocked merge, a repair): the note then says "no other project". */
+  attentionWorking: boolean;
+};
 
 function isAttentionTone(code: string): boolean {
   const { tone } = codeEntry(code);
@@ -50,6 +56,7 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
   const attention: Item[] = [];
   const current: Item[] = [];
   const other: Item[] = [];
+  let attentionWorking = false;
   for (const project of projects) {
     const state = stateOf(project);
     const activity = project.activity ?? null;
@@ -61,7 +68,9 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
     const primaryAttention = ATTENTION_STATES.has(word) || (activity !== null && isAttentionTone(activity.code));
     const primaryWork = !primaryAttention
       && (activity ? codeEntry(activity.code).type === 'work' : WORKING_STATES.has(word));
-    const primaryShown = primaryAttention || primaryWork;
+    // Only an idle primary that the state adds nothing to is left out, and only when an attention wait says more. Any other
+    // primary (a real wait, an unknown activity, a state that adds to it) stays under other projects.
+    const omitted = attentionWaits.length > 0 && activity?.code === 'idle' && !showsState(state, activity);
     let first = true;
     const add = (list: Item[], item: Omit<Item, 'release'>) => {
       list.push({ ...item, release: first });
@@ -69,19 +78,19 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
     };
     if (primaryAttention) {
       add(attention, { project, state, activity, blocker: null, waits: quiet, rank: rankOf(activity?.code ?? '', recoveryFailed) });
+      if (activity && codeEntry(activity.code).type === 'work') attentionWorking = true;
     } else if (primaryWork) {
       add(current, { project, state, activity, blocker: null, waits: quiet, rank: 0 });
+    } else if (!omitted) {
+      add(other, { project, state, activity, blocker: null, waits: quiet, rank: 0 });
     }
     attentionWaits.forEach((blocker, index) => {
       add(attention, {
-        project, state, activity, blocker, waits: !primaryShown && index === 0 ? quiet : [], rank: rankOf(blocker.code, false),
+        project, state, activity, blocker, waits: omitted && index === 0 ? quiet : [], rank: rankOf(blocker.code, false),
       });
     });
-    if (!primaryShown && attentionWaits.length === 0) {
-      add(other, { project, state, activity, blocker: null, waits: quiet, rank: 0 });
-    }
   }
   // Array sort is stable: within one rank the project order, and a project's primary before its waits, are kept.
   attention.sort((a, b) => a.rank - b.rank);
-  return { attention, current, other };
+  return { attention, current, other, attentionWorking };
 }

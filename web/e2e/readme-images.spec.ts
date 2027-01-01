@@ -180,7 +180,8 @@ test('README Overview images', async ({ page }, testInfo) => {
   const unmocked = await routeApi(page);
   await stubEventSource(page);
   await page.clock.setFixedTime(FIXED_NOW);
-  await page.setViewportSize({ width: 1280, height: 800 });
+  // Tall enough that the whole Overview fits the viewport, so the fixed sidebar background reaches the bottom.
+  await page.setViewportSize({ width: 1280, height: 1100 });
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 2, name: 'Overview' })).toBeVisible();
   // billing-api has two rows (its question and its current work), so the check is the section, not a single name.

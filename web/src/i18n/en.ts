@@ -142,7 +142,7 @@ export const en = {
     attention: 'Needs attention',
     current: 'Current work',
     noCurrent: 'No project is working right now.',
-    noCurrentAttention: 'No project is working normally right now. The items above need attention.',
+    noCurrentAttention: 'No other project is working right now. The items above need attention.',
     others: 'Other projects',
     controllerService: 'Controller',
     runtimeService: 'Runtime',

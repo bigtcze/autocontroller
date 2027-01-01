@@ -18,11 +18,13 @@ runtime, web and project state from the management API, in this order: a notice 
 each one with its state and links to Troubleshooting and Logs; it is not shown for an Apply restart that is still
 starting, which is a waiting line instead); **Needs attention**, where a release waiting for approval comes first with a
 link to Releases, then a project waiting for input, then failed or danger states, then other attention, each with its
-Issue or PR link; **Current work**, with the projects that are working now, or a plain "No project is working right now";
+Issue or PR link; **Current work**, with the projects that are working now, or a plain "No project is working right now" (or "No other project
+is working right now" when an item in Needs attention is itself work, such as a blocked merge or a repair);
 **Other projects**, one compact line each; and a system strip with Controller, Runtime, Web service and Engram memory
 health, the versions, and a link to Troubleshooting. A background wait that needs attention is its own row. Quiet background
 waits are listed by label on the project's row. Overview rows show no repository line and no pause buttons, and a project's
-release phase and tag show once. A project that does not report its activity is never shown as idle. If the projects or
+release phase and tag show once. A project's state (Recovering, Recovery failed, Unverified, Disabled) is shown beside its
+activity whenever it adds to it. A project that does not report its activity is never shown as idle. If the projects or
 status read fails, the sections show the error, not earlier rows. The system strip shows Controller and Runtime health badges
 (`Healthy`, `Unhealthy` or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise.
 Below the strip: a notice when the runtime restarted automatically in the last 24 hours (time in the browser's locale),

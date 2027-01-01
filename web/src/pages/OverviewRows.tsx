@@ -5,7 +5,7 @@ import { Anchor, Group, Stack, Text } from '@mantine/core';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import classes from '../theme/console.module.css';
-import { codeEntry, splitActivity, type Blocker } from '../components/activity';
+import { codeEntry, showsState, splitActivity, type Blocker } from '../components/activity';
 import { ActivityLabel, Current, Deadline, Elapsed, TaskOnly, WaitLabels, WorkLine, useNow } from '../components/ProjectStatus';
 import { Row } from '../components/PageLayout';
 import { ProjectState, StatusBadge } from '../components/StatusBadge';
@@ -87,6 +87,7 @@ export function ActivityRow({ item }: { item: Item }) {
   return (
     <Row main={name}>
       <Stack gap={4} miw={0} className={classes.activity} data-testid="project-activity">
+        {showsState(item.state, activity) ? <ProjectState value={item.state} /> : null}
         <Current project={project} activity={activity} full={false} now={now} waits={item.waits} labels />
         <ReviewApproval code={activity.code} />
         <Release item={item} />
@@ -104,7 +105,8 @@ export function OtherRow({ item }: { item: Item }) {
   return (
     <Row main={<Anchor component={Link} to={detailPath(project.name)} size="sm" fw={600}>{project.name}</Anchor>}>
       <Group gap="sm" miw={0} className={classes.activity}>
-        {activity ? <ActivityLabel code={activity.code} /> : <ProjectState value={item.state} />}
+        {showsState(item.state, activity) ? <ProjectState value={item.state} /> : null}
+        {activity ? <ActivityLabel code={activity.code} /> : <TaskOnly project={project} />}
         {parts ? (
           <>
             <WorkLine work={parts.work} url={parts.url} repo={project.repo} />

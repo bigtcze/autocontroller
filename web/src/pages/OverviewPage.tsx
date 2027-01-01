@@ -194,7 +194,7 @@ export function OverviewPage() {
             </RowList>
           ) : (
             <Text size="sm" c="dimmed" mt="sm">
-              {grouped.attention.length > 0 ? t('overview.noCurrentAttention') : t('overview.noCurrent')}
+              {grouped.attentionWorking ? t('overview.noCurrentAttention') : t('overview.noCurrent')}
             </Text>
           )}
         </Section>
