@@ -14,10 +14,20 @@ login and first-run setup screen, a password change, and an authenticated shell 
 keyboard-accessible sidebar, grouped by task: Work (Overview, Projects, Sessions, Releases), Configuration (AI Agents, AI
 Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, Troubleshooting). Light, dark and system
 colour schemes are available. **Overview** shows real controller,
-runtime, web and project state from the management API. Controller and runtime show a health badge (`Healthy`, `Unhealthy`
-or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise. Messages sit below
-these entries: a notice when the runtime restarted automatically in the last 24 hours (time in the browser's locale),
-Engram problems, and read errors with Retry. On phones, Escape closes the navigation menu. **AI Providers** lists the runtime's providers (connected
+runtime, web and project state from the management API, in this order: a notice when services are not healthy (it names
+each one with its state and links to Troubleshooting and Logs; it is not shown for an Apply restart that is still
+starting, which is a waiting line instead); **Needs attention**, where a release waiting for approval comes first with a
+link to Releases, then a project waiting for input, then failed or danger states, then other attention, each with its
+Issue or PR link; **Current work**, with the projects that are working now, or a plain "No project is working right now";
+**Other projects**, one compact line each; and a system strip with Controller, Runtime, Web service and Engram memory
+health, the versions, and a link to Troubleshooting. A background wait that needs attention is its own row. Quiet background
+waits are listed by label on the project's row. Overview rows show no repository line and no pause buttons, and a project's
+release phase and tag show once. A project that does not report its activity is never shown as idle. If the projects or
+status read fails, the sections show the error, not earlier rows. The system strip shows Controller and Runtime health badges
+(`Healthy`, `Unhealthy` or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise.
+Below the strip: a notice when the runtime restarted automatically in the last 24 hours (time in the browser's locale),
+and read errors with Retry. Engram problems appear in the services notice at the top. On phones, Escape closes the
+navigation menu. **AI Providers** lists the runtime's providers (connected
 first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
 and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
 states come from the status snapshot: they update from the live event stream when it is delivering. Overview, Projects and
@@ -424,10 +434,15 @@ an Issue), `since` and `until` as ISO-8601 UTC (null when unknown, never invente
 `session` evidence), and `blockers`, the background waits that hold the project alongside any active work. `unknown`
 means no trustworthy source; it is never shown as idle.
 
-Overview, Projects and project detail show this activity with the same block: the current step, the Issue or Renovate PR,
-the reason, elapsed time, the next retry or deadline when known, and links to GitHub and the session. Background waits
-are listed apart from active work (list rows show the first three; detail shows all). The release phase badge is kept.
-A failed read shows the error, not the earlier activity.
+Projects and project detail show this activity with the same block: the current step, the Issue or Renovate PR, the reason,
+elapsed time, the next retry or deadline when known, and links to GitHub and the session. Background waits are listed apart
+from active work (list rows show the first three; detail shows all). The release phase badge is kept. A failed read shows
+the error, not the earlier activity.
+
+Overview uses the same words, tones and links, arranged for a quick scan (see **Overview** above): an attention wait is its
+own row with its reason, elapsed time, deadline and Issue or PR link; a waiting or idle project is one compact line with
+its label, and its quiet background waits are listed by label only. Its elapsed time and full background detail are on the
+project's page.
 
 **Project detail** (`/projects/{name}`) has two actions. **Diagnose** reads `GET projects/{name}/diagnostics` and changes
 nothing, so it asks for no confirmation. **Recover project** always opens a confirmation first: the running session is

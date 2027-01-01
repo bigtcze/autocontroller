@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
-import { Alert, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/core';
+import { useEffect, useMemo, useState } from 'react';
+import { Alert, Anchor, Box, Button, Group, Loader, Paper, Stack, Text } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
+import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
 import { engramObservation, useStartupView } from '../api/applyState';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
-import { Fact, Facts, localTime, PageHeader, Row, RowList, Section } from '../components/PageLayout';
-import { ProjectIdentity, ProjectStatus } from '../components/ProjectStatus';
+import { Fact, localTime, PageHeader, RowList, Section } from '../components/PageLayout';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
-import { StatusBadge } from '../components/StatusBadge';
+import { StatusBadge, statusLabel } from '../components/StatusBadge';
 import type { ProjectSummary, StatusResponse } from '../api/client';
+import classes from '../theme/console.module.css';
+import { ActivityRow, OtherRow } from './OverviewRows';
+import { groupProjects, type Item } from './overviewGroups';
 
 /**
  * A real status snapshot has a controller object; an error object (e.g. {error: 'status_unavailable'}) does not.
@@ -28,9 +31,18 @@ function projectState(status: StatusResponse | undefined, project: ProjectSummar
   return status?.projects[project.name] ?? project.state;
 }
 
+type Service = 'controller' | 'runtime' | 'web' | 'engram';
+type Degraded = { service: Service; state: string };
+const SERVICE_NAME: Record<Service, (t: TFunction) => string> = {
+  controller: (t) => t('overview.controllerService'),
+  runtime: (t) => t('overview.runtimeService'),
+  web: (t) => t('overview.webService'),
+  engram: (t) => t('overview.engramService'),
+};
+
 /**
- * Real controller state from the management API: the projects and their current work first, the system facts after.
- * No metrics are invented; each separately read value shows its own error.
+ * Real controller state and what needs attention first: the attention items, the current work, the other projects, then
+ * the services in one line. No metrics are invented; each separately read value shows its own error.
  */
 export function OverviewPage() {
   const { t } = useTranslation();
@@ -50,9 +62,10 @@ export function OverviewPage() {
   // Engram and the runtime version are their own queries; an errored one shows its error, never its retained data.
   const engramData = engram.isError ? undefined : engram.data;
   const runtimeData = runtime.isError ? undefined : runtime.data;
-  // During an Apply restart, Engram still starting (not failed, not past the bound) is a waiting line (#288).
+  // During an Apply restart, the services not ready yet are expected downtime (#288): a waiting line, not a red alert.
   const startup = useStartupView(snapshot, engramObservation(engram));
-  const engramWaiting = startup.kind === 'starting' && startup.notReady.includes('engram');
+  const expected: readonly string[] = startup.kind === 'starting' ? startup.notReady : [];
+  const restart = snapshot?.runtime.last_restart;
 
   // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
   // an error snapshot (status_unavailable) marks the stream not live and refetches, so ErrorState shows instead.
@@ -82,96 +95,161 @@ export function OverviewPage() {
     void runtime.refetch();
   };
 
+  // Services that are not healthy now. Only a current read counts: an errored query shows its error and never a retained
+  // value. A service listed as expected downtime (Apply restart, #288) is not degraded.
+  const degraded = useMemo<Degraded[]>(() => {
+    const list: Degraded[] = [];
+    if (snapshot) {
+      for (const [service, unit] of [['controller', snapshot.controller], ['runtime', snapshot.runtime]] as const) {
+        if (expected.includes(service)) continue;
+        if (unit.unit.state !== 'active') list.push({ service, state: statusLabel('unit', unit.unit.state, t) });
+        else if (unit.health !== 'healthy') list.push({ service, state: statusLabel('health', unit.health, t) });
+      }
+      if (snapshot.web.unit.state !== 'active') {
+        list.push({ service: 'web', state: statusLabel('unit', snapshot.web.unit.state, t) });
+      }
+    }
+    if (engramData && !expected.includes('engram')
+      && (!['healthy', 'starting'].includes(engramData.state) || engramData.problems.length > 0)) {
+      list.push({ service: 'engram', state: statusLabel('engram', engramData.state, t) });
+    }
+    return list;
+  }, [snapshot, engramData, expected, t]);
+
+  const grouped = useMemo(() => (projectRows
+    ? groupProjects(projectRows.projects, (project) => projectState(snapshot, project)) : null), [projectRows, snapshot]);
+  const firstRun = projectRows !== undefined && projectRows.projects.length === 0;
+
   const loader = <Loader size="xs" role="status" aria-label={t('status.loading')} />;
   const unavailable = <Text size="sm" c="dimmed">{t('overview.unavailable')}</Text>;
-  const restart = snapshot?.runtime.last_restart;
 
   return (
-    <Stack gap="xl">
+    <Stack gap="lg">
       <PageHeader title={t('overview.title')} actions={(
         <Button size="xs" variant="default" onClick={refreshAll}>{t('overview.refresh')}</Button>
-      )} meta={live || updatedAt ? (
-        <Group gap="xs">
-          {live ? <Text size="xs" fw={600} c="var(--ac-ok)">{t('overview.live')}</Text> : null}
-          {updatedAt ? (
-            <Text size="xs" c="dimmed">{t('overview.lastUpdated', { time: updatedAt.toLocaleTimeString() })}</Text>
-          ) : null}
+      )} meta={(
+        // The slot is always reserved, so Live and the time coming and going never move the header.
+        <Group gap="xs" wrap="nowrap" className={classes.meta}>
+          <Text span size="xs" fw={600} c="var(--ac-ok)" className={classes.liveSlot}
+            style={{ visibility: live ? 'visible' : 'hidden' }} aria-hidden={live ? undefined : true}>
+            {t('overview.live')}
+          </Text>
+          <Text span size="xs" c="dimmed" className={classes.updatedSlot}>
+            {updatedAt ? t('overview.lastUpdated', { time: updatedAt.toLocaleTimeString() }) : '\u00a0'}
+          </Text>
         </Group>
-      ) : null} />
+      )} />
 
       {status.isPending ? <LoadingState /> : null}
       {status.isError ? <ErrorState error={status.error} onRetry={() => status.refetch()} /> : null}
 
-      <Section title={t('overview.projects')}>
-        {projects.isPending ? <LoadingState /> : null}
-        {projects.isError ? <Box mt="sm"><ErrorState error={projects.error} onRetry={() => projects.refetch()} /></Box> : null}
-        {projectRows && projectRows.projects.length === 0 ? (
-          <Stack gap="sm" align="flex-start">
-            <EmptyState message={t('overview.noProjects')} />
-            <Paper withBorder p="md" radius="md" maw="32rem">
-              <Text size="sm" fw={600}>{t('overview.finishSetupTitle')}</Text>
-              <Text size="sm" c="dimmed" mb="sm">{t('overview.finishSetupBody')}</Text>
-              <Button component={Link} to="/setup" size="xs">{t('overview.finishSetup')}</Button>
-            </Paper>
+      {degraded.length > 0 ? (
+        <Alert color="red" variant="light" role="alert" title={t('overview.degradedTitle')}>
+          <Stack gap="xs">
+            <ul className={classes.plainList}>
+              {degraded.map((item) => (
+                <li key={item.service}>{t('overview.degradedUnit', { service: SERVICE_NAME[item.service](t), state: item.state })}</li>
+              ))}
+            </ul>
+            {engramData && degraded.some((item) => item.service === 'engram')
+              ? engramData.problems.map((problem) => <Text key={problem} size="sm">{problem}</Text>) : null}
+            <Group gap="md">
+              <Anchor component={Link} to="/troubleshooting" size="sm">{t('overview.openTroubleshooting')}</Anchor>
+              <Anchor component={Link} to="/logs" size="sm">{t('overview.openLogs')}</Anchor>
+            </Group>
           </Stack>
-        ) : null}
-        {projectRows && projectRows.projects.length > 0 ? (
+        </Alert>
+      ) : null}
+
+      {projects.isPending ? <LoadingState /> : null}
+      {projects.isError ? <ErrorState error={projects.error} onRetry={() => projects.refetch()} /> : null}
+      {firstRun ? (
+        <Stack gap="sm" align="flex-start">
+          <EmptyState message={t('overview.noProjects')} />
+          <Paper withBorder p="md" radius="md" maw="32rem">
+            <Text size="sm" fw={600}>{t('overview.finishSetupTitle')}</Text>
+            <Text size="sm" c="dimmed" mb="sm">{t('overview.finishSetupBody')}</Text>
+            <Button component={Link} to="/setup" size="xs">{t('overview.finishSetup')}</Button>
+          </Paper>
+        </Stack>
+      ) : null}
+
+      {grouped && grouped.attention.length > 0 ? (
+        <Section title={t('overview.attention')}>
           <RowList>
-            {projectRows.projects.map((project) => (
-              <Row key={project.name} main={<ProjectIdentity project={project} />}>
-                <ProjectStatus project={project} state={projectState(snapshot, project)} />
-              </Row>
+            {grouped.attention.map((item: Item, index) => (
+              <ActivityRow key={`attention:${item.project.name}:${item.blocker?.code ?? 'primary'}:${index}`} item={item} />
             ))}
           </RowList>
-        ) : null}
-      </Section>
+        </Section>
+      ) : null}
+
+      {grouped && !firstRun ? (
+        <Section title={t('overview.current')}>
+          {grouped.current.length > 0 ? (
+            <RowList>
+              {grouped.current.map((item, index) => (
+                <ActivityRow key={`current:${item.project.name}:${index}`} item={item} />
+              ))}
+            </RowList>
+          ) : (
+            <Text size="sm" c="dimmed" mt="sm">
+              {grouped.attention.length > 0 ? t('overview.noCurrentAttention') : t('overview.noCurrent')}
+            </Text>
+          )}
+        </Section>
+      ) : null}
+
+      {grouped && grouped.other.length > 0 ? (
+        <Section title={t('overview.others')}>
+          <RowList>
+            {grouped.other.map((item, index) => <OtherRow key={`other:${item.project.name}:${index}`} item={item} />)}
+          </RowList>
+        </Section>
+      ) : null}
 
       <Section title={t('overview.system')}>
-        {/* Messages follow the facts, so a problem never widens or reorders them. */}
-        <Stack gap="sm" mt="sm">
-          <Facts>
-            {snapshot ? (
-              <>
-                <Fact label={t('overview.controller')}>
-                  <UnitHealth unit={snapshot.controller.unit} health={snapshot.controller.health} />
-                </Fact>
-                <Fact label={t('overview.runtime')}>
-                  <UnitHealth unit={snapshot.runtime.unit} health={snapshot.runtime.health} />
-                </Fact>
-                <Fact label={t('overview.web')}>
-                  <StatusBadge kind="unit" value={snapshot.web.unit.state} />
-                </Fact>
-              </>
-            ) : null}
-            <Fact label={t('overview.engram')}>
-              {engram.isPending ? loader : null}
-              {engram.isError ? unavailable : null}
-              {engramData ? <StatusBadge kind="engram" value={engramData.state} /> : null}
-            </Fact>
-            {snapshot ? (
-              <Fact label={t('overview.version')}>
-                <Text size="sm" ff="monospace">{snapshot.version}</Text>
+        {/* A single quiet line: services, then versions. Messages follow it, so a problem never reorders it. */}
+        <Box component="dl" className={classes.strip}>
+          {snapshot ? (
+            <>
+              <Fact label={t('overview.controller')}>
+                <UnitHealth unit={snapshot.controller.unit} health={snapshot.controller.health} />
               </Fact>
-            ) : null}
-            <Fact label={t('overview.runtimeVersion')}>
-              {runtime.isPending ? loader : null}
-              {runtime.isError ? unavailable : null}
-              {runtimeData ? <Text size="sm" ff="monospace">{runtimeData.version}</Text> : null}
+              <Fact label={t('overview.runtime')}>
+                <UnitHealth unit={snapshot.runtime.unit} health={snapshot.runtime.health} />
+              </Fact>
+              <Fact label={t('overview.web')}>
+                <StatusBadge kind="unit" value={snapshot.web.unit.state} />
+              </Fact>
+            </>
+          ) : null}
+          <Fact label={t('overview.engram')}>
+            {engram.isPending ? loader : null}
+            {engram.isError ? unavailable : null}
+            {engramData ? <StatusBadge kind="engram" value={engramData.state} /> : null}
+          </Fact>
+          {snapshot ? (
+            <Fact label={t('overview.version')}>
+              <Text span size="sm" ff="monospace">{snapshot.version}</Text>
             </Fact>
-          </Facts>
+          ) : null}
+          <Fact label={t('overview.runtimeVersion')}>
+            {runtime.isPending ? loader : null}
+            {runtime.isError ? unavailable : null}
+            {runtimeData ? <Text span size="sm" ff="monospace">{runtimeData.version}</Text> : null}
+          </Fact>
+        </Box>
+        <Anchor component={Link} to="/troubleshooting" size="xs">{t('overview.openTroubleshooting')}</Anchor>
+        <Stack gap="sm" mt="sm">
           {restart ? (
             <Alert color="orange" variant="light" role="status">
               {t('overview.restartNotice', { time: localTime(restart.at), count: restart.restarts })}
             </Alert>
           ) : null}
-          {/* While an Apply restart has Engram still starting, its problems are the expected downtime: a waiting line,
-              not a red alert. The bound and real failures keep the alert (see startupView). */}
-          {engramWaiting ? (
+          {/* Engram still starting after an Apply restart: a waiting line, not a red alert (#288). */}
+          {expected.includes('engram') ? (
             <Alert color="blue" variant="light" role="status">{t('restart.engramStarting')}</Alert>
-          ) : engramData && engramData.problems.length > 0 ? (
-            <Alert color="red" variant="light" role="status" title={t('overview.engram')}>
-              {engramData.problems.map((problem) => <Text key={problem} size="sm">{problem}</Text>)}
-            </Alert>
           ) : null}
           {engram.isError ? (
             <ErrorState title={t('overview.engram')} error={engram.error} onRetry={() => engram.refetch()} />

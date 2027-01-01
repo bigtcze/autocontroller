@@ -64,13 +64,25 @@ const projects: Schemas['ProjectOut'][] = [
   },
   {
     name: 'mobile-app', repo: 'example-owner/mobile-app', state: 'RECOVERING', enabled: true,
-    activity: activity('task_repair', { work: issue('mobile-app', 40), since: minutesAgo(12) }),
+    activity: activity('task_repair', { work: issue('mobile-app', 41), since: minutesAgo(12) }),
+  },
+  {
+    name: 'release-tool', repo: 'example-owner/release-tool', state: 'WAITING', enabled: true,
+    activity: activity('release_approval', {
+      reason: 'Release v1.3.0 waits for the owner', since: minutesAgo(90),
+      work: { kind: 'issue', number: 40, title: null, url: 'https://github.com/example-owner/release-tool/issues/40' },
+      blockers: [{
+        code: 'release_approval', kind: 'issue', number: 40, title: null,
+        url: 'https://github.com/example-owner/release-tool/issues/40', reason: 'Release v1.3.0 waits for the owner',
+        since: minutesAgo(90),
+      }],
+    }),
+    release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 },
   },
   { name: 'docs-site', repo: 'example-owner/docs-site', state: 'IDLE', enabled: true, activity: activity('idle') },
   { name: 'legacy-importer', repo: 'example-owner/legacy-importer', state: 'DISABLED', enabled: false },
 ];
-// WAITING is not in this fixture, although the controller writes it: the Overview images are compared pixel for pixel
-// and show only these rows, so a row is added together with regenerated images.
+// The Overview images are compared pixel for pixel, so any row change is made together with regenerated images.
 
 const status: Schemas['StatusOut'] = {
   version: '2.0.0',
@@ -171,7 +183,9 @@ test('README Overview images', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 2, name: 'Overview' })).toBeVisible();
-  await expect(page.getByText('billing-api', { exact: true })).toBeVisible();
+  // billing-api has two rows (its question and its current work), so the check is the section, not a single name.
+  await expect(page.getByRole('region', { name: 'Needs attention' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'release-tool' })).toBeVisible();
   await expect(page.getByText('Live', { exact: true })).toBeVisible();
   await page.waitForLoadState('networkidle');
   await settle(page);
@@ -182,7 +196,7 @@ test('README Overview images', async ({ page }, testInfo) => {
   // Phone: the first screen only, at 390x844, same data.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(390);
-  await expect(page.getByText('billing-api', { exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Needs attention' })).toBeVisible();
   await settle(page);
   await expect.soft(page, imageMessage(PHONE_IMAGE)).toHaveScreenshot(PHONE_IMAGE, {
     animations: 'disabled', caret: 'hide', maxDiffPixels: 0, threshold: 0,

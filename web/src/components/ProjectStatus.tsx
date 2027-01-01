@@ -40,7 +40,7 @@ export function ProjectIdentity({ project }: { project: ProjectSummary }) {
 }
 
 /** The current time, refreshed so that elapsed and remaining times move while the data does not change. */
-function useNow(): number {
+export function useNow(): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 30_000);
@@ -65,7 +65,7 @@ function duration(milliseconds: number, t: TFunction): string {
 }
 
 /** "for 12 min", from the start the server recorded. Nothing when it is unknown. */
-function Elapsed({ since, now }: { since: string | null | undefined; now: number }) {
+export function Elapsed({ since, now }: { since: string | null | undefined; now: number }) {
   const { t } = useTranslation();
   const start = since ? Date.parse(since) : Number.NaN;
   return Number.isNaN(start) ? null : (
@@ -74,7 +74,7 @@ function Elapsed({ since, now }: { since: string | null | undefined; now: number
 }
 
 /** The next retry or deadline, with the time left while it is still ahead. */
-function Deadline({ code, until, now }: { code: string; until: string | null | undefined; now: number }) {
+export function Deadline({ code, until, now }: { code: string; until: string | null | undefined; now: number }) {
   const { t } = useTranslation();
   if (!until) {
     return null;
@@ -93,7 +93,7 @@ function Deadline({ code, until, now }: { code: string; until: string | null | u
  * What a work item is and where it lives: "Issue #7" or "Renovate PR #12", its title, and for an Issue the pull request
  * opened for it. A URL that is a workflow run is named as one.
  */
-function WorkLine({ work, url, repo, pr }: { work: Work | null; url?: string | null; repo: string | null | undefined;
+export function WorkLine({ work, url, repo, pr }: { work: Work | null; url?: string | null; repo: string | null | undefined;
   pr?: number | null }) {
   const { t } = useTranslation();
   const label = work ? workLabel(work.kind, work.number, t) : null;
@@ -124,7 +124,7 @@ export function ActivityLabel({ code }: { code: string }) {
 }
 
 /** Waits that are not the current step. Quieter than active work: no tinted label, set off by a dashed rule. */
-function Background({ items, project, full, now }: { items: Blocker[]; project: ProjectSummary; full: boolean; now: number }) {
+export function Background({ items, project, full, now }: { items: Blocker[]; project: ProjectSummary; full: boolean; now: number }) {
   const { t } = useTranslation();
   const shown = full ? items : items.slice(0, ROW_WAITS);
   return (
@@ -158,11 +158,31 @@ function Background({ items, project, full, now }: { items: Blocker[]; project: 
   );
 }
 
-/** The current step of a project: what it is, what it is about, why it waits and for how long. */
-function Current({ project, activity, full, now }: { project: ProjectSummary; activity: Activity; full: boolean; now: number }) {
+/** Quiet background waits as one label line that links to the project. Overview shows these; the project page lists each. */
+export function WaitLabels({ items, project }: { items: Blocker[]; project: ProjectSummary }) {
+  const { t } = useTranslation();
+  if (items.length === 0) {
+    return null;
+  }
+  const labels = items.map((item) => describeCode(item.code, t).label);
+  return (
+    <Anchor component={Link} to={`/projects/${encodeURIComponent(project.name)}`} size="xs" c="dimmed">
+      {`${t('activity.background')}: ${labels.join(', ')}`}
+    </Anchor>
+  );
+}
+
+/**
+ * The current step of a project: what it is, what it is about, why it waits and for how long. `waits` replaces the
+ * activity's own background list (Overview passes only the quiet waits, since attention waits are rows of their own);
+ * `labels` shows them as one short line instead of the full list.
+ */
+export function Current({ project, activity, full, now, waits, labels = false }: { project: ProjectSummary; activity: Activity;
+  full: boolean; now: number; waits?: Blocker[]; labels?: boolean }) {
   const { t } = useTranslation();
   const entry = describeCode(activity.code, t);
-  const { work, reason, since, until, url, background } = splitActivity(activity);
+  const { work, reason, since, until, url, background: own } = splitActivity(activity);
+  const background = waits ?? own;
   const { task } = project;
   // The pull request of an Issue task, only beside that same Issue.
   const pr = task?.kind === 'issue' && work?.kind === 'issue' && work.number === task.number ? task.pr_number : null;
@@ -188,13 +208,15 @@ function Current({ project, activity, full, now }: { project: ProjectSummary; ac
           </Anchor>
         ) : null}
       </Stack>
-      {background.length > 0 ? <Background items={background} project={project} full={full} now={now} /> : null}
+      {background.length > 0 ? (labels
+        ? <WaitLabels items={background} project={project} />
+        : <Background items={background} project={project} full={full} now={now} />) : null}
     </>
   );
 }
 
 /** Without an activity (disabled project, unreadable store) only the owned task is known. */
-function TaskOnly({ project }: { project: ProjectSummary }) {
+export function TaskOnly({ project }: { project: ProjectSummary }) {
   const { t } = useTranslation();
   const { task } = project;
   const work = taskWork(task);

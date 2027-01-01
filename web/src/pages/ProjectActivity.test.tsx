@@ -71,22 +71,58 @@ function routes(current: () => Data, extra: Record<string, () => Response> = {})
 
 const block = () => screen.getByTestId('project-activity');
 
-type Step = { project: Data; shows: (string | RegExp)[]; hides?: (string | RegExp)[]; links?: [string, string][] };
+/** The visible text of a node: Mantine's injected style and script nodes are not page text. */
+function visibleText(node: HTMLElement): string {
+  const clone = node.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll('style, script').forEach((item) => item.remove());
+  return clone.textContent ?? '';
+}
+
+/**
+ * The nodes a view's facts are read from. Projects and detail have one status block. Overview has one or more list rows
+ * for the project (its attention rows and its current or other row), so all of them are read together. Overview's rows
+ * are its own arrangement, not a copy of the block, so its facts are checked against what its rows render.
+ */
+function scopesOf(view: string): HTMLElement[] {
+  if (view !== 'Overview') {
+    return [block()];
+  }
+  return screen.getAllByRole('listitem').filter((row) => within(row).queryByRole('link', { name: 'example-project' }) !== null);
+}
+
+type Step = {
+  project: Data;
+  shows: (string | RegExp)[];
+  hides?: (string | RegExp)[];
+  links?: [string, string][];
+  /** Overview's own facts where its compact or attention layout differs from the block (by design, see the row module). */
+  overview?: { shows?: (string | RegExp)[]; hides?: (string | RegExp)[] };
+};
 
 function expectStep(step: Step, view: string) {
-  const text = block().textContent ?? '';
-  for (const wanted of step.shows) {
+  const scopes = scopesOf(view);
+  expect(scopes.length, `${view} has a row for the project`).toBeGreaterThan(0);
+  const text = scopes.map(visibleText).join(' ');
+  const facts = view === 'Overview'
+    ? { shows: step.overview?.shows ?? step.shows, hides: step.overview?.hides ?? step.hides }
+    : { shows: step.shows, hides: step.hides };
+  for (const wanted of facts.shows) {
     expect(text, `${view} shows ${String(wanted)}`).toMatch(wanted);
   }
-  for (const unwanted of step.hides ?? []) {
+  for (const unwanted of facts.hides ?? []) {
     expect(text, `${view} hides ${String(unwanted)}`).not.toMatch(unwanted);
   }
   for (const [label, href] of step.links ?? []) {
-    expect(within(block()).getByRole('link', { name: label }).getAttribute('href'), `${view} links ${label}`).toBe(href);
+    const link = scopes.flatMap((scope) => within(scope).queryAllByRole('link', { name: label }))[0];
+    expect(link, `${view} links ${label}`).toBeTruthy();
+    expect(link.getAttribute('href'), `${view} links ${label}`).toBe(href);
   }
 }
 
-/** Runs the steps on every view, refetching between them, and requires the same status text on all three. */
+/**
+ * Runs the steps on every view, refetching between them. Projects and project detail must give the identical status text
+ * at every step; Overview's arrangement differs, so it is checked by expectStep only.
+ */
 async function onEveryView(steps: Step[]) {
   const texts: string[][] = steps.map(() => []);
   for (const view of VIEWS) {
@@ -101,13 +137,14 @@ async function onEveryView(steps: Step[]) {
         });
       }
       await waitFor(() => expectStep(step, view.name));
-      texts[index].push(block().textContent ?? '');
+      if (view.name !== 'Overview') {
+        texts[index].push(block().textContent ?? '');
+      }
     }
     rendered.unmount();
   }
-  for (const [overview, projects, detail] of texts) {
-    expect(projects).toBe(overview);
-    expect(detail).toBe(overview);
+  for (const [projects, detail] of texts) {
+    expect(detail).toBe(projects);
   }
 }
 
@@ -122,8 +159,12 @@ describe('project activity: Renovate', () => {
         shows: ['Waiting for Renovate CI', 'Renovate PR #12', 'Update dependency vite', 'for 12 min', 'Held until', 'in 4 min'],
         hides: [/Issue #/, 'Idle', 'In the background', '#0'],
         links: [['Renovate PR #12', `${GITHUB}/pull/12`]],
+        // A hold is not an attention tone, so Overview lists it under Other projects as one compact line: the label,
+        // PR and title, and the hold deadline. Its elapsed time is a detail of the full block (Projects and detail).
+        overview: { shows: ['Waiting for Renovate CI', 'Renovate PR #12', 'Update dependency vite', 'Held until', 'in 4 min'],
+          hides: [/Issue #/, 'Idle', '#0'] },
       },
-      { ...IDLE, hides: [/Renovate/, 'vite', 'Held until'] },
+      { ...IDLE, hides: [/Renovate/, 'vite', 'Held until'], overview: { shows: ['Idle'], hides: [/Renovate/, 'vite'] } },
     ]);
   });
 
@@ -139,7 +180,7 @@ describe('project activity: Renovate', () => {
       step('renovate_pr_checks', 'Waiting for PR checks', 'ci'),
       step('renovate_merge_blocked', 'Merge blocked', 'merge'),
       step('renovate_main_ci', 'Checking main after merge', 'postmerge'),
-      { ...IDLE, hides: [/Renovate/, 'main after merge'] },
+      { ...IDLE, hides: [/Renovate/, 'main after merge'], overview: { shows: ['Idle'], hides: [/Renovate/, 'main after merge'] } },
     ]);
   });
 
@@ -198,7 +239,7 @@ describe('project activity: backlog and operational waits', () => {
         shows: ['Merge blocked', 'for 1 h 15 min', 'Issue #7', 'PR #12', 'required review or rules'],
         links: [['Issue #7', `${GITHUB}/issues/7`], ['PR #12', `${GITHUB}/pull/12`]],
       },
-      { ...IDLE, hides: ['Merge blocked', /Issue #/, /PR #/] },
+      { ...IDLE, hides: ['Merge blocked', /Issue #/, /PR #/], overview: { shows: ['Idle'], hides: ['Merge blocked', /Issue #/, /PR #/] } },
     ]);
   });
 
@@ -224,10 +265,17 @@ describe('project activity: backlog and operational waits', () => {
       shows: ['Implementing', 'Issue #7', 'In the background', 'Waiting for your input', 'Which region should be used?',
         'GitHub rate limit reached', 'Resumes'],
       links: [['Issue #9', `${GITHUB}/issues/9`], ['Open session', '/sessions/ses_example']],
+      // Overview: the question and the rate limit are attention rows of their own (reason, deadline, Issue link), and the
+      // project's row names its work. The "In the background" heading is the full block's list; Overview gives labels.
+      overview: {
+        shows: ['Waiting for your input', 'Which region should be used?', 'GitHub rate limit reached', 'Resumes', 'Issue #7',
+          'Implementing'],
+      },
     }]);
 
+    // A quiet wait is a separate list on Projects and detail, and one label line on Overview (checked above, by label).
     mockApi(routes(() => project(activity('task_implementation', { work: issue, blockers: [wait('draining')] }))));
-    renderApp(VIEWS[0].ui, VIEWS[0].path);
+    renderApp(VIEWS[1].ui, VIEWS[1].path);
     const waits = await screen.findByRole('list', { name: 'In the background' });
     expect(waits.textContent).toBe('Not starting new work');
     expect(waits.textContent).not.toMatch('Implementing');
@@ -262,6 +310,8 @@ describe('project activity: missing and unfamiliar evidence', () => {
         project: project(activity('unknown', { evidence: 'state' })),
         shows: ['Activity unknown', 'has not reported'],
         hides: ['Idle'],
+        // The compact line names the unknown activity and never reads it as idle; "has not reported" is the block's detail.
+        overview: { shows: ['Activity unknown'], hides: ['Idle'] },
       },
       {
         project: project(activity('quantum_sync', { work: { kind: 'issue', number: 0 } })),

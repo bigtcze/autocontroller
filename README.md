@@ -10,9 +10,9 @@ Unlike coding assistants that require continuous interaction, AutoController run
 
 [Latest release](https://github.com/bigtcze/autocontroller/releases/latest) · [Getting started](#getting-started) · [Documentation](#documentation)
 
-![AutoController Overview on a 1280 by 800 desktop browser: grouped sidebar navigation, five synthetic example projects showing their current activity (implementing an Issue with a question waiting in the background, waiting for checks on a Renovate PR, repairing while recovering, idle and disabled), and a system summary with controller, runtime, web service and Engram memory health and the versions](docs/images/autocontroller-overview.png)
+![AutoController Overview on a 1280 by 800 desktop browser: grouped sidebar navigation; a Needs attention section with a project waiting for input, a release waiting for approval with its review link and release tag, and a project recovering; Current work with an Issue being implemented and a Renovate PR waiting for checks; other projects idle and disabled; and a system summary with controller, runtime, web service and Engram memory health and the versions. All projects are synthetic examples.](docs/images/autocontroller-overview.png)
 
-<img src="docs/images/autocontroller-overview-phone.png" alt="AutoController Overview on a 390 by 844 phone: the synthetic example projects in a single column with their current activity, navigation collapsed behind the menu button" width="260">
+<img src="docs/images/autocontroller-overview-phone.png" alt="AutoController Overview on a 390 by 844 phone: the Needs attention section first, with the release waiting for approval, then current work, in a single column, navigation collapsed behind the menu button" width="260">
 
 ## Features
 

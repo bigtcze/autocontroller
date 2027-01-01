@@ -1,17 +1,242 @@
 import { describe, expect, it } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import { App } from '../App';
-import { mockApi, json, renderApp } from '../test/render';
+import { json, lastQueryClient, mockApi, renderApp } from '../test/render';
 
 const SIGNED_IN = {
   'GET /api/v1/setup': () => json({ required: false }),
   'GET /api/v1/session': () => json({ authenticated: true, csrf_token: 'csrf-1' }),
-  'GET /api/v1/projects': () => json({ projects: [] }),
   'GET /api/v1/runtime': () => json({ version: '2.5.1', live: true }),
   'GET /api/v1/providers': () => json({ providers: [] }),
   'GET /api/v1/settings': () => json({ revision: 'rev-1', config: { projects: [] } }),
   'GET /api/v1/roles': () => json({ roles: {} }),
+  'GET /api/v1/engram': () => json({ state: 'healthy', problems: [], notes: [], evidence: 'current' }),
 };
+
+const MINUTE = 60_000;
+const ago = (minutes: number) => new Date(Date.now() - minutes * MINUTE).toISOString();
+const REPO = 'example-owner/autocontroller';
+const GITHUB = `https://github.com/${REPO}`;
+
+type Data = Record<string, unknown>;
+
+function activity(code: string, overrides: Data = {}): Data {
+  return { code, evidence: 'worker', work: null, since: null, until: null, reason: null, session_id: null, blockers: [],
+    ...overrides };
+}
+
+function project(name: string, state: string, current: Data | null, overrides: Data = {}): Data {
+  return { name, repo: `example-owner/${name}`, enabled: true, state, task: null, release: null, activity: current,
+    ...overrides };
+}
+
+function status(projects: Data[], overrides: Data = {}): Data {
+  return {
+    version: '2.0.0',
+    controller: { running: true, health: 'healthy', unit: { state: 'active' } },
+    runtime: { live: true, health: 'healthy', unit: { state: 'active' } },
+    web: { unit: { state: 'active' } },
+    drain: { requested: false },
+    pending: {},
+    apply: { record: null, unit: { state: 'inactive' } },
+    projects: Object.fromEntries(projects.map((item) => [item.name, item.state])),
+    ...overrides,
+  };
+}
+
+/** The four-project scenario from the Issue: AutoController implements #286, Tendo waits for release approval. */
+const FOUR = [
+  project('autocontroller', 'RUNNING', activity('task_implementation', {
+    work: { kind: 'issue', number: 286, title: 'Redesign Overview', url: `${GITHUB}/issues/286` },
+    since: ago(38), session_id: 'ses_example',
+    blockers: [{ code: 'awaiting_input', kind: 'issue', number: 291, title: null, url: `${GITHUB}/issues/291`,
+      reason: 'Which region should the export use?', since: ago(600) }],
+  }), { task: { kind: 'issue', number: 286, phase: 'code', pr_number: null } }),
+  project('tendo', 'WAITING', activity('release_approval', {
+    reason: 'Release v1.3.0 waits for the owner', since: ago(90),
+    work: { kind: 'issue', number: 40, title: null, url: `${GITHUB}/issues/40` },
+    blockers: [{ code: 'release_approval', kind: 'issue', number: 40, title: null, url: `${GITHUB}/issues/40`,
+      reason: 'Release v1.3.0 waits for the owner', since: ago(90) }],
+  }), { release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 } }),
+  project('docs-site', 'IDLE', activity('idle')),
+  project('legacy-importer', 'DISABLED', null, { enabled: false }),
+];
+
+describe('Overview: four-project scenario (#294)', () => {
+  it('shows current work, then the needs-approval row with its review link, then other projects compactly', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+    });
+    renderApp(<App />, '/');
+
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    const current = screen.getByRole('region', { name: 'Current work' });
+    const others = screen.getByRole('region', { name: 'Other projects' });
+
+    // The approval is first and names its review link; the project's release badge is shown once.
+    expect(within(attention).getByRole('link', { name: 'tendo' }).getAttribute('href')).toBe('/projects/tendo');
+    expect(within(attention).getByRole('link', { name: 'Review approval' }).getAttribute('href')).toBe('/releases');
+    expect(within(attention).getByText('v1.3.0')).toBeTruthy();
+    expect(within(attention).getByRole('link', { name: 'Issue #40' })).toBeTruthy();
+
+    // AutoController is working on #286 and links to its session.
+    expect(within(current).getByRole('link', { name: 'autocontroller' })).toBeTruthy();
+    expect(within(current).getByRole('link', { name: 'Issue #286' }).getAttribute('href')).toBe(`${GITHUB}/issues/286`);
+    expect(within(current).getByRole('link', { name: 'Open session' }).getAttribute('href')).toBe('/sessions/ses_example');
+    // The question that needs an answer is an attention row of its own, not part of the current work.
+    expect(within(attention).getByText('Which region should the export use?')).toBeTruthy();
+    expect(within(attention).getByRole('link', { name: 'Issue #291' }).getAttribute('href')).toBe(`${GITHUB}/issues/291`);
+
+    // Idle and disabled are one compact line each, without a repo line.
+    expect(within(others).getByRole('link', { name: 'docs-site' })).toBeTruthy();
+    expect(within(others).getByRole('link', { name: 'legacy-importer' })).toBeTruthy();
+    expect(within(others).queryByText('example-owner/docs-site')).toBeNull();
+    expect(screen.queryByText('example-owner/autocontroller')).toBeNull();
+    expect(screen.queryByText(/example-owner\//)).toBeNull();
+  });
+
+  it('keeps the Tendo approval and the AutoController wait in the order the page promises', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+    });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    // Both rows need a person (rank 0). Project order is kept within that rank, so autocontroller's question comes
+    // before tendo's approval, which is the project order of the scenario.
+    const names = within(attention).getAllByRole('link').map((link) => link.textContent);
+    expect(names.indexOf('autocontroller')).toBeLessThan(names.indexOf('tendo'));
+  });
+});
+
+describe('Overview: attention, all idle, degraded, first run and errors (#294)', () => {
+  it('says plainly that nothing works right now when every project is idle', async () => {
+    const idle = [
+      project('docs-site', 'IDLE', activity('idle')),
+      project('api', 'IDLE', activity('idle')),
+    ];
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(idle)),
+      'GET /api/v1/projects': () => json({ projects: idle }),
+    });
+    renderApp(<App />, '/');
+    const current = await screen.findByRole('region', { name: 'Current work' });
+    expect(within(current).getByText('No project is working right now.')).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Needs attention' })).toBeNull();
+    expect(within(screen.getByRole('region', { name: 'Other projects' })).getAllByRole('link')).toHaveLength(2);
+  });
+
+  it('does not claim nothing works when a project needs attention', async () => {
+    const recovering = [project('mobile-app', 'RECOVERING', activity('task_repair', { work: { kind: 'issue', number: 40 } }))];
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(recovering)),
+      'GET /api/v1/projects': () => json({ projects: recovering }),
+    });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getByRole('link', { name: 'mobile-app' })).toBeTruthy();
+    const current = screen.getByRole('region', { name: 'Current work' });
+    expect(within(current).getByText('No project is working normally right now. The items above need attention.')).toBeTruthy();
+  });
+
+  it('lists a project\'s background attention wait as its own row and never as idle', async () => {
+    const list = [project('billing', 'RUNNING', activity('task_implementation', {
+      work: { kind: 'issue', number: 7 },
+      blockers: [{ code: 'github_rate_limit', reason: 'search: rate limit', until: null, kind: null, number: null, title: null, url: null,
+        since: null }],
+    }))];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getByText('GitHub rate limit reached')).toBeTruthy();
+    expect(within(screen.getByRole('region', { name: 'Current work' })).getByText('Implementing')).toBeTruthy();
+  });
+
+  it('shows no Needs attention and no degraded alert for healthy services', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Current work' });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('names a degraded service with its state and links to Troubleshooting and logs', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR, {
+        runtime: { live: false, health: 'unhealthy', unit: { state: 'active' } },
+      })),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Runtime: Unhealthy')).toBeTruthy();
+    expect(within(alert).getByRole('link', { name: 'Open Troubleshooting' }).getAttribute('href')).toBe('/troubleshooting');
+    expect(within(alert).getByRole('link', { name: 'Open logs' }).getAttribute('href')).toBe('/logs');
+  });
+
+  it('shows Engram problem texts in the degraded alert', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+      'GET /api/v1/engram': () => json({ state: 'degraded', problems: ['Engram database is unreadable.'], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Engram database is unreadable.')).toBeTruthy();
+  });
+
+  it('does not show a red alert for a service still starting after an Apply restart (#288)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR, {
+        apply: { record: { status: 'applied', message: 'Applied 1 change.', at: 't2' }, unit: { state: 'inactive' }, wait: 'pending' },
+      })),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+      'GET /api/v1/engram': () => json({ state: 'starting', problems: ['Engram is starting'], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    expect(await screen.findByText(/Engram memory is starting after Apply/)).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Engram is starting')).toBeNull();
+  });
+
+  it('shows the finish-setup card as the first content on a first run', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([])),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+    });
+    renderApp(<App />, '/');
+    expect(await screen.findByRole('link', { name: 'Finish setup' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Needs attention' })).toBeNull();
+    expect(screen.queryByRole('region', { name: 'Current work' })).toBeNull();
+  });
+
+  it('shows no retained project rows or attention after an errored projects read', async () => {
+    let fail = false;
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => (fail ? json({ error: 'internal', detail: '' }, 500) : json({ projects: FOUR })),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Needs attention' });
+    fail = true;
+    await lastQueryClient()?.refetchQueries({ queryKey: ['projects'] });
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Needs attention' })).toBeNull());
+    expect(screen.queryByRole('link', { name: 'tendo' })).toBeNull();
+  });
+});
 
 const RECENT = { status: 'applied', message: 'Applied 1 change.', at: 't-recent' };
 
