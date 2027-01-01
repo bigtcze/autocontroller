@@ -88,7 +88,8 @@ SPECIALIST_RULE = (
 # Oracle review: its independent judgment, criteria and principles. They were in the work prompt; the oracle's brief no
 # longer carries them, so they are stated once, here.
 ORACLE_REVIEW_RULE = (
-    'Review (independent): you alone approve or request changes. Assess acceptance criteria, applicable AGENTS.md and .agents contracts, security, '
+    'Review (independent): you alone approve or request changes. The decision in your brief never limits your verdict: you may '
+    'request changes against it, and the orchestrator decides the resolution. Assess acceptance criteria, applicable AGENTS.md and .agents contracts, security, '
     'CI claims, unnecessary complexity, duplication and the sufficiency and relevance of test coverage (the testing rule '
     'applies). Concrete avoidable overengineering (production or test code: unnecessary test abstractions or fixtures, '
     'duplicated or low-value tests) introduced by the change is a blocking finding even if tests and CI pass. Preserve '

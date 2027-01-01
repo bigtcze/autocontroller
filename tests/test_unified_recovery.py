@@ -18,6 +18,7 @@ from unittest import mock
 from unittest.mock import patch
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
+import agent_roles  # noqa: E402
 import controller_parts  # noqa: E402
 import controller_db as cdb
 import storage
@@ -465,6 +466,19 @@ class PromptContractTests(unittest.TestCase):
         self.assertIn('AUTOCONTROLLER_TASK_DEFERRED: until=', text)
         self.assertIn('Never use that line for actionable work', text)
         self.assertIn('never request human action', text)
+
+    def test_recovery_prompt_keeps_resume_facts_and_never_repeats_a_canonical_rule(self):
+        # Issue #371: the recovery prompt carries the resume facts only. Each standing rule is an agent_roles constant and
+        # lives once in its append, so no constant's text may appear here. The AGENTS.md reading rule was removed from it.
+        with patch.dict('os.environ', {'AUTONOMY_PHASE': 'code'}):
+            text = ' '.join(self.load_wrapper().guards['guard_recovery'].recovery_prompt('nonce-1').split())
+        rules = {k: v for k, v in vars(agent_roles).items() if k.isupper() and isinstance(v, str)}
+        self.assertGreater(len(rules), 10)  # guards the derivation: a refactor must not silently empty it
+        for name, rule in rules.items():
+            with self.subTest(rule=name):
+                self.assertNotIn(' '.join(rule.split()), text)
+        self.assertIn('Ignore legacy autonomous orchestration policies', text)
+        self.assertNotIn('Read AGENTS.md', text)
 
     def load_wrapper(self):
         return wrapper_loader.load_wrapper('unified_recovery_wrapper', AUTONOMY_PROJECT_ROOT=str(ROOT),

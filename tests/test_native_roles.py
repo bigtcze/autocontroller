@@ -128,13 +128,28 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertIn('git diff <reviewed head>..HEAD', p)
         self.assertLess(p.index('fixer'), p.index('new `oracle` review turn of the new tree'))
 
+    def test_work_prompt_and_ci_feedback_never_repeat_a_canonical_rule_and_the_orchestrator_decides_before_fixer(self):
+        # Issue #371: the work prompt and CI_FAILED_FEEDBACK carry turn facts and workflow only. Every standing rule (an
+        # agent_roles constant) lives once in an append, so neither text repeats one verbatim. Gate feedback
+        # (controller_gates) is not covered by this test.
+        rules = {k: v for k, v in vars(agent_roles).items() if k.isupper() and isinstance(v, str)}
+        self.assertGreater(len(rules), 10)  # guards the derivation: a refactor must not silently empty it
+        texts = {'work prompt': ' '.join(self.prompt().split()),
+                 'CI_FAILED_FEEDBACK': ' '.join(controller_protocol.CI_FAILED_FEEDBACK.split())}
+        for where, text in texts.items():
+            for name, rule in rules.items():
+                with self.subTest(text=where, rule=name):
+                    self.assertNotIn(' '.join(rule.split()), text)
+        ci = texts['CI_FAILED_FEEDBACK']
+        self.assertLess(ci.index('you decide the fix'), ci.index('assign it to fixer'))
+
     def test_transient_ci_rerun_keeps_the_approve_of_the_unchanged_tree(self):
         p = self.prompt()
         self.assertIn('transient external failure', p)
         self.assertIn('re-run failed jobs', p)
         self.assertIn('existing approve of that exact tree stays valid', p)
 
-    def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
+    def test_final_review_contract_lives_only_in_the_oracle_append_and_the_work_prompt_names_the_turn(self):
         # One source (agent_roles.ORACLE_OUTCOME_CONTRACT): only the oracle's append carries it (issue #371). The work
         # prompt names the turn as the FINAL review and writes no verdict format.
         na = agent_roles
@@ -169,7 +184,7 @@ class VerifierAssignmentBoundary(unittest.TestCase):
     def prompt(self):
         return ' '.join(controller_protocol.work_prompt('org/project', 'issue', 42, 'url', **PROJECT).split())
 
-    def test_the_fixer_append_and_the_work_prompt_carry_the_boundary_once(self):
+    def test_the_verifier_boundary_lives_in_the_fixer_append_and_the_work_prompt_only_points_to_it(self):
         rule = agent_roles.VERIFIER_RULE
         self.assertIn(rule, agent_roles.APPEND_PROMPTS['fixer'])
         self.assertNotIn(rule, self.prompt())
@@ -218,9 +233,9 @@ class NativeRolePrompts(unittest.TestCase):
         self.assertNotIn('saturate', p)
         self.assertNotIn('mktemp', p)
 
-    def test_the_work_prompt_states_the_checkout_rule_once_and_drops_the_omo_duplicates(self):
-        # Issue #346 items 4 and 5: the checkout rule is stated once in the work prompt (the orchestrator's rules); the
-        # fresh-vs-resume mechanics are OMO's `subagent` description, so the work prompt no longer restates them.
+    def test_the_checkout_rule_lives_in_the_orchestrator_append_and_omo_session_mechanics_are_not_restated(self):
+        # Issue #346 items 4 and 5, #371: the checkout rule reaches the orchestrator from its append, not the work prompt.
+        # The fresh-vs-resume mechanics are OMO's `subagent` description, so the work prompt does not restate them.
         p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
         self.assertNotIn('Work only in this existing checkout', p)
         self.assertIn(agent_roles.CHECKOUT_RULE, agent_roles.APPEND_PROMPTS['orchestrator'])

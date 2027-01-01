@@ -5,15 +5,12 @@ checks what OMO resolves (mode, the stored model and variant, the controller's a
 Offline: no server.
 """
 import copy
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import isolation  # noqa: E402, F401  (test isolation, issue #303)
 import agent_roles as ar
-import controller_protocol
 import wrapper_loader
 
 LOCATION = '?location[directory]=%2Fexample%2Frepo'
@@ -85,8 +82,10 @@ class ExpectedRolesTests(unittest.TestCase):
         for role in ar.ROLES:
             self.assertIn('AGENTS.md', ar.APPEND_PROMPTS[role], role)
 
-    def test_the_shared_host_rule_is_stated_once_in_the_orchestrator_append_and_passed_on(self):
-        # Correction C: the orchestrator appends it once and tells it to pass it on; the work prompt does not repeat it.
+    def test_the_shared_host_rule_is_in_the_orchestrator_and_shell_capable_appends_only(self):
+        # The orchestrator append carries SHARED_HOST_RULE once, as do the fixer, designer and oracle appends (they have
+        # shell); explorer has no shell. The work prompt does not repeat it. The removed sentence that told the orchestrator
+        # to restate the rule in every assignment stays absent (issue #371).
         self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS['orchestrator'])
         self.assertNotIn('include the shared-host rule explicitly', ar.APPEND_PROMPTS['orchestrator'].lower())
         # Shell-capable roles carry the shared-host rule in their own append (oracle keeps shell, issue #346 item 2).
@@ -141,37 +140,7 @@ class ExpectedRolesTests(unittest.TestCase):
         self.assertIn('Never ask a human', ar.ORCHESTRATOR_DECISION_RULE)
         self.assertNotIn(ar.ORCHESTRATOR_DECISION_RULE, ar.APPEND_PROMPTS['oracle'])
         self.assertIn('you alone approve or request changes', ar.ORACLE_REVIEW_RULE)
-
-    def test_work_prompt_and_resumed_recovery_never_restate_or_contradict_the_canonical_rules(self):
-        # Issue #371: the work prompt, the resumed recovery prompt and gate feedback carry turn facts only. Each canonical
-        # rule lives in one append; a later text must not contradict it (no routing to fixer as the orchestrator's decision,
-        # no human asks) and must not repeat the append's text.
-        texts = {
-            'work': ' '.join(controller_protocol.work_prompt('org/project', 'issue', 42, 'url', project_owner='org',
-                                                             project_number=7).split()),
-            'ci_failed': ' '.join(controller_protocol.CI_FAILED_FEEDBACK.split()),
-        }
-        self.assertNotIn('Route', texts['work'])
-        self.assertNotIn('Route the findings', texts['ci_failed'])
-        for name, text in texts.items():
-            with self.subTest(text=name):
-                self.assertNotIn('Never ask a human for clarification', text)
-                self.assertNotIn(ar.ORACLE_OUTCOME_CONTRACT, text)
-                self.assertNotIn(ar.ORACLE_CONTINUITY_RULE, text)
-                self.assertNotIn(ar.TESTING_RULE, text)
-                self.assertNotIn(ar.ORACLE_REVIEW_RULE, text)
-                self.assertNotIn(ar.SHARED_HOST_RULE, text)
-        self.assertNotIn('fixer fixes', texts['ci_failed'])
-        self.assertIn('fixer', texts['ci_failed'])
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'AUTONOMY_PHASE': 'code'}):
-            mod = wrapper_loader.load_wrapper('recovery_consistency_wrapper', AUTONOMY_PROJECT_ROOT=tmp,
-                                              AUTONOMY_PROJECT_NAME='repo', AUTONOMY_CONTROLLER_DB=tmp + '/controller.db',
-                                              AUTONOMY_OPENCODE='/bin/true')
-            recovery = ' '.join(mod.guards['guard_recovery'].recovery_prompt('NONCE').split())
-        self.assertIn('Ignore legacy autonomous orchestration policies', recovery)
-        self.assertNotIn('Read AGENTS.md', recovery, 'the append carries the AGENTS.md reading rule once')
-        self.assertNotIn('Never ask a human for clarification', recovery)
-        self.assertNotIn(ar.ORACLE_OUTCOME_CONTRACT, recovery)
+        self.assertIn('The decision in your brief never limits your verdict', ar.APPEND_PROMPTS['oracle'])
 
     def test_invalid_stored_values_are_refused(self):
         with self.assertRaises(ValueError):
