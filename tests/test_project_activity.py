@@ -1,4 +1,4 @@
-"""Project activity (issue #357, step 2): the worker's activity record and the read-side view.
+"""Project activity: the worker's activity record and the read-side view.
 
 Offline and deterministic: the record is written by the real controller_activity.Activity, read back by project_activity
 and management.projects, and every clock value is passed in. Nothing here calls GitHub, the AI providers or the
@@ -91,7 +91,7 @@ class RecordedPass(unittest.TestCase):
     def test_a_published_record_before_a_long_step_survives_until_the_pass_replaces_it(self):
         self.activity.begin()
         self.activity.note("selecting")
-        self.activity.flush()
+        self.activity.publish()
         self.assertEqual([item["code"] for item in self.record()["items"]], ["selecting"])
 
 
@@ -155,7 +155,7 @@ class ReadSide(unittest.TestCase):
         (self.pdir / controller_activity.FILE).write_text(json.dumps(doc), encoding="utf-8")
 
     def view(self, **views):
-        views.setdefault("record", project_activity.live_record(self.state_home, "demo", now=NOW))
+        views.setdefault("record", project_activity.live_record(self.state_home, "demo"))
         return project_activity.project_activity(views, now=NOW)
 
     def test_no_trustworthy_source_is_unknown_not_idle(self):
@@ -166,18 +166,18 @@ class ReadSide(unittest.TestCase):
             [{"code": "task_implementation", "background": False, "kind": "issue", "number": 3, "since": NOW}],
             started=1,
         )  # a different process start: a restarted or reused pid
-        self.assertIsNone(project_activity.live_record(self.state_home, "demo", now=NOW))
+        self.assertIsNone(project_activity.live_record(self.state_home, "demo"))
         self.assertEqual(self.view()["code"], "unknown")
 
     def test_dead_pid_record_is_ignored(self):
         self.write_record([{"code": "idle", "background": False}], pid=2_000_000_000, started=5)
-        self.assertIsNone(project_activity.live_record(self.state_home, "demo", now=NOW))
+        self.assertIsNone(project_activity.live_record(self.state_home, "demo"))
 
     def test_older_or_malformed_record_is_ignored_without_raising(self):
         self.write_record([{"code": "idle"}], schema=0)
-        self.assertIsNone(project_activity.live_record(self.state_home, "demo", now=NOW))
+        self.assertIsNone(project_activity.live_record(self.state_home, "demo"))
         (self.pdir / controller_activity.FILE).write_text("{not json", encoding="utf-8")
-        self.assertIsNone(project_activity.live_record(self.state_home, "demo", now=NOW))
+        self.assertIsNone(project_activity.live_record(self.state_home, "demo"))
 
     def test_renovate_ci_hold_without_a_checkpoint_names_the_pr_and_its_deadline(self):
         self.write_record(
@@ -274,7 +274,7 @@ class ReadSide(unittest.TestCase):
                 {"code": "github_rate_limit", "background": True, "until": NOW + 60},
             ]
         )
-        view = self.view(record=project_activity.live_record(self.state_home, "demo", now=NOW))
+        view = self.view(record=project_activity.live_record(self.state_home, "demo"))
         self.assertEqual(view["code"], "task_implementation")
         self.assertEqual(view["work"]["number"], 5)
         self.assertEqual([b["code"] for b in view["blockers"]], ["github_rate_limit"])
@@ -306,15 +306,15 @@ class ReadSide(unittest.TestCase):
         self.assertEqual(self.view()["code"], "idle")
 
     def test_backlog_unchanged_alone_is_the_primary_code_not_idle(self):
-        # Defect 4: a monitored unchanged backlog is a distinct wait, never genuine idle.
+        # a monitored unchanged backlog is a distinct wait, never genuine idle.
         self.write_record([{"code": "backlog_unchanged", "background": True, "since": NOW}])
         view = self.view()
         self.assertEqual(view["code"], "backlog_unchanged")
         self.assertIn("backlog_unchanged", [b["code"] for b in view["blockers"]])
 
-    # --- Step 3 defects (issue #357): each test fails without its fix. ---
+    # --- Reader invariants for the worker record ---
 
-    def test_defect1_renovate_checkpoint_maps_to_renovate_codes_never_task_codes(self):
+    def test_renovate_checkpoint_maps_to_renovate_codes_never_task_codes(self):
         # A Renovate PR checkpoint in the ci phase is PR checks pending, never the Issue task code.
         expected = {
             "ci": "renovate_pr_checks",
@@ -328,14 +328,14 @@ class ReadSide(unittest.TestCase):
             self.assertEqual(view["code"], code, phase)
             self.assertFalse(view["code"].startswith("task_"), phase)
 
-    def test_defect1_issue_ci_phase_is_pr_checks_and_ci_assessment_needs_its_own_state(self):
+    def test_issue_ci_phase_is_pr_checks_and_ci_assessment_needs_its_own_state(self):
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "ci"})
         self.assertEqual(view["code"], "task_pr_checks")
         # The code phase with ci_assessing is the CI assessment, never PR checks or implementation.
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code", "ci_assessing": True})
         self.assertEqual(view["code"], "task_ci_assessment")
 
-    def test_defect3_selection_retry_with_no_marker_is_a_selection_wait_not_selecting(self):
+    def test_selection_retry_with_no_marker_is_a_selection_wait_not_selecting(self):
         view = self.view(
             checkpoint={"kind": "selection", "number": None, "phase": "selection"},
             retries={"selection:0": {"deferred": False, "until": NOW + 300, "reason": "triage failed"}},
@@ -344,15 +344,18 @@ class ReadSide(unittest.TestCase):
         self.assertIsNone(view["work"])
         self.assertNotEqual(view["code"], "selecting")
 
-    def test_defect3_a_marker_with_a_live_agent_keeps_the_task_code(self):
-        # A live marker means the agent is running now: a quota block must not turn it into a wait.
+    def test_a_live_record_item_keeps_the_task_code_over_a_quota_block(self):
+        # The live agent item (noted while the run is active) describes the work: a quota block is not primary.
+        record = [{"code": "task_implementation", "background": False, "kind": "issue", "number": 5, "since": NOW}]
+        self.write_record(record)
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, marker=True, quota_blocked=True)
         self.assertEqual(view["code"], "task_implementation")
-        # Without the marker the same block is the primary code (the pair of the test above).
-        view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, quota_blocked=True)
+        # A marker alone does not hide the block: with no live item it is the primary code.
+        self.write_record([])
+        view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, marker=True, quota_blocked=True)
         self.assertEqual(view["code"], "ai_unavailable")
 
-    def test_defect2_a_record_item_for_another_task_is_ignored(self):
+    def test_a_record_item_for_another_task_is_ignored(self):
         # The record names issue 3; the owned checkpoint is issue 5: the record does not describe this task.
         self.write_record(
             [{"code": "task_implementation", "background": False, "kind": "issue", "number": 3, "since": NOW}]
@@ -361,13 +364,13 @@ class ReadSide(unittest.TestCase):
         self.assertEqual(view["work"]["number"], 5)
         self.assertEqual(view["evidence"], "state")
 
-    def test_defect2_record_idle_never_overrides_an_owned_checkpoint(self):
+    def test_record_idle_never_overrides_an_owned_checkpoint(self):
         self.write_record([{"code": "idle", "background": False}])
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"})
         self.assertNotEqual(view["code"], "idle")
         self.assertEqual(view["work"]["number"], 5)
 
-    def test_defect3_future_task_retry_is_reported_with_the_owned_task(self):
+    def test_future_task_retry_is_reported_with_the_owned_task(self):
         view = self.view(
             checkpoint={"kind": "issue", "number": 5, "phase": "code"},
             retries={"issue:5": {"deferred": False, "until": NOW + 900, "reason": "OpenCode exit 1 token=abc"}},
@@ -378,14 +381,14 @@ class ReadSide(unittest.TestCase):
         retry = next(b for b in view["blockers"] if b["code"] == "task_retry")
         self.assertEqual(retry["until"], project_activity._iso(NOW + 900))
 
-    def test_defect3_quota_block_on_a_code_checkpoint_without_marker_is_ai_unavailable(self):
+    def test_quota_block_on_a_code_checkpoint_without_marker_is_ai_unavailable(self):
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, quota_blocked=True)
         self.assertEqual(view["code"], "ai_unavailable")
         self.assertEqual(view["work"]["number"], 5)
 
-    # --- Issue #357 review defect 5: only the waits that hold this task are primary, and only with nothing running. ---
+    # --- Only the waits that hold this task are primary, and only with nothing running. ---
 
-    def test_defect5_a_retry_of_another_task_does_not_hold_the_owned_one(self):
+    def test_a_retry_of_another_task_does_not_hold_the_owned_one(self):
         view = self.view(
             checkpoint={"kind": "issue", "number": 5, "phase": "code"},
             retries={"issue:7": {"deferred": False, "until": NOW + 900, "reason": "x"}},
@@ -394,14 +397,14 @@ class ReadSide(unittest.TestCase):
         self.assertEqual(view["work"]["number"], 5)
         self.assertIn("task_retry", [b["code"] for b in view["blockers"]])
 
-    def test_defect5_a_selection_retry_does_not_hold_an_owned_issue(self):
+    def test_a_selection_retry_does_not_hold_an_owned_issue(self):
         view = self.view(
             checkpoint={"kind": "issue", "number": 5, "phase": "code"},
             retries={"selection:0": {"deferred": False, "until": NOW + 300, "reason": "triage"}},
         )
         self.assertEqual(view["code"], "task_implementation")
 
-    def test_defect5_an_owned_issue_retry_holds_its_own_task(self):
+    def test_an_owned_issue_retry_holds_its_own_task(self):
         view = self.view(
             checkpoint={"kind": "issue", "number": 5, "phase": "code"},
             retries={"issue:5": {"deferred": False, "until": NOW + 900, "reason": "x"}},
@@ -409,12 +412,12 @@ class ReadSide(unittest.TestCase):
         self.assertEqual(view["code"], "task_retry")
         self.assertEqual(view["evidence"], "state")
 
-    def test_defect5_draining_is_primary_for_an_owned_task_with_no_marker(self):
+    def test_draining_is_primary_for_an_owned_task_with_no_marker(self):
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, drain=True)
         self.assertEqual(view["code"], "draining")
         self.assertEqual(view["work"]["number"], 5)
 
-    def test_defect5_recorded_competing_service_and_legacy_checkpoint_hold_the_owned_task(self):
+    def test_recorded_competing_service_and_legacy_checkpoint_hold_the_owned_task(self):
         for code in ("competing_service", "legacy_checkpoint"):
             with self.subTest(code=code):
                 self.write_record([{"code": code, "background": True}])
@@ -422,14 +425,14 @@ class ReadSide(unittest.TestCase):
                 self.assertEqual(view["code"], code)
                 self.assertEqual(view["evidence"], "worker")
 
-    def test_defect5_backoff_is_primary_for_an_owned_task_with_no_marker(self):
+    def test_backoff_is_primary_for_an_owned_task_with_no_marker(self):
         view = self.view(
             checkpoint={"kind": "issue", "number": 5, "phase": "code"},
             backoff={"failures": 1, "until": NOW + 240, "reason": "x"},
         )
         self.assertEqual(view["code"], "worker_backoff")
 
-    def test_defect5_a_worker_recorded_rate_limit_is_primary_but_a_shared_cooldown_fact_is_not(self):
+    def test_a_worker_recorded_rate_limit_is_primary_but_a_shared_cooldown_fact_is_not(self):
         checkpoint = {"kind": "issue", "number": 5, "phase": "code"}
         self.write_record([{"code": "github_rate_limit", "background": True, "until": NOW + 60}])
         view = self.view(checkpoint=checkpoint)
@@ -439,7 +442,7 @@ class ReadSide(unittest.TestCase):
         self.assertEqual(view["code"], "task_implementation")
         self.assertIn("github_rate_limit", [b["code"] for b in view["blockers"]])
 
-    def test_defect6_a_recorded_refusal_is_the_only_source_of_renovate_merge_blocked(self):
+    def test_a_recorded_refusal_is_the_only_source_of_renovate_merge_blocked(self):
         checkpoint = {"kind": "renovate", "number": 9, "phase": "merge", "url": "https://x/pull/9"}
         self.assertEqual(self.view(checkpoint=checkpoint)["code"], "renovate_merge")
         self.write_record(
@@ -447,11 +450,11 @@ class ReadSide(unittest.TestCase):
         )
         self.assertEqual(self.view(checkpoint=checkpoint)["code"], "renovate_merge_blocked")
 
-    def test_defect4_awaiting_input_is_primary_when_nothing_is_active(self):
+    def test_awaiting_input_is_primary_when_nothing_is_active(self):
         view = self.view(blockers={12: {"awaiting": True, "blocker": "needs a decision"}}, record=None)
         self.assertEqual(view["code"], "awaiting_input")
 
-    def test_defect4_a_noted_idle_after_awaiting_input_does_not_mask_the_wait(self):
+    def test_a_noted_idle_after_awaiting_input_does_not_mask_the_wait(self):
         self.write_record(
             [
                 {"code": "idle", "background": False},
@@ -461,26 +464,26 @@ class ReadSide(unittest.TestCase):
         view = self.view()
         self.assertEqual(view["code"], "awaiting_input")
 
-    def test_defect4_deferred_external_is_primary_when_nothing_is_active(self):
+    def test_deferred_external_is_primary_when_nothing_is_active(self):
         view = self.view(
             retries={"issue:12": {"deferred": True, "until": NOW + 900, "reason": "vendor"}}, checkpoint={}
         )
         self.assertEqual(view["code"], "deferred_external")
 
-    def test_defect5_backoff_and_cooldown_without_a_known_start_have_no_since(self):
+    def test_backoff_and_cooldown_without_a_known_start_have_no_since(self):
         view = self.view(backoff={"failures": 1, "until": NOW + 240, "reason": "x"})
         self.assertIsNone(view["blockers"][0]["since"])
         view = self.view(cooldowns={"core": {"until": NOW + 120, "reason": "primary"}})
         self.assertIsNone(view["blockers"][0]["since"])
 
-    def test_defect6_a_record_item_keeps_the_fact_reason_and_until_it_lacks(self):
+    def test_a_record_item_keeps_the_fact_reason_and_until_it_lacks(self):
         # The record says awaiting_input with no reason; controller.db carries the reason.
         self.write_record([{"code": "awaiting_input", "background": True, "kind": "issue", "number": 12}])
         view = self.view(blockers={12: {"awaiting": True, "blocker": "needs a decision"}})
         blocker = next(b for b in view["blockers"] if b["code"] == "awaiting_input")
         self.assertEqual(blocker["reason"], "needs a decision")
 
-    def test_defect7_titles_are_scrubbed(self):
+    def test_titles_are_scrubbed(self):
         self.write_record(
             [
                 {
@@ -496,18 +499,18 @@ class ReadSide(unittest.TestCase):
         view = self.view()
         self.assertNotIn("sentinel-T1", json.dumps(view))
 
-    def test_defect8_a_live_record_with_nothing_to_show_is_not_unknown_when_idle_was_noted(self):
+    def test_a_live_record_with_nothing_to_show_is_not_unknown_when_idle_was_noted(self):
         # A pass that noted idle (the worker's own observation) reads as idle, not as an unknown source.
         self.write_record([{"code": "idle", "background": False}])
         self.assertEqual(self.view()["code"], "idle")
 
-    def test_defect8_release_wait_is_shown_when_nothing_else_holds_the_project(self):
+    def test_release_wait_is_shown_when_nothing_else_holds_the_project(self):
         self.write_record([{"code": "release_held", "background": True, "detail": "open Renovate PR #7"}])
         view = self.view()
         self.assertEqual(view["code"], "release_held")
         self.assertEqual(view["reason"], "open Renovate PR #7")
 
-    # --- Step 3 release waits (issue #357: Releases). ---
+    # --- Release waits ---
 
     def test_an_owned_task_holds_an_open_release_as_a_background_wait(self):
         task = {"kind": "issue", "number": 5, "phase": "code"}
@@ -567,6 +570,63 @@ class ReadSide(unittest.TestCase):
         )
         self.assertEqual(view["code"], "release_retry")
         self.assertNotIn("abc", json.dumps(view))
+
+    def test_a_pending_marker_alone_does_not_hide_a_retry_of_a_stopped_session(self):
+        # A stopped or unverifiable session leaves its marker: the owned task waits on its retry, not "Implementing".
+        retries = {"issue:5": {"deferred": False, "until": NOW + 900, "reason": "stopped root retired"}}
+        view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, marker=True, retries=retries)
+        self.assertEqual(view["code"], "task_retry")
+        self.assertEqual(view["evidence"], "state")
+
+    def test_a_pending_marker_alone_does_not_hide_a_quota_block(self):
+        view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"}, marker=True, quota_blocked=True)
+        self.assertEqual(view["code"], "ai_unavailable")
+
+    def test_a_renovate_hold_is_shown_with_an_open_release_and_with_an_unrelated_retry(self):
+        record = [{"code": "renovate_ci_hold", "background": True, "kind": "renovate", "number": 9, "until": NOW + 600}]
+        self.write_record(record)
+        release = {"coordinator": {"number": 4, "phase": "publish"}}
+        with_release = self.view(release=release)
+        self.assertEqual(with_release["code"], "renovate_ci_hold")
+        unrelated = self.view(retries={"issue:3": {"deferred": False, "until": NOW + 900, "reason": "x"}})
+        self.assertEqual(unrelated["code"], "renovate_ci_hold")
+
+    def test_release_waits_are_named_and_ordered_after_the_hold_waits(self):
+        self.write_record(
+            [
+                {"code": "release_waiting", "background": True, "detail": "waiting for the published release"},
+                {"code": "release_workflow_failed", "background": True, "url": "https://github.com/o/r/actions/runs/7"},
+            ]
+        )
+        view = self.view()
+        self.assertEqual(view["code"], "release_workflow_failed")
+        self.assertEqual(view["work"], None)
+        failed = next(b for b in view["blockers"] if b["code"] == "release_workflow_failed")
+        self.assertEqual(failed["url"], "https://github.com/o/r/actions/runs/7")
+
+    def test_a_held_standard_is_a_background_wait_that_is_never_idle(self):
+        self.write_record([{"code": "standard_held", "background": True, "kind": "issue", "number": 5}])
+        view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"})
+        self.assertEqual(view["code"], "standard_held")
+        self.assertNotEqual(view["code"], "task_implementation")
+
+    def test_cooldowns_show_the_latest_end_and_every_reason(self):
+        view = self.view(
+            cooldowns={
+                "core": {"until": NOW + 120, "reason": "primary"},
+                "graphql": {"until": NOW + 900, "reason": "secondary"},
+            }
+        )
+        self.assertEqual(view["until"], project_activity._iso(NOW + 900))
+        github = [b for b in view["blockers"] if b["code"] == "github_rate_limit"]
+        self.assertEqual(len(github), 1)
+        self.assertIn("primary", github[0]["reason"])
+        self.assertIn("secondary", github[0]["reason"])
+
+    def test_a_malformed_record_entry_is_ignored_not_raised(self):
+        self.write_record([{"code": ["task_implementation"]}, {"code": "idle", "until": 10**400}])
+        record = project_activity.live_record(self.state_home, "demo")
+        self.assertEqual([item["code"] for item in record["items"]], ["idle"])
 
 
 if __name__ == "__main__":

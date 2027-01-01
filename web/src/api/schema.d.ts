@@ -1103,8 +1103,8 @@ export interface components {
         };
         /**
          * ActivityOut
-         * @description What the project is doing and what holds it (issue #357). Times are ISO-8601 UTC; session_id is null until
-         *     session evidence is read.
+         * @description What the project is doing and what holds it (issue #357). Times are ISO-8601 UTC. session_id is set only when
+         *     the runtime confirmed the owned task's session (evidence 'session'); otherwise it is null.
          */
         ActivityOut: {
             /**

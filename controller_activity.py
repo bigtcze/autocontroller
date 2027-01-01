@@ -57,7 +57,7 @@ BACKGROUND_CODES = frozenset(
         "bootstrap_blocked",
         "draining",
         "task_retry",
-        # Releases (issue #357, step 3): what holds the coordinator. Background: the release phases themselves are unchanged.
+        # Release waits: what holds the coordinator. Background: the release phases themselves are unchanged.
         "release_held",
         "release_main_ci",
         "release_qualify_pending",
@@ -66,6 +66,9 @@ BACKGROUND_CODES = frozenset(
         "release_tag_collision",
         "release_policy_rejected",
         "release_retry",
+        "release_workflow_failed",
+        "release_waiting",
+        "standard_held",
     }
 )
 CODES = ACTIVE_CODES | BACKGROUND_CODES
@@ -141,17 +144,13 @@ class Activity:
             # The record is monitoring only: a failed write never changes scheduling or recovery.
             controller_base.LOG.warning("%s: activity record not written: %s", self.state.name, str(exc)[:200])
 
-    def flush(self) -> None:
-        """Publish the items collected so far, before a long step (an agent run, a selection) inside the pass."""
-        self.publish()
-
     @contextmanager
     def step(self, code: str, **fields):
         """A long step of the pass (agent run, selection): its item is noted, published before the step runs, and
         dropped again when the step returns or raises, so the record never describes a finished step as current.
         The step's own outcome is not changed: exceptions propagate after the item is dropped and the record published."""
         self.note(code, **fields)
-        self.flush()
+        self.publish()
         try:
             yield
         finally:
@@ -162,7 +161,7 @@ class Activity:
                 or item.get("kind") != fields.get("kind")
                 or item.get("number") != (int(fields["number"]) if fields.get("number") else None)
             ]
-            self.flush()
+            self.publish()
 
     def run_pass(self, work: Callable[[], float | None]):
         """Run one pass with its own items; publish the result when the pass returns or fails."""
@@ -171,6 +170,10 @@ class Activity:
             return work()
         finally:
             self.publish()
+
+    def has_item_starting(self, prefix: str) -> bool:
+        """Whether this pass has noted an item whose code starts with ``prefix``."""
+        return any(item["code"].startswith(prefix) for item in self._items)
 
     def show(self, code: str, **fields) -> None:
         """Replace the whole record with one item: for waits that happen outside a pass (drain, worker backoff)."""

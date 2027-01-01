@@ -303,8 +303,8 @@ class ActivityBlockerOut(_Out):
 
 
 class ActivityOut(_Out):
-    """What the project is doing and what holds it (issue #357). Times are ISO-8601 UTC; session_id is null until
-    session evidence is read."""
+    """What the project is doing and what holds it (issue #357). Times are ISO-8601 UTC. session_id is set only when
+    the runtime confirmed the owned task's session (evidence 'session'); otherwise it is null."""
     code: str
     evidence: Literal['session', 'worker', 'state']
     work: ActivityWorkOut | None = None
@@ -1123,7 +1123,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     @app.get(f'{API_PREFIX}/projects', dependencies=[Depends(_require_session)], response_model=ProjectsOut,
              responses={**ERR_UNAUTH, **ERR_RUNTIME})
     def projects_route():
-        # Issue #357 step 4: only this route reads the runtime session evidence (status() and diagnostics do not).
+        # Only this route reads the runtime session evidence (status() and diagnostics do not).
         return {'projects': _call(mgmt.projects, root, sessions=True)}
 
     @app.get(f'{API_PREFIX}/projects/{{name}}/diagnostics', dependencies=[Depends(_require_session)],

@@ -611,6 +611,9 @@ export const en = {
       release_tag_collision: 'Release tag already exists',
       release_policy_rejected: 'Release rejected by policy',
       release_retry: 'Release waiting to retry',
+      release_workflow_failed: 'Release workflow failed',
+      release_waiting: 'Release waiting',
+      standard_held: 'Upgrade held',
     },
     note: {
       idle: 'There is nothing to work on.',

@@ -1,12 +1,13 @@
-"""The one activity view of a project: what it works on now and what holds it (issue #357, steps 2-3).
+"""The one activity view of a project: what it works on now and what holds it (issue #357).
 
 Read-only. Inputs: the project's ephemeral activity record (controller_activity, trusted only while its pid and start
 ticks are the live controller process), controller.db facts (checkpoint, retries, backoff, quota, cooldowns, blockers)
 and the drain request. It never writes, migrates or calls GitHub, and it never raises on an older readable schema: a
 missing or unreadable source is simply absent, and a view with no trustworthy source is `unknown`.
 
-Evidence: 'worker' when the live activity record names the work, 'state' when only the checkpoint or controller.db
-facts do. Session evidence (OpenCode) is a later step and is not read here.
+Evidence: 'session' when the runtime confirms the owned task's session (passed in by the caller, read only by GET
+projects), 'worker' when the live activity record names the work, 'state' when only the checkpoint or controller.db
+facts do.
 
 Precedence: an owned checkpoint decides the work; a live record item only describes the work when its kind and number
 match that checkpoint. Background waits never replace active work; with no active work the primary code is the most
@@ -33,19 +34,22 @@ WAIT_ORDER = (
     "github_rate_limit",
     "worker_backoff",
     "ai_unavailable",
+    "renovate_ci_hold",
     "release_qualify_failed",
     "release_approval",
     "release_tag_collision",
     "release_policy_rejected",
     "release_main_ci",
     "release_qualify_pending",
+    "release_workflow_failed",
+    "release_waiting",
     "release_retry",
     "release_held",
+    "standard_held",
+    "backlog_unchanged",
     "deferred_external",
     "task_retry",
-    "renovate_ci_hold",
     "awaiting_input",
-    "backlog_unchanged",
 )
 
 # Checkpoint phase -> code, for an Issue task and for a Renovate PR. A Renovate PR never gets a task_* code.
@@ -71,11 +75,11 @@ def _iso(value) -> str | None:
     """A Unix time as ISO-8601 UTC, or None when absent or not a finite number."""
     try:
         seconds = float(value)
-    except (TypeError, ValueError):
+        if seconds <= 0 or seconds != seconds or seconds == float("inf"):
+            return None
+        return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
-    if seconds <= 0 or seconds != seconds or seconds == float("inf"):
-        return None
-    return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 _FALLBACK_SECRET = re.compile(r"(?i)(://[^/\s:@]*:)[^@\s]+(@)|((?:token|key|secret|password|auth)[=:]\s*)\S+")
@@ -113,7 +117,7 @@ def _work(kind, number, title, url, scrub=None) -> dict | None:
     }
 
 
-def live_record(state_dir: Path, name: str, *, now: float | None = None) -> dict | None:
+def live_record(state_dir: Path, name: str) -> dict | None:
     """The project's activity record when its pid and start ticks are the live controller process; else None.
 
     A record from a stopped or restarted worker is stale and ignored. Unreadable or malformed records are ignored too.
@@ -134,7 +138,13 @@ def live_record(state_dir: Path, name: str, *, now: float | None = None) -> dict
     if not isinstance(items, list):
         return None
     return {
-        "items": [item for item in items if isinstance(item, dict) and item.get("code") in controller_activity.CODES]
+        "items": [
+            item
+            for item in items
+            if isinstance(item, dict)
+            and isinstance(item.get("code"), str)
+            and item["code"] in controller_activity.CODES
+        ]
     }
 
 
@@ -142,7 +152,7 @@ def _expired(until, now: float) -> bool:
     """True when a recorded deadline exists and has passed. An item with no deadline never expires here."""
     try:
         return until is not None and float(until) <= now
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
@@ -204,15 +214,19 @@ def _fact_blockers(views: dict, now: float, scrub) -> list[dict]:
         out.append(_blocker("worker_backoff", until=backoff.get("until"), reason=_text(backoff.get("reason"), scrub)))
     if views.get("quota_blocked"):
         out.append(_blocker("ai_unavailable", reason="AI availability block"))
-    for resource, entry in sorted((views.get("cooldowns") or {}).items()):
-        if isinstance(entry, dict) and float(entry.get("until") or 0) > now:
-            out.append(
-                _blocker(
-                    "github_rate_limit",
-                    until=entry.get("until"),
-                    reason=f"{_text(resource, scrub) or 'github'}: {_text(entry.get('reason'), scrub) or 'rate limit'}",
-                )
-            )
+    live = [
+        (resource, entry)
+        for resource, entry in sorted((views.get("cooldowns") or {}).items())
+        if isinstance(entry, dict) and float(entry.get("until") or 0) > now
+    ]
+    if live:
+        # Several cooldowns show the latest end, so the wait is not reported as over before the last one lifts.
+        latest = max(live, key=lambda pair: float(pair[1]["until"]))
+        reasons = "; ".join(
+            f"{_text(resource, scrub) or 'github'}: {_text(entry.get('reason'), scrub) or 'rate limit'}"
+            for resource, entry in live
+        )
+        out.append(_blocker("github_rate_limit", until=latest[1]["until"], reason=reasons))
     for key, entry in sorted((views.get("retries") or {}).items()):
         if not isinstance(entry, dict) or float(entry.get("until") or 0) <= now:
             continue
@@ -238,7 +252,14 @@ def _fact_blockers(views: dict, now: float, scrub) -> list[dict]:
             out.append(_blocker("task_retry", kind=kind, number=int(number), until=entry["until"], reason=reason))
     for number, row in sorted((views.get("blockers") or {}).items()):
         if isinstance(row, dict) and row.get("awaiting"):
-            out.append(_blocker("awaiting_input", kind="issue", number=number, reason=_text(row.get("blocker"), scrub)))
+            out.append(
+                _blocker(
+                    "awaiting_input",
+                    kind="issue",
+                    number=int(number) if str(number).isdigit() else None,
+                    reason=_text(row.get("blocker"), scrub),
+                )
+            )
     held = _release_held(views)
     if held is not None:
         out.append(held)
@@ -276,6 +297,7 @@ def _unique(items: list[dict]) -> list[dict]:
 def _blockers(views: dict, now: float, scrub) -> list[dict]:
     """Every background wait of the project: the live record first, then the controller.db facts."""
     record = views.get("record") or {"items": []}
+    record = {**record, "items": [item for item in record["items"] if item["code"] != "draining"]}
     out = _record_blockers(record, now, scrub) + _fact_blockers(views, now, scrub)
     return _unique(out)
 
@@ -283,7 +305,7 @@ def _blockers(views: dict, now: float, scrub) -> list[dict]:
 def _work_item(views: dict) -> dict | None:
     """The live record's first active item that describes the owned task (or any work when none is owned).
 
-    Defect 2: with an owned checkpoint, an item for another kind or number does not describe this task and is ignored.
+    With an owned checkpoint, an item for another kind or number does not describe this task and is ignored.
     A record `idle` never overrides an owned checkpoint.
     """
     checkpoint = views.get("checkpoint") or {}
@@ -355,7 +377,7 @@ def project_activity(views: dict, *, now: float | None = None) -> dict:
     verdict = views.get("session")
     session_owned = owned and views.get("marker") and verdict is not None
     if session_owned and checkpoint.get("kind") == "issue":
-        # Defect 2: a confirmed verdict refines the worker's agent item too (the worker records task_implementation for
+        # A confirmed verdict refines the worker's agent item too (the worker records task_implementation for
         # the whole agent run). The verdict code wins when it has one; otherwise the phase or the worker item stands.
         record_item = _work_item(views)
         code = verdict.code or (record_item["code"] if record_item is not None else _checkpoint_code(checkpoint)[0])
@@ -394,7 +416,7 @@ def project_activity(views: dict, *, now: float | None = None) -> dict:
     if owned:
         code, work = _checkpoint_code(checkpoint)
         # A future retry or an AI block on an owned task is the primary code: the task is waiting, not implementing.
-        task_wait = _owned_wait(blockers, checkpoint, bool(views.get("marker")))
+        task_wait = _owned_wait(blockers, checkpoint)
         if task_wait is not None:
             return result(
                 task_wait["code"],
@@ -421,7 +443,7 @@ def project_activity(views: dict, *, now: float | None = None) -> dict:
 
 
 # Waits that hold an owned task while nothing runs it (no live marker, no active item).
-_OWNED_WAITS = frozenset({"draining", "competing_service", "legacy_checkpoint", "worker_backoff"})
+_OWNED_WAITS = frozenset({"draining", "competing_service", "legacy_checkpoint", "worker_backoff", "standard_held"})
 
 
 def _holds_owned(blocker: dict, checkpoint: dict) -> bool:
@@ -441,12 +463,9 @@ def _holds_owned(blocker: dict, checkpoint: dict) -> bool:
     return False
 
 
-def _owned_wait(blockers: list[dict], checkpoint: dict, marker: bool = False) -> dict | None:
-    """The most specific wait (WAIT_ORDER) that holds the owned task, or None.
-
-    A live agent marker means the worker is running the task now, so no wait is primary."""
-    if marker:
-        return None
+def _owned_wait(blockers: list[dict], checkpoint: dict) -> dict | None:
+    """The most specific wait (WAIT_ORDER) that holds the owned task, or None. A pending marker alone never suppresses
+    a wait: only a live active record item or a confirmed session verdict does (checked by the caller)."""
     for code in WAIT_ORDER:
         for blocker in blockers:
             if blocker["code"] == code and _holds_owned(blocker, checkpoint):

@@ -252,7 +252,7 @@ def _proc_owner(entry: Path):
         return None
 
 
-# Issue #357 step 4: runtime session evidence of a pending marker. It lives here, with session_active and the bounded
+# Runtime session evidence of a pending marker. It lives here, with session_active and the bounded
 # _runtime_get it shares: only lifecycle modules may import a lifecycle part, and the read-only runtime probes belong
 # together. It never writes, never signals a process and never raises; a failed or over-budget read is None.
 # Runtime shapes: GET /api/session/active -> {data: {id: {status}}}; GET /api/session?parentID=<id>&limit=N -> child rows
@@ -263,12 +263,16 @@ CHILD_PAGE = 50
 _SHELL_TOOL_WORDS = ("bash", "shell")
 # A test runner is the command's own program: the first words of a command, optionally behind `cd <dir> &&` or an
 # environment assignment. A word such as "pytest" inside `echo pytest` or `grep unittest` is not a test run.
-_PREFIX = r"^(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:[A-Z_][A-Z0-9_]*=\S*\s+)*"
+_PREFIX = r"^(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:[A-Z_][A-Z0-9_]*=\S*\s+)*(?:timeout\s+\S+\s+)?"
+# A program may be given by a path (for example .venv/bin/pytest); `\b` keeps pytest-config from matching pytest.
+_PROGRAM = r"(?:\S*/)?"
 _TEST_RUNNER = re.compile(
     _PREFIX + r"(?:"
-    r"pytest|python3?\s+-m\s+(?:unittest|pytest)\b|"
+    + _PROGRAM + r"pytest(?![\w-])|"
+    r"python3?\s+-m\s+(?:unittest|pytest)\b|"
     r"npm\s+(?:test|run\s+test)\b|(?:npx\s+)?vitest\b|"
-    r"mise\s+run\s+test\b|"
+    r"mise\s+run\s+(?:test|ci)\b|"
+    r"bash\s+(?:\S*/)?offline-tests\.sh\b|"
     r"go\s+test\b|cargo\s+test\b|make\s+test\b"
     r")"
 )
@@ -359,9 +363,13 @@ def task_session(marker: dict, root: Path, *, deadline: float | None = None) -> 
         agents = [c for c in running if isinstance(c.get("agent"), str) and c.get("agent")]
         if agents:
             return Evidence("task_delegated", f"a {agents[0]['agent']} subagent is running", agents[0]["id"])
-        messages = _messages(url, password, session_id, budget, deadline)
     except _ActivityUnknown:
         return None
+    try:
+        messages = _messages(url, password, session_id, budget, deadline)
+    except _ActivityUnknown:
+        # The root is confirmed active; only its message read failed, so no finer work is claimed.
+        return Evidence(None, None, session_id)
     command = _running_shell_command(messages)
     if command is not None and is_test_run(command):
         return Evidence("task_local_tests", "a running shell command is a test run", session_id)

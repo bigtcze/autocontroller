@@ -55,6 +55,9 @@ const CODES: Record<ActivityCode, Entry> = {
   release_tag_collision: { tone: 'attention', type: 'wait' },
   release_policy_rejected: { tone: 'attention', type: 'wait' },
   release_retry: { tone: 'waiting', type: 'wait', deadline: 'retry' },
+  release_workflow_failed: { tone: 'danger', type: 'wait' },
+  release_waiting: { tone: 'waiting', type: 'wait' },
+  standard_held: { tone: 'waiting', type: 'wait' },
 };
 
 function knownCode(code: string): code is ActivityCode {

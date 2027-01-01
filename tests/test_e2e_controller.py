@@ -1929,7 +1929,7 @@ class RenovateDeterministicMergeTests(E2EBase):
 
 
 class ActivityRecordThroughOneIterationTests(E2EBase):
-    """Issue #357 defect 10: the real worker's pass publishes the activity record that the reader sees, with no mocked
+    """The real worker's pass publishes the activity record that the reader sees, with no mocked
     `_cycle`. The record is read from the state directory the way project_activity reads it."""
 
     GREEN = RenovateDeterministicMergeTests.GREEN

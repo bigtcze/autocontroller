@@ -284,6 +284,7 @@ class ReleasePublication:
         q = coord["qualification"]
         if run_id is None:
             if pending:
+                self.state.activity.note("release_qualify_pending", detail=f"{workflow} queued or running for {coord['candidate'][:12]}")
                 self.release_wait_on_ci()
                 return
             self.report_missing_qualification_jobs(coord, viewer, workflow, jobs)
@@ -302,6 +303,7 @@ class ReleasePublication:
                 return
             dispatched = q.get("dispatched_at") if q.get("sha") == coord["candidate"] else None
             if dispatched and time.time() - float(dispatched) < 6 * 3600:
+                self.state.activity.note("release_qualify_pending", detail=f"{workflow} dispatched; waiting for its run on {coord['candidate'][:12]}")
                 self.release_wait_on_ci()
                 return
             previous = q.copy()
@@ -528,6 +530,7 @@ class ReleasePublication:
             self.state.notice("release-publish-gate",
                         f"{coord['type']} release refused at publish for {sha[:12]}: {error}; no tag is pushed",
                         warning=False, period=7 * 24 * 3600)
+            self.state.activity.note("release_policy_rejected", detail=f"{coord['type']} refused at publish: {error}")
             self.ticket.reset_coordinator(coord, phase="prepare")
             self.ticket.save_release_state(state)
             return False
@@ -538,6 +541,7 @@ class ReleasePublication:
         ci = controller_github.main_ci_state(self.state.repo, sha, self.state.required_workflow)
         if ci != "passed":
             self.state.notice("release-publish-ci", f"{self.state.required_workflow} on candidate {sha[:12]} is {ci}; publish waits", warning=False)
+            self.state.activity.note("release_main_ci", detail=f"{self.state.required_workflow} on candidate is {ci}")
         return ci
 
     def release_verify(self, state: dict, viewer: dict, baseline: dict | None, main: str, ai_allowed: bool):
@@ -552,6 +556,7 @@ class ReleasePublication:
                 return
             # The GitHub release may be created by the native workflow; wait for it, never create one here.
             self.state.notice("release-verify", f"tag {tag} pushed; waiting for the published release", warning=False)
+            self.state.activity.note("release_waiting", detail=f"tag {tag} pushed; waiting for the published release")
             self.release_wait_on_ci()
             return
         # `{tag}` lets one configuration name per-version assets (for example the archive).
@@ -560,10 +565,12 @@ class ReleasePublication:
         if not expected.issubset(found):
             self.state.notice(f"release-assets:{tag}", f"waiting for required release assets {sorted(expected - found)}",
                         warning=False)
+            self.state.activity.note("release_waiting", detail=f"waiting for required release assets {sorted(expected - found)}")
             self.release_wait_on_ci()
             return
         notes_ok = self.verify_published_notes(state, tag, published)
         if notes_ok is not True:
+            self.state.activity.note("release_waiting", detail=f"published notes of {tag} are not complete; waiting")
             return
         number = int(coord["number"])
         # Completion is persisted only after both the closed-as-completed Issue and its terminal Project status are
@@ -572,10 +579,12 @@ class ReleasePublication:
         if not self.ticket.close_coordinator_completed(number):
             self.state.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
                         "closed as completed; retrying", period=86400)
+            self.state.activity.note("release_waiting", detail=f"tag {tag} published; coordinator #{number} is not closed yet")
             return
         if not self.ticket.mark_coordinator_done(number):
             self.state.notice(f"release-finalize:{number}", f"tag {tag} published; coordinator #{number} is not confirmed "
                         "Done on the Project board; retrying", period=86400)
+            self.state.activity.note("release_waiting", detail=f"tag {tag} published; coordinator #{number} is not Done yet")
             return
         # Finishing is allowed only from verify (controller.db rule): record the phase before the finish.
         if coord.get("phase") != "verify":
@@ -608,6 +617,8 @@ class ReleasePublication:
         if main == sha or not settled:
             self.state.notice(f"release-verify-failed:{tag}", f"release workflow failed for {tag} (run {run_id}); "
                         "waiting for the repair Issue to be merged and settled", period=86400)
+            self.state.activity.note("release_workflow_failed", detail=f"release workflow failed for {tag}",
+                                     url=f"https://github.com/{self.state.repo}/actions/runs/{run_id}")
             return True
         coord = state["coordinator"]
         self.ticket.reset_coordinator(coord, phase="prepare", candidate=main)

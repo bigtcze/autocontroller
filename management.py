@@ -805,7 +805,7 @@ def projects(install_root: Path, now: float | None = None, deadline: float | Non
 
     `deadline` is one monotonic instant for every project's activity probe in this read (see lifecycle.status_state).
     Without one, this call gets its own single budget, still shared by all its projects.
-    `sessions` (issue #357, step 4) enables the runtime session evidence of each pending marker. Only GET projects asks
+    `sessions` enables the runtime session evidence of each pending marker. Only GET projects asks
     for it: status() and the troubleshooting document keep it off, so they make no runtime activity read.
     """
     import lifecycle
@@ -5347,16 +5347,16 @@ def _drain_requested(install_root: Path) -> bool:
 
 def _project_activity_view(store, install_root: Path, name: str, task: dict | None, now: float,
                            drain: bool, scrub=str, deadline: float | None = None) -> dict:
-    """GET projects `activity` (issue #357, steps 2 and 4): one view from the worker's live record and the controller.db
-    facts this read already opens. The runtime session evidence is read only when `deadline` is given (GET projects
-    passes the shared status deadline; status() never does) and only for a pending marker of an owned task."""
+    """GET projects `activity`: one view from the worker's live record and the controller.db facts this read already
+    opens. The runtime session evidence is read only when `deadline` is given (GET projects passes the shared status
+    deadline; status() never does) and only for a pending marker of an owned task. Never raises."""
     import project_activity
     import lifecycle
     marker = _store_read(store, 'load_marker', name)
     session = None
     if deadline is not None and marker is not None and task:
         session = lifecycle.task_session(marker, install_root, deadline=deadline)
-    views = {'record': project_activity.live_record(install_root / 'state', name, now=now),
+    views = {'record': project_activity.live_record(install_root / 'state', name),
              'checkpoint': task, 'drain': drain, 'scrub': scrub,
              'release': _store_read(store, 'load_release', name),
              'retries': _store_read(store, 'load_retries', name) or {},
@@ -5368,7 +5368,7 @@ def _project_activity_view(store, install_root: Path, name: str, task: dict | No
              'session': session}
     try:
         return project_activity.project_activity(views, now=now)
-    except (KeyError, TypeError, ValueError):
+    except Exception:  # a malformed record or fact must never fail GET projects; the view is unknown instead
         return {'code': 'unknown', 'evidence': 'state', 'work': None, 'since': None, 'until': None,
                 'reason': None, 'session_id': None, 'blockers': []}
 

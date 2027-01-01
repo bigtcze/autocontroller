@@ -2021,7 +2021,7 @@ class SessionNormalizerTypeGuardTests(unittest.TestCase):
 
 
 class SessionTicketAndTaskNumberTests(unittest.TestCase):
-    """Issue #357 step 4: only an Issue session title carries a ticket number; a selection or Renovate title never does,
+    """Only an Issue session title carries a ticket number; a selection or Renovate title never does,
     and a selection checkpoint shows no number (never Issue #0)."""
 
     def session(self, title):

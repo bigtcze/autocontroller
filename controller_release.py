@@ -219,6 +219,7 @@ class ReleaseCoordinator:
                         f"{coord['type']} coordinator #{coord['number']} waits: current decision is NO_RELEASE "
                         f"(facts {releases.facts_key(facts)[:12]})",
                         warning=False, period=7 * 24 * 3600)
+            self.state.activity.note("release_waiting", detail=f"current decision is NO_RELEASE for {coord['type']}")
             return False
         error = releases.gate_decision(outcome, facts)
         if error:
@@ -226,6 +227,7 @@ class ReleaseCoordinator:
             self.state.notice(f"release-technical-gate:{coord['number']}",
                         f"{coord['type']} coordinator waits: current decision {outcome}, gate {error}",
                         warning=False, period=7 * 24 * 3600)
+            self.state.activity.note("release_policy_rejected", detail=f"{outcome}: {error}")
             return False
         if outcome != coord["type"]:
             # HOTFIX and MAINTENANCE share the next-patch tag: keep it, and re-run prepare so the Issue body

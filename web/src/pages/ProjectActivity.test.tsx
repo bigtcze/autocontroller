@@ -142,6 +142,19 @@ describe('project activity: Renovate', () => {
       { ...IDLE, hides: [/Renovate/, 'main after merge'] },
     ]);
   });
+
+  it('names a failed release workflow, a waiting release and a held upgrade instead of idle', async () => {
+    const wait = (code: string, label: string) => ({
+      project: project(activity(code, { evidence: 'worker' }), { state: 'WAITING' }),
+      shows: [label],
+      hides: ['Idle'],
+    });
+    await onEveryView([
+      wait('release_workflow_failed', 'Release workflow failed'),
+      wait('release_waiting', 'Release waiting'),
+      wait('standard_held', 'Upgrade held'),
+    ]);
+  });
 });
 
 describe('project activity: backlog and operational waits', () => {

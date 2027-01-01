@@ -1,4 +1,4 @@
-"""Issue #357 defect 1: the session evidence read works over real loopback HTTP.
+"""The session evidence read works over real loopback HTTP.
 
 No getter is mocked. managed_api_fake.FakeApi serves the routes on 127.0.0.1, and managed_runtime.live_endpoint is the
 only replaced seam (it would otherwise read a real server record). A list reply (the child rows and the message page)
