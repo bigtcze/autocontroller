@@ -82,17 +82,18 @@ class ExpectedRolesTests(unittest.TestCase):
         for role in ar.ROLES:
             self.assertIn('AGENTS.md', ar.APPEND_PROMPTS[role], role)
 
-    def test_the_shared_host_rule_is_stated_once_in_the_orchestrator_append_and_passed_on(self):
-        # Correction C: the orchestrator appends it once and tells it to pass it on; the work prompt does not repeat it.
+    def test_the_shared_host_rule_is_in_the_orchestrator_and_shell_capable_appends_only(self):
+        # The orchestrator append carries SHARED_HOST_RULE once, as do the fixer, designer and oracle appends (they have
+        # shell); explorer has no shell. The work prompt does not repeat it. The removed sentence that told the orchestrator
+        # to restate the rule in every assignment stays absent (issue #371).
         self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS['orchestrator'])
-        self.assertIn('include the shared-host rule explicitly in every subagent assignment'.lower(),
-                      ar.APPEND_PROMPTS['orchestrator'].lower())
+        self.assertNotIn('include the shared-host rule explicitly', ar.APPEND_PROMPTS['orchestrator'].lower())
         # Shell-capable roles carry the shared-host rule in their own append (oracle keeps shell, issue #346 item 2).
         for role in ('fixer', 'designer', 'oracle'):
             self.assertIn(ar.SHARED_HOST_RULE, ar.APPEND_PROMPTS[role], role)
         self.assertNotIn('mktemp', ar.APPEND_PROMPTS['explorer'])
 
-    def test_the_checkout_restriction_reaches_every_writing_role_and_the_work_prompt(self):
+    def test_the_checkout_restriction_reaches_every_writing_role_and_not_the_read_only_ones(self):
         # Issue #346: fixer and designer write files, so they carry the checkout rule in their own append.
         for role in ('fixer', 'designer'):
             self.assertIn(ar.CHECKOUT_RULE, ar.APPEND_PROMPTS[role], role)
@@ -124,9 +125,24 @@ class ExpectedRolesTests(unittest.TestCase):
         self.assertNotIn('shell', ar.APPEND_PROMPTS['explorer'].lower().replace('shell tool', ''))
 
     def test_the_oracle_append_carries_the_outcome_contract_verbatim_and_the_orchestrator_does_not_repeat_it(self):
-        # Issue #344/#346: the orchestrator's contract reaches it once, in the work prompt (its final-review brief).
+        # Issue #344/#346, #371: the contract lives only in the oracle append; the orchestrator's brief names its turn.
         self.assertIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['oracle'])
         self.assertNotIn(ar.ORACLE_OUTCOME_CONTRACT, ar.APPEND_PROMPTS['orchestrator'])
+
+    def test_decision_authority_is_stated_once_and_specialists_send_findings_to_the_orchestrator(self):
+        # Issue #371: specialists send questions, findings and designs to the orchestrator, which evaluates them. The
+        # orchestrator append is the one place that states it; the specialist appends state only their side.
+        for role in ('fixer', 'designer', 'oracle', 'explorer'):
+            with self.subTest(role=role):
+                self.assertIn(ar.SPECIALIST_RULE, ar.APPEND_PROMPTS[role])
+        self.assertIn(ar.ORCHESTRATOR_DECISION_RULE, ar.APPEND_PROMPTS['orchestrator'])
+        self.assertIn('you pick the fix, which need not be the proposed one', ar.ORCHESTRATOR_DECISION_RULE)
+        self.assertIn('Never ask a human', ar.ORCHESTRATOR_DECISION_RULE)
+        # Read-only selection triage is the exception: it writes nothing to GitHub and reports only its blocker line.
+        self.assertIn('Read-only selection triage writes nothing to GitHub', ar.ORCHESTRATOR_DECISION_RULE)
+        self.assertNotIn(ar.ORCHESTRATOR_DECISION_RULE, ar.APPEND_PROMPTS['oracle'])
+        self.assertIn('you alone approve or request changes', ar.ORACLE_REVIEW_RULE)
+        self.assertIn('The decision in your brief never limits your verdict', ar.APPEND_PROMPTS['oracle'])
 
     def test_invalid_stored_values_are_refused(self):
         with self.assertRaises(ValueError):

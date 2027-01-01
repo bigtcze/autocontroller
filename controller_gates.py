@@ -9,7 +9,6 @@ import sys
 import time
 from datetime import datetime, timezone
 
-import agent_roles
 import release_policy as releases
 import controller_base
 import controller_github
@@ -119,9 +118,9 @@ class Gates:
             tree = str(ev.get("tree") or "")
             tree_note = f", tree {tree[:12]}" if tree else ""
             return (f"The previous independent oracle review approved reviewed head {ev['sha'][:12]} "
-                    f"(session {ev.get('session')}{tree_note}). The next review is a NEW review turn in that session, resumed "
-                    f"by its sessionID, and may be incremental over `git diff {ev['sha'][:12]}..HEAD` only where that review was "
-                    "complete and relevant; otherwise review the full PR diff.")
+                    f"(session {ev.get('session')}{tree_note}). The next review is a new review turn, and may be incremental "
+                    f"over `git diff {ev['sha'][:12]}..HEAD` only where that review was complete and relevant; otherwise review "
+                    "the full PR diff.")
         return ("The controller holds no stored approve for this PR. Determine any prior oracle review of an earlier head "
                 "from native session evidence and use it for an incremental re-review only if it was complete and relevant; "
                 "otherwise review the full PR diff.")
@@ -133,7 +132,7 @@ class Gates:
         checkpoint.update(phase="code",review_feedback=(
             "PR head changed after the last agent-led review and CI. "
             f"{note} Reconcile the new diff, obtain an independent `oracle` "
-            "review turn of the new tree (same session by sessionID, or a NEW session if the resume fails) and return only after fixing blockers."))
+            "review turn of the new tree and return only after fixing blockers."))
         checkpoint.pop("ready_sha",None)
         checkpoint.pop("review_evidence",None)
         self.state.save_checkpoint(checkpoint)
@@ -312,7 +311,7 @@ class Gates:
         problem, verdict = outcome_of(latest)
         if problem is None and verdict == "changes":
             # A negative result stands even when the session also saw other trees, and even when a later turn of the
-            # same session has since started (findings still route to fixer).
+            # same session has since started (its findings still stand).
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes",
                     "turn": turn, "oracle_only": latest.get("oracle_only") is True}, "", None
         # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
@@ -360,16 +359,11 @@ class Gates:
         on its exact repair PR (related_pr pins it), like any other task. `note` adds caller-specific guidance.
         """
         repeated = bool(head) and checkpoint.get("review_missing_head") == head
-        contract = agent_roles.ORACLE_OUTCOME_CONTRACT
         feedback = (
-            f"A completed native `oracle` review of this exact tree is required before merge. Independent "
+            f"A completed native `oracle` review turn of the exact final tree is required before merge. Independent "
             f"review evidence is missing for PR head {head[:12]} ({reason}). The controller accepts only a completed `oracle` "
-            "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
-            "The final review must be a review turn on the exact final tree: the first review of the task is a NEW `oracle` "
-            "session, and a correction review resumes that session by its sessionID as a new turn, which counts only when "
-            "its own snapshot is the final tree alone. Never resume a session reported as not independent; start a NEW one. "
-            "The oracle's final message follows the "
-            f"{contract} The controller never writes that line itself. Route findings to `fixer`. "
+            "subagent session whose OpenCode snapshot equals the git tree of the exact PR head alone (extra files ignored by "
+            "the committed .gitignore files do not count as a difference). Never resume a session reported as not independent. "
             + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
@@ -444,15 +438,15 @@ class Gates:
             f"Format-only clarification (not a finding). Oracle session {session} on head {head[:12]} (tree {tree[:12]}) "
             f"has no valid final outcome line. Continue oracle session {session} with the `subagent` tool, passing its "
             "sessionID, on the unchanged tree, ONLY IF that session was briefed as the FINAL review of this exact tree and "
-            "completed it: ask only for its own existing verdict restated as the final outcome line in the output contract. "
+            "completed it: ask only for its own existing verdict restated as the final outcome line. "
             "Do not ask it to re-review, implement, test, commit or run CI, and do not dispatch `fixer`. If it was a "
-            "consultation or did not complete a full final review of this tree, do not ask it to restate anything: a NEW "
+            "consultation or did not complete a full final review of this tree, do not ask it to restate anything: a new "
             "review turn is required. Do not write or dictate the verdict yourself; PR comments are never approval.")
 
     def route_negative_review(self, checkpoint: dict, key: str, head: str, evidence: dict, body_hash: str):
         """The latest independent oracle review of this tree requested changes (a negative result, not missing).
 
-        Returns to the agent (fixer) on the task's exact PR (a repair PR for a red-main repair). A repeat of the
+        Returns to the orchestrator on the task's exact PR (a repair PR for a red-main repair), which decides the resolution. A repeat of the
         same negative over unchanged evidence is a BLOCKER with a one-hour retry.
 
         State (all four `review_negative_*` fields are per tree; the checkpoint is popped on approve):
@@ -499,20 +493,15 @@ class Gates:
         checkpoint["review_negative_seen_body"] = body_hash
         feedback = (
             f"The latest independent oracle review of head {head[:12]} (tree {tree[:12]}, session {session}) requested changes. "
-            "Route the findings to `fixer`: address all legitimate blocking findings together, then a fresh verifier checks the corrections. "
-            "After a code fix, run a NEW review turn in the SAME oracle session, resuming it by its sessionID "
-            f"{session} with the `subagent` tool, and hand over the reviewed head {head[:12]} and tree {tree[:12]}, the "
-            "findings' resolution evidence, the correction diff "
-            f"(`git diff {head[:12]}..HEAD`) and the current candidate tree with its test and verifier evidence. If the "
-            "resume fails, start a NEW oracle session instead, with the prior findings and decisions. If the findings "
-            "concerned only the PR description, correct the description and run a NEW review turn of the same tree, with "
-            "no artificial commit. Do not request another review of an unchanged tree whose findings were not addressed.")
+            "You decide the resolution of the legitimate blocking findings and assign it to fixer. After a code fix, run a new "
+            f"`oracle` review turn of the new tree (oracle session {session}; reviewed head {head[:12]}, tree {tree[:12]}; "
+            f"correction diff `git diff {head[:12]}..HEAD`). If the findings concerned only the PR description, correct the "
+            "description and run a new review turn of the same tree, with no artificial commit.")
         if described_changed:
             feedback = (
                 f"The PR description changed after the oracle review of tree {tree[:12]} (session {session}) requested "
-                "changes. A NEW review turn of the same tree is now needed: resume the same oracle session by its sessionID "
-                f"{session} for it, or start a NEW session if the resume fails. The earlier turn does not cover the "
-                "corrected description.")
+                "changes. A new review turn of the same tree is now needed; the earlier turn does not cover the corrected "
+                "description.")
         if evidence.get("oracle_only") is False:
             feedback += (f" Exception: session {session} also ran as another agent, so it cannot approve. Start a NEW oracle "
                          "session for the next review, with these findings and decisions; do not resume it.")
@@ -525,7 +514,7 @@ class Gates:
             self.state.notice(f"review-negative:{key}",
                         f"BLOCKER: {key} oracle session {session} requested changes for tree {tree[:12]} and neither the "
                         "tree nor the description changed since the previous negative review; retrying in one hour. "
-                        "Actionable: fixer addresses the findings, or the head or description changes before a new "
+                        "Actionable: the orchestrator resolves the findings, or the head or description changes before a new "
                         "oracle review.", warning=True)
             self.state.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}; unchanged", min_seconds=3600)
         else:
