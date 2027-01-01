@@ -75,7 +75,8 @@ REQUIRED_PLUGINS = frozenset({"opencode.config.agent", "opencode.models.dev", "o
 # The one external plugin the runtime admits: the controller-owned background shell plugin (issue #314). It ships in the
 # release as a directory under the install root, and managed_runtime.managed_env loads it by that absolute path. The
 # quota probe requires it present and admits no other external plugin. Only the probe checks it: ordinary agent runs do
-# not, and without the plugin a background shell timeout would kill long-running commands again.
+# not, and without the plugin a background shell timeout would kill long-running commands again and the MCP server grant
+# (issue #359) would not be enforced.
 CONTROLLER_PLUGIN_ID = "autocontroller.background-shell"
 CONTROLLER_PLUGIN_RELPATH = ("opencode-plugin", "background-shell")
 # The agent roles plugin (issue #346): oh-my-opencode-slim, loaded from its exact installed tree. It is the only other

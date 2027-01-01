@@ -3606,6 +3606,11 @@ def patch_settings(install_root: Path, revision: str, changes) -> dict:
 # server without a restart, so MCP writes never call /api/location/reload and never change providers_digest.
 
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,62}')
+# A new server may not take the prefix of a built-in tool or permission action: the background-shell plugin matches a
+# tool key by its server prefix (#359).
+_MCP_BUILTIN_PREFIXES = frozenset({'artifact', 'automation', 'external', 'generate', 'machine', 'opencode', 'request'})
+
+
 def _mcp_reserved() -> frozenset:
     """The MCP server names the managed runtime owns (managed_runtime.MANAGED_MCP_NAMES, single-sourced)."""
     import managed_runtime
@@ -3727,6 +3732,14 @@ def _mcp_name(value) -> str:
         raise McpError(f'the name "{value}" is reserved for a managed MCP server')
     if not isinstance(value, str) or not MCP_NAME.fullmatch(value):
         raise McpError('a server name is 1-63 characters of a-z, 0-9, hyphens and underscores')
+    return value
+
+
+def _mcp_new_name(value) -> str:
+    """The name rule for a server being added. An existing server is not re-checked, so the install keeps starting."""
+    _mcp_name(value)
+    if value.partition('_')[0] in _MCP_BUILTIN_PREFIXES:
+        raise McpError(f'the name "{value}" is reserved: it is the prefix of a built-in tool')
     return value
 
 
@@ -4005,7 +4018,7 @@ def mcp_put(install_root: Path, name: str, body) -> dict:
         servers = dict(_mcp_servers(doc))
         current = servers.get(name)
         if current is None:
-            _mcp_name(name)
+            _mcp_new_name(name)
             mcp = doc.get('mcp') if isinstance(doc.get('mcp'), dict) else {}
             if name in _mcp_legacy_names(mcp):
                 raise McpError(f'{name} is a legacy entry: edit it in advanced JSON')
@@ -4059,7 +4072,7 @@ def mcp_config_write(install_root: Path, revision: str, mcp) -> dict:
         restored_servers = {}
         for name, entry in servers.items():
             if name not in current_servers:
-                _mcp_name(name)
+                _mcp_new_name(name)
             restored_servers[name] = _mcp_entry(name, _mcp_restore_entry(name, entry, current_servers.get(name)))
         out = {'servers': restored_servers}
         for key, value in mcp.items():
@@ -4069,6 +4082,8 @@ def mcp_config_write(install_root: Path, revision: str, mcp) -> dict:
                 _mcp_timeout(value)
                 out[key] = value
             elif isinstance(value, dict):
+                if key not in current:
+                    _mcp_new_name(key)
                 out[key] = _mcp_restore_entry(key, value, current.get(key))
             else:
                 raise SettingsError(f'legacy mcp entry {key} must be an object')

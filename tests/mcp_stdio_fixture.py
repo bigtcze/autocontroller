@@ -10,15 +10,24 @@ import time
 
 TOOL = {'name': 'echo_fixture', 'description': 'Returns its text argument (test fixture).',
         'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}}, 'required': ['text']}}
+# One resource (issue #359): the resource tools read it by server and URI. Its text is the fixed marker below.
+RESOURCE = {'uri': 'fixture://doc', 'name': 'fixture-doc', 'mimeType': 'text/plain'}
+RESOURCE_TEXT = 'RESOURCE-FIXTURE-359'
 
 
 def reply(request):
     method = request.get('method')
     if method == 'initialize':
-        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
+        result = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}, 'resources': {}},
                   'serverInfo': {'name': 'mcp-stdio-fixture', 'version': '1'}}
     elif method == 'tools/list':
         result = {'tools': [TOOL]}
+    elif method == 'resources/list':
+        result = {'resources': [RESOURCE]}
+    elif method == 'resources/templates/list':
+        result = {'resourceTemplates': []}
+    elif method == 'resources/read' and request.get('params', {}).get('uri') == RESOURCE['uri']:
+        result = {'contents': [{'uri': RESOURCE['uri'], 'mimeType': 'text/plain', 'text': RESOURCE_TEXT}]}
     elif method == 'tools/call' and request.get('params', {}).get('name') == TOOL['name']:
         text = str(request['params'].get('arguments', {}).get('text', ''))
         result = {'content': [{'type': 'text', 'text': text}], 'isError': False}

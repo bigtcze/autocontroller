@@ -3700,6 +3700,27 @@ class McpServerTests(unittest.TestCase):
         # The runtime watches the file: an MCP write must not reload the location (that cancels pending prompts).
         self.assertEqual([c for c in self.calls if c[1] == '/api/location/reload'], [])
 
+    def test_a_new_server_cannot_take_a_built_in_tool_prefix_but_an_existing_one_is_kept(self):
+        # Issue #359: the plugin matches a tool key by its server prefix, so a built-in prefix is
+        # refused on a NEW add only. An existing server with such a name is not refused (an install keeps starting).
+        self.write_config({})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            for name in ('artifact', 'automation', 'external', 'generate', 'machine', 'opencode', 'request',
+                         'opencode_session'):
+                entry = {'type': 'local', 'command': ['x']}
+                with self.subTest(name=name, path='server'), self.assertRaisesRegex(mgmt.McpError, 'built-in tool'):
+                    mgmt.mcp_put(self.root, name, entry)
+                revision = mgmt.mcp_config_read(self.root)['revision']
+                with self.subTest(name=name, path='advanced JSON'), self.assertRaisesRegex(mgmt.McpError, 'built-in tool'):
+                    mgmt.mcp_config_write(self.root, revision, {'servers': {name: entry}})
+                with self.subTest(name=name, path='legacy entry'), self.assertRaisesRegex(mgmt.McpError, 'built-in tool'):
+                    mgmt.mcp_config_write(self.root, revision, {name: entry})
+        self.write_config({'mcp': {'servers': {'automation': {'type': 'local', 'command': ['x']}}}})
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.stub):
+            mgmt.mcp_put(self.root, 'automation', {'type': 'local', 'command': ['y']})
+        saved = json.loads((self.config / 'opencode.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['mcp']['servers']['automation']['command'], ['y'], 'an existing server is still editable')
+
     def test_validation_refuses_bad_entries_and_names(self):
         self.write_config({})
         bad = [
