@@ -192,9 +192,10 @@ class Gates:
         (differs only by files the head tree's committed .gitignore files ignore). The newest oracle session covering the head tree decides,
         whatever its status (B3). It must be completed, idle, inactive, with a complete snapshot, and its
         single ORACLE_REVIEW_OUTCOME line (the last non-empty line, finish stop) must name the head tree. A
-        newer candidate with an `unverifiable` snapshot tree blocks, since it may be a review of this head.
-        Review turns (issue #367): a session can hold several turns, and each turn is its own candidate. `changes` returns
-        negative evidence from any turn, including a superseded one; `approve` is accepted only from the latest turn of a
+        newer candidate with an `unverifiable` snapshot tree or no snapshot tree blocks an approve, since it may be a
+        review of this head; it never hides a `changes`.
+        Review turns (issue #367): a session can hold several turns, and each turn is its own candidate. `changes` on the
+        newest covering turn returns negative evidence, even when that turn is superseded; `approve` is accepted only from the latest turn of a
         session whose snapshots all count as the head tree. Anything else returns None with a reason.
         Infrastructure failures raise (backoff, checkpoint kept); only absence or mismatch returns None.
         """
@@ -262,20 +263,6 @@ class Gates:
                           f"({len(candidates)} candidate(s) inspected){detail}"), None
 
         latest = max(covering, key=rank)
-        # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
-        # silently outranked by an older approve. Its reason routes the task back for a fresh review.
-        for c in listed:
-            if c is latest or rank(c) < rank(latest):
-                continue
-            if not c["trees"]:
-                # A newer session with no snapshot at all (for example interrupted before any complete snapshot) may be a
-                # review of this head that the listing could not attribute: fail closed, like an unverifiable tree.
-                return None, (f"newer oracle session {c.get('session')} has no snapshot tree to judge; "
-                              "not a qualifying review"), None
-            for result, reason in non_head_checks(c):
-                if result == "unverifiable":
-                    return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
-                                  f"({reason}); not a qualifying review"), None
         session, root = latest["session"], latest["root"]
         turn = latest.get("turn") if isinstance(latest.get("turn"), str) else ""
         if latest.get("active") is not False or number_of(latest.get("idle")) <= 0:
@@ -326,6 +313,20 @@ class Gates:
             # same session has since started (findings still route to fixer).
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes",
                     "turn": turn}, "", None
+        # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
+        # silently outranked by an older approve. This runs after the `changes` return: it never hides a negative.
+        for c in listed:
+            if c is latest or rank(c) < rank(latest):
+                continue
+            if not c["trees"]:
+                # A newer session with no snapshot at all (for example interrupted before any complete snapshot) may be a
+                # review of this head that the listing could not attribute: fail closed, like an unverifiable tree.
+                return None, (f"newer oracle session {c.get('session')} has no snapshot tree to judge; "
+                              "not a qualifying review"), None
+            for result, reason in non_head_checks(c):
+                if result == "unverifiable":
+                    return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
+                                  f"({reason}); not a qualifying review"), None
         # A superseded turn (a later user message exists in its session) never approves and never gets the format-only
         # clarification: its verdict was a review of an earlier briefing, not of the current request.
         if latest.get("superseded") is True:

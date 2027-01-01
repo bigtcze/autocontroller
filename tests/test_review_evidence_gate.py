@@ -1062,6 +1062,23 @@ class ReviewGate(unittest.TestCase):
         self.assertNotIn('review_evidence', self.cp())
         self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
 
+    def test_a_newer_treeless_turn_does_not_hide_a_negative_and_a_later_same_body_approve_is_refused(self):
+        # A resume interrupted before its first complete snapshot leaves a newer turn with no tree. It blocks an older
+        # approve, but it must not discard a completed `changes`: the findings route and the body stays bound.
+        self.candidates = [cand('changes', session='ses_turns', turn='t1', superseded=True, idle=2, trees=[TREE1]),
+                           cand(None, session='ses_turns', turn='t2', superseded=False, idle=9, trees=[], tree=None,
+                                outcome='interrupted', snapshot_complete=False, outcome_lines=[], last_line=None)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_turns@t1')
+        self.assertIn('Route the findings to `fixer`', self.cp()['review_feedback'])
+        self.w.state.clear_retry('issue:68')
+        self.candidates = [cand('approve', session='ses_new', idle=12, trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci', **{k: v for k, v in self.cp().items() if k.startswith('review_negative_')})
+        self.cycle()
+        self.assertEqual(self.merges, [], 'an approve over the unchanged tree and description is refused')
+        self.assertIn('approve after a negative review', self.w.state.retry_map()['issue:68']['reason'])
+
     def test_an_idle_less_treeless_inactive_session_created_before_a_good_approve_does_not_block_it(self):
         # Issue #367 item 2: an inactive, tree-less session with no idle time used to rank as running forever. Ordered by
         # its creation time, it is older than the approving session, so the approve wins and merges.
