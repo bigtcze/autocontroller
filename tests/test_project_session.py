@@ -132,6 +132,12 @@ class SessionEvidenceTests(unittest.TestCase):
         got = self.evidence(runtime)
         self.assertEqual((got.code, got.session_id), (None, ROOT))
 
+    def test_a_failed_or_slow_active_read_confirms_nothing(self):
+        for failure in ({"fail": ["/api/session/active"]}, {"slow": ["/api/session/active"]}):
+            with self.subTest(failure=failure):
+                runtime = FakeRuntime(active=[ROOT], children=[], messages=[], **failure)
+                self.assertIsNone(self.evidence(runtime))
+
     def test_a_slow_message_read_keeps_the_confirmed_session_with_no_finer_work(self):
         # The root is confirmed active; only its message read ran out of time, so no finer work is claimed.
         messages_path = f"/api/session/{ROOT}/message?order=desc&limit={session.MESSAGE_PAGE}"

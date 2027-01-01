@@ -353,8 +353,11 @@ def task_session(marker: dict, root: Path, *, deadline: float | None = None) -> 
     budget = [ACTIVITY_REQUESTS]
     try:
         active = _runtime_get(url, password, "/api/session/active", budget, deadline)
-        if session_id not in active:
-            return None  # not confirmed active: never inferred from the marker alone
+    except _ActivityUnknown:
+        return None  # a failed or over-budget read confirms nothing
+    if session_id not in active:
+        return None  # not confirmed active: never inferred from the marker alone
+    try:
         children = _children(url, password, session_id, budget, deadline)
         # Only an active child is work in progress. A finished child session is not shown as running.
         running = [child for child in children if child["id"] in active]

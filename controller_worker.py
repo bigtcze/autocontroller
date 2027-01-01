@@ -982,6 +982,10 @@ class ProjectWorker:
             # ready Renovate PR has been seen.
             if not observed and "decision" not in checkpoint and self.checkout.checkout_neutral():
                 if time.monotonic()<self._renovate_scan_after:
+                    # This waiting pass replaces the record: a pause for unassigned roles still holds the selection.
+                    reason=self.state.roles_unassigned_reason()
+                    if reason:
+                        self.activity.note("ai_unavailable", detail=reason)
                     return max(5,min(self.interval,self._renovate_scan_after-time.monotonic()))
                 self._renovate_scan_after=time.monotonic()+self.interval
                 if self.run_renovate(controller_github.renovate_prs(self.state.repo), ai_allowed=False):

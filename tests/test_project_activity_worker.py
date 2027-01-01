@@ -339,6 +339,10 @@ class UnassignedRolesAreNamedForTaskAndSelection(ControllerCase):
         )
         self.assertEqual(view["code"], "ai_unavailable")
         self.assertEqual(view["reason"], "native roles have no model: code")
+        # The next pass only waits for the Renovate scan: it must still name the pause, not fall back to "selecting".
+        self.assertGreater(self.w._renovate_scan_after, time.monotonic())
+        self.w.one_iteration()
+        self.assertEqual(published_codes(self), ["ai_unavailable"])
 
 
 class ReleaseHoldCausesAreNamed(ControllerCase):
@@ -374,15 +378,19 @@ class ReleaseHoldCausesAreNamed(ControllerCase):
         items = self.codes_of_pass(lambda: self.assertTrue(self.w.release.decision.release_ai_pause()))
         self.assertEqual([item["code"] for item in items], ["release_waiting"])
 
-    def test_a_disabled_or_unreadable_release_workflow_names_its_reason(self):
-        for state, reason in (("disabled", "disabled"), ("unknown", "workflow release.yml unreadable")):
+    def test_a_release_workflow_that_is_not_ready_names_its_reason(self):
+        self.p(self.w.release.workflow, "ensure_workflow_repair_issue")
+        for state, reason, named in (
+            ("broken", "workflow release.yml is missing", "broken"),
+            ("disabled", "disabled", "disabled"),
+            ("unknown", "workflow release.yml unreadable", "unreadable"),
+        ):
             with self.subTest(state=state):
                 self.p(self.w.release.workflow, "release_workflow_state", return_value=(state, reason))
-                self.p(self.w.release.workflow, "reconcile_legacy_workflow_hold", create=True)
                 gate = self.w.release.workflow.release_workflow_gate
                 items = self.codes_of_pass(lambda gate=gate: self.assertFalse(gate({}, "a" * 40)))
                 self.assertEqual([item["code"] for item in items], ["release_waiting"])
-                self.assertIn("disabled" if state == "disabled" else "unreadable", items[0]["detail"])
+                self.assertIn(named, items[0]["detail"])
 
 
 class RecordPublishedBeforeAgentRun(ControllerCase):
