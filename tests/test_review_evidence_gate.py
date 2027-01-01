@@ -44,7 +44,7 @@ def cand(verdict=None, tree=TREE1, **overrides):
     None models a session that emitted no outcome line. No default-positive outcome."""
     lines = [outcome_line(verdict, tree)] if verdict else []
     base = {'root': 'ses_root', 'session': 'ses_oracle', 'created': 1, 'idle': 2, 'outcome': 'succeeded',
-            'active': False, 'trees': [TREE1], 'snapshot_complete': True,
+            'active': False, 'trees': [TREE1], 'snapshot_complete': True, 'oracle_only': True,
             'final_finish': 'stop', 'outcome_lines': lines, 'last_line': lines[-1] if lines else None}
     base.update(overrides)
     return base
@@ -1078,6 +1078,33 @@ class ReviewGate(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.merges, [], 'an approve over the unchanged tree and description is refused')
         self.assertIn('approve after a negative review', self.w.state.retry_map()['issue:68']['reason'])
+
+    def test_a_session_that_ran_as_another_agent_cannot_approve(self):
+        # A fixer resumed as oracle would otherwise approve its own work from a clean latest turn.
+        self.candidates = [cand('approve', session='ses_fix', turn='t2', superseded=False, oracle_only=False,
+                                trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertNotIn('review_evidence', self.cp())
+        self.assertIn('also ran as another agent', self.cp()['review_feedback'])
+
+    def test_changes_from_a_session_that_ran_as_another_agent_binds_and_asks_for_a_new_session(self):
+        self.candidates = [cand('changes', session='ses_fix', oracle_only=False, trees=[TREE1], tree=TREE1)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.cp()['review_negative_session'], 'ses_fix')
+        self.assertIn('do not resume it', self.cp()['review_feedback'])
+
+    def test_a_resumed_unanswered_turn_with_the_previous_idle_time_still_blocks_a_later_started_approve(self):
+        # The resumed turn started after the other approve finished, but its session still shows the older idle time.
+        self.candidates = [cand('approve', session='ses_good', idle=30, created=20, trees=[TREE1], tree=TREE1),
+                           cand(None, session='ses_resumed', idle=10, created=40, trees=[], tree=None,
+                                snapshot_complete=False, outcome_lines=[], last_line=None)]
+        self.checkpoint('ci')
+        self.cycle()
+        self.assertEqual(self.merges, [])
+        self.assertIn('no snapshot tree to judge', self.w.state.retry_map()['issue:68']['reason'])
 
     def test_an_idle_less_treeless_inactive_session_created_before_a_good_approve_does_not_block_it(self):
         # Issue #367 item 2: an inactive, tree-less session with no idle time used to rank as running forever. Ordered by

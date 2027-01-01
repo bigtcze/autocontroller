@@ -196,7 +196,7 @@ class Gates:
         review of this head; it never hides a `changes`.
         Review turns (issue #367): a session can hold several turns, and each turn is its own candidate. `changes` on the
         newest covering turn returns negative evidence, even when that turn is superseded; `approve` is accepted only from the latest turn of a
-        session whose snapshots all count as the head tree. Anything else returns None with a reason.
+        session whose snapshots all count as the head tree, from a session that only ever ran as `oracle`. Anything else returns None with a reason.
         Infrastructure failures raise (backoff, checkpoint kept); only absence or mismatch returns None.
         """
         if not re.fullmatch(r"[a-fA-F0-9]{40}", head_sha or ""):
@@ -245,11 +245,13 @@ class Gates:
             return [tree_check(c, other) for other in c["trees"] if other != tree]
 
         def rank(c: dict) -> tuple:
+            # Ordered by the later of idle and turn start: a resumed turn may still carry the previous turn's idle.
             # A missing idle is 'still running' only for a candidate with snapshot trees (today's rule). A tree-less inactive
             # candidate with no idle orders by its creation time, so it cannot block forever.
             idle_missing = number_of(c.get("idle")) <= 0
             still_running = c.get("active") is not False or (idle_missing and bool(c.get("trees")))
-            return (1 if still_running else 0, number_of(c.get("idle")) or number_of(c.get("created")), number_of(c.get("created")))
+            return (1 if still_running else 0, max(number_of(c.get("idle")), number_of(c.get("created"))),
+                    number_of(c.get("created")))
 
         listed = [c for c in candidates if isinstance(c, dict) and isinstance(c.get("trees"), list)]
         normalized = {id(c): normalized_trees(c) for c in listed}
@@ -312,7 +314,7 @@ class Gates:
             # A negative result stands even when the session also saw other trees, and even when a later turn of the
             # same session has since started (findings still route to fixer).
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes",
-                    "turn": turn}, "", None
+                    "turn": turn, "oracle_only": latest.get("oracle_only") is True}, "", None
         # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
         # silently outranked by an older approve. This runs after the `changes` return: it never hides a negative.
         for c in listed:
@@ -327,6 +329,11 @@ class Gates:
                 if result == "unverifiable":
                     return None, (f"newer oracle session {c.get('session')} has an unverifiable snapshot tree "
                                   f"({reason}); not a qualifying review"), None
+        # Independence: a session that also ran as another agent (for example the implementer) never approves, whatever
+        # its latest turn saw. Its `changes` above still stands.
+        if latest.get("oracle_only") is not True:
+            return None, (f"oracle session {session} also ran as another agent, so it is not an independent reviewer; "
+                          "start a NEW oracle session and do not resume this one"), None
         # A superseded turn (a later user message exists in its session) never approves and never gets the format-only
         # clarification: its verdict was a review of an earlier briefing, not of the current request.
         if latest.get("superseded") is True:
@@ -505,6 +512,9 @@ class Gates:
                 "changes. A NEW review turn of the same tree is now needed: resume the same oracle session by its sessionID "
                 f"{session} for it, or start a NEW session if the resume fails. The earlier turn does not cover the "
                 "corrected description.")
+        if evidence.get("oracle_only") is False:
+            feedback += (f" Exception: session {session} also ran as another agent, so it cannot approve. Start a NEW oracle "
+                         "session for the next review, with these findings and decisions; do not resume it.")
         checkpoint.update(review_negative_tree=tree, review_negative_session=review_key)
         checkpoint.pop("review_evidence", None)
         checkpoint.pop("ready_sha", None)

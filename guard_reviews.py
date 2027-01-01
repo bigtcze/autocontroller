@@ -156,9 +156,10 @@ def _turn_groups(messages):
     return groups or [{"user": None, "messages": []}]
 
 
-def _turn_candidate(root_id, child, group, *, latest_turn, session_active, head_tree, child_project_id, tree_cache):
+def _turn_candidate(root_id, child, group, *, latest_turn, oracle_only, session_active, head_tree, child_project_id, tree_cache):
     """The evidence of one turn. The latest turn keeps the session's own state. A superseded turn (a later user message
-    exists, even one with no reply yet) is never active and has its own completion time; its finish `stop` is succeeded."""
+    exists, even one with no reply yet) is never active and has its own completion time; its finish `stop` is succeeded.
+    `created` is the turn's user-message time. `oracle_only` describes the whole session, not this turn."""
     assistants = [m for m in group["messages"] if _is_assistant(m)]  # oldest first
     trees = set()
     complete = True
@@ -193,7 +194,9 @@ def _turn_candidate(root_id, child, group, *, latest_turn, session_active, head_
     user = group["user"]
     if latest_turn:
         times = child.get("time") or {}
-        created, idle, outcome = times.get("created"), times.get("idle"), child.get("outcome")
+        # The turn's own start, not the session's: a resumed session's idle may still be the previous turn's.
+        created = ((user or {}).get("time") or {}).get("created") or times.get("created")
+        idle, outcome = times.get("idle"), child.get("outcome")
         active = session_active
     else:
         created = ((user or {}).get("time") or {}).get("created")
@@ -209,6 +212,7 @@ def _turn_candidate(root_id, child, group, *, latest_turn, session_active, head_
         "session": child["id"],
         "turn": user.get("id") if user is not None else None,
         "superseded": not latest_turn,
+        "oracle_only": oracle_only,
         "created": created,
         "idle": idle,
         "outcome": outcome,
@@ -281,16 +285,21 @@ def oracle_reviews(kind, number, head_tree):
                 cursor = nxt
             else:
                 raise RuntimeError("Message page cap reached; refusing truncated review evidence")
-            # One candidate per turn that has assistant messages. A turn is superseded when any later user message exists,
-            # even one with no reply yet; only the newest turn keeps the session's own state.
+            # One candidate per turn that has assistant messages, plus the latest turn even with no reply yet (a newer
+            # tree-less candidate blocks an older approve). A turn is superseded when any later user message exists; only
+            # the newest turn keeps the session's own state.
+            # Independence: `agent` above is only the session's CURRENT agent. A session that ever ran as another agent
+            # (for example a fixer resumed as oracle), or has a reply with no agent, is reported so it cannot approve.
+            oracle_only = all(m.get("agent") == "oracle" for m in messages if _is_assistant(m))
             groups = _turn_groups(messages)  # oldest first; the last group is the latest turn
             last_index = len(groups) - 1
             # Candidates are emitted newest first, like the messages.
             for index, group in reversed(list(enumerate(groups))):
-                if not any(_is_assistant(m) for m in group["messages"]):
+                unanswered_latest = index == last_index and group["user"] is not None
+                if not unanswered_latest and not any(_is_assistant(m) for m in group["messages"]):
                     continue
                 candidates.append(_turn_candidate(
-                    root_id, child, group, latest_turn=index == last_index,
+                    root_id, child, group, latest_turn=index == last_index, oracle_only=oracle_only,
                     session_active=child["id"] in active, head_tree=head_tree,
                     child_project_id=child_project_id, tree_cache=tree_cache))
     return {"kind": kind, "number": int(number), "candidates": candidates}

@@ -600,6 +600,36 @@ class OracleReviewTests(_Base):
         self.assertNotIn(fixer_sessions[0], [c['session'] for c in oracle], 'the fixer is not an oracle candidate')
         self.rt.assert_fixture_paths_only(self)
 
+    def test_a_fixer_session_resumed_as_oracle_is_not_listed_as_oracle_only(self):
+        # Issue #367, live: a parent can resume its fixer child with `agent: oracle`, which switches the session's agent.
+        # The replies keep the agent each was produced by, so the listing reports the session as not independent.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        tree = self._head_tree()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'fix', 'prompt': 'FIXER-367'}},
+            {'text': 'ORCH-1'})
+        self.rt.fixture.script_lane('You are Fixer', {'text': 'FIXED'})
+        first = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'alpha issue #1 '
+                                 '[guard:1-1]', 'implement the change')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        child = next(s['id'] for s in _data(self.rt, '/api/session') if s.get('agent') == 'fixer')
+        root = next(s['id'] for s in _data(self.rt, '/api/session') if not s.get('parentID'))
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'review', 'prompt': 'REVIEW-367',
+                                          'sessionID': child}},
+            {'text': 'ORCH-2'})
+        self.rt.fixture.script_lane('You are Oracle', {'text': self.LINE.format(tree=tree)})
+        second = self.rt.launcher('run', '--format', 'json', '--session', root, 'review it in the same session')
+        self.assertEqual(second.returncode, 0, second.stderr)
+
+        evidence = self._oracle_reviews('issue', 1, tree)
+        self.assertEqual(evidence.returncode, 0, evidence.stderr)
+        turns = [c for c in json.loads(evidence.stdout)['candidates'] if c['session'] == child]
+        self.assertTrue(turns, 'the switched session is listed as an oracle session')
+        self.assertFalse(any(c['oracle_only'] for c in turns), turns)
+        self.rt.assert_fixture_paths_only(self)
+
     def test_resumed_oracle_session_yields_a_turn_per_review_with_its_own_snapshot(self):
         # Issue #367, live: a correction review resumes the SAME oracle child by its sessionID. Each review is its own
         # turn in the listing: the first turn's snapshot and the resumed turn's snapshot stay separate. A root that does
@@ -643,6 +673,7 @@ class OracleReviewTests(_Base):
         self.assertEqual(len({c['turn'] for c in turns}), 2, 'the turns have distinct user messages')
         latest = next(c for c in turns if not c['superseded'])
         superseded = next(c for c in turns if c['superseded'])
+        self.assertTrue(latest['oracle_only'], 'real assistant messages carry their agent')
         self.assertEqual(latest['trees'], [second_tree], 'the latest turn saw only the corrected tree')
         self.assertEqual(superseded['trees'], [first_tree], 'the superseded turn keeps its own snapshot tree')
         self.assertEqual(latest['outcome_lines'], [self.LINE.format(tree=second_tree)])

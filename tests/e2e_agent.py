@@ -213,7 +213,7 @@ def record_oracle_review(folder: Path, project: str, kind: str, number: str, *, 
         bucket = doc.setdefault('oracle_reviews', {}).setdefault(project, {}).setdefault(f'{kind}:{number}', [])
         bucket.append({'root': f'ses_root_{session}', 'session': session, 'created': len(bucket) + 1,
                        'idle': len(bucket) + 2, 'outcome': 'succeeded', 'active': False,
-                       'trees': [tree], 'snapshot_complete': True, 'final_finish': 'stop',
+                       'trees': [tree], 'snapshot_complete': True, 'final_finish': 'stop', 'oracle_only': True,
                        'outcome_lines': [line], 'last_line': line})
     _locked_store(folder, change)
 

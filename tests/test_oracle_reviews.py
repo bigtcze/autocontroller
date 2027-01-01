@@ -200,7 +200,7 @@ class OracleReviewsTests(unittest.TestCase):
         self.assertEqual(superseded['idle'], 20)
         self.assertEqual(superseded['created'], 10)
         self.assertEqual(superseded['outcome'], 'succeeded')
-        self.assertEqual(latest['created'], 1, 'the latest turn keeps the session-level created')
+        self.assertEqual(latest['created'], 25, 'the latest turn is also dated by its own user message')
 
     def test_an_interrupted_superseded_turn_without_completion_time_is_not_ranked_as_running(self):
         # Issue #367 item 2: turn 1 was interrupted (its last assistant message has no `completed`) and then resumed.
@@ -221,9 +221,16 @@ class OracleReviewsTests(unittest.TestCase):
                 dict(assistant('T1', 'T1'), finish='stop', id='a1', time={'completed': 20}),
                 self.user('u1')]
         cands = self.run_listing(self._oracle_api(msgs))['candidates']
-        self.assertEqual(len(cands), 1, 'the turn with no assistant message is not a candidate')
-        self.assertEqual(cands[0]['turn'], 'u1')
-        self.assertTrue(cands[0]['superseded'])
+        self.assertEqual([c['turn'] for c in cands], ['u2', 'u1'], 'the unanswered latest turn is listed')
+        self.assertEqual((cands[0]['trees'], cands[0]['snapshot_complete']), ([], False))
+        self.assertTrue(cands[1]['superseded'])
+
+    def test_a_session_that_ran_as_another_agent_is_not_oracle_only_on_any_turn(self):
+        for other in ('fixer', None):
+            msgs = [dict(assistant('T1', 'T1'), finish='stop', id='a2'), self.user('u2'),
+                    dict(assistant('T2', 'T2'), agent=other, id='a1'), self.user('u1')]
+            cands = self.run_listing(self._oracle_api(msgs))['candidates']
+            self.assertEqual([c['oracle_only'] for c in cands], [False, False], other)
 
     def test_synthetic_and_idle_messages_do_not_split_a_turn(self):
         msgs = [{'id': 'i1', 'type': 'idle', 'time': {'created': 9}},
