@@ -1,15 +1,18 @@
 import type { ReactNode } from 'react';
 import { Stack, Text } from '@mantine/core';
 import type { TFunction } from 'i18next';
-import { CirclePlay, CircleX, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { CircleHelp, CirclePlay, CircleX, Clock, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { Translations } from '../i18n/en';
 import { Timestamp } from './PageLayout';
 import classes from '../theme/console.module.css';
 
-/** `ok` and `idle` are routine and stay quiet (a dot and text); the others are prominent and carry an icon. */
-export type Tone = 'ok' | 'idle' | 'active' | 'attention' | 'danger';
-const ICONS: Partial<Record<Tone, LucideIcon>> = { active: CirclePlay, attention: TriangleAlert, danger: CircleX };
+/** `ok` and `idle` are routine and stay quiet (a dot and text); the others are prominent and carry an icon. `waiting`
+ * is a deliberate wait and `unknown` is missing evidence: both are outlined, so neither reads as idle. */
+export type Tone = 'ok' | 'idle' | 'active' | 'waiting' | 'unknown' | 'attention' | 'danger';
+const ICONS: Partial<Record<Tone, LucideIcon>> = {
+  active: CirclePlay, waiting: Clock, unknown: CircleHelp, attention: TriangleAlert, danger: CircleX,
+};
 type StatusEntry = { tone: Tone; key: StatusKey };
 type Label = 'Running' | 'Completed' | 'Failed' | 'Interrupted' | 'Unknown';
 type StatusKey = `status.${keyof Translations['status']}` | `autocontroller.progress${Label}`
@@ -39,7 +42,7 @@ const PROJECT: Record<string, StatusEntry> = {
   UNVERIFIED: { tone: 'attention', key: 'status.projectUnverified' },
   WAITING: { tone: 'attention', key: 'status.projectWaiting' },
   DUE: { tone: 'idle', key: 'status.projectDue' },
-  unknown: { tone: 'idle', key: 'status.unknown' },
+  unknown: { tone: 'unknown', key: 'status.unknown' },
 };
 
 const ENGRAM: Record<string, StatusEntry> = {

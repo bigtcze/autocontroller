@@ -33,6 +33,7 @@ class FakeApi:
         self.sessions = {}
         self.active = set()
         self.messages = {}
+        self.children = {}  # parent session id -> child rows served by GET /api/session?parentID=<id>
         self.requests = []
         self.fail_active = False
         fake = self
@@ -58,6 +59,10 @@ class FakeApi:
                 if not self._auth_ok():
                     return self._reply(401, {'error': 'unauthorized'})
                 path = self.path.split('?')[0]
+                if path == '/api/session' and 'parentID=' in self.path:
+                    # The list read the runtime answers as a JSON array under `data` (not an object).
+                    parent = self.path.split('parentID=')[1].split('&')[0]
+                    return self._reply(200, {'data': fake.children.get(parent, [])})
                 if path == '/api/session/active':
                     if fake.fail_active:
                         return self._reply(500, {'error': 'boom'})

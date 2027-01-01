@@ -119,6 +119,7 @@ class Selection:
                                + previous[:250] + "\nRecheck live state and choose a valid alternative or NO_ACTION.\n")
                 # F/D2: a paused selection stores no selection_head, so the stored checkpoint is unchanged on a pause.
                 if self.state.roles_unassigned_reason():
+                    self.state.activity.note("ai_unavailable", detail=self.state.roles_unassigned_reason())
                     return
                 if not self.state.has_marker() and not self.actionable_issues(board):
                     # Only Issues awaiting human input and no owned session: no AI call. Finish the lingering selection
@@ -135,6 +136,7 @@ class Selection:
                                          timeout_seconds=int(self.state.global_cfg.get("selection_timeout_seconds",900)))
                 if rc:
                     if rc==managed_runtime.PAUSE_EXIT:
+                        self.state.activity.note("ai_unavailable", detail=self.state.roles_unassigned_reason() or "paid dispatch paused")
                         return  # #127 F3: a role or model pause is never a failure, backoff or budget
                     if not self.state.stop.is_set() and not self.execution.wrapper_failed():
                         self.state.retry(key,f"orchestrator selection exited {rc}",min_seconds=900)

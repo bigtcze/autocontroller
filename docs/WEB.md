@@ -417,6 +417,18 @@ the release phase. **Pause** and **Resume** write the project's `enabled` flag w
 the settings. After a change the app shows the one Apply bar (see Apply); the page itself has no Apply control.
 **Add project** opens the onboarding form (below). Diagnose and recovery are not on this page.
 
+Each project in `GET projects` carries `activity` (issue #357): `code` (what it does now, or what holds it), `evidence`
+(`worker` when the live activity record names the work, `state` when only controller.db facts do, `session` when the
+runtime confirms the active session of the owned task), `work` (kind, number, title, URL: a Renovate PR is never shown as
+an Issue), `since` and `until` as ISO-8601 UTC (null when unknown, never invented), `reason`, `session_id` (set only with
+`session` evidence), and `blockers`, the background waits that hold the project alongside any active work. `unknown`
+means no trustworthy source; it is never shown as idle.
+
+Overview, Projects and project detail show this activity with the same block: the current step, the Issue or Renovate PR,
+the reason, elapsed time, the next retry or deadline when known, and links to GitHub and the session. Background waits
+are listed apart from active work (list rows show the first three; detail shows all). The release phase badge is kept.
+A failed read shows the error, not the earlier activity.
+
 **Project detail** (`/projects/{name}`) has two actions. **Diagnose** reads `GET projects/{name}/diagnostics` and changes
 nothing, so it asks for no confirmation. **Recover project** always opens a confirmation first: the running session is
 interrupted, the unfinished task is recovered safely with its work preserved, and other projects are not affected. It is

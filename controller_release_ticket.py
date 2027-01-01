@@ -72,6 +72,9 @@ class ReleaseTicket:
         reasons = self.release_hold_reasons(items, prs, retries)
         if reasons:
             self.state.notice("release-held", "release waits: " + "; ".join(reasons), warning=False, period=86400)
+            # Issue #357: only a release that exists waits on this; without a coordinator nothing is held.
+            if self.coordinator_number() is not None:
+                self.state.activity.note("release_held", detail="; ".join(reasons))
         return bool(reasons)
 
     def release_hold_reasons(self, items: list[dict], prs: list[dict], retries: dict) -> list[str]:

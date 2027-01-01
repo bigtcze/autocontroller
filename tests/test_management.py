@@ -2020,6 +2020,35 @@ class SessionNormalizerTypeGuardTests(unittest.TestCase):
         self.assertIsNone(mgmt._normalize_message({'type': {'x': 1}})['type'])
 
 
+class SessionTicketAndTaskNumberTests(unittest.TestCase):
+    """Only an Issue session title carries a ticket number; a selection or Renovate title never does,
+    and a selection checkpoint shows no number (never Issue #0)."""
+
+    def session(self, title):
+        return mgmt._normalize_session({'id': 'ses_x', 'title': title}, 'alpha')
+
+    def test_issue_title_carries_its_ticket_number(self):
+        self.assertEqual(self.session('alpha issue #7 [guard:1700000000-42]')['ticket'], 7)
+
+    def test_renovate_title_carries_no_ticket_number(self):
+        # A Renovate PR number is not an Issue ticket: shown as no ticket, never as the Issue it would be.
+        self.assertIsNone(self.session('alpha renovate #412 [guard:1700000000-42]')['ticket'])
+
+    def test_selection_title_carries_no_ticket_number(self):
+        self.assertIsNone(self.session('alpha selection #0 [guard:1700000000-42]')['ticket'])
+        self.assertIsNone(self.session('alpha selection [guard:1700000000-42]')['ticket'])
+
+    def test_selection_checkpoint_task_view_has_no_number(self):
+        view = mgmt._task_view({'kind': 'selection', 'number': 0, 'phase': 'selection', 'url': None})
+        self.assertIsNone(view['number'])
+        self.assertEqual(view['kind'], 'selection')
+        view = mgmt._task_view({'kind': 'selection', 'number': None, 'phase': 'selection', 'url': None})
+        self.assertIsNone(view['number'])
+
+    def test_issue_task_view_keeps_its_number(self):
+        self.assertEqual(mgmt._task_view({'kind': 'issue', 'number': 5, 'phase': 'code', 'url': None})['number'], 5)
+
+
 class JournalReadBoundsTests(unittest.TestCase):
     """Issue #125 slice A, N4: a journal read that stays silent past its deadline is killed and reported as unavailable,
     never an empty success. A real journal is never read: the argv is a local sleeping script."""

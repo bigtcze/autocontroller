@@ -81,11 +81,13 @@ class ProjectWorker:
         self.publication=controller_release_publication.ReleasePublication(self.state,self.facts,self.decision,self.workflow,self.ticket)
         self.release=controller_release.ReleaseCoordinator(self.state,self.facts,self.decision,self.workflow,self.ticket,self.publication)
         self.park_poll=controller_activation.PARK_POLL_SECONDS
+        self.activity=self.state.activity  # issue #357: the one activity record of this worker (owned by WorkerState)
         self.interval=int(global_cfg.get("poll_seconds",300))
         self._renovate_scan_after=0.0  # monotonic; paces the AI-free Renovate scan in a quota block (#230) or a paused selection (#340)
         # Issue #340: set by run_renovate when a due PR waits for CI; the in-memory window that holds backlog selection.
         # Issue #358: a successful Renovate delivery sets the deadline to a fresh window (see _advance).
         self._renovate_pending=False
+        self._renovate_waiting: dict | None=None  # issue #357: the due Renovate PR that waits for CI (for the activity record)
         self._renovate_wait_deadline: float | None=None  # monotonic; not persisted, so a restart starts a new window
         # Set only while this worker is idle because of a drain request (never inside an iteration).
         self.parked=threading.Event()
@@ -145,6 +147,7 @@ class ProjectWorker:
         item=self.state.project.item(number)
         if not item or controller_github.issue_state(self.state.repo,number)!="open" or item["status"].lower() in controller_github.TERMINAL_PROJECT_STATUSES:
             self.state.notice("bootstrap-blocked",f"Bootstrap #{number} missing/closed without verified completion; normal work blocked")
+            self.activity.note("bootstrap_blocked", kind="issue", number=number)
             return True
         if float(self.state.retry_map().get(f"issue:{number}",{}).get("until",0))<=time.time():
             self._cycle("issue",number,item["url"],item)
@@ -158,6 +161,7 @@ class ProjectWorker:
         project during a quota block. `_renovate_pending` records whether a due PR is still waiting for CI.
         """
         self._renovate_pending = False
+        self._renovate_waiting = None  # issue #357: the first due PR that waits for CI, named in the activity record
         retries, parked = self.state.retry_map(), self.state.parked_keys()
         agent_row: dict | None = None
         for row in prs:
@@ -169,6 +173,8 @@ class ProjectWorker:
             route = self.gates.renovate_route(number, pr)
             if route == "pending":
                 self._renovate_pending = True
+                if self._renovate_waiting is None:
+                    self._renovate_waiting = row
             elif route == "agent" and ai_allowed and agent_row is None:
                 agent_row = row
             elif route == "merge":
@@ -235,6 +241,67 @@ class ProjectWorker:
             self.state.notice(f"stall-watch-error:{kind}:{number}", f"stall watch failed after a pass error: {watch_exc}",
                               warning=True)
         return False
+
+    def _agent_step(self, kind: str, number: int, url: str, task_code: str, title: str | None = None):
+        """The agent run's activity item as a step: noted and published before the run, dropped when it returns.
+        A Renovate PR's run is `renovate_agent`, never an Issue item; its title names the PR."""
+        if kind == "renovate":
+            return self.activity.step("renovate_agent", kind="renovate", number=number, title=title, url=url)
+        return self.activity.step(task_code, kind="issue", number=number, url=url)
+
+    def note_pending_agent(self, checkpoint: dict) -> None:
+        """An active pending run is the owned agent item, named by the checkpoint (selection, Renovate or Issue)."""
+        kind, number = checkpoint.get("kind"), checkpoint.get("number")
+        phase = checkpoint.get("phase")
+        if kind == "selection":
+            self.activity.note("selecting")
+        elif kind == "renovate":
+            self.activity.note("renovate_agent", kind="renovate", number=number, url=checkpoint.get("url"))
+        elif phase == "repair":
+            self.activity.note("task_repair", kind="issue", number=number, url=checkpoint.get("url"))
+        elif phase == "code":
+            code = "task_ci_assessment" if checkpoint.get("ci_assessing") else "task_implementation"
+            self.activity.note(code, kind="issue", number=number, url=checkpoint.get("url"))
+
+    def note_held_upgrade(self, project_items: list[dict]) -> None:
+        """A held upgrade Issue is named only while it is on the board with a non-terminal card. A delivered upgrade
+        keeps its standard_issue record, so the held key alone would show a finished project as waiting forever."""
+        for held in self.standard.held_keys():
+            number = int(held.split(":")[1])
+            if any(i["number"] == number and i["status"].lower() not in controller_github.TERMINAL_PROJECT_STATUSES
+                   for i in project_items):
+                self.activity.note("standard_held", kind="issue", number=number,
+                                   detail="upgrade Issue waits: nothing to deliver or a newer standard is pending")
+
+    def note_unnoted_release_wait(self) -> None:
+        """An unfinished coordinator that this pass named no release_* item for is still a release wait.
+        Notes `release_waiting` with the persisted phase, so a release never reads as idle."""
+        coordinator = self.ticket.load_release_state().get("coordinator")
+        if not isinstance(coordinator, dict) or not coordinator.get("phase"):
+            return
+        if self.activity.has_item_starting("release_"):
+            return
+        # A future release retry is the named wait (the reader shows release_retry with its deadline and reason).
+        if float(self.state.retry_map().get("release:0", {}).get("until", 0)) > time.time():
+            return
+        self.activity.note("release_waiting", detail=f"release waits in phase {coordinator['phase']}")
+
+    def note_held_dispatch(self, kind: str, number: int) -> None:
+        """Why a paid dispatch did not start. Unassigned native roles are `ai_unavailable` with the reason;
+        an owned upgrade whose standard this controller cannot supply is `standard_held`."""
+        reason = self.state.roles_unassigned_reason()
+        if reason:
+            self.activity.note("ai_unavailable", detail=reason)
+        elif self.tasks.standard_unavailable(kind, number):
+            self.activity.note("standard_held", kind="issue", number=number, detail="waits for a controller update")
+
+    def _note_owned(self, kind: str, number: int, url: str, pr: dict, task_code: str, renovate_code: str) -> None:
+        """Issue #357: the activity item of an owned wait, named by the PR. A Renovate PR is never shown as an Issue."""
+        if kind == "renovate":
+            self.activity.note(renovate_code, kind="renovate", number=number, title=pr.get("title"), url=url)
+        else:
+            # The PR's title is not the Issue's: an Issue item carries its number and URL only.
+            self.activity.note(task_code, kind="issue", number=number, url=url)
 
     def _advance(self, kind: str, number: int, url: str, item: dict | None, *, observed: dict | None = None):
         self._last_pr = None
@@ -407,14 +474,20 @@ class ProjectWorker:
                 # #127 F/D2: a paused dispatch changes nothing. The roles check runs before the evidence is popped, so a
                 # refused run keeps the stored Oracle evidence; run_wrapper repeats the check as its backstop.
                 if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind,number):
+                    self.note_held_dispatch(kind,number)
                     return
                 # A new agent pass may invalidate the stored Oracle evidence (B1).
                 if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase_rejection=self.gates.phase_rejection)
+                # A code-phase run that assesses a CI wait is the CI assessment, not an implementation. The item is
+                # dropped when the run returns, so a finished run is never shown as current.
+                with self._agent_step(kind,number,url,"task_ci_assessment" if checkpoint.get("ci_assessing") else "task_implementation",
+                                      title=(pr or {}).get("title")):
+                    rc,tail=self.execution.run_wrapper(prompt,kind,number,phase_rejection=self.gates.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
                     self._paused=True
+                    self.activity.note("ai_unavailable", detail=self.state.roles_unassigned_reason() or "paid dispatch paused")
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     defer=self.execution.wrapper_failed()
@@ -552,6 +625,7 @@ class ProjectWorker:
                 if self.gates.ci_wait_due(checkpoint,key,pr):
                     return
                 self.state.notice(f"ci-pending:{key}",f"waiting for PR #{pr['number']} required CI",warning=False)
+                self._note_owned(kind, number, url, pr, "task_pr_checks", "renovate_pr_checks")
                 return
             for wait_key in controller_tasks.CI_WAIT_KEYS:
                 checkpoint.pop(wait_key,None)
@@ -668,6 +742,7 @@ class ProjectWorker:
                         self.state.notice(f"merge-blocked:{key}",(
                             f"GitHub reports PR #{pr['number']} blocked by repository protection "
                             "(required review or rules); waiting for GitHub to permit the merge"),warning=False)
+                        self._note_owned(kind, number, url, pr, "task_merge_blocked", "renovate_merge_blocked")
                         return
                 raise
             merged=controller_github.pr_data(self.state.repo,pr["number"])
@@ -693,6 +768,7 @@ class ProjectWorker:
                 ci=controller_github.main_ci_state(self.state.repo,sha,self.state.required_workflow)
             if ci=="pending":
                 self.state.notice(f"main-ci:{key}",f"waiting for green {self.state.required_workflow} on merged main commit {sha[:12]}",warning=False)
+                self._note_owned(kind, number, url, pr, "task_postmerge", "renovate_main_ci")
                 return
             if ci=="failed":
                 # Keep task ownership; do not mark Done or choose another task.
@@ -705,6 +781,8 @@ class ProjectWorker:
                 return
             self.checkout.cleanup_checkout()
             self.tasks.complete_checkpoint(kind,number,item)
+            # Issue #357: the delivered task is finished, so its earlier post-merge item is no longer true for this pass.
+            self.activity.begin()
             if kind=="renovate":
                 # Issue #358: the delivery (merged commit verified green) gives the project a fresh CI wait for the
                 # Renovate PRs still pending. Only this success renews the window; polls and new heads do not.
@@ -744,13 +822,16 @@ class ProjectWorker:
                 # Same rule as the code phase (B1): a new agent pass may create newer Oracle sessions. F/D2: a paused
                 # dispatch changes nothing first, so the stored evidence survives a refusal (see the code phase).
                 if self.state.roles_unassigned_reason() or self.tasks.standard_unavailable(kind,number):
+                    self.note_held_dispatch(kind,number)
                     return
                 if checkpoint.pop("review_evidence",None) is not None or self.gates.phase_rejection:
                     self.state.save_checkpoint(checkpoint)
-                rc,tail=self.execution.run_wrapper(prompt,kind,number,phase="repair",phase_rejection=self.gates.phase_rejection)
+                with self._agent_step(kind,number,url,"task_repair",title=(pr or {}).get("title")):
+                    rc,tail=self.execution.run_wrapper(prompt,kind,number,phase="repair",phase_rejection=self.gates.phase_rejection)
                 if self.state.stop.is_set(): return
                 if rc==managed_runtime.PAUSE_EXIT:
                     self._paused=True
+                    self.activity.note("ai_unavailable", detail=self.state.roles_unassigned_reason() or "paid dispatch paused")
                     return  # #127 F3: a role or model pause is never a failure, backoff, budget or handoff
                 if rc:
                     if not self.execution.wrapper_failed():
@@ -809,7 +890,12 @@ class ProjectWorker:
         return int(self.state.global_cfg.get("post_cycle_seconds",15))
 
     def one_iteration(self):
+        # Issue #357: every pass replaces the activity record once, whatever it returns or raises.
+        return self.activity.run_pass(self._one_iteration)
+
+    def _one_iteration(self):
         if self.state.legacy_hold_reason():
+            self.activity.note("legacy_checkpoint", detail="a V1.1 retirement request holds this project")
             return controller_base.QUOTA_POLL_SECONDS  # a V1.1 marker the request names: no memory gate, no observe, no interrupt
         self.execution.memory_gate()
         if self.state.db.load_runtime(self.state.name).get("memory_interrupt_pending"):
@@ -823,10 +909,12 @@ class ProjectWorker:
                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
             if legacy.returncode==0:
                 self.state.notice("conflict:"+service,f"competing service {service} active; work deferred")
+                self.activity.note("competing_service", detail=service)
                 return self.interval
         for path in self.state.cfg.get("legacy_pending_markers",[]):
             if Path(path).expanduser().exists():
                 self.state.notice("legacy:"+path,f"legacy checkpoint {path} exists; work deferred")
+                self.activity.note("legacy_checkpoint", detail=f"legacy checkpoint {path} exists")
                 return self.interval
         self.tasks.restore_parked()
         checkpoint=self.tasks.migrate_legacy_review(self.state.load_checkpoint() or None)
@@ -842,6 +930,8 @@ class ProjectWorker:
                 self.state.notice("pending-observation","OpenCode pending execution could not be verified; checkpoint retained")
                 return controller_base.QUOTA_POLL_SECONDS
             if observed["state"] in {"active","unresolved"}:
+                if observed["state"]=="active":
+                    self.note_pending_agent(checkpoint)  # a live run is the owned item; a marker alone is not
                 return self.execution.enforce_pending_deadline()
         blocked=self.state.quota_blocked()
         if blocked and (not observed or observed["state"]!="settled"):
@@ -864,6 +954,7 @@ class ProjectWorker:
                         self.release.release_step(items,ai_allowed=False)
                     elif self.ticket.release_verifying():
                         self.release.release_verify_pass(items)
+                    self.note_unnoted_release_wait()
                 return controller_base.QUOTA_POLL_SECONDS
         if not blocked:
             if (observed and observed["state"]=="unstarted" and
@@ -891,11 +982,16 @@ class ProjectWorker:
             # ready Renovate PR has been seen.
             if not observed and "decision" not in checkpoint and self.checkout.checkout_neutral():
                 if time.monotonic()<self._renovate_scan_after:
+                    # This waiting pass replaces the record: a pause for unassigned roles still holds the selection.
+                    reason=self.state.roles_unassigned_reason()
+                    if reason:
+                        self.activity.note("ai_unavailable", detail=reason)
                     return max(5,min(self.interval,self._renovate_scan_after-time.monotonic()))
                 self._renovate_scan_after=time.monotonic()+self.interval
                 if self.run_renovate(controller_github.renovate_prs(self.state.repo), ai_allowed=False):
                     return self.next_cycle_delay()
-            self.selection.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
+            with self.activity.step("selecting"):
+                self.selection.select_next_issue(eligible,checkpoint=checkpoint,observed=observed)
             return controller_base.QUOTA_POLL_SECONDS if blocked else self.next_cycle_delay()
         if observed:
             kind,number=checkpoint["kind"],int(checkpoint["number"])
@@ -939,6 +1035,7 @@ class ProjectWorker:
             return self.next_cycle_delay()
         # Require a complete board for backlog selection and release, not to reconcile an existing task or PR.
         project_items=self.state.project.active_items()
+        self.note_held_upgrade(project_items)
         # The orchestrator agent owns backlog ordering and dependency reasoning. Python only
         # screens out objective terminal, coordinator and retrying items.
         eligible=[i for i in project_items if i["status"].lower() not in controller_github.TERMINAL_PROJECT_STATUSES
@@ -955,6 +1052,7 @@ class ProjectWorker:
         elif self.ticket.release_verifying():
             release_before,release_ran=self.ticket.release_phase(),True
             self.release.release_verify_pass(project_items)
+        self.note_unnoted_release_wait()
         # Issues awaiting human input are polled without AI; only a relevant change or an authorised reply frees them (#150).
         self.selection.poll_blockers([i for i in project_items if i["status"].lower() not in controller_github.TERMINAL_PROJECT_STATUSES])
         actionable=self.selection.actionable_issues(eligible)
@@ -969,6 +1067,8 @@ class ProjectWorker:
                     if merged != idle.get("signature"):
                         self.selection.set_selector_idle(merged,float(idle["review_after"]))
                     self.state.notice("triage-idle","backlog unchanged after orchestrator no-action decision; polling GitHub only",warning=False)
+                    self.activity.note("backlog_unchanged")
+                    self.note_pending_renovate()
                     self.end_expired_renovate_window()
                     return self.idle_poll_seconds()
             # Issue #340: a pending Renovate PR gets a bounded window to finish CI before the next backlog Issue starts.
@@ -976,7 +1076,8 @@ class ProjectWorker:
             if hold is not None:
                 return hold
             self._renovate_wait_deadline=None  # selection proceeds: the window is over (issue #340)
-            self.selection.select_next_issue(eligible)
+            with self.activity.step("selecting"):
+                self.selection.select_next_issue(eligible)
             return self.next_cycle_delay()
         # No backlog to hold: the window is kept for the next backlog Issue, unless it expired with nothing pending.
         self.end_expired_renovate_window()
@@ -986,7 +1087,19 @@ class ProjectWorker:
                 return delay
         seconds=self.idle_poll_seconds()
         self.state.notice("idle",f"idle, polling every {seconds}s",warning=False)
+        if not self.note_pending_renovate():
+            self.activity.note("idle")
         return seconds
+
+    def note_pending_renovate(self) -> bool:
+        """A Renovate PR still waiting for CI is the work the project is doing, not idle. Notes its
+        number, title and url and returns True; returns False and notes nothing when no PR is pending."""
+        if not self._renovate_pending:
+            return False
+        waiting = self._renovate_waiting or {}
+        self.activity.note("renovate_pr_checks", kind="renovate", number=waiting.get("number"),
+                           title=waiting.get("title"), url=waiting.get("html_url"))
+        return True
 
     def end_expired_renovate_window(self) -> None:
         """Drop an expired Renovate CI window when no PR is pending (issue #358). Call after run_renovate in the same pass.
@@ -1013,6 +1126,9 @@ class ProjectWorker:
             self.state.notice("renovate-ci-timeout","Renovate CI still pending after the wait limit; backlog selection proceeds",warning=False)
             return None
         self.state.notice("renovate-ci-hold","Renovate PR CI pending; holding backlog selection briefly",warning=False)
+        waiting = self._renovate_waiting or {}
+        self.activity.note("renovate_ci_hold", kind="renovate", number=waiting.get("number"), title=waiting.get("title"),
+                           url=waiting.get("html_url"), until=time.time()+left)
         return min(left,max(30,int(self.state.global_cfg.get("ci_poll_seconds",90))))
 
     def idle_poll_seconds(self) -> int:
@@ -1041,7 +1157,10 @@ class ProjectWorker:
                 if controller_activation.drain_requested(self.state.state_home, self.state.lock_path):
                     # Drain: start no iteration. The main loop publishes drain.ready once all workers park.
                     self.parked.set()
-                    if not was_parked: self.state.notice("drain","drain requested; no new work",warning=False)
+                    if not was_parked:
+                        self.state.notice("drain","drain requested; no new work",warning=False)
+                        self.activity.begin()
+                        self.activity.publish()  # the record is cleared; `draining` comes only from the drain request
                     self.state.stop.wait(self.park_poll)
                     continue
                 # Once per process, before the persisted backoff: a backoff written by a previous process
@@ -1081,6 +1200,7 @@ class ProjectWorker:
                 # Not a task, AI or checkpoint failure: no backoff file, retry entry or quota change. Wait for the
                 # shared GitHub cooldown (or one interval, whichever is sooner) and resume automatically.
                 seconds=max(1.0,min(exc.until-time.time(),self.interval))
+                self.activity.show("github_rate_limit", until=exc.until)
             except github_api.Stopped:
                 # Drain is temporary: return to the park handshake; stop is terminal.
                 if self.state.stop.is_set():
@@ -1090,6 +1210,8 @@ class ProjectWorker:
                 # Fail closed for unsafe OS process state. Keep retrying the
                 # worker only after the tracked process group is actually gone.
                 seconds=self.state.worker_pause(exc)
+                self.activity.show("worker_backoff", until=time.time()+seconds)
             except Exception as exc:
                 seconds=self.state.worker_pause(exc)
+                self.activity.show("worker_backoff", until=time.time()+seconds)
             self._idle_wait(seconds)

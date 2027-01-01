@@ -284,6 +284,8 @@ Each `ProjectWorker` builds one object per concern and passes it the objects it 
 | `controller_config.py` | `config.json` validation, the OpenCode executable and the one-time OMO role import |
 | `controller_quota.py` | Shared AI availability: the quota tick, the production gate and the release model identity |
 | `controller_activation.py` | lifecycle.lock, the drain handshake and the readiness marker of the running controller |
+| `controller_activity.py` | `Activity`: the worker's per-pass activity record `state/projects/<name>/activity.json` (ephemeral, monitoring only) |
+| `project_activity.py` | The read-only activity view of a project (GET projects `activity`): the live record merged with controller.db facts |
 | `controller_state.py` | `WorkerState`: identity, configuration, checkpoint, retries, notices and pauses of one project |
 | `controller_checkout.py` | `Checkout`: neutrality, unpushed work, the commit hook and cleanup |
 | `controller_stall.py` | `StallWatch`: detection of a stalled model request |
