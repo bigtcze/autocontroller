@@ -529,11 +529,29 @@ class ManagedEnvTests(unittest.TestCase):
         self.assertIn("AUTOCONTROLLER_TOOL_ORIG_HOME='/home/example'", tool_env)
         self.assertIn("AUTOCONTROLLER_TOOL_ORIG_XDG_DATA_HOME='/home/example/.local/share'", tool_env)
         self.assertIn('AUTOCONTROLLER_TOOL_UNSET_XDG_CONFIG_HOME=1', tool_env)
-        self.assertEqual([k for k in env if k.startswith('AUTOCONTROLLER_')], ['AUTOCONTROLLER_RUNTIME_STATE'])
+        # The two controller names the server gets: the state path, and the startup operator-server list (issue #359).
+        self.assertEqual(sorted(k for k in env if k.startswith('AUTOCONTROLLER_')),
+                         ['AUTOCONTROLLER_RUNTIME_STATE', 'AUTOCONTROLLER_STARTUP_MCP'])
         self.assertNotIn('OPENCODE', env)
         self.assertNotIn('OPENCODE_SERVER_PASSWORD', env)
         self.assertNotIn('OPENCODE_PASSWORD', env)
         self.assertEqual(env['PATH'], '/usr/bin')
+
+    def test_the_startup_mcp_list_names_every_configured_operator_server_and_fails_closed(self):
+        # Issue #359: the background-shell plugin refuses a tool of a server configured after start. The list is every
+        # operator server present at start (disabled ones too; legacy flat entries too; the controller's own are not).
+        config = self.state / 'config'
+        config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        doc = {'$schema': 'https://opencode.ai/config.json',
+               'mcp': {'servers': {'exa': {'type': 'local', 'command': ['x']},
+                                   'off': {'type': 'local', 'command': ['x'], 'disabled': True}},
+                       'legacy_one': {'type': 'local', 'command': ['x']}}}
+        (config / 'opencode.json').write_text(json.dumps(doc), encoding='utf-8')
+        env = mr.managed_env({'PATH': '/usr/bin'}, self.root)
+        self.assertEqual(json.loads(env['AUTOCONTROLLER_STARTUP_MCP']), ['exa', 'legacy_one', 'off'])
+        # An unreadable managed config gives the plugin no list ("null"): operator servers are refused, not allowed.
+        (config / 'opencode.json').write_text('{not json', encoding='utf-8')
+        self.assertEqual(mr._startup_mcp_env(self.root), 'null')
 
     def test_server_env_is_an_allow_list_without_provider_or_cloud_credentials(self):
         base = {'PATH': '/usr/bin', 'HOME': '/home/example', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',

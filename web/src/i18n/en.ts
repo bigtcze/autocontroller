@@ -405,7 +405,7 @@ export const en = {
     temperature: 'Temperature',
     skills: 'Skills',
     mcps: 'MCP servers',
-    mcpsHint: 'Comma-separated server names, or !name to remove one. Leave empty to inherit OMO\'s default for the role. The ast_grep structural search is always available to every role; write ast_grep alone for no server beyond it. A name the runtime does not have is ignored.',
+    mcpsHint: 'Comma-separated server names, or !name to remove one. Leave empty to inherit OMO\'s default for the role. The ast_grep structural search is always available to every role; write ast_grep alone for no server beyond it. A name the runtime does not have is ignored. A server added while the runtime is running reaches a role only after a restart: run autocontroller apply on the command line.',
     noModel: 'No model',
     none: 'none',
     omoDefault: 'OMO default',
@@ -430,7 +430,7 @@ export const en = {
   mcp: {
     title: 'MCP Servers',
     select: 'Select a server to see its settings and tools.',
-    intro: 'MCP servers add tools to the AI runtime. Changes take effect within a few seconds; the status may show Pending first.',
+    intro: 'MCP servers add tools to the AI runtime. A server is connected within a few seconds (the status may show Pending first). An agent can use a server added while the runtime is running only after the runtime restarts: run autocontroller apply on the command line, or start the runtime with autocontroller start if it is stopped. Until then an agent that calls it is refused, with the reason.',
     refresh: 'Refresh',
     add: 'Add server',
     runtimeError: 'The runtime status is unavailable: {{message}}. The configuration is still shown.',

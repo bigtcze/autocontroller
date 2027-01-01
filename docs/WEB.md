@@ -187,8 +187,14 @@ An existing managed config is never rewritten, so a config from an earlier relea
   does not, the page says sign-in is not available here and points to the advanced JSON.
 - **Advanced JSON** edits the whole `mcp` object, including legacy entries, through `GET`/`PUT mcp-config`. It uses the
   same revision check as AI Providers: a save from an outdated view (409) reloads the document and asks you to review it.
-- **Changes take effect on their own.** The runtime watches the managed config and reconnects a changed server within a
-  few seconds, so no Apply is needed and the status may show Pending first. The list refetches after every write.
+- **A server is connected on its own. An agent can use a server added while the runtime runs only after a restart.** The
+  runtime watches the managed config and connects the server within a few seconds, so the status may show Pending first and
+  the list refetches after every write. Until a restart, an agent that calls a newly added server is refused, with the reason
+  (issue #359). A server changed under a name that was already configured at start keeps the grant it had (measured). An MCP
+  edit does not show the Apply bar: the bar asks for Apply only when a pending flag is set, and an MCP change sets none
+  (`providers_digest` leaves `mcp` out). To grant a newly added server, run `autocontroller apply` on the command line. It
+  restarts the runtime when the runtime is active (a running controller is stopped and started with it). If the runtime is
+  stopped, start it with `autocontroller start`. The web page does not offer this restart for an MCP-only change.
 - **Opening the page connects servers.** The list and the status reads use the private management location
   (`state/web/mcp`), and the runtime connects every enabled server in that location. Each enabled local server
   therefore gets one extra process there, even if no project uses it. Disabled servers start nothing.

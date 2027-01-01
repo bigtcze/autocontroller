@@ -641,8 +641,10 @@ export function useSaveProviderConfig(csrfToken: string | null) {
   });
 }
 
-// ---- MCP servers (issue #123). Every write refetches the list: the runtime picks a changed server up within a few
-// seconds, so the first refetch may still show the old status. Writes never change the provider list.
+// ---- MCP servers (issue #123). Every write refetches the list: the runtime connects a changed server within a few
+// seconds, so the first refetch may still show the old status. An agent reaches a server added while the runtime runs
+// only after a restart (issue #359): the write does not mark Apply needed, so the Apply bar stays hidden. Writes never
+// change the provider list.
 
 /** MCP list: the managed servers with runtime status. A runtime that is down still lists the config (runtime_error). */
 export function useMcp() {

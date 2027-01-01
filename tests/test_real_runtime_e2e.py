@@ -2007,6 +2007,10 @@ class OperatorMcpAssignmentTests(_Base):
     def setUp(self):
         super().setUp()
         self.fixture_path = rr.TESTS / 'mcp_stdio_fixture.py'
+        self._configure()
+
+    def _configure(self):
+        """The operator servers, the fixer's assignment and the orchestrator's role, written into self.rt before it starts."""
         config = self.rt.state / 'config' / 'opencode.json'
         doc = json.loads(config.read_text(encoding='utf-8'))
         doc['mcp'] = {'servers': {
@@ -2019,13 +2023,22 @@ class OperatorMcpAssignmentTests(_Base):
             json.dumps({'agents': {'fixer': {'mcps': ['exa']}}}), encoding='utf-8')
         self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
 
+    def _fresh_runtime(self, *, global_allow):
+        """Replace self.rt with a new runtime carrying the same operator servers. global_allow=False is the production
+        shape (no global `permissions`); True keeps the fixture's global allow."""
+        self.rt.stop()
+        self.rt = rr.RealRuntime(self)
+        self._configure()
+        if not global_allow:
+            self._drop_global_permissions()
+
     def _tool_names(self, marker):
         """The tool names offered to the agent requests whose messages contain `marker`."""
         requests = self.rt.fixture.agent_requests(marker)
         return {t['function']['name'] for r in requests for t in r['body'].get('tools', [])}
 
-    def _wait_connected(self):
-        """Both operator servers connect before a run: a pending server offers no tools, so an earlier read proves nothing."""
+    def _wait_connected(self, names=('exa', 'context7')):
+        """The operator servers connect before a run: a pending server offers no tools, so an earlier read proves nothing."""
         import management as mgmt
         patch = mock.patch.dict(os.environ, {'AUTOCONTROLLER_RUNTIME_STATE': str(self.rt.state)})
         patch.start()
@@ -2035,8 +2048,8 @@ class OperatorMcpAssignmentTests(_Base):
         deadline = time.monotonic() + 60
         status = {}
         while time.monotonic() < deadline:
-            status = {s['name']: s['status'].get('status') for s in mgmt.mcp_list(mroot)['servers']}
-            if status.get('exa') == 'connected' and status.get('context7') == 'connected':
+            status = {s['name']: (s['status'] or {}).get('status') for s in mgmt.mcp_list(mroot)['servers']}
+            if all(status.get(name) == 'connected' for name in names):
                 return
             time.sleep(0.5)
         self.fail(f'operator MCP servers did not connect: {status}')
@@ -2045,11 +2058,13 @@ class OperatorMcpAssignmentTests(_Base):
     # Code Mode catalog and called through `execute` as `tools.<server>.<tool>`. A server the role is not assigned is
     # not in that role's catalog, so the same call fails as an unknown tool.
 
-    def _run_role(self, role, code_steps, title):
+    def _run_role(self, role, code_steps, title, *, start=True):
         """Delegate to `role` through the orchestrator; `code_steps` are `execute` programs the role runs in order.
-        Returns the `execute` results the role's model received, in order (the tool messages it was sent back)."""
-        self.rt.start()
-        self._wait_connected()
+        Returns the `execute` results the role's model received, in order (the tool messages it was sent back).
+        start=False reuses the runtime already running (a server added while it runs)."""
+        if start:
+            self.rt.start()
+            self._wait_connected()
         marker = f'You are {role.capitalize()}'
         steps = [{'tool': 'execute', 'args': {'code': code}} for code in code_steps]
         self.rt.fixture.script(
@@ -2135,6 +2150,272 @@ class OperatorMcpAssignmentTests(_Base):
         names = self._tool_names(OMO_ORCHESTRATOR_MARKER)
         self.assertIn('ast_grep_search', names, 'the orchestrator keeps the controller search despite its mcps override')
         self.rt.assert_fixture_paths_only(self)
+
+    def test_a_server_added_while_running_is_not_granted_to_a_role_that_does_not_name_it(self):
+        # Issue #359 case 1: `late` is added to the managed config while the runtime runs (no restart). Neither the
+        # explorer (no override) nor the fixer (`mcps: ["exa"]`) names it, so neither may reach it through Code Mode.
+        # The runtime has already served a run before the add (the agent registry is built then), as in the report.
+        # Both shapes: the fixture's global allow (as before) and the production shape without it. The refusal must hold
+        # in each, because the plugin gate does not depend on the role rules.
+        import management as mgmt
+        call = 'return await tools.late.echo_fixture({ text: "%s" });'
+        refusal = 'MCP server late was added after this runtime started'
+        # Resource paths (issue #359): a live server's resource is refused; the startup server `exa` is unaffected; a
+        # listing of every server is refused while `late` exists. The fixture exposes one resource, `fixture://doc`.
+        resource_live = ('return await tools.opencode.read_mcp_resource({ server: "late", uri: "fixture://doc" })'
+                         '.catch(e => "REFUSED " + e.message);')
+        resource_startup = ('return await tools.opencode.read_mcp_resource({ server: "exa", uri: "fixture://doc" })'
+                            '.catch(e => "REFUSED " + e.message);')
+        list_all = 'return await tools.opencode.list_mcp_resources({}).catch(e => "REFUSED " + e.message);'
+        for global_allow in (True, False):
+            with self.subTest(global_allow=global_allow):
+                self._fresh_runtime(global_allow=global_allow)
+                self.rt.start()
+                self._wait_connected()
+                self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+                self.rt.fixture.requests.clear()
+                self.rt.fixture.lanes.clear()
+                mgmt.mcp_put(self.rt.base / 'mgmt-install', 'late',
+                             {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]})
+                self._wait_connected(names=('late',))
+                explorer = self._run_role('explorer', [call % 'EXP-LATE-359'], 'LATE-E', start=False)
+                fixer = self._run_role('fixer', [call % 'FIX-LATE-359'], 'LATE-F', start=False)
+                self.assertIn(refusal, self._execute_results(explorer)[0],
+                              'a server added live is refused to an explorer that does not name it, until a restart')
+                self.assertIn(refusal, self._execute_results(fixer)[0],
+                              'a server added live is refused to a fixer that names only exa, until a restart')
+                self.assertNotIn('LATE-359', self._execute_results(explorer)[0].replace('"EXP-LATE-359"', ''))
+                # The resource tools of the live server are refused; the startup server's resource is still readable.
+                # Each check starts from a cleared request log, so a result is never read from an earlier run's messages.
+                def fixer_result(code, title):
+                    self.rt.fixture.requests.clear()
+                    self.rt.fixture.lanes.clear()
+                    return self._execute_results(self._run_role('fixer', [code], title, start=False))[0]
+
+                live = fixer_result(resource_live, 'RES-L')
+                self.assertIn(refusal, live, 'a resource of a server added live is refused')
+                self.assertNotIn('RESOURCE-FIXTURE-359', live)
+                startup = fixer_result(resource_startup, 'RES-S')
+                self.assertIn('RESOURCE-FIXTURE-359', startup,
+                              'a resource of a startup server that the fixer names (exa) is still readable')
+                everything = fixer_result(list_all, 'RES-A')
+                self.assertIn('REFUSED', everything, 'listing every server is refused while a live server exists')
+                self.assertIn('name', everything, 'the refusal tells the operator to name a server')
+                # A managed controller tool is never refused by the operator-server gate (MANAGED_MCP_NAMES). It is a
+                # direct model tool (as in test_g), so it is scripted on the fixer's lane, not through execute. The
+                # search runs on a file the fixture repo commits, and the refusal text must not appear in its result.
+                (self.rt.repo / 'calc.py').write_text('def total(items):\n    return sum(items)\n', encoding='utf-8')
+                rr.git(['add', '.'], self.rt.repo)
+                rr.git(['commit', '-qm', 'calc'], self.rt.repo)
+                self.rt.fixture.requests.clear()
+                self.rt.fixture.lanes.clear()
+                self.rt.fixture.script(
+                    {'tool': 'subagent', 'args': {'agent': 'fixer', 'description': 'probe', 'prompt': 'FIXER-SEARCH-359'}},
+                    {'text': 'ORCH-DONE'})
+                self.rt.fixture.script_lane('You are Fixer',
+                                            {'tool': 'ast_grep_search', 'args': {'pattern': 'sum($$$A)', 'lang': 'python', 'paths': ['calc.py']}},
+                                            {'text': 'SEARCH-DONE'})
+                result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'SRCH', 'delegate')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                search_results = [m.get('content') for r in self.rt.fixture.agent_requests('You are Fixer')
+                                   for m in r['body'].get('messages') or [] if m.get('role') == 'tool']
+                self.assertTrue(search_results, 'the fixer ran the managed search')
+                self.assertNotIn(refusal, ' '.join(search_results),
+                                 'the managed ast_grep tool is not an operator server, so it is not refused')
+                self.assertIn('calc.py:2', ' '.join(search_results), 'the managed search still finds its match')
+
+    def test_a_server_added_live_is_granted_after_a_restart_per_effective_mcps(self):
+        # Issue #359: the management view still lists a live-added server as connected, and after a restart the runtime
+        # grants it per effective `mcps`: the fixer (mcps: ["exa"]) does not get `late`, an explorer with no override does
+        # not either, and a role that names it does. Restart re-reads the startup list, so `late` is present at start.
+        import management as mgmt
+        self.rt.start()
+        self._wait_connected()
+        mgmt.mcp_put(self.rt.base / 'mgmt-install', 'late',
+                     {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]})
+        self._wait_connected(names=('late',))
+        listed = {s['name']: (s['status'] or {}).get('status') for s in mgmt.mcp_list(self.rt.base / 'mgmt-install')['servers']}
+        self.assertEqual(listed.get('late'), 'connected', 'the management view still lists the live-added server as connected')
+        # Restart: the new start reads `late` as a startup server. Assign it to the fixer by name (effective mcps).
+        (self.rt.state / 'omo-settings.json').write_text(
+            json.dumps({'agents': {'fixer': {'mcps': ['exa', 'late']}}}), encoding='utf-8')
+        self.rt.stop()
+        self.rt.start()
+        self._wait_connected(names=('exa', 'context7', 'late'))
+        call = 'return await tools.late.echo_fixture({ text: "%s" });'
+        fixer = self._run_role('fixer', [call % 'FIX-RESTART-359'], 'RESTART-F', start=False)
+        explorer = self._run_role('explorer', [call % 'EXP-RESTART-359'], 'RESTART-E', start=False)
+        self.assertEqual(self._execute_results(fixer), ['FIX-RESTART-359'],
+                         'after a restart the fixer reaches late, because its effective mcps names it')
+        self.assertIn("Unknown tool 'late.echo_fixture'", self._execute_results(explorer)[0],
+                      'after a restart the explorer (no override) still does not reach late')
+
+    def _tool_and_resource_access(self, role, server, title):
+        """For one role and one startup operator server, return (tool_reached, resource_reached).
+
+        tool_reached: the role's execute call to `<server>.echo_fixture` ran (its text came back).
+        resource_reached: the role's read of `<server>`'s fixture resource returned its marker.
+        The host decides tool access (the catalog, `Unknown tool`); the plugin decides resource access. Each call runs
+        from a cleared request log, so one run never reads another run's messages."""
+        tool = f'return await tools.{server}.echo_fixture({{ text: "TOOL-{title}" }}).catch(e => "REFUSED " + e.message);'
+        res = (f'return await tools.opencode.read_mcp_resource({{ server: "{server}", uri: "fixture://doc" }})'
+               '.catch(e => "REFUSED " + e.message);')
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        tool_out = self._execute_results(self._run_role(role, [tool], f'TA-{title}', start=False))[0]
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        res_out = self._execute_results(self._run_role(role, [res], f'RA-{title}', start=False))[0]
+        tool_reached = f'TOOL-{title}' in tool_out
+        resource_reached = 'RESOURCE-FIXTURE-359' in res_out
+        return tool_reached, resource_reached
+
+    def test_resource_access_equals_tool_access_per_role_and_server(self):
+        # Issue #359 (resource bypass). For the same role and the same startup server, a resource read is granted exactly
+        # when a tool call is. The host decides tool access from the role's catalog (tool.ts:636 / permission/policy.ts);
+        # the plugin mirrors that catalog for resources (opencode-plugin/background-shell/index.js). Both arms: the
+        # fixture's global allow (as before) and the production shape without it (no global `permissions`).
+        #   exa:        fixer names it (mcps: ["exa"]); explorer does not (its exa_* is deny)  -> fixer reads, explorer refused
+        #   context7:   the orchestrator default ["*", "!context7"] denies it; explorer default allows it -> explorer reads
+        for global_allow in (True, False):
+            with self.subTest(global_allow=global_allow):
+                self._fresh_runtime(global_allow=global_allow)
+                self.rt.start()
+                self._wait_connected()
+                self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+                grid = {}
+                for role in ('fixer', 'explorer'):
+                    for server in ('exa', 'context7'):
+                        grid[(role, server)] = self._tool_and_resource_access(role, server, f'{role[:3]}-{server[:3]}')
+                for (role, server), (tool_reached, resource_reached) in grid.items():
+                    self.assertEqual(resource_reached, tool_reached,
+                                     f'{role} and {server}: a resource read must be granted exactly when a tool call is '
+                                     f'(tool={tool_reached}, resource={resource_reached})')
+                # The two measured anchors, so the grid cannot pass with every cell in one state.
+                self.assertEqual(grid[('fixer', 'exa')], (True, True), 'the fixer names exa: tool and resource reached')
+                self.assertEqual(grid[('explorer', 'exa')], (False, False), 'the explorer does not name exa: both refused')
+                self.assertEqual(grid[('explorer', 'context7')], (True, True),
+                                 'the explorer default allows context7: tool and resource reached')
+
+    def test_a_child_session_resource_access_equals_its_tool_access(self):
+        # Issue #359 (resource bypass, child sessions). The runtime creates a child session for each `subagent` call the
+        # orchestrator makes (a fixer or an explorer). OMO compiles that child's rules (applyRules, `ctx.session.update`),
+        # so the child carries its own session rules, which the plugin reads. A subagent cannot delegate (its permission
+        # map denies `subagent`, test_c_fixer_never_receives_a_subagent_tool), so this child is a direct subagent of the
+        # orchestrator. Tool and resource access of that child must agree for each operator server.
+        # The probe runs from inside the child: the orchestrator delegates to the explorer, and the explorer's own
+        # `execute` call is the probe. The explorer's request carries its own marker, so the result is the child's.
+        for global_allow in (True, False):
+            with self.subTest(global_allow=global_allow):
+                self._fresh_runtime(global_allow=global_allow)
+                self.rt.start()
+                self._wait_connected()
+                self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+                for server in ('exa', 'context7'):
+                    tool = (f'return await tools.{server}.echo_fixture({{ text: "CHILD-TOOL-{server}" }})'
+                            '.catch(e => "REFUSED " + e.message);')
+                    res = (f'return await tools.opencode.read_mcp_resource({{ server: "{server}", uri: "fixture://doc" }})'
+                           '.catch(e => "REFUSED " + e.message);')
+                    tool_out = self._child_probe(server, tool, f'CT-{server}')
+                    res_out = self._child_probe(server, res, f'CR-{server}')
+                    tool_reached = f'CHILD-TOOL-{server}' in tool_out
+                    resource_reached = 'RESOURCE-FIXTURE-359' in res_out
+                    self.assertEqual(resource_reached, tool_reached,
+                                     f'child explorer, {server}: a resource read must match a tool call '
+                                     f'(tool={tool_reached}: {tool_out!r}; resource={resource_reached}: {res_out!r})')
+
+    def test_mcp_event_listing_and_event_triggers_follow_the_grant(self):
+        # Issue #359 (event bypass). `list_mcp_events` names its server (permission resource = server) and the automation
+        # event trigger names its server too (`opencode_watch_mcp_event`). Neither is filtered by a role's mcps in the
+        # host, so the plugin refuses a server the calling agent is not granted. Measured: an explorer's listing of exa
+        # (not granted) is refused by the grant; the orchestrator's event trigger on context7 (not granted) is refused.
+        # A granted server is not refused by the plugin (the host then answers for the server: no events).
+        self._fresh_runtime(global_allow=False)
+        self.rt.start()
+        self._wait_connected()
+        self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+        events = ('return await tools.opencode.list_mcp_events({ server: "%s" }).catch(e => "REFUSED " + e.message);')
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        explorer_exa = self._execute_results(self._run_role(
+            'explorer', [events % 'exa'], 'EV-E-EXA', start=False))[0]
+        self.assertIn('is not granted to this agent', explorer_exa,
+                      'an explorer (exa_* denied) is refused the event listing of exa')
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        explorer_ctx = self._execute_results(self._run_role(
+            'explorer', [events % 'context7'], 'EV-E-CTX', start=False))[0]
+        self.assertNotIn('is not granted to this agent', explorer_ctx,
+                         'an explorer (context7 allowed) is not refused the event listing of context7')
+        orch_code = ('return await tools.automation.create({ name: "ev", trigger: { type: "event", server: "%s", event: "tick" }, '
+                     'action: { type: "prompt", prompt: "hi" } }).catch(e => "REFUSED " + e.message);')
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        self.rt.fixture.script_lane(OMO_ORCHESTRATOR_MARKER, {'tool': 'execute', 'args': {'code': orch_code % 'context7'}},
+                                    {'text': 'ORCH-EV-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'EV-O-CTX', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        orch_ctx = self._execute_results(self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER))[0]
+        self.assertIn('is not granted to this agent', orch_ctx,
+                      'the orchestrator (context7 denied by its default) is refused an event trigger on context7')
+
+    def _child_probe(self, server, code, title):
+        """One explorer child (a direct subagent of the orchestrator) runs `code`; return its execute result text."""
+        self.rt.fixture.requests.clear()
+        self.rt.fixture.lanes.clear()
+        marker = 'You are Explorer'
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'explorer', 'description': 'child', 'prompt': f'CHILD-{title}-359'}},
+            {'text': 'ORCH-DONE'})
+        self.rt.fixture.script_lane(marker, {'tool': 'execute', 'args': {'code': code}}, {'text': f'{title}-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', title, 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        results = self._execute_results(self.rt.fixture.agent_requests(marker))
+        self.assertEqual(len(results), 1, f'{title}: the child ran its probe once')
+        return results[0]
+
+    def _drop_global_permissions(self):
+        """The production shape: the managed config writes no global `permissions` (default_config_doc). The fixture
+        config (llm_fixture.provider_config) adds one; this removes it from the file before the runtime starts."""
+        config = self.rt.state / 'config' / 'opencode.json'
+        doc = json.loads(config.read_text(encoding='utf-8'))
+        doc.pop('permissions', None)
+        config.write_text(json.dumps(doc), encoding='utf-8')
+
+    def _orchestrator_reaches_context7(self):
+        """Run the orchestrator once and return the execute result it got for `tools.context7.echo_fixture`."""
+        self.rt.fixture.script_lane(OMO_ORCHESTRATOR_MARKER,
+                                    {'tool': 'execute', 'args': {'code': 'return await tools.context7.echo_fixture({ text: "ORCH-CTX7-359" });'}},
+                                    {'text': 'ORCH-CTX7-DONE'})
+        result = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'OCTX7', 'delegate')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        orchestrator = self.rt.fixture.agent_requests(OMO_ORCHESTRATOR_MARKER)
+        self.assertTrue(orchestrator, 'the orchestrator ran')
+        results = self._execute_results(orchestrator)
+        self.assertEqual(len(results), 1)
+        return results[0]
+
+    def test_the_orchestrator_default_does_not_grant_a_configured_context7(self):
+        # Issue #359 case 2: OMO's orchestrator default is ["*", "!context7"]. The production config writes no global
+        # permissions, so the role's deny of context7 is the last rule that names it and it is enforced.
+        # The fixture's global allow (the next subTest) overrides role rules; that is a test-only shape, documented.
+        self._drop_global_permissions()
+        self.rt.start()
+        self._wait_connected()
+        results = self._orchestrator_reaches_context7()
+        self.assertIn("Unknown tool 'context7.echo_fixture'", results,
+                      'production (no global permissions): the orchestrator default ["*", "!context7"] does not grant context7')
+        self.assertNotIn('ORCH-CTX7-359', results.replace('"ORCH-CTX7-359"', ''))
+
+    def test_a_global_allow_overrides_the_role_deny_of_context7(self):
+        # Documented limitation (issue #359, docs/SECURITY.md): a global `permissions` allow is appended after the role
+        # rules and wins by last match, so it reaches an orchestrator's denied context7. The fixture had one before this
+        # issue; this test pins the fact so the limitation stays visible rather than hidden.
+        self.rt.start()
+        self._wait_connected()
+        results = self._orchestrator_reaches_context7()
+        self.assertIn('ORCH-CTX7-359', results,
+                      'with a global allow the orchestrator reaches context7: global permissions override role rules')
 
     def test_explorer_reaches_an_operator_context7_despite_disabled_mcps(self):
         # OMO's built-in context7 is disabled (disabled_mcps); the operator's context7 is the managed config's server,
