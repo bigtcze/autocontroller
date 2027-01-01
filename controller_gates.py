@@ -312,7 +312,7 @@ class Gates:
         problem, verdict = outcome_of(latest)
         if problem is None and verdict == "changes":
             # A negative result stands even when the session also saw other trees, and even when a later turn of the
-            # same session has since started (findings still route to fixer).
+            # same session has since started (its findings still stand).
             return {"sha": head_sha, "tree": tree, "session": session, "root": root, "outcome": "changes",
                     "turn": turn, "oracle_only": latest.get("oracle_only") is True}, "", None
         # Fail closed: a newer session with an unverifiable snapshot may be a review of this head, so it must not be
@@ -369,7 +369,7 @@ class Gates:
             "session, and a correction review resumes that session by its sessionID as a new turn, which counts only when "
             "its own snapshot is the final tree alone. Never resume a session reported as not independent; start a NEW one. "
             "The oracle's final message follows the "
-            f"{contract} The controller never writes that line itself. Route findings to `fixer`. "
+            f"{contract} The controller never writes that line itself. "
             + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)
         checkpoint.pop("ready_sha", None)
@@ -499,7 +499,7 @@ class Gates:
         checkpoint["review_negative_seen_body"] = body_hash
         feedback = (
             f"The latest independent oracle review of head {head[:12]} (tree {tree[:12]}, session {session}) requested changes. "
-            "Route the findings to `fixer`: address all legitimate blocking findings together, then a fresh verifier checks the corrections. "
+            "You decide the resolution of the legitimate blocking findings and assign it to fixer; a fresh verifier checks the corrections. "
             "After a code fix, run a NEW review turn in the SAME oracle session, resuming it by its sessionID "
             f"{session} with the `subagent` tool, and hand over the reviewed head {head[:12]} and tree {tree[:12]}, the "
             "findings' resolution evidence, the correction diff "
@@ -525,7 +525,7 @@ class Gates:
             self.state.notice(f"review-negative:{key}",
                         f"BLOCKER: {key} oracle session {session} requested changes for tree {tree[:12]} and neither the "
                         "tree nor the description changed since the previous negative review; retrying in one hour. "
-                        "Actionable: fixer addresses the findings, or the head or description changes before a new "
+                        "Actionable: the orchestrator resolves the findings, or the head or description changes before a new "
                         "oracle review.", warning=True)
             self.state.retry(key, f"Oracle session {session} requested changes for tree {tree[:12]}; unchanged", min_seconds=3600)
         else:

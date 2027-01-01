@@ -100,9 +100,9 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertLess(handoff, correction)
         self.assertLess(correction, approve)
         self.assertIn('committed on a clean checkout, NOT pushed', p[initial:handoff])
-        self.assertIn('runs after approval by design', p[handoff:correction])
+        self.assertIn('runs after approval by design', agent_roles.APPEND_PROMPTS['oracle'])
         self.assertIn('Commit (do not push), then run a new review turn of the new tree in the same oracle session', p[correction:approve])
-        after = p[approve:p.index('Consulting oracle on hard decisions', approve)]
+        after = p[approve:]
         self.assertLess(after.index('complete required local verification'), after.index('open or update the draft PR'))
         self.assertLess(after.index('If it fails'), after.index('new oracle review turn of the new tree'))
         self.assertLess(after.index('new oracle review turn of the new tree'), after.index('before verification runs again'))
@@ -110,12 +110,13 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertLess(ci_failed.index('a new `oracle` review turn of the new tree'), ci_failed.index('complete local verification'))
         self.assertLess(ci_failed.index('complete local verification'), ci_failed.index('it passes, push'))
 
-    def test_oracle_brief_carries_the_review_principles(self):
-        p = self.prompt()
+    def test_oracle_append_carries_the_review_principles_and_the_work_prompt_does_not(self):
+        append = agent_roles.APPEND_PROMPTS['oracle'].lower()
         for phrase in ('review by actual impact', 'reuse valid evidence', 'group related reads',
                        'finish with the outcome', 'never approve with material uncertainty'):
             with self.subTest(phrase=phrase):
-                self.assertIn(phrase, p.lower())
+                self.assertIn(phrase, append)
+                self.assertNotIn(phrase, self.prompt().lower())
 
     def test_correction_loop_resumes_the_oracle_session_with_prior_reference_and_correction_diff(self):
         p = self.prompt()
@@ -132,14 +133,15 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertIn('existing approve of that exact tree stays valid', p)
 
     def test_final_review_output_contract_is_verbatim_in_the_oracle_prompt_and_the_work_prompt(self):
-        # One source (agent_roles.ORACLE_OUTCOME_CONTRACT): the oracle's append and the work prompt (the orchestrator's
-        # final-review brief) carry it verbatim, once each; no alternate verdict format is written anywhere.
+        # One source (agent_roles.ORACLE_OUTCOME_CONTRACT): only the oracle's append carries it (issue #371). The work
+        # prompt names the turn as the FINAL review and writes no verdict format.
         na = agent_roles
         contract = na.ORACLE_OUTCOME_CONTRACT
         self.assertIn(contract, na.APPEND_PROMPTS['oracle'])
         self.assertNotIn(contract, na.APPEND_PROMPTS['orchestrator'])
-        self.assertEqual(self.prompt().count(contract), 1)
-        self.assertIn(contract, self.prompt())
+        self.assertNotIn(contract, self.prompt())
+        self.assertIn('FINAL review', self.prompt())
+        self.assertIn('the brief adds no verdict format and never writes the outcome line itself', ' '.join(self.prompt().split()))
         self.assertIn('ORACLE_REVIEW_OUTCOME: approve tree=<T>', contract)
         self.assertIn('ORACLE_REVIEW_OUTCOME: changes tree=<T>', contract)
         self.assertIn('HEAD^{tree}', contract)
@@ -153,8 +155,8 @@ class ReviewWorkflowContract(unittest.TestCase):
         renovate = self.prompt(kind='renovate')
         self.assertIn('focused review of the delta', renovate)
         self.assertIn('no automatic approval', renovate)
-        self.assertIn('ORACLE_REVIEW_OUTCOME: approve tree=<T>', renovate)
-        self.assertIn('git rev-parse HEAD^{tree}', renovate)
+        self.assertIn('its brief names that turn the FINAL review', renovate)
+        self.assertNotIn('ORACLE_REVIEW_OUTCOME', renovate)
         self.assertNotIn('focused review of the delta', self.prompt(kind='issue'))
 
 
@@ -168,7 +170,7 @@ class VerifierAssignmentBoundary(unittest.TestCase):
     def test_the_fixer_append_and_the_work_prompt_carry_the_boundary_once(self):
         rule = agent_roles.VERIFIER_RULE
         self.assertIn(rule, agent_roles.APPEND_PROMPTS['fixer'])
-        self.assertEqual(self.prompt().count(rule), 1)
+        self.assertNotIn(rule, self.prompt())
         self.assertIn('applies only to a verifier assignment', agent_roles.APPEND_PROMPTS['fixer'])
         self.assertIn('An implementing fixer keeps those rules, including its targeted checks, unchanged',
                       agent_roles.APPEND_PROMPTS['fixer'])
@@ -218,7 +220,8 @@ class NativeRolePrompts(unittest.TestCase):
         # Issue #346 items 4 and 5: the checkout rule is stated once in the work prompt (the orchestrator's rules); the
         # fresh-vs-resume mechanics are OMO's `subagent` description, so the work prompt no longer restates them.
         p = controller_protocol.work_prompt('org/project', 'issue', 42, ISSUE_URL, **PROJECT)
-        self.assertEqual(p.count('Work only in this existing checkout'), 1)
+        self.assertNotIn('Work only in this existing checkout', p)
+        self.assertIn(agent_roles.CHECKOUT_RULE, agent_roles.APPEND_PROMPTS['orchestrator'])
         self.assertNotIn('Fresh session = new subagent call', p)
         self.assertNotIn('resume = pass that child', p)
         self.assertEqual(p.count('Fresh session per new slice/role'), 1, 'the controller policy line stays once')
