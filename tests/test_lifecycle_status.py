@@ -620,7 +620,7 @@ class StatusTest(unittest.TestCase):
 
 
 class NextStepDuringHoldTest(unittest.TestCase):
-    """Defect 9: the idle action line names what selects work, not a pass that will always select it."""
+    """The idle action line names what selects work, not a pass that will always select it."""
 
     def test_no_task_line_does_not_promise_selection_on_the_next_pass(self):
         line = lifecycle_diagnostics._next_step([], None, None, None, False, None)

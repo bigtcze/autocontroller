@@ -125,11 +125,12 @@ class SessionEvidenceTests(unittest.TestCase):
         runtime = FakeRuntime(active=[], children=[], messages=[])
         self.assertIsNone(self.evidence(runtime))
 
-    def test_a_failed_child_read_falls_back_with_no_verdict(self):
+    def test_a_failed_child_read_keeps_the_root_with_no_finer_work(self):
         runtime = FakeRuntime(
             active=[ROOT], children=[], messages=[], fail=[f"/api/session?parentID={ROOT}&limit={session.CHILD_PAGE}"]
         )
-        self.assertIsNone(self.evidence(runtime))
+        got = self.evidence(runtime)
+        self.assertEqual((got.code, got.session_id), (None, ROOT))
 
     def test_a_slow_message_read_keeps_the_confirmed_session_with_no_finer_work(self):
         # The root is confirmed active; only its message read ran out of time, so no finer work is claimed.
@@ -162,7 +163,8 @@ class SessionEvidenceTests(unittest.TestCase):
         runtime = FakeRuntime(
             active=[ROOT], children=[{"id": ORACLE, "parentID": "ses_other", "agent": "oracle"}], messages=[]
         )
-        self.assertIsNone(self.evidence(runtime))
+        got = self.evidence(runtime)
+        self.assertEqual((got.code, got.session_id), (None, ROOT))  # the foreign child is never claimed
 
 
 class SessionShowsInActivityTests(unittest.TestCase):
@@ -250,7 +252,7 @@ class SessionShowsInActivityTests(unittest.TestCase):
         self.assertEqual(got["session_id"], ROOT)
 
     def test_a_live_marker_with_a_verdict_shows_the_verdict_not_the_retry(self):
-        # A live marker means the agent runs now (step 3 rule): the confirmed verdict is the work, not a waiting retry.
+        # A confirmed session means the agent runs now: the verdict is the work, not a waiting retry.
         retries = {"issue:5": {"deferred": False, "until": NOW + 600, "reason": "agent failed"}}
         got = self.view(session.Evidence("task_oracle_review", "x", ORACLE), retries=retries)
         self.assertEqual(got["code"], "task_oracle_review")
@@ -283,7 +285,7 @@ class ReleasePublicationFixture(unittest.TestCase):
 
 
 class QualifyReadWaitTests(ReleasePublicationFixture):
-    """Brief item 3: an unreadable qualification state is a named wait, with the errors scrubbed as detail. The real
+    """An unreadable qualification state is a named wait, with the errors scrubbed as detail. The real
     release_qualify branch runs; only the three external reads (CI state, qualification config, the run listing) are
     replaced, and they answer with a deterministic error (no GitHub call)."""
 

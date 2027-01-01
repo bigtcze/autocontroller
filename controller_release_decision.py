@@ -56,12 +56,16 @@ class ReleaseDecision:
         model that is not usable. No call is made and no retry or failure is recorded. Deterministic release work
         (verify) is not affected, because the callers only ask this when AI is allowed.
         """
-        if self.state.roles_unassigned_reason() is not None:
+        reason = self.state.roles_unassigned_reason()
+        if reason is not None:
+            self.state.activity.note("ai_unavailable", detail=reason)
             return True
         if self.decision_model_ref() is None:
-            self.state.notice("release-ai-model","release AI calls paused: no usable model (set release_decision_model, "
-                        "assign the orchestrator role, or set a default model in the managed config); "
-                        "work resumes on the next cycle.")
+            detail = ("release AI calls paused: no usable model (set release_decision_model, "
+                      "assign the orchestrator role, or set a default model in the managed config)")
+            self.state.notice("release-ai-model", detail + "; work resumes on the next cycle.")
+            # A release-only cause: it holds no owned task (that is `ai_unavailable` for the native roles above).
+            self.state.activity.note("release_waiting", detail=detail)
             return True
         return False
 

@@ -25,6 +25,55 @@ import project_activity  # noqa: E402
 NOW = 1_800_000_000.0
 
 
+# Whether a wait is the headline for an owned checkpoint with no running work, by the issue's meaning: a hold that
+# stops the owned task is the headline; a wait about another task, the release or the backlog holds nothing of this one.
+# The identity is the checkpoint's: "owned" (Issue #5), "selection" (no Issue yet) or "renovate" (PR #9). ``matching``
+# says the wait names that same Issue or PR.
+def _every(identity, matching):
+    return True
+
+
+def _never(identity, matching):
+    return False
+
+
+def _own_task(identity, matching):
+    return identity != "selection" and matching
+
+
+EXPECTED_HOLDS = {
+    "draining": _every,
+    "competing_service": _every,
+    "legacy_checkpoint": _every,
+    "worker_backoff": _every,
+    # Only a rate limit the worker itself recorded stops the task; a stored cooldown alone does not.
+    "github_rate_limit": _never,
+    # An AI block stops an agent phase: an Issue's code, the selection and a Renovate PR's agent work.
+    "ai_unavailable": _every,
+    "bootstrap_blocked": _own_task,
+    "standard_held": _own_task,
+    "deferred_external": _own_task,
+    # A selection retry names no Issue and holds the selection.
+    "task_retry": lambda identity, matching: identity == "selection" or matching,
+    # A pre-selection CI hold, release waits and the backlog wait never hide an owned task. release_held means the
+    # owned task holds the release, not the reverse.
+    "renovate_ci_hold": _never,
+    "release_qualify_failed": _never,
+    "release_approval": _never,
+    "release_tag_collision": _never,
+    "release_policy_rejected": _never,
+    "release_main_ci": _never,
+    "release_qualify_pending": _never,
+    "release_workflow_failed": _never,
+    "release_waiting": _never,
+    "release_retry": _never,
+    "release_held": _never,
+    "backlog_unchanged": _never,
+    # A human-input wait releases ownership; for an owned checkpoint it is a background blocker.
+    "awaiting_input": _never,
+}
+
+
 class RecordedPass(unittest.TestCase):
     """The write side: what a pass publishes, and what a reader accepts."""
 
@@ -369,6 +418,121 @@ class ReadSide(unittest.TestCase):
         view = self.view(checkpoint={"kind": "issue", "number": 5, "phase": "code"})
         self.assertNotEqual(view["code"], "idle")
         self.assertEqual(view["work"]["number"], 5)
+
+    def test_every_wait_against_an_owned_checkpoint_names_the_expected_headline(self):
+        """Table over every WAIT_ORDER code, for an owned Issue, a selection and a Renovate PR, with matching and
+        non-matching identity, with and without a confirmed session. The expectation follows the meaning: background
+        waits never hide running work (a confirmed session or an active item); a hold that stops the owned task is
+        the headline; a wait about another task holds nothing here and stays in the list only."""
+        from lifecycle_liveness import Evidence
+
+        issue5 = {"kind": "issue", "number": 5, "phase": "code"}
+        selection = {"kind": "selection", "number": None, "phase": "selection"}
+        renovate9 = {"kind": "renovate", "number": 9, "phase": "code"}
+        verdict = Evidence(None, None, "ses_1")
+        # (code, source of the wait, identity it carries): how each WAIT_ORDER code is provided to the reader.
+        waits = {
+            "draining": ("drain", None, None),
+            "bootstrap_blocked": ("record", "issue", 5),
+            "competing_service": ("record", "issue", 5),
+            "legacy_checkpoint": ("record", "issue", 5),
+            "github_rate_limit": ("cooldown", None, None),
+            "worker_backoff": ("backoff", None, None),
+            "ai_unavailable": ("quota", None, None),
+            "renovate_ci_hold": ("record", "renovate", 9),
+            "release_qualify_failed": ("record", None, None),
+            "release_approval": ("record", None, None),
+            "release_tag_collision": ("record", None, None),
+            "release_policy_rejected": ("record", None, None),
+            "release_main_ci": ("record", None, None),
+            "release_qualify_pending": ("record", None, None),
+            "release_workflow_failed": ("record", None, None),
+            "release_waiting": ("record", None, None),
+            "release_retry": ("retry", None, None),
+            "release_held": ("release", None, None),
+            "standard_held": ("record", "issue", 5),
+            "backlog_unchanged": ("record", None, None),
+            "deferred_external": ("deferred", "issue", 5),
+            "task_retry": ("retry", "issue", 5),
+            "awaiting_input": ("blocker", "issue", 5),
+        }
+        self.assertEqual(sorted(waits), sorted(project_activity.WAIT_ORDER), "every code in WAIT_ORDER is covered")
+
+        def wait_views(code, source, kind, number, checkpoint):
+            """The views for one wait. ``number`` is the identity the wait carries; a non-matching identity is 6."""
+            views = {"checkpoint": checkpoint}
+            if source == "drain":
+                views["drain"] = True
+            elif source == "cooldown":
+                views["cooldowns"] = {"core": {"until": NOW + 120, "reason": "primary"}}
+            elif source == "backoff":
+                views["backoff"] = {"failures": 1, "until": NOW + 240, "reason": "temporary"}
+            elif source == "quota":
+                views["quota_blocked"] = True
+            elif source == "retry":
+                if code == "release_retry":
+                    key = "release:0"
+                elif checkpoint["kind"] == "selection":
+                    key = "selection:0"
+                else:
+                    # The retry names the checkpoint's own PR or Issue when it matches, and another number when not.
+                    key = f"{checkpoint['kind']}:{number}"
+                views["retries"] = {key: {"deferred": False, "until": NOW + 300, "reason": "retry reason"}}
+            elif source == "deferred":
+                views["retries"] = {f"{kind}:{number}": {"deferred": True, "until": NOW + 900, "reason": "external"}}
+            elif source == "blocker":
+                views["blockers"] = {number: {"awaiting": True, "blocker": "needs a decision"}}
+            elif source == "release":
+                views["release"] = {"phase": "approval", "type": "FEATURE"}
+            elif source == "record":
+                item = {"code": code, "background": True, "since": NOW, "until": NOW + 300, "detail": "reason"}
+                if kind is not None:
+                    item.update(kind=kind, number=number)
+                views["record_items"] = [item]
+            return views
+
+        for code, (source, kind, number) in waits.items():
+            for identity, checkpoint in (("owned", issue5), ("selection", selection), ("renovate", renovate9)):
+                for matching in (True, False):
+                    for confirmed in (False, True):
+                        with self.subTest(code=code, checkpoint=identity, matching=matching, confirmed=confirmed):
+                            # Each case is one project: clear the record so no earlier wait leaks into this headline.
+                            (self.pdir / controller_activity.FILE).unlink(missing_ok=True)
+                            # The wait's number is the checkpoint's own (matching) or another Issue or PR (number 6).
+                            own = {"owned": 5, "selection": None, "renovate": 9}[identity]
+                            n = (own if matching else 6) if number is not None else None
+                            if identity == "selection" and number is not None:
+                                n = None  # a selection has no Issue or PR number to match
+                            # A wait about a PR is of the checkpoint's kind: renovate for a Renovate row.
+                            wait_kind = "renovate" if identity == "renovate" and kind is not None else kind
+                            views = wait_views(code, source, wait_kind, n, checkpoint)
+                            items = views.pop("record_items", None)
+                            if items is not None:
+                                self.write_record(items)
+                                views["record"] = project_activity.live_record(self.state_home, "demo")
+                            if confirmed:
+                                views["marker"] = True
+                                views["session"] = verdict
+                            view = self.view(**views)
+                            self.check_expected(view, code, identity, kind, n, matching, confirmed)
+
+    def check_expected(self, view, code, identity, kind, number, matching, confirmed):
+        """The headline the issue's meaning requires. A confirmed session is running work and is never hidden: its
+        phase code comes with session evidence. Without it, a wait that holds this owned checkpoint is the headline;
+        a wait about another task holds nothing here. The expectation states the meaning, not the current output."""
+        if confirmed:
+            expected = {"owned": "task_implementation", "selection": "selecting", "renovate": "renovate_agent"}[
+                identity
+            ]
+            self.assertEqual(view["code"], expected, "a confirmed session is the running work")
+            self.assertEqual(view["evidence"], "session")
+            return
+        holds = EXPECTED_HOLDS[code](identity, matching)
+        if holds:
+            self.assertEqual(view["code"], code, f"{code} holds the {identity} checkpoint (matching={matching})")
+        else:
+            self.assertNotEqual(view["code"], code, f"{code} does not hold the {identity} checkpoint")
+            self.assertIn(code, [b["code"] for b in view["blockers"]], "the wait is still listed")
 
     def test_future_task_retry_is_reported_with_the_owned_task(self):
         view = self.view(

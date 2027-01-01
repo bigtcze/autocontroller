@@ -224,11 +224,14 @@ class ReleaseWorkflow:
             return True
         if state=="broken":
             self.ensure_workflow_repair_issue(viewer,reason)
+            self.state.activity.note("release_waiting", detail=f"release workflow is broken ({reason}); waits for its repair")
             return False
         if state=="disabled":
             # Owner setting, not a repository defect: no Issue is needed. Re-evaluated on every pass.
             self.state.notice("release-workflow-disabled","release workflow is disabled in repository settings; release waits until it is active again",period=86400)
+            self.state.activity.note("release_waiting", detail="release workflow is disabled in repository settings")
             return False
         # Stable message (dedupe works): the reason is a fixed class, never raw GitHub error text.
         self.state.notice("release-workflow-read",f"release workflow readiness unknown ({reason}); release waits")
+        self.state.activity.note("release_waiting", detail=f"release workflow readiness unknown ({reason})")
         return False

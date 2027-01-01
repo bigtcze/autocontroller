@@ -264,7 +264,7 @@ def published_codes_safe(case) -> list[str]:
 
 
 class ActivePendingRunNamesItsAgent(ControllerCase):
-    """An active pending run is the owned agent item while it runs, and only then (F1)."""
+    """An active pending run is the owned agent item while it runs, and only then."""
 
     def test_an_active_pending_code_run_is_recorded_as_its_implementation_item(self):
         self.w.state.save_checkpoint(
@@ -293,7 +293,7 @@ class ActivePendingRunNamesItsAgent(ControllerCase):
 
 
 class UnassignedRolesAreNamedForTaskAndSelection(ControllerCase):
-    """F4: a paid dispatch refused for unassigned native roles is `ai_unavailable` with its reason, never an agent item."""
+    """A paid dispatch refused for unassigned native roles is `ai_unavailable` with its reason, never an agent item."""
 
     def setUp(self):
         super().setUp()
@@ -327,6 +327,62 @@ class UnassignedRolesAreNamedForTaskAndSelection(ControllerCase):
         codes = published_codes(self)
         self.assertIn("ai_unavailable", codes)
         self.assertNotIn("selecting", codes)
+        # The reader's headline for this pass: the selection is held by the AI block, not reported as selecting.
+        view = project_activity.project_activity(
+            {
+                "record": project_activity.live_record(self.w.state.state_home, self.w.state.name),
+                "checkpoint": self.w.state.load_checkpoint()
+                or {"kind": "selection", "number": 0, "phase": "selection"},
+                "blockers": {},
+            },
+            now=time.time(),
+        )
+        self.assertEqual(view["code"], "ai_unavailable")
+        self.assertEqual(view["reason"], "native roles have no model: code")
+
+
+class ReleaseHoldCausesAreNamed(ControllerCase):
+    """A release that cannot proceed names its cause; the generic release wait never hides a scheduled retry."""
+
+    def codes_of_pass(self, work) -> list[dict]:
+        self.w.activity.begin()
+        work()
+        self.w.activity.publish()
+        return published_items(self)
+
+    def coordinator(self):
+        self.p(self.w.ticket, "load_release_state", return_value={"coordinator": {"phase": "prepare"}})
+
+    def test_a_scheduled_release_retry_gets_no_generic_wait(self):
+        self.coordinator()
+        self.p(self.w.state, "retry_map", return_value={"release:0": {"until": time.time() + 600}})
+        self.assertEqual(self.codes_of_pass(self.w.note_unnoted_release_wait), [])
+
+    def test_a_release_with_no_other_reason_is_a_generic_wait(self):
+        self.coordinator()
+        items = self.codes_of_pass(self.w.note_unnoted_release_wait)
+        self.assertEqual([item["code"] for item in items], ["release_waiting"])
+
+    def test_unassigned_roles_pause_release_ai_as_ai_unavailable(self):
+        self.p(self.w.state, "roles_unassigned_reason", return_value="native roles have no model: code")
+        items = self.codes_of_pass(lambda: self.assertTrue(self.w.release.decision.release_ai_pause()))
+        self.assertEqual([item["code"] for item in items], ["ai_unavailable"])
+
+    def test_no_usable_release_model_is_a_release_wait_not_a_task_block(self):
+        self.p(self.w.state, "roles_unassigned_reason", return_value=None)
+        self.p(self.w.release.decision, "decision_model_ref", return_value=None)
+        items = self.codes_of_pass(lambda: self.assertTrue(self.w.release.decision.release_ai_pause()))
+        self.assertEqual([item["code"] for item in items], ["release_waiting"])
+
+    def test_a_disabled_or_unreadable_release_workflow_names_its_reason(self):
+        for state, reason in (("disabled", "disabled"), ("unknown", "workflow release.yml unreadable")):
+            with self.subTest(state=state):
+                self.p(self.w.release.workflow, "release_workflow_state", return_value=(state, reason))
+                self.p(self.w.release.workflow, "reconcile_legacy_workflow_hold", create=True)
+                gate = self.w.release.workflow.release_workflow_gate
+                items = self.codes_of_pass(lambda gate=gate: self.assertFalse(gate({}, "a" * 40)))
+                self.assertEqual([item["code"] for item in items], ["release_waiting"])
+                self.assertIn("disabled" if state == "disabled" else "unreadable", items[0]["detail"])
 
 
 class RecordPublishedBeforeAgentRun(ControllerCase):

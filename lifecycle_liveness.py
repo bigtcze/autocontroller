@@ -254,7 +254,8 @@ def _proc_owner(entry: Path):
 
 # Runtime session evidence of a pending marker. It lives here, with session_active and the bounded
 # _runtime_get it shares: only lifecycle modules may import a lifecycle part, and the read-only runtime probes belong
-# together. It never writes, never signals a process and never raises; a failed or over-budget read is None.
+# together. It never writes, never signals a process and never raises. Until the root is confirmed active a
+# failed or over-budget read is None; after that it keeps the root session with no finer work.
 # Runtime shapes: GET /api/session/active -> {data: {id: {status}}}; GET /api/session?parentID=<id>&limit=N -> child rows
 # with parentID and agent; GET /api/session/<id>/message?order=desc&limit=N -> newest-first messages whose `content`
 # tool parts carry name and state {status, input}. A shell tool is a name containing "bash" or "shell".
@@ -338,8 +339,8 @@ def _running_shell_command(messages: list[dict]) -> str | None:
 def task_session(marker: dict, root: Path, *, deadline: float | None = None) -> Evidence | None:
     """The runtime-confirmed session evidence of a pending marker, or None.
 
-    None means: no marker session, no live endpoint, the root is not confirmed active, or a read failed or ran out of
-    budget or time. The caller then keeps the checkpoint phase, with evidence 'state' or 'worker', never a guess.
+    None means: no marker session, no live endpoint, or the root is not confirmed active (including a failed or
+    over-budget read of that). The caller then keeps the checkpoint phase, with evidence 'state' or 'worker', never a guess.
     """
     import managed_runtime
     session_id = marker.get("session_id")
@@ -364,7 +365,8 @@ def task_session(marker: dict, root: Path, *, deadline: float | None = None) -> 
         if agents:
             return Evidence("task_delegated", f"a {agents[0]['agent']} subagent is running", agents[0]["id"])
     except _ActivityUnknown:
-        return None
+        # The root is confirmed active; only its child read failed, so no finer work is claimed.
+        return Evidence(None, None, session_id)
     try:
         messages = _messages(url, password, session_id, budget, deadline)
     except _ActivityUnknown:

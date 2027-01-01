@@ -281,6 +281,9 @@ class ProjectWorker:
             return
         if self.activity.has_item_starting("release_"):
             return
+        # A future release retry is the named wait (the reader shows release_retry with its deadline and reason).
+        if float(self.state.retry_map().get("release:0", {}).get("until", 0)) > time.time():
+            return
         self.activity.note("release_waiting", detail=f"release waits in phase {coordinator['phase']}")
 
     def note_held_dispatch(self, kind: str, number: int) -> None:

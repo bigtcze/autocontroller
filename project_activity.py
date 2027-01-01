@@ -44,9 +44,9 @@ WAIT_ORDER = (
     "release_workflow_failed",
     "release_waiting",
     "release_retry",
+    "backlog_unchanged",
     "release_held",
     "standard_held",
-    "backlog_unchanged",
     "deferred_external",
     "task_retry",
     "awaiting_input",
@@ -67,8 +67,9 @@ _RENOVATE_PHASE_CODES = {
     "postmerge": "renovate_main_ci",
     "repair": "renovate_agent",
 }
-# Phases that are the owned task's own agent work (an AI call is the wait that can hold them).
-_AGENT_PHASES = ("code", "repair")
+# Phases whose AI work an unavailable AI call holds: the owned task's agent work and the selection (which has no
+# Issue yet, so its checkpoint is selecting until an AI pause names the wait).
+_AGENT_PHASES = ("code", "repair", "selection")
 
 
 def _iso(value) -> str | None:
@@ -297,7 +298,6 @@ def _unique(items: list[dict]) -> list[dict]:
 def _blockers(views: dict, now: float, scrub) -> list[dict]:
     """Every background wait of the project: the live record first, then the controller.db facts."""
     record = views.get("record") or {"items": []}
-    record = {**record, "items": [item for item in record["items"] if item["code"] != "draining"]}
     out = _record_blockers(record, now, scrub) + _fact_blockers(views, now, scrub)
     return _unique(out)
 
@@ -415,6 +415,11 @@ def project_activity(views: dict, *, now: float | None = None) -> dict:
         return result(active["code"], "worker", work, active.get("since"), active.get("until"))
     if owned:
         code, work = _checkpoint_code(checkpoint)
+        if session_owned:
+            # A confirmed session is the runtime's own evidence that the task runs: it is checked before any wait.
+            session_result = result(code, "session", work, reason=verdict.reason)
+            session_result["session_id"] = verdict.session_id
+            return session_result
         # A future retry or an AI block on an owned task is the primary code: the task is waiting, not implementing.
         task_wait = _owned_wait(blockers, checkpoint)
         if task_wait is not None:
@@ -426,11 +431,6 @@ def project_activity(views: dict, *, now: float | None = None) -> dict:
                 task_wait["until"],
                 task_wait["reason"],
             )
-        if session_owned:
-            # Renovate or selection with no record item: keep the phase code, with the confirmed session as evidence.
-            session_result = result(code, "session", work, reason=verdict.reason)
-            session_result["session_id"] = verdict.session_id
-            return session_result
         return result(code, "state", work)
     wait = _wait_from(blockers)
     if wait is not None:
@@ -442,21 +442,24 @@ def project_activity(views: dict, *, now: float | None = None) -> dict:
     return result("unknown", "state", None)
 
 
-# Waits that hold an owned task while nothing runs it (no live marker, no active item).
-_OWNED_WAITS = frozenset({"draining", "competing_service", "legacy_checkpoint", "worker_backoff", "standard_held"})
+# Waits that hold an owned task whatever its identity, while nothing runs it (no active item, no confirmed session).
+_OWNED_WAITS = frozenset({"draining", "competing_service", "legacy_checkpoint", "worker_backoff"})
+# Waits about one task or PR: they hold the owned checkpoint only when kind and number match it.
+_IDENTIFIED_WAITS = frozenset({"task_retry", "deferred_external", "standard_held", "bootstrap_blocked"})
 
 
 def _holds_owned(blocker: dict, checkpoint: dict) -> bool:
-    """Whether one wait holds the owned checkpoint's task. A retry holds only its own task: a selection retry has no
-    kind and holds only a selection checkpoint. A rate limit holds the task only when the worker recorded it."""
+    """Whether one wait holds the owned checkpoint's task. A task-identified wait holds only its own task: a selection
+    retry has no kind and holds only a selection checkpoint. A rate limit holds the task only when the worker recorded
+    it."""
     code = blocker["code"]
     if code in _OWNED_WAITS:
         return True
     if code == "github_rate_limit":
         return blocker["source"] == "worker"
-    if code == "task_retry":
+    if code in _IDENTIFIED_WAITS:
         if checkpoint.get("kind") == "selection":
-            return blocker["kind"] is None
+            return code == "task_retry" and blocker["kind"] is None
         return (blocker["kind"], blocker["number"]) == (checkpoint.get("kind"), _int(checkpoint.get("number")))
     if code == "ai_unavailable":
         return checkpoint.get("phase") in _AGENT_PHASES
