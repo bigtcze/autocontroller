@@ -91,7 +91,7 @@ licences, read from each installed wheel's own metadata for the matching pin set
 
 | Package | Version | Licence |
 | --- | --- | --- |
-| fastapi | 0.169.1 | MIT |
+| fastapi | 0.170.1 | MIT |
 | uvicorn | 0.58.0 | BSD-3-Clause |
 | starlette | 1.11.2 | BSD-3-Clause |
 | pydantic | 2.14.4 | MIT |

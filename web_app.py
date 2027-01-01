@@ -913,7 +913,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
     dist = install_root / 'web' / 'dist'
     trusted = [ipaddress.ip_network(item, strict=False) for item in web['trusted_proxies']]
 
-    # B3: every route, before its body is parsed. Pinned fastapi 0.169 (max_body_size); the response is a 413.
+    # B3: every route, before its body is parsed. Pinned fastapi 0.170 (max_body_size); the response is a 413.
     app = FastAPI(title=API_TITLE, version=API_VERSION, docs_url=None, redoc_url=None, openapi_url=None,
                   max_body_size=BODY_MAX_BYTES)
     app.state.sessions = mgmt.SessionStore()
