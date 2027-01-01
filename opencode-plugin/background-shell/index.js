@@ -65,11 +65,13 @@ export default {
   id: "autocontroller.background-shell",
   setup(ctx) {
     // managed_env always writes the list. Without it every operator server counts as added, so all are refused.
-    const startup = JSON.parse(process.env.AUTOCONTROLLER_STARTUP_MCP || "[]");
+    let startup = JSON.parse(process.env.AUTOCONTROLLER_STARTUP_MCP || "[]");
     let configured = [];
     // Re-runs on every MCP rebuild, including a live add (measured), so `configured` tracks the managed config.
     ctx.mcp.transform((editor) => {
       configured = editor.list().map(([name]) => name);
+      // A location loaded while a server is missing has no role rules for it, so once removed it counts as added.
+      startup = startup.filter((name) => configured.includes(name));
     });
     ctx.tool.hook("execute.before", (event) => {
       if (event.tool === "shell" && event.input && event.input.background === true) delete event.input.timeout;

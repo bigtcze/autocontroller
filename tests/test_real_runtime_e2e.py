@@ -2332,6 +2332,46 @@ class OperatorMcpAssignmentTests(_Base):
         self.assertIn('is not granted to this agent', orch_ctx,
                       'the orchestrator (context7 denied by its default) is refused an event trigger on context7')
 
+    def test_a_startup_server_counts_as_added_once_removed_but_not_when_only_disabled(self):
+        # Issue #359: OMO writes `<server>_*` rules only for the servers present when a location loads. A startup server
+        # removed before the project location loads has no deny rule there, so when it returns the gate must treat it as
+        # added. A disabled server stays configured, so it keeps its per-role grant when it is enabled again.
+        import management as mgmt
+        entry = {'type': 'local', 'command': [sys.executable, str(self.fixture_path)]}
+        tool = 'return await tools.exa.echo_fixture({ text: "BACK-359" }).catch(e => "REFUSED " + e.message);'
+        resource = ('return await tools.opencode.read_mcp_resource({ server: "exa", uri: "fixture://doc" })'
+                    '.catch(e => "REFUSED " + e.message);')
+        for change in ('removed', 'disabled'):
+            with self.subTest(change=change):
+                self._fresh_runtime(global_allow=False)
+                self.rt.start()
+                self._wait_connected()
+                install = self.rt.base / 'mgmt-install'
+                if change == 'removed':
+                    mgmt.mcp_delete(install, 'exa')
+                else:
+                    mgmt.mcp_put(install, 'exa', {**entry, 'disabled': True})
+                # The first run loads the project location while exa is removed or disabled.
+                self._run_role('explorer', ['return "WARM-359";'], 'WARM', start=False)
+                mgmt.mcp_put(install, 'exa', entry)
+                self._wait_connected()
+
+                def run(role, code, title):
+                    self.rt.fixture.requests.clear()
+                    self.rt.fixture.lanes.clear()
+                    return self._execute_results(self._run_role(role, [code], title, start=False))[0]
+
+                explorer = [run('explorer', tool, 'BACK-ET'), run('explorer', resource, 'BACK-ER')]
+                granted = run('fixer', resource, 'BACK-FR')
+                for out in explorer:
+                    self.assertNotIn('RESOURCE-FIXTURE-359', out, f'{change}: the explorer does not name exa: {out!r}')
+                    self.assertIn('REFUSED', out, f'{change}: the explorer does not name exa: {out!r}')
+                if change == 'removed':
+                    self.assertIn('was added after this runtime started', granted,
+                                  'a re-added server is refused to every role until a restart')
+                else:
+                    self.assertIn('RESOURCE-FIXTURE-359', granted, f'a re-enabled server keeps its grant: {granted!r}')
+
     def _pending_permissions(self):
         """The host's pending permission requests (GET /api/permission/request, permission.request.list)."""
         doc = self.rt.api_json('GET', '/api/permission/request')

@@ -189,7 +189,7 @@ An existing managed config is never rewritten, so a config from an earlier relea
   same revision check as AI Providers: a save from an outdated view (409) reloads the document and asks you to review it.
 - **A server is connected on its own. An agent can use a server added while the runtime runs only after a restart.** The
   runtime watches the managed config and connects the server within a few seconds, so the status may show Pending first and
-  the list refetches after every write. Until a restart, an agent that calls a newly added server is refused (issue #359; see [SECURITY.md](SECURITY.md)). A server changed under a name that was already configured at start keeps the grant it had (measured). An MCP
+  the list refetches after every write. Until a restart, an agent that calls a newly added server is refused (issue #359; see [SECURITY.md](SECURITY.md)). A server changed or disabled under a name configured at start keeps the grant it had; one removed and added again counts as newly added (measured). An MCP
   edit does not show the Apply bar: the bar asks for Apply only when a pending flag is set, and an MCP change sets none
   (`providers_digest` leaves `mcp` out). To grant a newly added server, run `autocontroller apply` on the command line. It
   restarts the runtime when the runtime is active (a running controller is stopped and started with it). If the runtime is

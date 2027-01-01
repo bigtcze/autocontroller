@@ -920,7 +920,7 @@ def _startup_mcp_env(root: Path) -> str:
         if isinstance(mcp.get('servers'), dict):
             names.update(mcp['servers'])
         # Legacy flat `mcp.<name>` entries are operator servers too (management._mcp_legacy_names), so they count.
-        names.update(k for k in mcp if k not in ('servers', 'timeout') and k not in MANAGED_MCP_NAMES)
+        names.update(k for k in mcp if k not in ('servers', 'timeout'))
     return json.dumps(sorted(names))
 
 

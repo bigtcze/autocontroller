@@ -3608,7 +3608,7 @@ def patch_settings(install_root: Path, revision: str, changes) -> dict:
 MCP_NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,62}')
 # A new server may not take the prefix of a built-in tool or permission action: the background-shell plugin matches a
 # tool key by its server prefix (#359).
-_MCP_BUILTIN_PREFIXES = frozenset({'artifact', 'automation', 'external', 'generate', 'machine', 'opencode'})
+_MCP_BUILTIN_PREFIXES = frozenset({'artifact', 'automation', 'external', 'generate', 'machine', 'opencode', 'request'})
 
 
 def _mcp_reserved() -> frozenset:
@@ -3738,7 +3738,7 @@ def _mcp_name(value) -> str:
 def _mcp_new_name(value) -> str:
     """The name rule for a server being added. An existing server is not re-checked, so the install keeps starting."""
     _mcp_name(value)
-    if value in _MCP_BUILTIN_PREFIXES:
+    if value.partition('_')[0] in _MCP_BUILTIN_PREFIXES:
         raise McpError(f'the name "{value}" is reserved: it is the prefix of a built-in tool')
     return value
 
@@ -4082,6 +4082,8 @@ def mcp_config_write(install_root: Path, revision: str, mcp) -> dict:
                 _mcp_timeout(value)
                 out[key] = value
             elif isinstance(value, dict):
+                if key not in current:
+                    _mcp_new_name(key)
                 out[key] = _mcp_restore_entry(key, value, current.get(key))
             else:
                 raise SettingsError(f'legacy mcp entry {key} must be an object')

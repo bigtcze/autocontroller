@@ -41,8 +41,9 @@ Therefore:
   configured operator server is not granted, so such an agent must name a server.
   Measured roles and servers: the explorer and the fixer, with `exa` and `context7`, with and without the fixture's global allow. The
   orchestrator's `context7` event trigger was measured. The designer, the oracle and the orchestrator's own tool grid were not measured.
-  A server changed under a name configured at start keeps its grant (measured). A name configured at start, then removed and
-  re-added, was not measured.
+  A server changed or disabled under a name configured at start keeps its grant (measured). A server removed while the runtime
+  runs counts as added once a loaded project has seen it missing, so adding it back is refused to every role until a restart
+  (measured): a project loaded without it has no role rules for it.
   Limits. The orchestrator's `!context7` default holds only while the managed config has no global `permissions` allow: such an
   allow is appended after the role rules and wins by last match, so it grants the orchestrator's session every server its role
   denies (the explorer and fixer child sessions stayed refused in the measured grid). The production config writes none. MCP
@@ -52,8 +53,8 @@ Therefore:
   it, so overlapping names (`github` and `github_enterprise`) can be attributed to the wrong one. The plugin follows the
   OpenCode version pinned in `runtime.lock.json`; a change to the host's evaluate hook needs the plugin updated with it. If the
   plugin's setup fails, OpenCode drops its hooks and nothing is refused; the real-runtime tests fail if setup breaks.
-  The management API refuses a new server named `artifact`, `automation`, `external`, `generate`, `machine` or `opencode`,
-  because its tool keys would share a prefix with a built-in tool or action. An existing server with such a name is kept, and
+  The management API refuses a new server named `artifact`, `automation`, `external`, `generate`, `machine`, `opencode` or
+  `request`, or starting with one of these and `_`, because its tool keys would share a prefix with a built-in tool or action. An existing server with such a name is kept, and
   an agent not granted it may be refused the built-in tools with that prefix.
 - Do not expose production credentials, cloud keys or deployment secrets to agents or the controller user.
 - Review the GitHub CLI account's organization policies. GitHub CLI's OAuth credentials are persistent, so use an appropriately restricted account.
