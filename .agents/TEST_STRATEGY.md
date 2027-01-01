@@ -112,8 +112,10 @@ service call itself (`tests/test_lifecycle_update.Base` does for the controller,
   packages before the suite, and the suite fails when they are missing.
 - Behavior changes, bug fixes and security fixes need risk-proportionate
   offline behavioral regression coverage, judged against the acceptance criteria
-  and expected behavior; reuse or extend existing tests where they suffice. No
-  proof that a test fails on old or broken code is required. Include negative
+  and expected behavior; reuse or extend existing tests where they suffice. Never
+  ask for or require proof that a test fails on old or broken code (mutants or a
+  mutation matrix, reverting working code, runs against a deliberately broken
+  implementation); its absence is not a finding. Include negative
   cases where relevant (impersonation, forks, truncation, closed without merge,
   missing evidence).
 - No silent skipping: tests must not `skipTest` based on environment to hide
