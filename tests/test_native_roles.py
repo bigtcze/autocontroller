@@ -158,6 +158,37 @@ class ReviewWorkflowContract(unittest.TestCase):
         self.assertNotIn('focused review of the delta', self.prompt(kind='issue'))
 
 
+class VerifierAssignmentBoundary(unittest.TestCase):
+    """Issue #370 prompt-contract coverage: the verifier boundary reaches the fixer's system prompt (fresh and resumed
+    sessions alike) and the orchestrator's slice workflow. It proves the instruction text, not that a model obeys it."""
+
+    def prompt(self):
+        return ' '.join(controller_protocol.work_prompt('org/project', 'issue', 42, 'url', **PROJECT).split())
+
+    def test_the_fixer_append_and_the_work_prompt_carry_the_boundary_once(self):
+        rule = agent_roles.VERIFIER_RULE
+        self.assertIn(rule, agent_roles.APPEND_PROMPTS['fixer'])
+        self.assertEqual(self.prompt().count(rule), 1)
+        self.assertIn('applies only to a verifier assignment', agent_roles.APPEND_PROMPTS['fixer'])
+        self.assertIn('An implementing fixer keeps those rules, including its targeted checks, unchanged',
+                      agent_roles.APPEND_PROMPTS['fixer'])
+        self.assertIn('Its brief opens by naming it a verifier assignment', self.prompt())
+
+    def test_the_boundary_forbids_the_358_scratch_copy_workflow(self):
+        for phrase in ('No test or build execution', 'scratch copies', 'mutation testing', 'a temporary copy is no exception',
+                       'no brief can widen it', 'initial verification, correction checks, re-verification and resumed tasks'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, agent_roles.VERIFIER_RULE)
+
+    def test_each_slice_goes_to_the_verifier_with_its_own_diff_before_acceptance_and_no_combined_pass_exists(self):
+        p = self.prompt()
+        handoff = p.index('send the completed slice to a separate fresh fixer verifier')
+        self.assertLess(handoff, p.index('4. Accepted'))
+        self.assertIn("an explicit reference to that slice's diff only", p)
+        self.assertIn('never reopen unrelated accepted slices', p)
+        self.assertIn('No verifier pass covers the combined diff or the whole ticket; oracle reviews the complete candidate', p)
+
+
 class NativeRolePrompts(unittest.TestCase):
     """Prompts describe the native roles and the subagent protocol, with no OMO or 'Mr. Orchestrator' wording (#118)."""
 

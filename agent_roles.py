@@ -100,6 +100,20 @@ TEST_DIAGNOSTICS = (
     'Keep diagnostics proportional to the risk.'
 )
 
+# The verifier assignment boundary (issue #370): a fixer session that checks a slice or a correction, read-only and
+# static. The fixer append carries it (system prompt, fresh and resumed sessions alike) and the work prompt states it
+# once for the orchestrator's briefs. Instruction only: nothing here is a sandbox or a controller-enforced gate.
+VERIFIER_RULE = (
+    'A verifier assignment is a separate `fixer` session that checks; it is not the implementing fixer. '
+    'Static read-only inspection only: read files, search, view diffs and history, and read existing evidence. Shell only for '
+    'read-only git viewing (`git status`, `git diff`, `git log`, `git show`). No test or build execution, experiments, scripts, '
+    'scratch copies, worktrees, mutation testing, edits, delegation, redesign, or scope or slice changes; a temporary copy is '
+    'no exception. This applies to initial verification, correction checks, re-verification and resumed tasks, and no brief '
+    'can widen it. Judge only the brief\'s slice or correction, against its AC and the code and test evidence, not implementer '
+    'claims. Report each criterion as met, missing or incorrect, with file:line evidence, to the orchestrator. If static '
+    'inspection cannot settle a question, report it to the orchestrator for a decision.'
+)
+
 # The controller's role-level text, written as OMO's `<role>_append.md` (the append is added after OMO's own prompt).
 # Only requirements OMO does not state, or where a controller rule must win. Nothing here restates OMO's role or workflow.
 APPEND_PROMPTS = {
@@ -116,7 +130,11 @@ APPEND_PROMPTS = {
     'fixer': (
         'Controller rules: implement only the assigned scope and its relevant tests. ' + CHECKOUT_RULE + ' '
         + SHARED_HOST_RULE + ' ' + TEST_DIAGNOSTICS + ' '
-        + AGENTS_RULE + ' ' + SHELL_RULE + ' ' + FULL_RUN_RULE
+        + AGENTS_RULE + ' ' + SHELL_RULE + ' ' + FULL_RUN_RULE + ' '
+        'The verifier rule below applies only to a verifier assignment, and for that assignment it overrides the '
+        'implementation, test, diagnostics, check and temporary-file rules above. An implementing fixer keeps those rules, '
+        'including its targeted checks, unchanged. '
+        + VERIFIER_RULE
     ),
     'oracle': (
         'Controller rules: you are read-only: you have no edit tool and must not change files through shell, which is '
