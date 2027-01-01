@@ -16,8 +16,8 @@ Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, 
 colour schemes are available. **Overview** shows real controller,
 runtime, web and project state from the management API, in this order: a notice when services are not healthy (it names
 each one with its state and links to Troubleshooting and Logs; it is not shown for an Apply restart that is still
-starting, which is a waiting line instead); **Needs attention**, where a release waiting for approval comes first with a
-link to Releases, then a project waiting for input, then failed or danger states, then other attention, each with its
+starting, which is a waiting line instead); **Needs attention**, where the rows that need a person (a release waiting for approval, with a link to Releases, and a project
+waiting for input) come first in project order, then failed or danger states, then other attention, each with its
 Issue or PR link; **Current work**, with the projects that are working now, or a plain "No project is working right now" (or "No other project
 is working right now" when an item in Needs attention is itself work, such as a blocked merge or a repair);
 **Other projects**, one compact line each; and a system strip with Controller, Runtime, Web service and Engram memory

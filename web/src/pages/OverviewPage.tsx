@@ -31,6 +31,17 @@ function projectState(status: StatusResponse | undefined, project: ProjectSummar
   return status?.projects[project.name] ?? project.state;
 }
 
+/**
+ * A stable key for an attention row: the project, plus the wait it shows. A project's primary and each of its attention
+ * waits are different rows, so the wait's own identity (code, kind, number) tells them apart.
+ */
+function attentionKey(item: Item): string {
+  const wait = item.blocker;
+  return wait
+    ? `attention:${item.project.name}:${wait.code}:${wait.kind ?? ''}:${wait.number ?? ''}`
+    : `attention:${item.project.name}:primary`;
+}
+
 type Service = 'controller' | 'runtime' | 'web' | 'engram';
 type Degraded = { service: Service; state: string };
 const SERVICE_NAME: Record<Service, (t: TFunction) => string> = {
@@ -59,12 +70,14 @@ export function OverviewPage() {
   // TanStack keeps the last successful data after an error. An errored read shows nothing from it.
   const snapshot = status.isError ? undefined : status.data;
   const projectRows = projects.isError ? undefined : projects.data;
+  const projectsPending = projects.isPending;
   // Engram and the runtime version are their own queries; an errored one shows its error, never its retained data.
   const engramData = engram.isError ? undefined : engram.data;
   const runtimeData = runtime.isError ? undefined : runtime.data;
   // During an Apply restart, the services not ready yet are expected downtime (#288): a waiting line, not a red alert.
   const startup = useStartupView(snapshot, engramObservation(engram));
-  const expected: readonly string[] = startup.kind === 'starting' ? startup.notReady : [];
+  // Joined to a string so the degraded memo below sees the same value on every render, not a new array each time.
+  const expectedKey = startup.kind === 'starting' ? startup.notReady.join(',') : '';
   const restart = snapshot?.runtime.last_restart;
 
   // Live refresh: the SSE stream pushes status snapshots. A snapshot is cached only if it is a status response;
@@ -97,12 +110,20 @@ export function OverviewPage() {
 
   // Services that are not healthy now. Only a current read counts: an errored query shows its error and never a retained
   // value. A service listed as expected downtime (Apply restart, #288) is not degraded.
+  // A controller that is inactive is normal on a fresh install with no projects (INSTALLATION.md): it is not degraded while
+  // the projects are loading, or when none are configured. With projects configured, or when the projects read failed,
+  // an inactive controller means work is stopped and is degraded. A failed or unhealthy unit is degraded in every case.
+  // A clean Engram stop is not degraded: the controller entry already reports it.
   const degraded = useMemo<Degraded[]>(() => {
+    const expected = expectedKey ? expectedKey.split(',') : [];
     const list: Degraded[] = [];
+    const freshInstall = projectRows !== undefined && projectRows.projects.length === 0;
     if (snapshot) {
       for (const [service, unit] of [['controller', snapshot.controller], ['runtime', snapshot.runtime]] as const) {
         if (expected.includes(service)) continue;
-        if (unit.unit.state !== 'active') list.push({ service, state: statusLabel('unit', unit.unit.state, t) });
+        if (unit.unit.state === 'inactive' && service === 'controller') {
+          if (!freshInstall && !projects.isPending) list.push({ service, state: statusLabel('unit', 'inactive', t) });
+        } else if (unit.unit.state !== 'active') list.push({ service, state: statusLabel('unit', unit.unit.state, t) });
         else if (unit.health !== 'healthy') list.push({ service, state: statusLabel('health', unit.health, t) });
       }
       if (snapshot.web.unit.state !== 'active') {
@@ -110,11 +131,11 @@ export function OverviewPage() {
       }
     }
     if (engramData && !expected.includes('engram')
-      && (!['healthy', 'starting'].includes(engramData.state) || engramData.problems.length > 0)) {
+      && (!['healthy', 'starting', 'stopped'].includes(engramData.state) || engramData.problems.length > 0)) {
       list.push({ service: 'engram', state: statusLabel('engram', engramData.state, t) });
     }
     return list;
-  }, [snapshot, engramData, expected, t]);
+  }, [snapshot, engramData, expectedKey, projectRows, projectsPending, t]);
 
   const grouped = useMemo(() => (projectRows
     ? groupProjects(projectRows.projects, (project) => projectState(snapshot, project)) : null), [projectRows, snapshot]);
@@ -177,8 +198,8 @@ export function OverviewPage() {
       {grouped && grouped.attention.length > 0 ? (
         <Section title={t('overview.attention')}>
           <RowList>
-            {grouped.attention.map((item: Item, index) => (
-              <ActivityRow key={`attention:${item.project.name}:${item.blocker?.code ?? 'primary'}:${index}`} item={item} />
+            {grouped.attention.map((item: Item) => (
+              <ActivityRow key={attentionKey(item)} item={item} />
             ))}
           </RowList>
         </Section>
@@ -188,8 +209,8 @@ export function OverviewPage() {
         <Section title={t('overview.current')}>
           {grouped.current.length > 0 ? (
             <RowList>
-              {grouped.current.map((item, index) => (
-                <ActivityRow key={`current:${item.project.name}:${index}`} item={item} />
+              {grouped.current.map((item) => (
+                <ActivityRow key={`current:${item.project.name}`} item={item} />
               ))}
             </RowList>
           ) : (
@@ -203,7 +224,7 @@ export function OverviewPage() {
       {grouped && grouped.other.length > 0 ? (
         <Section title={t('overview.others')}>
           <RowList>
-            {grouped.other.map((item, index) => <OtherRow key={`other:${item.project.name}:${index}`} item={item} />)}
+            {grouped.other.map((item) => <OtherRow key={`other:${item.project.name}`} item={item} />)}
           </RowList>
         </Section>
       ) : null}
@@ -248,7 +269,7 @@ export function OverviewPage() {
             </Alert>
           ) : null}
           {/* Engram still starting after an Apply restart: a waiting line, not a red alert (#288). */}
-          {expected.includes('engram') ? (
+          {expectedKey.split(',').includes('engram') ? (
             <Alert color="blue" variant="light" role="status">{t('restart.engramStarting')}</Alert>
           ) : null}
           {engram.isError ? (

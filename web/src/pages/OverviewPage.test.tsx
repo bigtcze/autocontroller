@@ -230,6 +230,21 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(within(others).getByText('Disabled')).toBeTruthy();
   });
 
+  it('shows a quiet background wait as one label line that links to the project (#294 review)', async () => {
+    const quiet = { code: 'backlog_unchanged', reason: null, until: null, kind: null, number: null, title: null, url: null,
+      since: null };
+    const list = [project('billing', 'RUNNING', activity('task_implementation', {
+      work: { kind: 'issue', number: 7 }, since: ago(5), blockers: [quiet],
+    }))];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const current = await screen.findByRole('region', { name: 'Current work' });
+    const line = within(current).getByRole('link', { name: 'In the background: Watching the backlog' });
+    expect(line.getAttribute('href')).toBe('/projects/billing');
+    // Quiet waits are not listed as their own rows, and do not read as an attention item.
+    expect(screen.queryByRole('region', { name: 'Needs attention' })).toBeNull();
+  });
+
   it('lists a project\'s background attention wait as its own row and never as idle', async () => {
     const list = [project('billing', 'RUNNING', activity('task_implementation', {
       work: { kind: 'issue', number: 7 },
@@ -294,6 +309,89 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(await screen.findByText(/Engram memory is starting after Apply/)).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText('Engram is starting')).toBeNull();
+  });
+
+  it('does not call an inactive controller degraded on a fresh install with no projects (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([], { controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('link', { name: 'Finish setup' });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Services need attention')).toBeNull();
+  });
+
+  it('does not flash a degraded alert for an inactive controller while projects are still loading (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([], { controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
+      'GET /api/v1/projects': () => new Promise(() => {}),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('heading', { name: 'Overview' });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('Services need attention')).toBeNull();
+  });
+
+  it('calls an inactive controller degraded when projects are configured, as work is stopped (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR, { controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Controller: Inactive')).toBeTruthy();
+  });
+
+  it('calls an inactive controller degraded when the projects read failed (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([], { controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
+      'GET /api/v1/projects': () => json({ error: 'internal', detail: '' }, 500),
+    });
+    renderApp(<App />, '/');
+    // The errored projects read settles after the default wait. Wait for the line itself, then check it sits in an alert.
+    const line = await screen.findByText('Controller: Inactive', {}, { timeout: 10000 });
+    expect(line.closest('[role="alert"]')).not.toBeNull();
+    expect(line.closest('[role="alert"]')?.textContent).toContain('Services need attention');
+  }, 20000);
+
+  it('calls a failed controller unit degraded on a fresh install (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([], { controller: { running: false, health: 'unknown', unit: { state: 'failed' } } })),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Controller: Failed')).toBeTruthy();
+  });
+
+  it('does not list a cleanly stopped Engram, but lists a stopped Engram with a problem (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+      'GET /api/v1/engram': () => json({ state: 'stopped', problems: [], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Needs attention' });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('lists a stopped Engram that has a problem as degraded (#294 review)', async () => {
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(FOUR)),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+      'GET /api/v1/engram': () => json({ state: 'stopped', problems: ['Engram socket is missing.'], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Engram memory: Stopped')).toBeTruthy();
   });
 
   it('shows the finish-setup card as the first content on a first run', async () => {
