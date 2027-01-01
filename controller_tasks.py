@@ -290,6 +290,6 @@ class Tasks:
                     "review_feedback": (
                         "This task was deferred for an external dependency and is eligible again. Re-check that dependency, "
                         "then continue the standard workflow on the existing PR and branch. If the dependency is resolved and "
-                        "the tree is unchanged, a NEW `oracle` review of the same tree is valid; no artificial code or PR "
+                        "the tree is unchanged, a new `oracle` review turn of the same tree is valid; no artificial code or PR "
                         "description change is needed. If it is still unresolved, defer again with the controller's contract line.")}
         return {"kind": kind, "number": number, "url": url, "phase": "code", "started": time.time()}

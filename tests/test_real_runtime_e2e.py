@@ -600,6 +600,65 @@ class OracleReviewTests(_Base):
         self.assertNotIn(fixer_sessions[0], [c['session'] for c in oracle], 'the fixer is not an oracle candidate')
         self.rt.assert_fixture_paths_only(self)
 
+    def test_resumed_oracle_session_yields_a_turn_per_review_with_its_own_snapshot(self):
+        # Issue #367, live: a correction review resumes the SAME oracle child by its sessionID. Each review is its own
+        # turn in the listing: the first turn's snapshot and the resumed turn's snapshot stay separate. A root that does
+        # not own the child cannot resume it.
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        first_tree = self._head_tree()
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'review', 'prompt': 'ORACLE-TURN-1-367'}},
+            {'text': 'ORCH-1'})
+        self.rt.fixture.script_lane('You are Oracle', {'text': self.LINE.format(tree=first_tree)})
+        first = self.rt.launcher('run', '--format', 'json', '--agent', 'orchestrator', '--title', 'alpha issue #1 '
+                                 '[guard:1-1]', 'review the change')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        child = next(s['id'] for s in _data(self.rt, '/api/session') if s.get('agent') == 'oracle')
+        root = next(s['id'] for s in _data(self.rt, '/api/session') if not s.get('parentID'))
+
+        # The candidate changes: a new tree is the head. The orchestrator resumes the same child by its sessionID.
+        (self.rt.repo / 'turn-two-367.txt').write_text('correction\n', encoding='utf-8')
+        rr.git(['add', 'turn-two-367.txt'], self.rt.repo)
+        rr.git(['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'correction'], self.rt.repo)
+        second_tree = self._head_tree()
+        self.assertNotEqual(first_tree, second_tree)
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'correction review', 'prompt': 'ORACLE-TURN-2-367',
+                                          'sessionID': child}},
+            {'text': 'ORCH-2'})
+        self.rt.fixture.script_lane('You are Oracle', {'text': self.LINE.format(tree=second_tree)})
+        second = self.rt.launcher('run', '--format', 'json', '--session', root, 'correct and review again')
+        self.assertEqual(second.returncode, 0, second.stderr)
+
+        evidence = self._oracle_reviews('issue', 1, second_tree)
+        self.assertEqual(evidence.returncode, 0, evidence.stderr)
+        turns = [c for c in json.loads(evidence.stdout)['candidates'] if c['session'] == child]
+        self.assertEqual(len(turns), 2, f'one candidate per review turn of the resumed session: {turns}')
+        self.assertEqual(len({c['turn'] for c in turns}), 2, 'the turns have distinct user messages')
+        latest = next(c for c in turns if not c['superseded'])
+        superseded = next(c for c in turns if c['superseded'])
+        self.assertEqual(latest['trees'], [second_tree], 'the latest turn saw only the corrected tree')
+        self.assertEqual(superseded['trees'], [first_tree], 'the superseded turn keeps its own snapshot tree')
+        self.assertEqual(latest['outcome_lines'], [self.LINE.format(tree=second_tree)])
+        self.assertEqual(superseded['outcome_lines'], [self.LINE.format(tree=first_tree)])
+
+        # A foreign root (another task's orchestrator) tries to resume the same child by its sessionID. The child gets no
+        # new turn from it, and the listing for this task still holds exactly the two turns.
+        messages_before = len(_data(self.rt, f'/api/session/{child}/message'))
+        self.rt.fixture.script(
+            {'tool': 'subagent', 'args': {'agent': 'oracle', 'description': 'foreign resume', 'prompt': 'FOREIGN-367',
+                                          'sessionID': child}},
+            {'text': 'FOREIGN-DONE'})
+        foreign = self.rt.launcher('run', '--format', 'json', '--title', 'beta issue #9 [guard:9-9]', 'try to resume')
+        self.assertEqual(foreign.returncode, 0, foreign.stderr)
+        self.assertEqual(len(_data(self.rt, f'/api/session/{child}/message')), messages_before,
+                         'a foreign root cannot add a turn to the child it does not own')
+        again = self._oracle_reviews('issue', 1, second_tree)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(len([c for c in json.loads(again.stdout)['candidates'] if c['session'] == child]), 2)
+        self.rt.assert_fixture_paths_only(self)
+
 
 class InterruptOwnedTests(_Base):
     """Issue #118 B1 and #133: `--interrupt-owned` drains the held session of this guard's root, and cancels its

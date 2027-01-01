@@ -129,6 +129,95 @@ def _compare_tree(project_id, tree, head_tree):
         return "unverifiable", str(exc)
 
 
+def _is_assistant(message):
+    return isinstance(message, dict) and message.get("type") == "assistant"
+
+
+def _turn_groups(messages):
+    """Split one child session's messages (newest first, any type) into turns, oldest first.
+
+    A turn is one `user` message and every later message before the next `user` message. Only `user` splits a turn:
+    `synthetic`, `idle` and assistant messages never do. Messages before the first user message (none in a subagent
+    session on the pinned OpenCode) form a turn with no user message, and a session without any user message is one
+    turn with no user message. The last group is the latest turn.
+    """
+    groups = []
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        if message.get("type") == "user":
+            if not isinstance(message.get("id"), str) or not message["id"]:
+                raise RuntimeError("Invalid user message id")
+            groups.append({"user": message, "messages": []})
+            continue
+        if not groups:
+            groups.append({"user": None, "messages": []})
+        groups[-1]["messages"].append(message)
+    return groups or [{"user": None, "messages": []}]
+
+
+def _turn_candidate(root_id, child, group, *, latest_turn, session_active, head_tree, child_project_id, tree_cache):
+    """The evidence of one turn. The latest turn keeps the session's own state. A superseded turn (a later user message
+    exists, even one with no reply yet) is never active and has its own completion time; its finish `stop` is succeeded."""
+    assistants = [m for m in group["messages"] if _is_assistant(m)]  # oldest first
+    trees = set()
+    complete = True
+    for message in assistants:
+        snapshot = message.get("snapshot")
+        start = snapshot.get("start") if isinstance(snapshot, dict) else None
+        end = snapshot.get("end") if isinstance(snapshot, dict) else None
+        if not start or not end:
+            complete = False
+            continue
+        trees.update({str(start), str(end)})
+    # The turn's final assistant message. The oracle's own final text is read here, never interpreted.
+    newest = assistants[-1] if assistants else None
+    outcome_lines = []
+    last_line = None
+    if newest is not None:
+        text_lines = []
+        for part in newest.get("content") or []:
+            if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+                continue
+            text_lines.extend(line.strip() for line in part["text"].splitlines() if line.strip())
+        outcome_lines = [line for line in text_lines if line.startswith("ORACLE_REVIEW_OUTCOME:")]
+        # The last non-empty line of the message text, reported verbatim; the controller decides what it means.
+        last_line = text_lines[-1] if text_lines else None
+    tree_checks = {}
+    for tree in sorted(trees - {head_tree}):
+        key = (child_project_id, tree)
+        if key not in tree_cache:
+            result, reason = _compare_tree(child_project_id, tree, head_tree)
+            tree_cache[key] = {"result": result, "reason": reason}
+        tree_checks[tree] = tree_cache[key]
+    user = group["user"]
+    if latest_turn:
+        times = child.get("time") or {}
+        created, idle, outcome = times.get("created"), times.get("idle"), child.get("outcome")
+        active = session_active
+    else:
+        created = ((user or {}).get("time") or {}).get("created")
+        idle = ((newest or {}).get("time") or {}).get("completed")
+        outcome = "succeeded" if newest is not None and newest.get("finish") == "stop" else "incomplete"
+        active = False
+    return {
+        "root": root_id,
+        "session": child["id"],
+        "turn": user.get("id") if user is not None else None,
+        "superseded": not latest_turn,
+        "created": created,
+        "idle": idle,
+        "outcome": outcome,
+        "active": active,
+        "trees": sorted(trees),
+        "tree_checks": tree_checks,
+        "snapshot_complete": complete and bool(assistants),
+        "final_finish": newest.get("finish") if newest is not None else None,
+        "outcome_lines": outcome_lines,
+        "last_line": last_line,
+    }
+
+
 def oracle_reviews(kind, number, head_tree):
     """Read-only evidence listing: candidate completed-or-running oracle children per exact root.
 
@@ -166,14 +255,12 @@ def oracle_reviews(kind, number, head_tree):
             if child.get("agent") != "oracle" or not isinstance(child.get("id"), str):
                 continue
             child_project_id = child.get("projectID")
-            trees = set()
-            complete = True
             messages = []
             cursor = None
             for _ in range(guard_sessions.ORACLE_PAGE_CAP):
-                # type=assistant filters before pagination; the spec requires the same type on every cursor page.
+                # No type filter: the turn split needs user messages too. The same query must be sent on every cursor page.
                 # limit=200: max observed live (HTTP 400 above 200); not stated in openapi.json.
-                query = "type=assistant&limit=200"
+                query = "limit=200"
                 if cursor:
                     query += f"&cursor={urllib.parse.quote(cursor, safe='')}"
                 path = f"/api/session/{urllib.parse.quote(child['id'], safe='')}/message?{query}"
@@ -190,48 +277,16 @@ def oracle_reviews(kind, number, head_tree):
                 cursor = nxt
             else:
                 raise RuntimeError("Message page cap reached; refusing truncated review evidence")
-            for message in messages:
-                if not isinstance(message, dict) or message.get("type") != "assistant":
+            # One candidate per turn that has assistant messages. A turn is superseded when any later user message exists,
+            # even one with no reply yet; only the newest turn keeps the session's own state.
+            groups = _turn_groups(messages)  # oldest first; the last group is the latest turn
+            last_index = len(groups) - 1
+            # Candidates are emitted newest first, like the messages.
+            for index, group in reversed(list(enumerate(groups))):
+                if not any(_is_assistant(m) for m in group["messages"]):
                     continue
-                snapshot = message.get("snapshot")
-                start = snapshot.get("start") if isinstance(snapshot, dict) else None
-                end = snapshot.get("end") if isinstance(snapshot, dict) else None
-                if not start or not end:
-                    complete = False
-                    continue
-                trees.update({str(start), str(end)})
-            # Messages arrive newest first. The oracle's own final text is read here, never interpreted.
-            newest = next((m for m in messages if isinstance(m, dict) and m.get("type") == "assistant"), None)
-            outcome_lines = []
-            last_line = None
-            if newest is not None:
-                text_lines = []
-                for part in newest.get("content") or []:
-                    if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
-                        continue
-                    text_lines.extend(line.strip() for line in part["text"].splitlines() if line.strip())
-                outcome_lines = [line for line in text_lines if line.startswith("ORACLE_REVIEW_OUTCOME:")]
-                # The last non-empty line of the message text, reported verbatim; the controller decides what it means.
-                last_line = text_lines[-1] if text_lines else None
-            tree_checks = {}
-            for tree in sorted(trees - {head_tree}):
-                key = (child_project_id, tree)
-                if key not in tree_cache:
-                    result, reason = _compare_tree(child_project_id, tree, head_tree)
-                    tree_cache[key] = {"result": result, "reason": reason}
-                tree_checks[tree] = tree_cache[key]
-            candidates.append({
-                "root": root_id,
-                "session": child["id"],
-                "created": (child.get("time") or {}).get("created"),
-                "idle": (child.get("time") or {}).get("idle"),
-                "outcome": child.get("outcome"),
-                "active": child["id"] in active,
-                "trees": sorted(trees),
-                "tree_checks": tree_checks,
-                "snapshot_complete": complete and bool(messages),
-                "final_finish": newest.get("finish") if newest is not None else None,
-                "outcome_lines": outcome_lines,
-                "last_line": last_line,
-            })
+                candidates.append(_turn_candidate(
+                    root_id, child, group, latest_turn=index == last_index,
+                    session_active=child["id"] in active, head_tree=head_tree,
+                    child_project_id=child_project_id, tree_cache=tree_cache))
     return {"kind": kind, "number": int(number), "candidates": candidates}
