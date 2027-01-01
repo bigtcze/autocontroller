@@ -226,7 +226,7 @@ class Gates:
 
         # B3: the newest oracle session that covers the head tree decides, whatever its status. A newer session
         # that does not qualify (failed, still active, superseded, saw other trees) must not lose to an older approve.
-        # Active or not-idle sessions rank as newest; otherwise order by idle, then created.
+        # Active or not-idle sessions rank as newest; otherwise order by the later of idle and turn start.
         def tree_check(c: dict, other) -> tuple[str, str]:
             """(result, reason) the wrapper gave a non-head snapshot tree. Missing or malformed is 'malformed': not equivalent."""
             checks = c.get("tree_checks")
@@ -367,7 +367,8 @@ class Gates:
             "subagent session whose OpenCode snapshot equals the git tree of the exact final PR head (extra files ignored by the committed .gitignore files do not count as a difference). "
             "The final review must be a review turn on the exact final tree: the first review of the task is a NEW `oracle` "
             "session, and a correction review resumes that session by its sessionID as a new turn, which counts only when "
-            "its own snapshot is the final tree alone. The oracle's final message follows the "
+            "its own snapshot is the final tree alone. Never resume a session reported as not independent; start a NEW one. "
+            "The oracle's final message follows the "
             f"{contract} The controller never writes that line itself. Route findings to `fixer`. "
             + (note + " " if note else "")).rstrip()
         checkpoint.update(phase="code", review_missing_head=head, review_feedback=feedback)

@@ -158,7 +158,7 @@ If a review cannot be read, for example during an OpenCode or GitHub outage, the
 - If the agent corrects the description in the same pass that produced the negative, the first observed hash already holds the corrected body. Another description edit or a code change is then needed before a re-approval can merge.
 - An oracle session with snapshot trees that is not active but has no idle time ranks as still running and blocks approval. This is fail-closed. Whether OpenCode can leave such sessions is unverified.
 - The review gate does not bypass branch protection.
-- The offline suite checks this contract against a fake OpenCode store only. No live OpenCode session has been checked by these tests.
+- The gate is tested against fakes. The listing is also tested offline against the pinned OpenCode server with a local model fixture (`tests/test_real_runtime_e2e.py`). No session with a real AI provider is checked by these tests.
 - **Turn boundaries are prompt-directed (issue #367).** The controller splits a session into review turns at user messages, but it cannot structurally tell a restatement turn (the format-only clarification) from a review turn, or a correction turn that was briefed as a review from one that was not. A turn that only restates a verdict is judged by its own snapshot and outcome line, like any other turn. Which turn the orchestrator starts is directed by the prompt, not enforced.
 
 ## Untouched Renovate updates

@@ -1123,7 +1123,7 @@ class Gates(unittest.TestCase):
         cp=self.w.tasks.new_task_checkpoint('issue',11,URL)
         self.assertEqual(cp['phase'],'code')
         self.assertIn('eligible again',cp['review_feedback'])
-        self.assertIn('NEW `oracle` review',cp['review_feedback'])
+        self.assertIn('new `oracle` review turn of the same tree',cp['review_feedback'])
 
     def test_resumed_root_settling_with_a_new_deferral_is_honored_without_extra_run(self):
         # B2: the resume consumes the deferred entry (non-deferred; failures and until kept), so the resumed root's own
