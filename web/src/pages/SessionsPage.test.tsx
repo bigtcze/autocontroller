@@ -366,6 +366,19 @@ describe('Session detail', () => {
     expect(await screen.findByText('Title shortened')).toBeTruthy();
   });
 
+  it('shows the readable link state in the header, not the raw API value', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: session({ id: 'ses_parent' }), children: [], children_truncated: false,
+        association: 'unknown', pr_number: null, ticket: null,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    // Shown in the header and again in Details (both render the same readable label).
+    expect((await screen.findAllByText('Link unknown: the controller store cannot be read')).length).toBe(2);
+    expect(screen.queryByText('unknown')).toBeNull();
+  });
+
   it('renders a shell message as a row with its command, exit status and output collapsed, failure visible', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => json({

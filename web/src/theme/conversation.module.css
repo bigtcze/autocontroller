@@ -43,10 +43,10 @@
   --conv-gutter: rgba(255, 255, 255, 0.14);
 }
 
-/* The column: 696px, centred (reference desktop). On a phone it fills the width with 18px sides. */
+/* The column: 696px of text, centred (reference desktop), plus 18px on each side. On a phone it fills the width with 18px sides. */
 .column {
   width: 100%;
-  max-width: 696px;
+  max-width: 732px;
   margin-inline: auto;
   padding-inline: 18px;
   box-sizing: border-box;

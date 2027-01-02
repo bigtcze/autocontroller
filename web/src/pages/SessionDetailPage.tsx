@@ -82,6 +82,13 @@ function SessionPage() {
   );
 }
 
+/** The controller's link state as a readable label (the API value is an enum: controller, other or unknown). */
+function associationLabel(association: string, t: TFunction): string {
+  if (association === 'controller') return t('sessions.associationController');
+  if (association === 'other') return t('sessions.associationOther');
+  return t('sessions.associationUnknown');
+}
+
 /** The header's Changes and Session tree controls: shown only when there is something to open. */
 function DrawerButtons({ id, children, setOpen, t }: {
   id: string; children: SessionView[]; setOpen: (value: 'changes' | 'tree' | null) => void; t: TFunction;
@@ -120,7 +127,7 @@ function Header({ session, t, live, association, ticket, prNumber, repo, drawers
             : <Text size="sm">{t('sessions.ticket', { number: ticket })}</Text>
         ) : null}
         {prNumber !== null && prNumber !== undefined ? <Text size="sm">{t('sessions.pr', { number: prNumber })}</Text> : null}
-        {ticket === null || ticket === undefined ? <Text size="sm" c="dimmed">{association}</Text> : null}
+        {ticket === null || ticket === undefined ? <Text size="sm" c="dimmed">{associationLabel(association, t)}</Text> : null}
         {drawers}
       </Group>
       {session.role || facts.modelId ? (
@@ -176,7 +183,7 @@ function Details({ session, t, association, ticket, prNumber, repo }: {
       <summary><Text component="span" size="xs" c="dimmed">{t('sessions.details')}</Text></summary>
       <Facts>
         <Fact label={t('sessions.colAssociation')}>
-          <Text size="sm">{association}</Text>
+          <Text size="sm">{associationLabel(association, t)}</Text>
           {ticket !== null && ticket !== undefined ? (
             ticketHref ? <Anchor href={ticketHref} target="_blank" rel="noopener noreferrer" size="sm">{t('sessions.ticket', { number: ticket })}</Anchor>
               : <Text size="sm">{t('sessions.ticket', { number: ticket })}</Text>
