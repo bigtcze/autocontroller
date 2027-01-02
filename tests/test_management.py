@@ -2367,24 +2367,22 @@ class SessionMessageContentTests(unittest.TestCase):
         self.assertEqual(plain['content'][0]['text'], 'Set the title: "Hello ',
                          'a non-credential key with an open quote is prose; only a trailing token word is held back')
 
-    def test_an_open_quote_followed_by_a_newline_does_not_withhold_the_prose_after_it(self):
-        # `Token: "` early in live prose: the masker never matches a quoted value across a newline, so nothing after
-        # the newline is held back by the open quote.
+    def test_an_open_quote_followed_by_a_newline_holds_the_rest_of_the_text_as_its_value(self):
+        # `Token: "` with no closing quote is an unclosed value: it runs to the end of the text (fail closed), so the live
+        # text from its key is held back, and a completed message masks everything after the key.
         prose = 'Token: "\nLong prose continues here with many more words and sentences, all of it ordinary text. '
-        self.assertEqual(mgmt._hold_back_live(prose), prose)
+        self.assertEqual(mgmt._hold_back_live(prose), '')
         doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
             {'type': 'text', 'text': prose}]})
-        self.assertEqual(doc['content'][0]['text'], prose)
+        self.assertEqual(doc['content'][0]['text'], 'Token: ' + mgmt.REDACTED)
         # The same opener with no newline after it is still held from its key, as before.
         self.assertEqual(mgmt._hold_back_live('Token: "still typing'), '')
 
     def test_the_unterminated_quote_scan_is_linear_on_many_openers(self):
         started = time.monotonic()
         text = 'password: "' * 5000
-        # Every opener but the last is closed by the next opener's quote. The hold-back starts at the key pattern's
-        # optional leading quote (the previous opener's `"`), one character before the last key: it over-holds by one
-        # quote, which is the fail-closed direction.
-        self.assertEqual(mgmt._hold_back_live(text), text[:4998 * 11 + 10])
+        # Every opener but the last is closed by the next opener's quote, so no value is left open: nothing is held back.
+        self.assertEqual(mgmt._hold_back_live(text), text)
         self.assertLess(time.monotonic() - started, 2.0)
 
     def test_the_hold_back_scan_is_linear_on_a_long_credential_run(self):
@@ -3383,6 +3381,119 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         unterminated, _ = mgmt._cap('-----BEGIN PRIVATE KEY-----\n' + 'A' * 200000)
         self.assertNotIn('AAAA', unterminated, 'an unterminated PEM block masks to the end (fail closed)')
 
+    def test_a_quoted_value_that_spans_lines_is_masked_up_to_its_closing_quote(self):
+        """Issue #387 form 1: a quoted credential value may span lines; the text after its closing quote stays."""
+        for text in ('password="abc\ndef" after', "password='abc\ndef' after", 'password="""abc\ndef""" after',
+                     "password='''abc\ndef''' after"):
+            with self.subTest(text):
+                out = mgmt._redact_text(text)
+                self.assertEqual(out, 'password=' + mgmt.REDACTED + ' after')
+        text, _ = mgmt._cap('password="abc\ndef" after')
+        self.assertNotIn('abc', text, 'the session cap path masks a multi-line value too')
+
+    def test_a_quoted_value_ends_at_an_unescaped_quote_and_an_apostrophe_in_a_word_is_content(self):
+        self.assertEqual(mgmt._redact_text(r'password="a\"b" after'), 'password=' + mgmt.REDACTED + ' after')
+        self.assertEqual(mgmt._redact_text("password='it's' after"), 'password=' + mgmt.REDACTED + ' after')
+        self.assertEqual(mgmt._redact_text("password=it's fine, next"), 'password=' + mgmt.REDACTED + ', next')
+        # Regression against main: a single-quoted value that closes on its line is masked even when an enclosing-string
+        # check sees an odd quote before it (`users'` is prose; `"password="` closes on the line).
+        self.assertNotIn('S3CRET', mgmt._redact_text("the users' password='!S3CRET'x"))
+        self.assertNotIn('S3CRET', mgmt._redact_text('say "password="!S3CRET\\"'))
+
+    def test_an_unclosed_quoted_value_is_masked_to_the_end_of_the_text(self):
+        """Issue #387 form 2: a quoted value with no closing quote masks to the end (fail closed), as an open PEM block."""
+        self.assertEqual(mgmt._redact_text('password="abc tail never closed'), 'password=' + mgmt.REDACTED)
+        self.assertEqual(mgmt._redact_text('password="abc\nline two\nline three'), 'password=' + mgmt.REDACTED)
+        text, _ = mgmt._cap('password="abc\nline two')
+        self.assertNotIn('line two', text)
+
+    def test_an_unquoted_value_masks_its_words_and_stops_at_a_delimiter_or_the_next_assignment(self):
+        """Issue #387 form 3: every word of an unquoted value on its line is masked, not only the first."""
+        cases = {
+            'password=hunter2 host=db': 'password=' + mgmt.REDACTED + ' host=db',
+            'password=a b c token=x': 'password=' + mgmt.REDACTED + ' token=' + mgmt.REDACTED,
+            'password=a b\nnext line': 'password=' + mgmt.REDACTED + '\nnext line',
+            'password=a\tb next': 'password=' + mgmt.REDACTED,
+            'password=a, b': 'password=' + mgmt.REDACTED + ', b',
+            'password=x&user=alice': 'password=' + mgmt.REDACTED + '&user=alice',
+            'password=x;user=alice': 'password=' + mgmt.REDACTED + ';user=alice',
+            'password=x}user=alice': 'password=' + mgmt.REDACTED + '}user=alice',
+            # A value whose first character is not a delimiter is masked; the next line is kept.
+            'password=*hunter2\nnext': 'password=' + mgmt.REDACTED + '\nnext',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(mgmt._redact_text(text), expected)
+
+    def test_prose_and_code_with_a_lone_quote_stay_visible(self):
+        """An enclosing string (`input("Password: ")`, `grep "password=" f`, a markdown code span) is not a value: it is
+        left as written, and the lines after it stay visible."""
+        after = '\nnext line one\nnext line two'
+        for text in ('input("Password: ")', 'grep "password=" file.txt', 'print("password=")',
+                     'I changed the prompt to `"Password: "`.', 'searching `grep "token="` now'):
+            with self.subTest(text):
+                self.assertEqual(mgmt._redact_text(text + after), text + after)
+        # A closing quote right after `=` with punctuation after it is an enclosing closer: the text stays unchanged.
+        for punct in ('?', '!', '*', '_', '<', '/', '=', '\\', '—'):
+            text = 'see "token="' + punct + ' for'
+            with self.subTest(text):
+                self.assertEqual(mgmt._redact_text(text + after), text + after)
+        # A quote followed by a letter is never an enclosing closer, even after an earlier quote on the line: the value
+        # runs to the end of the text.
+        self.assertEqual(mgmt._redact_text('x = "Password: "abc def' + after), 'x = "Password: ' + mgmt.REDACTED)
+        # A key that ends its line: its value is taken from the next line; the line after that stays.
+        self.assertEqual(mgmt._redact_text('Password:\nfirst words here\nnext line'),
+                         'Password:\n' + mgmt.REDACTED + '\nnext line')
+        self.assertEqual(mgmt._redact_text('Set the title: "Hello there'), 'Set the title: "Hello there',
+                         'an open quote with no credential key is prose')
+        self.assertEqual(mgmt._redact_text('tokens: 1200 used'), 'tokens: 1200 used')
+
+    def test_a_key_inside_an_earlier_value_is_still_masked(self):
+        """Review of #387: a credential key that sits inside an earlier value must not hide its own value. The overlap
+        is merged, so no value text shows."""
+        for text, leaked in (
+                ('password=a token: "SECRET1"', 'SECRET1'),
+                ('key: value token: "SECRET2" end', 'SECRET2'),
+                ('password=a token:\nSECRET4', 'SECRET4'),
+                ('token: "abc\npassword="SECRET3"', 'SECRET3'),
+                ('password="x password="SECRET5"', 'SECRET5')):
+            with self.subTest(text):
+                out = mgmt._redact_text(text)
+                self.assertNotIn(leaked, out)
+                self.assertIn(mgmt.REDACTED, out)
+        self.assertEqual(mgmt._redact_text('key: value token: "SECRET2" end').count(mgmt.REDACTED), 2,
+                         'the masked value is not duplicated')
+        self.assertTrue(mgmt._redact_text('key: value token: "SECRET2" end').endswith(' end'))
+
+    def test_a_triple_quoted_code_string_or_a_quoted_key_in_code_does_not_wipe_the_next_lines(self):
+        """Review of #387: an enclosing string (a triple-quoted code string, or a `"` closed by `+` or `:`) is code, not a
+        value, so the lines after it stay visible."""
+        for text in ('x = """Enter password:"""\nmore code\nlast',
+                     'url = "token="+tok\nnext line',
+                     'if "password=": pass\nnext'):
+            with self.subTest(text):
+                self.assertEqual(mgmt._redact_text(text), text)
+        # `%s` is unquoted value text: it ends at the closing quote, so the `% pw` after it and the next line stay.
+        self.assertEqual(mgmt._redact_text('msg = "password=%s" % pw\nnext line'),
+                         'msg = "password=' + mgmt.REDACTED + '" % pw\nnext line')
+
+    def test_a_markdown_code_span_with_a_quote_keeps_the_lines_after_it_in_a_log_and_a_session(self):
+        raw = b'ok line\nI changed the prompt to `"Password: "`.\nsearching `grep "token="` now\nlast line\n'
+        out = mgmt._redacted_tail(raw, False, ()).decode('utf-8')
+        self.assertEqual(out, raw.decode('utf-8'))
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1, 'completed': 2}, 'content': [
+            {'type': 'text', 'text': 'I changed the prompt to `"Password: "`.\nsearching `grep "token="` now\nlast line'}]})
+        self.assertEqual(doc['content'][0]['text'],
+                         'I changed the prompt to `"Password: "`.\nsearching `grep "token="` now\nlast line')
+
+    def test_a_multi_line_quoted_value_is_masked_in_a_log_window(self):
+        raw = b'ok line\npassword="abc\ndef"\nlast line\n'
+        out = mgmt._redacted_tail(raw, False, ()).decode('utf-8')
+        self.assertIn('ok line', out)
+        self.assertIn('last line', out)
+        self.assertNotIn('abc', out)
+        self.assertNotIn('def', out)
+
     def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
         """N1: the assignment pattern is linear, so a run longer than the text cap is scrubbed quickly and the
         truncated flag stays correct. A generous wall bound keeps this deterministic, not a load test."""
@@ -3398,7 +3509,13 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'a long key with password= last': 'a' * 200000 + '_password=x',
                        '"key": repeated': '"key": ' * 30000,
                        'password= repeated': 'password=' * 25000,
-                       'quotes run': '"' * 200000}
+                       'quotes run': '"' * 200000,
+                       'apostrophe openers': "password=' " * 20000,
+                       'unclosed triple quotes': 'password="""' * 30000,
+                       'escaped quote run': 'password="' + '\\' * 200000,
+                       'unclosed values on many lines': 'password="x\n' * 30000,
+                       'one key, a long unquoted word run': 'password=' + 'a ' * 100000,
+                       'apostrophes inside words': "password=a'b" * 30000}
         for label, value in adversarial.items():
             started = time.monotonic()
             mgmt._redact_text(value)
