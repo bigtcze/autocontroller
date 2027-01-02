@@ -41,13 +41,20 @@
   --conv-gutter: rgba(255, 255, 255, 0.14);
 }
 
-/* The column: 696px of text, centred (reference desktop), plus 18px on each side. On a phone it fills the width with 18px sides. */
+/* The column: 696px of text, centred (reference desktop), plus 18px on each side. On a narrow screen it takes the header's
+   width: the page gutter is the only side inset, so text, rows and bubbles line up with the header. */
 .column {
   width: 100%;
   max-width: 732px;
   margin-inline: auto;
   padding-inline: 18px;
   box-sizing: border-box;
+}
+
+@media (max-width: 600px) {
+  .column {
+    padding-inline: 0;
+  }
 }
 
 .turn {
@@ -224,7 +231,7 @@
   overflow-wrap: anywhere;
 }
 
-/* The copy button sits in its own strip above the code, so it never covers a line of code at any width. */
+/* Touch (hover: none): the copy button sits in its own strip above the code, so it never covers a line of code. */
 .copy {
   position: absolute;
   top: 4px;
@@ -234,6 +241,25 @@
 
 .codeBlock > .pre {
   padding-top: 32px;
+}
+
+/* A pointer (hover: hover): no strip. The button overlays the block's top-right corner on hover or keyboard focus. */
+@media (hover: hover) {
+  .codeBlock > .pre {
+    padding-top: 12px;
+  }
+
+  .copy {
+    background: var(--conv-code-bg);
+    opacity: 0;
+    transition: opacity 120ms;
+  }
+
+  .codeBlock:hover > .copy,
+  .codeBlock:focus-within > .copy,
+  .copy:focus-visible {
+    opacity: 1;
+  }
 }
 
 .keyword { color: var(--conv-kw); }
