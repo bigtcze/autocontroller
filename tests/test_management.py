@@ -3494,6 +3494,60 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertNotIn('abc', out)
         self.assertNotIn('def', out)
 
+    def test_an_escaped_quoted_value_in_serialized_json_is_masked_to_its_closing_escaped_quote(self):
+        """Issue #390 form 1: a value in serialized JSON (literal backslashes) is masked to its closing escaped quote."""
+        B = '\\'
+        self.assertEqual(mgmt._redact_text('{"text": "password=' + B + '"abc def' + B + '""}'),
+                         '{"text": "password=' + mgmt.REDACTED + '"}')
+        self.assertEqual(mgmt._redact_text('{' + B + '"password' + B + '": ' + B + '"abc def' + B + '"} after'),
+                         '{' + B + '"password' + B + '": ' + mgmt.REDACTED + '} after')
+        # An n=1 value: `\\\"` inside it is content (an odd backslash run), and the closer is the plain `\"`.
+        self.assertEqual(mgmt._redact_text('password=' + B + '"abc ' + B * 3 + '" still' + B + '" after'),
+                         'password=' + mgmt.REDACTED + ' after')
+        # Without a closer the value runs to the end of the text (fail closed), and the cap path masks it too.
+        self.assertEqual(mgmt._redact_text('password=' + B + '"abc def'), 'password=' + mgmt.REDACTED)
+        text, _ = mgmt._cap('{"x": "password=' + B + '"abc def')
+        self.assertNotIn('abc', text)
+
+    def test_an_escaped_quote_that_does_not_open_a_value_stays_prose(self):
+        B = '\\'
+        self.assertEqual(mgmt._redact_text('path ' + B + '"password' + B + '" note'), 'path ' + B + '"password' + B + '" note')
+
+    def test_a_non_space_whitespace_between_unquoted_words_is_part_of_the_value(self):
+        """Issue #390 form 2: an NBSP (or tab) between words is the same value; a newline still ends it."""
+        self.assertEqual(mgmt._redact_text('password=a\u00a0b'), 'password=' + mgmt.REDACTED)
+        self.assertEqual(mgmt._redact_text('password=a\tb next'), 'password=' + mgmt.REDACTED)
+        self.assertEqual(mgmt._redact_text('password=a b\nnext'), 'password=' + mgmt.REDACTED + '\nnext')
+        self.assertEqual(mgmt._redact_text('password=a\rnext'), 'password=' + mgmt.REDACTED + '\rnext')
+
+    def test_a_yaml_block_scalar_masks_its_indented_lines_and_keeps_the_rest(self):
+        """Issue #390 form 3: `secret: |` masks its indented content; the sibling key, blank trailing lines and the
+        following text stay visible. Keys inside the block are still evaluated."""
+        self.assertEqual(mgmt._redact_text('secret: |\n  line one\n  line two\nnext: ok'),
+                         'secret: ' + mgmt.REDACTED + '\nnext: ok')
+        self.assertEqual(mgmt._redact_text('secret: >-\n  abc\n\nafter'), 'secret: ' + mgmt.REDACTED + '\n\nafter')
+        self.assertEqual(mgmt._redact_text('secret: |\r\n  abc\r\nafter'), 'secret: ' + mgmt.REDACTED + '\r\nafter')
+        self.assertEqual(mgmt._redact_text('secret: !!str |\n  abc\nafter'), 'secret: ' + mgmt.REDACTED + '\nafter')
+        self.assertNotIn('HIDDEN', mgmt._redact_text('secret: |\n  password=HIDDEN\nafter'))
+        # A list item: the `- ` marker counts toward the key's column, so the sibling item key stays visible.
+        self.assertEqual(mgmt._redact_text('- secret: |\n    abc\n  - sibling\n'), '- secret: ' + mgmt.REDACTED + '\n  - sibling\n')
+        # A `|` not followed by the end of the line is an ordinary unquoted value, and the next line stays.
+        self.assertEqual(mgmt._redact_text('secret: |x\n  abc'), 'secret: ' + mgmt.REDACTED + '\n  abc')
+        # A key that is not credential-named leaves its block alone.
+        self.assertEqual(mgmt._redact_text('title: |\n  hello'), 'title: |\n  hello')
+
+    def test_a_delimiter_right_after_the_separator_starts_the_value_unless_another_pair_follows(self):
+        """Issue #390 form 4: `password=,x` masks the delimiters and the words after them. A following `name=value` pair,
+        a delimiter followed by whitespace, a quote or the end of the line keep their text."""
+        for text in ('password=,x', 'password=;x', 'password=&x', 'password=}x', 'password=;QUJD=='):
+            with self.subTest(text):
+                self.assertNotIn('x', mgmt._redact_text(text).replace(mgmt.REDACTED, ''))
+        self.assertEqual(mgmt._redact_text('password=&user=alice'), 'password=&user=alice')
+        self.assertEqual(mgmt._redact_text('password=;Server=db'), 'password=;Server=db')
+        self.assertEqual(mgmt._redact_text('password=, next'), 'password=, next')
+        self.assertEqual(mgmt._redact_text('{"a": "password=}"}'), '{"a": "password=}"}')
+        self.assertEqual(mgmt._redact_text('password=,\nnext'), 'password=,\nnext')
+
     def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
         """N1: the assignment pattern is linear, so a run longer than the text cap is scrubbed quickly and the
         truncated flag stays correct. A generous wall bound keeps this deterministic, not a load test."""
@@ -3515,7 +3569,16 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'escaped quote run': 'password="' + '\\' * 200000,
                        'unclosed values on many lines': 'password="x\n' * 30000,
                        'one key, a long unquoted word run': 'password=' + 'a ' * 100000,
-                       'apostrophes inside words': "password=a'b" * 30000}
+                       'apostrophes inside words': "password=a'b" * 30000,
+                       'escaped openers, no closer': 'password=\\"x ' * 30000,
+                       'escaped openers, level 2': 'password=\\\\"x ' * 30000,
+                       'escaped key openers': '\\"password\\": ' * 20000,
+                       'long backslash run after an escaped opener': 'password=\\"' + '\\' * 200000 + 'x',
+                       'many block headers on one line': 'secret: | ' * 30000,
+                       'many block headers on many lines': 'secret: |\n' * 40000,
+                       'nested credential block headers': ''.join(' ' * i + 'secret: |\n' for i in range(1500)),
+                       'long delimiter run after a separator': 'password=' + ',;&}' * 50000 + 'x',
+                       'long tag run before a block': 'secret: ' + '!a &b ' * 20000 + '|'}
         for label, value in adversarial.items():
             started = time.monotonic()
             mgmt._redact_text(value)

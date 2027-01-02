@@ -4123,11 +4123,19 @@ _TOKEN_PATTERNS = (
 # usage counts) has its value replaced; any other key leaves its value in the text for the scan to continue into.
 # The key is the whole run of key characters, matched possessively (no backtracking into it), so the scan is linear at
 # any key length. Only the credential predicate decides whether the value that follows is masked.
-_ASSIGN_KEY = re.compile(r'(?i)(?P<pre>(?<![A-Za-z0-9_-])["\']?(?P<key>[A-Za-z0-9_-]++)["\']?\s*+[=:]\s*)')
+_ASSIGN_KEY = re.compile(r'(?i)(?P<pre>(?<![A-Za-z0-9_-])(?:\\{1,15})?["\']?(?P<key>[A-Za-z0-9_-]++)(?:\\{1,15})?["\']?\s*+[=:]\s*)')
+# An escaped quote opens a value inside serialized JSON: `\"abc def\"` (n backslashes, then the quote). The closer is the
+# same quote after a backslash run of k with k % (2n+2) == n. Each alternative consumes a whole run, so the scan is linear.
+_ESCAPED_OPEN = re.compile(r'(\\{1,15})(["\'])')
+_ESCAPED_SCAN = {'"': re.compile(r'(\\++)"|[^\\"]++|\\++'), "'": re.compile(r"(\\++)'|[^\\']++|\\++")}
 # Unquoted: a first token (an apostrophe inside a word is content), then more words on the same line, stopping before a
 # following `name=` assignment. Every repeat is possessive, so the match is linear.
 _WORD = r"""(?:[^\s,;&'"}]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))"""
-_UNQUOTED = re.compile(_WORD + r"++(?:[ \t]++(?![A-Za-z0-9_-]++=)" + _WORD + r"++)*+")
+_DELIMITER_RUN = re.compile(r'[,;&}]++')
+# A YAML block scalar header after `key:`: up to two tags/anchors, `|` or `>`, indicators, an optional short comment, then
+# the end of the line (or of the text). Its content is the following lines that are blank or indented deeper than the key.
+_BLOCK_HEADER = re.compile(r'(?:[!&]\S{0,64}[ \t]+){0,2}[|>][0-9+-]{0,2}(?:[ \t]+#[^\r\n]{0,200})?[ \t]*(?=\r?\n|\Z)')
+_UNQUOTED = re.compile(_WORD + r"++(?:[^\S\r\n]++(?![A-Za-z0-9_-]++=)" + _WORD + r"++)*+")
 # Quoted values: a backslash escapes the next character; in a `'` value an apostrophe between two alphanumerics is
 # content. Group 1 is the closing quote, so it is None when the value runs to the end of the text (unterminated).
 _QUOTED_ANY = {'"': re.compile(r'"(?:[^"\\]|\\.?)*+(")?', re.S),
@@ -4179,11 +4187,68 @@ def _closes_outer_string(text: str, at: int, width: int = 1) -> bool:
     return count % 2 == 1
 
 
-def _value_span(text: str, at: int):
+def _escaped_value_span(text: str, at: int):
+    """(end, closed) of a value that opens with an escaped quote (`\\"abc def\\"`), or None when `at` is not one. Without a
+    closer it runs to the end of the text (fail closed). Each backslash run is scanned once, so the cost is linear."""
+    opener = _ESCAPED_OPEN.match(text, at)
+    if opener is None:
+        return None
+    level = len(opener.group(1))
+    modulus = 2 * level + 2
+    scan = _ESCAPED_SCAN[opener.group(2)]
+    pos = opener.end()
+    while True:
+        hit = scan.search(text, pos)
+        if hit is None:
+            return len(text), False
+        if hit.group(1) is not None and len(hit.group(1)) % modulus == level:
+            return hit.end(), True
+        pos = hit.end()
+
+
+def _block_span(text: str, at: int, key_start: int):
+    """(end, True) of the YAML block scalar whose header starts at `at` (`secret: |`), or None when `at` is not a header.
+    Its content is the following lines that are blank or indented deeper than the key (`key_start` is the column of the
+    key, markers such as `- ` included). Trailing blank lines are not part of the span. Each line is read once."""
+    header = _BLOCK_HEADER.match(text, at)
+    if header is None:
+        return None
+    column = key_start - (text.rfind('\n', 0, key_start) + 1)
+    end = pos = header.end()
+    while pos < len(text):
+        newline = text.find('\n', pos)
+        line_end = len(text) if newline == -1 else newline
+        line = text[pos:line_end].rstrip('\r')
+        if line.strip(' \t'):
+            if len(line) - len(line.lstrip(' \t')) <= column:
+                break
+            end = pos + len(line)
+        if newline == -1:
+            break
+        pos = newline + 1
+    return end, True
+
+
+def _value_span(text: str, at: int, key_start: int):
     """(end, closed) of the credential value that starts at `at`, or None when it is not a value. An unclosed value runs
     to the end of the text (fail closed): `closed` is False. Each search is possessive, so the cost is linear."""
+    escaped = _escaped_value_span(text, at)
+    if escaped is not None:
+        return escaped
     quote = text[at:at + 1]
     if quote not in ('"', "'"):
+        block = _block_span(text, at, key_start)
+        if block is not None:
+            return block
+        run = _DELIMITER_RUN.match(text, at)
+        if run is not None:
+            # `password=;QUJD==`: the delimiters and the words after them are the value. Not when another assignment
+            # follows (`password=&user=alice` keeps its pair), nor when no value character follows (`password=, next`).
+            following = _ASSIGN_KEY.match(text, run.end())
+            if following is not None and text[following.end():following.end() + 1] not in ('', '='):
+                return None
+            match = _UNQUOTED.match(text, run.end())
+            return None if match is None else (match.end(), True)
         match = _UNQUOTED.match(text, at)
         return None if match is None else (match.end(), True)
     width = 3 if text.startswith(quote * 3, at) else 1
@@ -4204,18 +4269,26 @@ def _credential_values(text: str):
     unquoted value is that value's content (`password=a token: x`: the first value already covers `token: x`), so it
     is skipped. Any other key is evaluated, even inside an earlier quoted value, so a key that hides in a quoted value
     is masked too (`token: "abc\\npassword="x"`). Overlapping spans are merged by the caller."""
-    unquoted_end = 0
+    unquoted_end = block_end = 0
     for match in _ASSIGN_KEY.finditer(text):
         at = match.end()
         if at < unquoted_end:
             continue
         if not _is_credential_key(match.group('key')):
             continue
-        span = _value_span(text, at)
+        if at < block_end and _BLOCK_HEADER.match(text, at) is not None:
+            # A header inside an earlier block's content is deeper than that block's key, so its own content ends no later
+            # than the block does: its span is already masked, and it is not scanned again (keeps the scan linear).
+            yield match, block_end, True
+            continue
+        span = _value_span(text, at, match.start('key'))
         if span is None:
             continue
         end, closed = span
-        if text[at:at + 1] not in ('"', "'"):
+        if _BLOCK_HEADER.match(text, at) is not None:
+            block_end = end
+        # Quoted, escaped-quoted and block values are not unquoted: a key inside them is still evaluated.
+        elif text[at:at + 1] not in ('"', "'", '\\'):
             unquoted_end = end
         yield match, end, closed
 
