@@ -535,13 +535,30 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(link.getAttribute('href')).toBe('https://github.com/example-owner/tendo/issues/40');
     expect(within(attention).getByText('Release needs approval')).toBeTruthy();
     expect(within(attention).getByRole('link', { name: 'Review approval' }).getAttribute('href')).toBe('/releases');
-    // The release phase badge is left out on an approval row: the row's label already says it. The tag is shown once for
-    // the project, on its first row, which here is the unknown primary under other projects.
+    // The release phase badge is left out on an approval row: the row's label already says it. The approval row is the
+    // project's first row, so it owns the tag, and the tag shows once.
+    expect(within(attention).getByText('v1.3.0')).toBeTruthy();
     expect(within(attention).queryByText('Awaiting approval')).toBeNull();
     expect(screen.getAllByText('v1.3.0')).toHaveLength(1);
   });
 
-  it('adds the approval row next to a working project, and keeps the working row in current work (#294 review)', async () => {
+  it('shows an idle project with a pending approval as one attention row, with the tag and no phase badge (#294 review)', async () => {
+    const list = [project('tendo', 'IDLE', activity('idle'), {
+      release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 },
+    })];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getAllByRole('link', { name: 'tendo' })).toHaveLength(1);
+    expect(within(attention).getByRole('link', { name: 'Review approval' })).toBeTruthy();
+    expect(within(attention).getByText('v1.3.0')).toBeTruthy();
+    expect(within(attention).queryByText('Awaiting approval')).toBeNull();
+    // The idle primary is left out, so the project is not repeated under other projects.
+    expect(screen.queryByRole('region', { name: 'Other projects' })).toBeNull();
+    expect(screen.getAllByText('tendo')).toHaveLength(1);
+  });
+
+  it('shows the tag inside the attention row of a working project, with no "Awaiting approval" badge anywhere (#294 review)', async () => {
     const list = [project('tendo', 'RUNNING', activity('task_implementation', {
       work: { kind: 'issue', number: 12 }, since: ago(5),
     }), { release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 } })];
@@ -549,8 +566,11 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     renderApp(<App />, '/');
     const attention = await screen.findByRole('region', { name: 'Needs attention' });
     expect(within(attention).getByRole('link', { name: 'Review approval' })).toBeTruthy();
+    expect(within(attention).getByText('v1.3.0')).toBeTruthy();
+    expect(screen.queryByText('Awaiting approval')).toBeNull();
     const current = screen.getByRole('region', { name: 'Current work' });
     expect(within(current).getByRole('link', { name: 'tendo' })).toBeTruthy();
+    expect(within(current).queryByText('v1.3.0')).toBeNull();
   });
 
   it('does not duplicate the approval row when a release_approval wait already shows it (#294 review)', async () => {

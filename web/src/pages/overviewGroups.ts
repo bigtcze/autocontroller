@@ -51,8 +51,9 @@ function rankOf(code: string, recoveryFailed: boolean): number {
 /**
  * Sorts every project into attention, current work and other. The primary row needs attention when its activity tone is
  * attention or danger, or its state is recovering, recovery failed or unverified. Each background wait with such a tone is
- * one more attention row. Quiet waits stay on the primary row, or on the first attention row when the primary is idle
- * and not shown. A project whose primary is only idle, and that has an attention wait, is not repeated under other.
+ * one more attention row, and a pending release approval is one more (see below). Quiet waits stay on the primary row, or
+ * move to the project's first attention row when the primary is idle and not shown. A project whose primary is only idle,
+ * and that has an attention row, is not repeated under other. The first row of a project owns its release phase and tag.
  */
 export function groupProjects(projects: ProjectSummary[], stateOf: (project: ProjectSummary) => string): Overview {
   const attention: Item[] = [];
@@ -74,14 +75,37 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
     const primaryAttention = ATTENTION_STATES.has(word) || (activity !== null && isAttentionTone(activity.code));
     const primaryWork = !primaryAttention
       && (activity ? codeEntry(activity.code).type === 'work' : WORKING_STATES.has(word));
-    // Only an idle primary that the state adds nothing to is left out, and only when an attention wait says more. Any other
+    // A pending release approval is attention whatever the live activity says (a controller that is stopped, or an
+    // activity that is unknown). It is decided before any row is added: its row is the project's first row, so it owns
+    // the release phase and tag, and it counts as an attention row for the idle rule below.
+    const approvalPending = project.enabled && project.release?.type === 'FEATURE' && project.release.phase === 'approval'
+      && typeof project.release.number === 'number' && Boolean(project.repo);
+    const approvalShown = (activity !== null && activity.code === 'release_approval')
+      || attentionWaits.some((wait) => wait.code === 'release_approval');
+    const approval: Blocker | null = approvalPending && !approvalShown
+      ? {
+        code: 'release_approval', kind: 'issue', number: project.release?.number ?? null, title: null, url: null,
+        reason: null, since: null, until: null,
+      }
+      : null;
+    // Only an idle primary that the state adds nothing to is left out, and only when an attention row says more. Any other
     // primary (a real wait, an unknown activity, a state that adds to it) stays under other projects.
-    const omitted = attentionWaits.length > 0 && activity?.code === 'idle' && !showsState(state, activity);
+    const omitted = (attentionWaits.length > 0 || approval !== null) && activity?.code === 'idle' && !showsState(state, activity);
+    // When the primary is left out, its quiet waits move to the project's first attention row, so they are not lost.
+    let quietLeft = omitted ? quiet : [];
+    const takeQuiet = (): Blocker[] => {
+      const waits = quietLeft;
+      quietLeft = [];
+      return waits;
+    };
     let first = true;
     const add = (list: Item[], item: Omit<Item, 'release'>) => {
       list.push({ ...item, release: first });
       first = false;
     };
+    if (approval) {
+      add(attention, { project, state, activity, blocker: approval, waits: takeQuiet(), rank: 0 });
+    }
     if (primaryAttention) {
       add(attention, { project, state, activity, blocker: null, waits: quiet, rank: rankOf(activity?.code ?? '', recoveryFailed) });
       if (activity && codeEntry(activity.code).type === 'work') attentionWorking = true;
@@ -90,26 +114,9 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
     } else if (!omitted) {
       add(other, { project, state, activity, blocker: null, waits: quiet, rank: 0 });
     }
-    attentionWaits.forEach((blocker, index) => {
-      add(attention, {
-        project, state, activity, blocker, waits: omitted && index === 0 ? quiet : [], rank: rankOf(blocker.code, false),
-      });
+    attentionWaits.forEach((blocker) => {
+      add(attention, { project, state, activity, blocker, waits: takeQuiet(), rank: rankOf(blocker.code, false) });
     });
-    // A pending release approval is attention whatever the live activity says (a controller that is stopped, or an
-    // activity that is unknown). It gets its own row unless the activity or a wait already shows it.
-    const approvalPending = project.enabled && project.release?.type === 'FEATURE' && project.release.phase === 'approval'
-      && typeof project.release.number === 'number' && Boolean(project.repo);
-    const approvalShown = (activity !== null && activity.code === 'release_approval')
-      || attentionWaits.some((wait) => wait.code === 'release_approval');
-    if (approvalPending && !approvalShown) {
-      add(attention, {
-        project, state, activity, rank: rankOf('release_approval', false), waits: [],
-        blocker: {
-          code: 'release_approval', kind: 'issue', number: project.release?.number ?? null, title: null, url: null,
-          reason: null, since: null, until: null,
-        },
-      });
-    }
   }
   // Array sort is stable: within one rank the project order, and a project's primary before its waits, are kept.
   attention.sort((a, b) => a.rank - b.rank);
