@@ -479,6 +479,17 @@ describe('Session detail', () => {
     expect(screen.getByText('kept output')).toBeTruthy();
   });
 
+  it('a notice for this session through the EventSource refreshes the transcript', async () => {
+    const { calls } = mockApi(detailRoutes());
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('Checking the parser now.');
+    await openLiveStream();
+    const before = calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent/messages').length;
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+    await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent/messages').length)
+      .toBeGreaterThan(before));
+  });
+
   it('a subagent row links to its child session, and the child page links back to the parent', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => json({
