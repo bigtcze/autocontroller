@@ -14,11 +14,17 @@ const LABELS: Record<string, string> = {
   grep: 'toolGrep', webfetch: 'toolWebfetch', task: 'toolSubagent', subagent: 'toolSubagent',
 };
 
+/** The label of a tool name, or null for a name with no label. Own keys only (a tool named `constructor` is unknown). */
+function labelOf(name: string): string | null {
+  const key = name.toLowerCase();
+  return Object.hasOwn(LABELS, key) ? LABELS[key] : null;
+}
+
 /** A meaningful preview for the row: the command, path, pattern, url or subagent description. Never the raw JSON. */
 export function toolSummary(part: Dict): ToolSummary {
   const name = text(part.name) ?? '';
   const input = asDict(part.input) ?? {};
-  const labelKey = LABELS[name.toLowerCase()] ?? 'toolOther';
+  const labelKey = labelOf(name) ?? 'toolOther';
   let key: string | null = null;
   let value: string | null = null;
   for (const candidate of labelKey === 'toolSubagent'
@@ -43,5 +49,5 @@ export function toolFailed(part: Dict): boolean {
 /** The raw tool name when the label is a fallback, so an unknown tool still says what it was. */
 export function toolFallbackName(part: Dict): string | null {
   const name = text(part.name);
-  return name !== null && LABELS[name.toLowerCase()] === undefined ? name : null;
+  return name !== null && labelOf(name) === null ? name : null;
 }

@@ -36,7 +36,9 @@ const isDigit = (ch: string) => ch >= '0' && ch <= '9';
 
 /** The tokens of `code` for `language` (a fence info word, case-insensitive). Concatenated texts equal the input. */
 export function highlight(code: string, language: string): HighlightToken[] {
-  const lang = LANGS[language.trim().toLowerCase()];
+  // Own keys only: `constructor` or `__proto__` as a fence language must not read an inherited value.
+  const key = language.trim().toLowerCase();
+  const lang = Object.hasOwn(LANGS, key) ? LANGS[key] : undefined;
   if (!lang) {
     return code === '' ? [] : [{ kind: 'plain', text: code }];
   }

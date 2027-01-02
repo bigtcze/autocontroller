@@ -15,6 +15,19 @@ describe('safe Markdown', () => {
     expect(container.textContent).toContain('<img src=x onerror=alert(1)>');
   });
 
+  it('decodes entities in prose to text nodes, so an encoded tag stays inert text and creates no element', () => {
+    const { container } = renderApp(<Markdown source={'Use &lt;img src=x onerror=alert(1)&gt; and &amp; &#60;b&#62;.'} />);
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('b')).toBeNull();
+    expect(container.textContent).toContain('<img src=x onerror=alert(1)> and & <b>.');
+  });
+
+  it('does not decode entities inside code: the code shows them as written', () => {
+    const { container } = renderApp(<Markdown source={'Inline `&lt;b&gt;` here.\n\n```\n&lt;b&gt;\n```'} />);
+    expect(container.querySelector('code')?.textContent).toBe('&lt;b&gt;');
+    expect(container.querySelector('pre')?.textContent).toBe('&lt;b&gt;');
+  });
+
   it('keeps only http, https and mailto links, opened in a new tab with noopener noreferrer', () => {
     const { container } = renderApp(<Markdown source={'[ok](https://example.com/a) [mail](mailto:a@example.com) [bad](javascript:alert(1)) [data](data:text/html,x)'} />);
     const links = [...container.querySelectorAll('a')];
@@ -74,6 +87,14 @@ describe('highlight', () => {
     expect(tokens.find((t) => t.text === '# note')?.kind).toBe('comment');
     expect(tokens.find((t) => t.text === '"x"')?.kind).toBe('string');
     expect(tokens.find((t) => t.text === '12')?.kind).toBe('number');
+  });
+
+  it('a fence language named like an inherited key (constructor, __proto__, toString) is plain, not a crash', () => {
+    for (const language of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      expect(highlight('let x', language)).toEqual([{ kind: 'plain', text: 'let x' }]);
+    }
+    const { container } = renderApp(<Markdown source={'```constructor\nconst a = 1\n```'} />);
+    expect(container.querySelector('pre')?.textContent).toBe('const a = 1');
   });
 
   it('keeps an unterminated string to its line end and leaves an unknown language plain', () => {
