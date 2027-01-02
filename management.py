@@ -4128,21 +4128,13 @@ _ASSIGN_KEY = re.compile(r'(?i)(?P<pre>(?<![A-Za-z0-9_-])["\']?(?P<key>[A-Za-z0-
 # following `name=` assignment. Every repeat is possessive, so the match is linear.
 _WORD = r"""(?:[^\s,;&'"}]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))"""
 _UNQUOTED = re.compile(_WORD + r"++(?:[ \t]++(?![A-Za-z0-9_-]++=)" + _WORD + r"++)*+")
-# Quoted: a backslash escapes the next character; in a `'` value an apostrophe between two alphanumerics is content.
-# A closer on the same line is taken first. Without one, the value spans lines to its closing quote, or to the end of
-# the text (fail closed), unless `_enclosing_quote` says the quote closes an outer string.
-_QUOTED_LINE = {'"': re.compile(r'"(?:[^"\\\n]|\\[^\n])*+"'),
-                "'": re.compile(r"'(?:[^'\\\n]|\\[^\n]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*+'")}
-# Group 1 is the closing quote; it is None when the value runs to the end of the text (unterminated).
+# Quoted values: a backslash escapes the next character; in a `'` value an apostrophe between two alphanumerics is
+# content. Group 1 is the closing quote, so it is None when the value runs to the end of the text (unterminated).
 _QUOTED_ANY = {'"': re.compile(r'"(?:[^"\\]|\\.?)*+(")?', re.S),
                "'": re.compile(r"'(?:[^'\\]|\\.?|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*+(')?", re.S)}
 _TRIPLE = {'"': re.compile(r'"""(?:[^"\\]|\\.?|"(?!""))*+(""")?', re.S),
            "'": re.compile(r"'''(?:[^'\\]|\\.?|'(?!''))*+(''')?", re.S)}
-# A triple value that closes on its own line; only one that does not is tested for an enclosing string.
-_TRIPLE_LINE = {'"': re.compile(r'"""(?:[^"\\\n]|\\[^\n]|"(?!""))*+"""'),
-                "'": re.compile(r"'''(?:[^'\\\n]|\\[^\n]|'(?!''))*+'''")}
 _APOSTROPHE_OUTSIDE_WORD = re.compile(r"(?<![A-Za-z0-9])'|'(?![A-Za-z0-9])")
-_CLOSING = ')]}>,;.:+%|'
 # A PEM block runs from BEGIN to its END; a BEGIN without an END masks to the end of the input (fail closed). Each search
 # resumes where the last one ended, so the total work is linear however many BEGIN lines there are.
 _PEM_BEGIN = re.compile(r'-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----')
@@ -4167,14 +4159,14 @@ def _mask_pem(text: str) -> str:
 
 
 def _closes_outer_string(text: str, at: int, width: int = 1) -> bool:
-    """True when the quote run at `at` (`width` characters: 1 for a single quote, 3 for a triple) closes a string that
-    opened on its line (`input("Password: ")`, a triple-quoted code string, `grep "password=" f`).
+    """True when the quote run at `at` (`width` characters: 1 for a single quote, 3 for a triple) may close a string
+    that opened on its line (`input("Password: ")`, a triple-quoted code string, `grep "password=" f`).
 
-    Only the current line is looked at. The run must be followed by end of input, whitespace or closing punctuation,
-    and the line before it must hold an odd number of that quote (an apostrophe inside a word is not counted; a
-    triple is counted as one string)."""
+    Only the current line is looked at. A run followed by a letter or digit is never a closer. Otherwise the line before
+    it decides: it must hold an odd number of that quote (an apostrophe inside a word is not counted; a triple is
+    counted as one string)."""
     after = text[at + width:at + width + 1]
-    if after and not (after.isspace() or after in _CLOSING):
+    if after.isalnum():
         return False
     before = text[text.rfind('\n', 0, at) + 1:at]
     if width == 3:
@@ -4193,21 +4185,12 @@ def _value_span(text: str, at: int):
     if quote not in ('"', "'"):
         match = _UNQUOTED.match(text, at)
         return None if match is None else (match.end(), True)
-    if text.startswith(quote * 3, at):
-        same_line = _TRIPLE_LINE[quote].match(text, at)
-        if same_line is not None:
-            return same_line.end(), True
-        if _closes_outer_string(text, at, 3):
-            return None
-        match = _TRIPLE[quote].match(text, at)
-        return match.end(), match.group(1) is not None
-    match = _QUOTED_LINE[quote].match(text, at)
-    if match is not None:
-        return match.end(), True
-    if _closes_outer_string(text, at):
+    width = 3 if text.startswith(quote * 3, at) else 1
+    match = (_TRIPLE if width == 3 else _QUOTED_ANY)[quote].match(text, at)
+    closed = match.group(1) is not None
+    if (not closed or '\n' in match.group()) and _closes_outer_string(text, at, width):
         return None
-    match = _QUOTED_ANY[quote].match(text, at)
-    return match.end(), match.group(1) is not None
+    return match.end(), closed
 
 
 def _credential_values(text: str):

@@ -3420,11 +3420,24 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                 self.assertEqual(mgmt._redact_text(text), expected)
 
     def test_prose_and_code_with_a_lone_quote_stay_visible(self):
-        """An enclosing string (`input("Password: ")`, `grep "password=" f`) is not a value: it is left as written."""
-        for text in ('input("Password: ")', 'grep "password=" file.txt', 'Set the title: "Hello there',
-                     'tokens: 1200 used', 'the password of the user is fine', 'print("password=")'):
+        """An enclosing string (`input("Password: ")`, `grep "password=" f`, a markdown code span) is not a value: it is
+        left as written, and the lines after it stay visible."""
+        after = '\nnext line one\nnext line two'
+        for text in ('input("Password: ")', 'grep "password=" file.txt', 'print("password=")',
+                     'I changed the prompt to `"Password: "`.', 'searching `grep "token="` now'):
             with self.subTest(text):
-                self.assertEqual(mgmt._redact_text(text), text)
+                self.assertEqual(mgmt._redact_text(text + after), text + after)
+        # A `"` followed by punctuation (`?`, `!`, `*`, `_`, `<`, `/`, `=`, `\`) is not an enclosing closer here: the
+        # credential value is masked, and the following lines stay visible.
+        for text in ('see `"token=?"` for', 'it is `"token=!"` ok', 'set `"password=*"` here', 'a `"password=_"` b',
+                     'a `"password=<"` b', 'a `"password=/"` b', 'a `"password==" b', 'a `"password=\\" b'):
+            with self.subTest(text):
+                out = mgmt._redact_text(text + after)
+                self.assertTrue(out.endswith(after), text)
+                self.assertIn(mgmt.REDACTED, out, text)
+        self.assertEqual(mgmt._redact_text('Set the title: "Hello there'), 'Set the title: "Hello there',
+                         'an open quote with no credential key is prose')
+        self.assertEqual(mgmt._redact_text('tokens: 1200 used'), 'tokens: 1200 used')
 
     def test_a_key_inside_an_earlier_value_is_still_masked(self):
         """Review of #387: a credential key that sits inside an earlier value must not hide its own value. The overlap
@@ -3444,16 +3457,25 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertTrue(mgmt._redact_text('key: value token: "SECRET2" end').endswith(' end'))
 
     def test_a_triple_quoted_code_string_or_a_quoted_key_in_code_does_not_wipe_the_next_lines(self):
-        """Review of #387: an enclosing string (triple-quoted, or a `"` ending in `+`, `:`, `|` or `%`) is code, not a
+        """Review of #387: an enclosing string (a triple-quoted code string, or a `"` closed by `+` or `:`) is code, not a
         value, so the lines after it stay visible."""
         for text in ('x = """Enter password:"""\nmore code\nlast',
                      'url = "token="+tok\nnext line',
                      'if "password=": pass\nnext'):
             with self.subTest(text):
                 self.assertEqual(mgmt._redact_text(text), text)
-        # A quote followed by `%` is not an enclosing-string closer: the value is masked, the next line stays.
+        # The `"password=%s"` value closes on its line and is masked; the `% pw` after it and the next line stay.
         self.assertEqual(mgmt._redact_text('msg = "password=%s" % pw\nnext line'),
                          'msg = "password=' + mgmt.REDACTED + '" % pw\nnext line')
+
+    def test_a_markdown_code_span_with_a_quote_keeps_the_lines_after_it_in_a_log_and_a_session(self):
+        raw = b'ok line\nI changed the prompt to `"Password: "`.\nsearching `grep "token="` now\nlast line\n'
+        out = mgmt._redacted_tail(raw, False, ()).decode('utf-8')
+        self.assertEqual(out, raw.decode('utf-8'))
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1, 'completed': 2}, 'content': [
+            {'type': 'text', 'text': 'I changed the prompt to `"Password: "`.\nsearching `grep "token="` now\nlast line'}]})
+        self.assertEqual(doc['content'][0]['text'],
+                         'I changed the prompt to `"Password: "`.\nsearching `grep "token="` now\nlast line')
 
     def test_a_multi_line_quoted_value_is_masked_in_a_log_window(self):
         raw = b'ok line\npassword="abc\ndef"\nlast line\n'
