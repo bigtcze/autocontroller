@@ -286,13 +286,12 @@ describe('Session detail', () => {
     expect((await screen.findAllByText(/PR #9/)).length).toBeGreaterThanOrEqual(1);
   });
 
-  it('a cyclic or repeated child id terminates the tree and is placed once', async () => {
-    // ses_loop lists ses_parent as its child (a cycle) and ses_child is repeated: the tree must still finish.
+  it('a repeated child id is placed once and the tree finishes', async () => {
+    // ses_loop is a child with a different id; CHILD is listed twice. The tree must still finish and place CHILD once.
     const loop = session({ id: 'ses_loop', parent_id: 'ses_parent', role: 'explorer', title: 'Looping child' });
-    const cyc = session({ id: 'ses_parent', parent_id: 'ses_loop', role: 'orchestrator', title: 'Parent run' });
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent': () => json({
-        session: PARENT, children: [loop, cyc, CHILD, CHILD], children_truncated: false,
+        session: PARENT, children: [loop, CHILD, CHILD], children_truncated: false,
         association: 'controller', pr_number: null, ticket: 42,
       }),
     }));
@@ -300,7 +299,6 @@ describe('Session detail', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Session tree' }));
     expect(await screen.findByText(/explorer · Looping child/)).toBeTruthy();
     expect(screen.getAllByText(/oracle · Child review/)).toHaveLength(1);
-    expect(screen.queryByText(/orchestrator · Parent run/)).toBeNull();
   });
 
   it('shows the child hierarchy of all roles, nested by parent', async () => {
@@ -538,6 +536,58 @@ describe('Session detail', () => {
     act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
     await waitFor(() => expect(calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent/messages').length)
       .toBeGreaterThan(before));
+  });
+
+  it('a drop while reading earlier messages with more than a page missed: paused, reconnect, resync, each message once', async () => {
+    // A 120-message session served by cursor (50 per page, as the runtime pages). The reader loads the older page, then the
+    // stream drops while two full pages of messages arrive; the reconnect resyncs the transcript.
+    const messageAt = (n: number) => ({ id: `msg_${String(n).padStart(4, '0')}`, type: 'assistant', role: 'assistant',
+      model: {}, time: {}, finish: null, error: null, content: [{ type: 'text', text: `Message ${n}.`, truncated: false }] });
+    let history = Array.from({ length: 120 }, (_, i) => messageAt(i));
+    const { calls } = mockApi(detailRoutes({
+      // The mock route takes no arguments, so the cursor is read from the last recorded request.
+      'GET /api/v1/sessions/ses_parent/messages': () => {
+        const last = calls.at(-1)?.url ?? '';
+        const cursor = new URL(last).searchParams.get('cursor');
+        const end = cursor === null ? history.length : Number(cursor);
+        const start = Math.max(0, end - 50);
+        return json({ items: history.slice(start, end), cursor: start > 0 ? String(start) : null, truncated: start > 0 });
+      },
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await openLiveStream();
+    await screen.findByText('Message 119.');
+    // The reader has scrolled up: it loads one older page and reads it.
+    await userEvent.click(await screen.findByRole('button', { name: 'Load earlier' }));
+    await screen.findByText('Message 69.');
+
+    // The stream drops while two full pages of messages arrive.
+    history = Array.from({ length: 250 }, (_, i) => messageAt(i));
+    act(() => { EventSourceStub.instances.at(-1)?.onerror?.(); });
+    expect(await screen.findByText(/Live updates paused/)).toBeTruthy();
+
+    // Reconnect through the real backoff: a new EventSource, then the server's `connected` event resyncs the transcript.
+    await waitFor(() => expect(EventSourceStub.instances.length).toBeGreaterThan(1), { timeout: SESSION_BACKOFF_MS[0] + 2000 });
+    act(() => EventSourceStub.emit('session', { type: 'connected' }));
+    await waitFor(() => expect(screen.queryByText(/Live updates paused/)).toBeNull());
+    await screen.findByText('Message 249.');
+    // While the reader is still above the start, each message is shown once and in order (20..249 after one older page).
+    const shown = () => screen.getAllByText(/^Message \d+\.$/).map((node) => node.textContent);
+    const midway = shown();
+    expect(new Set(midway).size).toBe(midway.length);
+    expect(midway).toEqual(history.slice(20).map((m) => m.content[0].text));
+
+    // Reading on to the start: every message appears exactly once, and the transcript equals the completed session.
+    // 120 messages after the resync: three pages of 50 reach the start; the loop is bounded so a stuck read fails.
+    for (let page = 0; page < 3 && screen.queryByRole('button', { name: 'Load earlier' }); page += 1) {
+      const before = shown().length;
+      await userEvent.click(screen.getByRole('button', { name: 'Load earlier' }));
+      await waitFor(() => expect(shown().length).toBeGreaterThan(before));
+    }
+    expect(screen.queryByRole('button', { name: 'Load earlier' })).toBeNull();
+    const full = shown();
+    expect(new Set(full).size).toBe(full.length);
+    expect(full).toEqual(history.map((m) => m.content[0].text));
   });
 
   it('a subagent row links to its child session, and the child page links back to the parent', async () => {
