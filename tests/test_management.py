@@ -3506,6 +3506,8 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                          'password=' + mgmt.REDACTED + ' after')
         # Without a closer the value runs to the end of the text (fail closed), and the cap path masks it too.
         self.assertEqual(mgmt._redact_text('password=' + B + '"abc def'), 'password=' + mgmt.REDACTED)
+        # A key inside an unquoted value that opens an escaped quote is evaluated: `abc def` is masked.
+        self.assertNotIn('abc def', mgmt._redact_text('password: foo token: ' + B + '"abc def' + B + '"'))
         # An escaped quote that closes an enclosing serialized string is code, not a value: the text stays unchanged.
         enclosing = ('{"c": "x = input(' + B + '"Password: ' + B + '")\nprint(1)", "k": 2}',
                      '{"cmd": "grep ' + B + '"token=' + B + '" f", "k": 2}')
@@ -3535,6 +3537,9 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertEqual(mgmt._redact_text('secret: |\r\n  abc\r\nafter'), 'secret: ' + mgmt.REDACTED + '\r\nafter')
         self.assertEqual(mgmt._redact_text('secret: !!str |\n  abc\nafter'), 'secret: ' + mgmt.REDACTED + '\nafter')
         self.assertNotIn('HIDDEN', mgmt._redact_text('secret: |\n  password=HIDDEN\nafter'))
+        # A block that opens inside an unquoted value is evaluated too (its key is not that value's content).
+        self.assertEqual(mgmt._redact_text('password: foo secret: |\n  abc\nafter'),
+                         'password: ' + mgmt.REDACTED + '\nafter')
         # A list item: the `- ` marker counts toward the key's column, so the sibling item key stays visible.
         self.assertEqual(mgmt._redact_text('- secret: |\n    abc\n  - sibling\n'), '- secret: ' + mgmt.REDACTED + '\n  - sibling\n')
         # A `|` not followed by the end of the line is an ordinary unquoted value, and the next line stays.
@@ -3548,9 +3553,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
     def test_a_delimiter_right_after_the_separator_starts_the_value_unless_another_pair_follows(self):
         """Issue #390 form 4: `password=,x` masks the delimiters and the words after them. A following `name=value` pair,
         a delimiter followed by whitespace, a quote or the end of the line keep their text."""
-        for text in ('password=,x', 'password=;x', 'password=&x', 'password=}x', 'password=;QUJD=='):
+        for text in ('password=,x', 'password=;x', 'password=&x', 'password=}x'):
             with self.subTest(text):
-                self.assertNotIn('x', mgmt._redact_text(text).replace(mgmt.REDACTED, ''))
+                self.assertEqual(mgmt._redact_text(text), 'password=' + mgmt.REDACTED)
+        self.assertEqual(mgmt._redact_text('password=;QUJD=='), 'password=' + mgmt.REDACTED)
         self.assertEqual(mgmt._redact_text('password=&user=alice'), 'password=&user=alice')
         self.assertEqual(mgmt._redact_text('password=;Server=db'), 'password=;Server=db')
         # Only `name=` with a value character after it is a following pair: a colon is not, nor `=` alone at a line end.
@@ -3591,7 +3597,12 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'many block headers on many lines': 'secret: |\n' * 40000,
                        'nested credential block headers': ''.join(' ' * i + 'secret: |\n' for i in range(1500)),
                        'long delimiter run after a separator': 'password=' + ',;&}' * 50000 + 'x',
-                       'long tag run before a block': 'secret: ' + '!a &b ' * 20000 + '|'}
+                       'long tag run before a block': 'secret: ' + '!a &b ' * 20000 + '|',
+                       'unquoted value starting with a backslash': 'password: ' + '\\a ' * 30000,
+                       'unquoted server path with backslashes': 'password: \\\\srv\\x ' * 20000,
+                       'unquoted token with a backslash': 'token:\\d ' * 30000,
+                       'key in an unquoted value opening an escaped quote': 'password: a token: \\"x ' * 30000,
+                       'key in an unquoted value opening a block': 'password: a secret: |' * 20000}
         for label, value in adversarial.items():
             started = time.monotonic()
             mgmt._redact_text(value)

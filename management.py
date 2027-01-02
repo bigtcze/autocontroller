@@ -4205,12 +4205,10 @@ def _closes_escaped_string(text: str, at: int, level: int, quote: str) -> bool:
     return before.count(escaped) % 2 == 1
 
 
-def _escaped_value_span(text: str, at: int):
-    """(end, closed) of a value that opens with an escaped quote (`\\"abc def\\"`), or None when `at` is not one. Without a
-    closer it runs to the end of the text (fail closed). Each backslash run is scanned once, so the cost is linear."""
-    opener = _ESCAPED_OPEN.match(text, at)
-    if opener is None:
-        return None
+def _escaped_value_span(text: str, at: int, opener):
+    """(end, closed) of a value that opens with the escaped quote `opener` (`\\"abc def\\"`), or None when it encloses a
+    serialized string. Without a closer it runs to the end of the text (fail closed). Each backslash run is scanned
+    once, so the cost is linear."""
     level = len(opener.group(1))
     modulus = 2 * level + 2
     quote = opener.group(2)
@@ -4255,9 +4253,10 @@ def _block_span(text: str, at: int, key_start: int):
 def _value_span(text: str, at: int, key_start: int):
     """(end, closed) of the credential value that starts at `at`, or None when it is not a value. An unclosed value runs
     to the end of the text (fail closed): `closed` is False. Each search is possessive, so the cost is linear."""
-    if _ESCAPED_OPEN.match(text, at) is not None:
+    opener = _ESCAPED_OPEN.match(text, at)
+    if opener is not None:
         # An escaped opener is never an unquoted value: an enclosing serialized string is not a value at all (None).
-        return _escaped_value_span(text, at)
+        return _escaped_value_span(text, at, opener)
     quote = text[at:at + 1]
     if quote not in ('"', "'"):
         block = _block_span(text, at, key_start)
@@ -4294,11 +4293,15 @@ def _credential_values(text: str):
     unquoted_end = block_end = 0
     for match in _ASSIGN_KEY.finditer(text):
         at = match.end()
-        if at < unquoted_end:
+        escaped = _ESCAPED_OPEN.match(text, at)
+        block = _BLOCK_HEADER.match(text, at)
+        # A key inside an unquoted value is that value's content, unless it opens an escaped quote or a block (those are
+        # evaluated even there: `password: foo token: \"abc\"`, `password: foo secret: |`).
+        if at < unquoted_end and escaped is None and block is None:
             continue
         if not _is_credential_key(match.group('key')):
             continue
-        if at < block_end and _BLOCK_HEADER.match(text, at) is not None:
+        if at < block_end and block is not None:
             # A header inside an earlier block's content is deeper than that block's key, so its own content ends no later
             # than the block does: its span is already masked, and it is not scanned again (keeps the scan linear).
             yield match, block_end, True
@@ -4307,10 +4310,9 @@ def _credential_values(text: str):
         if span is None:
             continue
         end, closed = span
-        if _BLOCK_HEADER.match(text, at) is not None:
+        if block is not None:
             block_end = end
-        # Quoted, escaped-quoted and block values are not unquoted: a key inside them is still evaluated.
-        elif text[at:at + 1] not in ('"', "'", '\\'):
+        elif escaped is None and text[at:at + 1] not in ('"', "'"):
             unquoted_end = end
         yield match, end, closed
 
