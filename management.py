@@ -4134,6 +4134,7 @@ _QUOTED_ANY = {'"': re.compile(r'"(?:[^"\\]|\\.?)*+(")?', re.S),
                "'": re.compile(r"'(?:[^'\\]|\\.?|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*+(')?", re.S)}
 _TRIPLE = {'"': re.compile(r'"""(?:[^"\\]|\\.?|"(?!""))*+(""")?', re.S),
            "'": re.compile(r"'''(?:[^'\\]|\\.?|'(?!''))*+(''')?", re.S)}
+_SAME_LINE_QUOTED = {'"': re.compile(r'"[^"\n]*"'), "'": re.compile(r"'[^'\n]*'")}
 _APOSTROPHE_OUTSIDE_WORD = re.compile(r"(?<![A-Za-z0-9])'|'(?![A-Za-z0-9])")
 # A PEM block runs from BEGIN to its END; a BEGIN without an END masks to the end of the input (fail closed). Each search
 # resumes where the last one ended, so the total work is linear however many BEGIN lines there are.
@@ -4189,7 +4190,12 @@ def _value_span(text: str, at: int):
     match = (_TRIPLE if width == 3 else _QUOTED_ANY)[quote].match(text, at)
     closed = match.group(1) is not None
     if (not closed or '\n' in match.group()) and _closes_outer_string(text, at, width):
-        return None
+        # A quoted run that the enclosing-string check would hide is still a value when it closes on its own line, as on
+        # main (`password='!S3CRET'x`, `"password="!S3CRET\"`). Width 1 only: a triple's `""` would match there.
+        same_line = width == 1 and _SAME_LINE_QUOTED[quote].match(text, at)
+        if not same_line:
+            return None
+        return same_line.end(), True
     return match.end(), closed
 
 

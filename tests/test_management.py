@@ -3395,6 +3395,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertEqual(mgmt._redact_text(r'password="a\"b" after'), 'password=' + mgmt.REDACTED + ' after')
         self.assertEqual(mgmt._redact_text("password='it's' after"), 'password=' + mgmt.REDACTED + ' after')
         self.assertEqual(mgmt._redact_text("password=it's fine, next"), 'password=' + mgmt.REDACTED + ', next')
+        # Regression against main: a single-quoted value that closes on its line is masked even when an enclosing-string
+        # check sees an odd quote before it (`users'` is prose; `"password="` closes on the line).
+        self.assertNotIn('S3CRET', mgmt._redact_text("the users' password='!S3CRET'x"))
+        self.assertNotIn('S3CRET', mgmt._redact_text('say "password="!S3CRET\\"'))
 
     def test_an_unclosed_quoted_value_is_masked_to_the_end_of_the_text(self):
         """Issue #387 form 2: a quoted value with no closing quote masks to the end (fail closed), as an open PEM block."""
@@ -3469,7 +3473,7 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                      'if "password=": pass\nnext'):
             with self.subTest(text):
                 self.assertEqual(mgmt._redact_text(text), text)
-        # The `"password=%s"` value closes on its line and is masked; the `% pw` after it and the next line stay.
+        # `%s` is unquoted value text: it ends at the closing quote, so the `% pw` after it and the next line stay.
         self.assertEqual(mgmt._redact_text('msg = "password=%s" % pw\nnext line'),
                          'msg = "password=' + mgmt.REDACTED + '" % pw\nnext line')
 
