@@ -357,7 +357,7 @@ A tool call is one row (for example "Shell" with its command, or "Edit" with its
 runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default. A shell
 row opens to the full command (multi-line, wrapped, copyable, with its shortened marker when the runtime cut it) and then its
 output; a shell command with no output is still openable for its command.
-A subagent's tool row links to its child session ("Open subagent session"). A background result (a runtime message that
+A subagent's tool row is titled with the agent's name and links to its child session ("Open subagent session"). A background result (a runtime message that
 returns a subagent's output to the parent) is one labelled row, "Background result", whose body opens only when pressed.
 Long blocks show their first 24 lines and a **Show all** control; a diff shows its first 48 lines before **Show all**.
 A fenced code block in prose is shown in full. Text is shown as Markdown (headings,

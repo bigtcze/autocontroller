@@ -38,7 +38,8 @@ export function toolSummary(part: Dict): ToolSummary {
     }
   }
   // A subagent row is titled with the agent's own name (its `agent` input), when the input gives one.
-  const agent = labelKey === 'toolSubagent' ? text(input.agent)?.trim() || null : null;
+  const agentName = labelKey === 'toolSubagent' ? text(input.agent)?.trim() : undefined;
+  const agent = agentName ? agentName.charAt(0).toUpperCase() + agentName.slice(1) : null;
   return { labelKey, preview: value, pathPreview: key !== null && PATH_KEYS.has(key), agent };
 }
 

@@ -1128,7 +1128,7 @@ describe('Session detail', () => {
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
     // The agent name is the row title; the description stays as the preview. Its child link is unchanged.
-    expect(await screen.findByText('explorer')).toBeTruthy();
+    expect(await screen.findByText('Explorer')).toBeTruthy();
     expect(screen.getByText('sweep')).toBeTruthy();
     expect(screen.getAllByText('Subagent').length).toBe(2);
     expect(screen.getAllByRole('link', { name: 'Open subagent session' }).length).toBe(3);

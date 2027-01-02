@@ -69,6 +69,8 @@
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
+  /* With the turn's 10px gap: 24px between the prompt and the reply, as the reference has. */
+  margin-bottom: 14px;
 }
 
 .attachments {
@@ -151,6 +153,10 @@
   padding-inline-start: 24px;
 }
 
+.list > li + li {
+  margin-top: 8px;
+}
+
 .quote {
   margin: 0;
   padding-inline-start: 12px;
@@ -167,7 +173,8 @@
 .inlineCode {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 13px;
-  font-weight: 530;
+  /* Only 400 and 600 are bundled: anything above 500 renders bold, which the reference's inline code is not. */
+  font-weight: 400;
   padding: 0 4px;
   border-radius: 4px;
   background: var(--conv-chip);
