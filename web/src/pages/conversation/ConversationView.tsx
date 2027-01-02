@@ -1,13 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { ActionIcon, Button, Group, Text } from '@mantine/core';
 import { ArrowDown, ChevronDown } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { Notice } from '../../components/Notice';
 import { Markdown } from '../../components/markdown';
-import type { Dict } from '../../api/readers';
+import { asDict, type Dict } from '../../api/readers';
 import type { TranscriptSnapshot } from '../../api/transcript';
 import { partsOf, turnsOf, type Turn } from './turns';
-import { ToolRow, ReasoningRow } from './rows';
+import { ToolRow, ReasoningRow, ShellRow, CompactionRow, ErrorLine } from './rows';
+import { ConversationContext, useOpen } from './context';
 import classes from '../../theme/conversation.module.css';
 
 /** Pixels from the bottom that still count as "at the bottom" (the view follows the latest activity there). */
@@ -17,9 +18,16 @@ export function atBottom(el: { scrollHeight: number; clientHeight: number; scrol
   return el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_PX;
 }
 
+/** True when the reader asks for less motion: scrolling then jumps instead of animating. */
+function reducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
+}
+
 type Props = {
   snapshot: TranscriptSnapshot;
   onLoadEarlier: () => void;
+  /** The session directory, so file paths inside it are shown relative to it. */
+  directory: string | null;
   t: TFunction;
 };
 
@@ -28,12 +36,23 @@ type Props = {
  * prompt and the assistant's steps in order. The view opens at the latest activity and follows it while the reader is
  * at the bottom; when the reader scrolls up, the position is kept and a "Jump to latest" control appears.
  */
-export function ConversationView({ snapshot, onLoadEarlier, t }: Props) {
+export function ConversationView({ snapshot, onLoadEarlier, directory, t }: Props) {
   const items = snapshot.items as Dict[];
   const turns = turnsOf(items);
   const scrollRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [behind, setBehind] = useState(false);
+  const [openRows, setOpenRows] = useState<ReadonlySet<string>>(() => new Set());
+  const toggle = (key: string) => setOpenRows((current) => {
+    const next = new Set(current);
+    if (next.has(key)) {
+      next.delete(key);
+    } else {
+      next.add(key);
+    }
+    return next;
+  });
+  const context = { open: openRows, toggle, directory };
 
   // Keep the bottom in view on new content while following; a reader who scrolled up keeps their place.
   useLayoutEffect(() => {
@@ -58,20 +77,21 @@ export function ConversationView({ snapshot, onLoadEarlier, t }: Props) {
     if (el) {
       following.current = true;
       setBehind(false);
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      el.scrollTo({ top: el.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
     }
   };
 
-  // Load earlier keeps the reader's place: the height added above is the scroll shift.
+  // Load earlier keeps the reader's place: the height added above is the scroll shift. The shift is applied in a layout
+  // effect, before paint, so the reader never sees the older messages pushed in above them.
+  const pendingAnchor = useRef<{ el: HTMLDivElement | null; before: number } | null>(null);
   const loadEarlier = () => {
     const el = scrollRef.current;
     const before = el ? el.scrollHeight : 0;
     following.current = false;
-    onLoadEarlier();
     pendingAnchor.current = { el, before };
+    onLoadEarlier();
   };
-  const pendingAnchor = useRef<{ el: HTMLDivElement | null; before: number } | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const anchor = pendingAnchor.current;
     if (anchor?.el && !snapshot.loadingOlder) {
       anchor.el.scrollTop += anchor.el.scrollHeight - anchor.before;
@@ -81,6 +101,7 @@ export function ConversationView({ snapshot, onLoadEarlier, t }: Props) {
 
   return (
     <div className={classes.root} style={{ position: 'relative', flex: 1, minHeight: 0 }}>
+      <ConversationContext.Provider value={context}>
       <div ref={scrollRef} onScroll={onScroll} role="log" aria-live="polite" aria-relevant="additions"
         style={{ height: '100%', overflowY: 'auto', padding: '16px 0' }}>
         <div className={classes.column}>
@@ -95,6 +116,7 @@ export function ConversationView({ snapshot, onLoadEarlier, t }: Props) {
           {turns.map((turn) => <TurnView key={turn.key} turn={turn} t={t} />)}
         </div>
       </div>
+      </ConversationContext.Provider>
       {behind ? (
         <ActionIcon radius="xl" variant="default" size="lg" className={classes.jump} aria-label={t('sessions.jumpToLatest')}
           onClick={jump} style={{ position: 'absolute', left: '50%', bottom: 12, transform: 'translateX(-50%)' }}>
@@ -113,27 +135,56 @@ function TurnView({ turn, t }: { turn: Turn; t: TFunction }) {
           <div className={classes.prompt}>{partsOf(turn.user).map((part, index) => (
             <span key={index}>{String(part.text ?? '')}</span>
           ))}</div>
+          {partsOf(turn.user).some((part) => part.truncated === true) ? (
+            <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text>
+          ) : null}
         </div>
       ) : null}
       <div className={classes.assistant}>
         {turn.steps.map((step, index) => <StepView key={String(step.id ?? index)} step={step} t={t} />)}
       </div>
+      <TurnDetails steps={turn.steps} t={t} />
     </section>
+  );
+}
+
+/** The finish codes of a turn's assistant messages, in a disclosure (not on the first screen). Absent when none reported. */
+function TurnDetails({ steps, t }: { steps: Dict[]; t: TFunction }) {
+  const finishes = steps.filter((step) => step.type === 'assistant' && typeof step.finish === 'string' && step.finish !== '');
+  if (finishes.length === 0) {
+    return null;
+  }
+  return (
+    <details>
+      <summary><Text component="span" size="xs" c="dimmed">{t('sessions.details')}</Text></summary>
+      <Text size="xs" c="dimmed">
+        {finishes.map((step) => t('sessions.finish', { value: String(step.finish) })).join(' · ')}
+      </Text>
+    </details>
   );
 }
 
 function StepView({ step, t }: { step: Dict; t: TFunction }) {
   const kind = typeof step.type === 'string' ? step.type : null;
+  const id = String(step.id ?? '');
   if (kind === 'assistant') {
-    return <>{partsOf(step).map((part, index) => <PartView key={`${String(step.id)}-${index}`} part={part} t={t} />)}</>;
+    return (
+      <>
+        {partsOf(step).map((part, index) => <PartView key={`${id}-${index}`} part={part}
+          stateKey={`${id}#${index}`} t={t} />)}
+        <ErrorLine error={step.error} t={t} />
+        {asDict(step.retry) !== null ? <ErrorLine error={asDict(step.retry)?.error} t={t} /> : null}
+      </>
+    );
   }
   if (kind === 'user') {
     return null;
   }
-  return <OtherMessage step={step} t={t} />;
+  return <OtherMessage step={step} stateKey={`${id}#0`} t={t} />;
 }
 
-function PartView({ part, t }: { part: Dict; t: TFunction }) {
+/** One part. A tool row keys on its call id (stable across pages); text, reasoning and others key on message and index. */
+function PartView({ part, stateKey, t }: { part: Dict; stateKey: string; t: TFunction }) {
   if (part.type === 'text') {
     return (
       <div>
@@ -143,50 +194,65 @@ function PartView({ part, t }: { part: Dict; t: TFunction }) {
     );
   }
   if (part.type === 'reasoning') {
-    return <ReasoningRow part={part} t={t} />;
+    return <ReasoningRow part={part} stateKey={stateKey} t={t} />;
   }
   if (part.type === 'tool') {
-    return <ToolRow part={part} t={t} />;
+    const callId = typeof part.id === 'string' && part.id !== '' ? part.id : stateKey;
+    return <ToolRow part={part} stateKey={`tool:${callId}`} t={t} />;
   }
   return null;
 }
 
 /** A labelled row that hides its body until pressed: background results and system notes are collapsed by default. */
-function CollapsedNote({ label, body }: { label: string; body: string }) {
-  const [open, setOpen] = useState(false);
+function CollapsedNote({ label, body, stateKey }: { label: string; body: string; stateKey: string }) {
+  const [open, toggle] = useOpen(stateKey);
   if (body === '') {
     return <Text size="xs" c="dimmed">{label}</Text>;
   }
   return (
     <div>
-      <Button variant="subtle" color="gray" size="compact-sm" justify="flex-start" aria-expanded={open}
-        onClick={() => setOpen((value) => !value)} fullWidth={false}>
-        <Text component="span" size="xs" c="dimmed">{label}</Text>
-        <ChevronDown size={14} aria-hidden="true" style={{ transform: open ? 'rotate(180deg)' : undefined }} />
+      <Button variant="subtle" color="gray" size="compact-sm" className={classes.row} justify="flex-start"
+        aria-expanded={open} onClick={toggle} fullWidth={false}>
+        <span className={classes.content}>
+          <Text component="span" size="xs" c="dimmed">{label}</Text>
+          <ChevronDown size={14} aria-hidden="true" style={{ transform: open ? 'rotate(180deg)' : undefined }} />
+        </span>
       </Button>
       {open ? <Markdown source={body} /> : null}
     </div>
   );
 }
 
-/** A compact row for a non-conversation message: shell, compaction, idle outcome and unknown types. */
-function OtherMessage({ step, t }: { step: Dict; t: TFunction }) {
+/** A compact row for a non-conversation message: shell, compaction, idle outcome, notes and unknown types. */
+function OtherMessage({ step, stateKey, t }: { step: Dict; stateKey: string; t: TFunction }) {
   const kind = step.type;
   if (kind === 'idle') {
-    const outcome = typeof step.outcome === 'string' ? step.outcome : '';
-    const failed = outcome === 'failed' || outcome === 'interrupted' || (step.error !== null && step.error !== undefined);
-    const label = outcome === 'failed' ? t('sessions.outcomeFailed')
-      : outcome === 'interrupted' ? t('sessions.outcomeInterrupted') : t('sessions.outcomeCompleted');
-    return (
-      <Text size="sm" c={failed ? 'red' : 'dimmed'} fw={failed ? 600 : 400}>
-        {label}
-      </Text>
-    );
+    return <IdleLine step={step} t={t} />;
   }
   if (kind === 'synthetic' || kind === 'system' || kind === 'skill') {
     const body = partsOf(step).map((part) => String(part.text ?? '')).join('\n').trim();
     const label = kind === 'synthetic' ? t('sessions.kindSynthetic') : kind === 'system' ? t('sessions.kindSystem') : t('sessions.kindSkill');
-    return <CollapsedNote label={label} body={body} />;
+    return <CollapsedNote label={label} body={body} stateKey={stateKey} />;
+  }
+  if (kind === 'shell') {
+    return <ShellRow step={step} stateKey={stateKey} t={t} />;
+  }
+  if (kind === 'compaction') {
+    return <CompactionRow step={step} stateKey={stateKey} t={t} />;
   }
   return <Text size="xs" c="dimmed">{t('sessions.messageUnknown')}</Text>;
+}
+
+/** The outcome of a finished turn. A failure or interruption is prominent; a runtime error message is shown under it. */
+function IdleLine({ step, t }: { step: Dict; t: TFunction }) {
+  const outcome = typeof step.outcome === 'string' ? step.outcome : '';
+  const failed = outcome === 'failed' || outcome === 'interrupted' || asDict(step.error) !== null;
+  const label = outcome === 'failed' ? t('sessions.outcomeFailed')
+    : outcome === 'interrupted' ? t('sessions.outcomeInterrupted') : t('sessions.outcomeCompleted');
+  return (
+    <div>
+      <Text size="sm" c={failed ? 'red' : 'dimmed'} fw={failed ? 600 : 400}>{label}</Text>
+      <ErrorLine error={step.error} t={t} />
+    </div>
+  );
 }

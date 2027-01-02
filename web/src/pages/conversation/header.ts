@@ -19,8 +19,3 @@ export function headerTitle(session: SessionView, t: TFunction): string {
   return session.title ?? session.id ?? t('sessions.detailTitle');
 }
 
-/** The Issue number a header links to (issue activity only). Selection #0 and renovate are never links. */
-export function activityIssue(session: SessionView): number | null {
-  const activity = session.activity as { kind?: unknown; number?: unknown } | null | undefined;
-  return activity && activity.kind === 'issue' && typeof activity.number === 'number' ? activity.number : null;
-}

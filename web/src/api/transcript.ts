@@ -56,6 +56,8 @@ export class TranscriptStore {
   private readonly listeners = new Set<() => void>();
   private lane: Coalesced | null = null;
   private generation = 0;
+  /** Bumped whenever the window is replaced by a refresh (a reset or a catch-up), so older reads in flight go stale. */
+  private windowEpoch = 0;
 
   constructor(readonly sessionId: string) {}
 
@@ -93,17 +95,23 @@ export class TranscriptStore {
       return;
     }
     const generation = this.generation;
+    const epoch = this.windowEpoch;
     this.set({ loadingOlder: true });
     try {
       const page = await fetchPage(this.sessionId, olderCursor);
-      if (generation !== this.generation) {
+      // A page from before a reset or a catch-up replaced the window is stale: it is discarded, with its cursor, so the
+      // window and its cursor stay consistent (no gap, no duplicate).
+      if (generation !== this.generation || this.windowEpoch !== epoch) {
+        this.set({ loadingOlder: false });
         return;
       }
       this.set({ items: dedupe([...page.items, ...this.snapshot.items]), olderCursor: page.cursor ?? null,
         loadingOlder: false, error: null });
     } catch (error) {
-      if (generation === this.generation) {
+      if (generation === this.generation && this.windowEpoch === epoch) {
         this.set({ loadingOlder: false, error });
+      } else {
+        this.set({ loadingOlder: false });
       }
     }
   }
@@ -129,6 +137,8 @@ export class TranscriptStore {
       if (generation !== this.generation) {
         return;
       }
+      // The refresh replaces the window (or a part of it): an older read that started before this is now stale.
+      this.windowEpoch += 1;
       const fetched = pages.flat();
       if (overlap) {
         // The held messages older than the fetched window stay in front; the window replaces their copies in place.

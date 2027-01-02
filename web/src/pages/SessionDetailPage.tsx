@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Anchor, Button, Drawer, Group, Stack, Text } from '@mantine/core';
 import type { Dict } from '../api/readers';
 import { useTranslation } from 'react-i18next';
@@ -10,7 +10,7 @@ import { Notice } from '../components/Notice';
 import { useSessionLive, type LiveState } from '../api/sessionLive';
 import { useTranscript, useTranscriptStore } from '../api/transcript';
 import type { TFunction } from 'i18next';
-import { sessionFacts } from '../api/sessionView';
+import { sessionFacts, sessionTokens } from '../api/sessionView';
 import { sessionStatus } from './sessionFormat';
 import { Fact, Facts, LongValue, Section } from '../components/PageLayout';
 import { StatusBadge } from '../components/StatusBadge';
@@ -25,9 +25,16 @@ import classes from '../theme/conversation.module.css';
  * the changes and the child tree opened from the header. The detail and the transcript refresh on the session's live
  * notices; the transcript store holds the messages and reads older pages on demand.
  */
+/** One session page. Keyed by the session id, so a child session opens fresh (no open drawer, no stale state). */
 export function SessionDetailPage() {
+  const { id = '' } = useParams();
+  return <SessionPage key={id} />;
+}
+
+function SessionPage() {
   const { t } = useTranslation();
   const { id = '' } = useParams();
+  const [drawer, setDrawer] = useState<'changes' | 'tree' | null>(null);
   const store = useTranscriptStore(id);
   const transcript = useTranscript(store);
   const live = useSessionLive({
@@ -57,25 +64,40 @@ export function SessionDetailPage() {
   return (
     <Stack gap="sm" className={classes.root} style={{ height: 'calc(100dvh - 84px - 32px)', minHeight: 420 }}>
       <Header session={session} t={t} live={live} association={data.association} ticket={data.ticket}
-        prNumber={data.pr_number} repo={repo} />
+        prNumber={data.pr_number} repo={repo} drawers={<DrawerButtons id={id} children={roots} setOpen={setDrawer} t={t} />} />
       {live === 'paused' ? <Notice tone="warn">{t('sessions.pausedDetail')}</Notice> : null}
       {session.title_truncated ? <Notice tone="warn">{t('sessions.titleTruncated')}</Notice> : null}
-      <ChangesAndTree id={id} session={session} children={roots} childrenTruncated={data.children_truncated} t={t} />
+      <ChangesAndTree key={id} id={id} session={session} children={roots} childrenTruncated={data.children_truncated}
+        open={drawer} setOpen={setDrawer} t={t} />
       {transcript.loading && transcript.items.length === 0 ? <LoadingState /> : null}
       {transcript.error && transcript.items.length === 0 ? <ErrorState error={transcript.error} onRetry={() => store.refresh()} /> : null}
       {transcript.items.length === 0 && !transcript.loading && !transcript.error ? (
         <EmptyState message={t('sessions.noMessages')} />
       ) : null}
       {transcript.items.length > 0 || transcript.loading ? (
-        <ConversationView snapshot={transcript} onLoadEarlier={() => void store.loadOlder()} t={t} />
+        <ConversationView key={id} snapshot={transcript} onLoadEarlier={() => void store.loadOlder()}
+          directory={session.directory ?? null} t={t} />
       ) : null}
     </Stack>
   );
 }
 
-function Header({ session, t, live, association, ticket, prNumber, repo }: {
+/** The header's Changes and Session tree controls: shown only when there is something to open. */
+function DrawerButtons({ id, children, setOpen, t }: {
+  id: string; children: SessionView[]; setOpen: (value: 'changes' | 'tree' | null) => void; t: TFunction;
+}) {
+  const files = useSessionDiff(id).data?.files ?? [];
+  return (
+    <Group gap="xs">
+      {files.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('changes')}>{t('sessions.changes', { count: files.length })}</Button> : null}
+      {children.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('tree')}>{t('sessions.hierarchy')}</Button> : null}
+    </Group>
+  );
+}
+
+function Header({ session, t, live, association, ticket, prNumber, repo, drawers }: {
   session: SessionView; t: TFunction; live: LiveState; association: string; ticket: number | null | undefined;
-  prNumber: number | null | undefined; repo: string | null;
+  prNumber: number | null | undefined; repo: string | null; drawers: ReactNode;
 }) {
   const facts = sessionFacts(session);
   const finished = sessionStatus(session) !== 'active';
@@ -91,6 +113,15 @@ function Header({ session, t, live, association, ticket, prNumber, repo }: {
           <StatusBadge kind="session" value={sessionStatus(session)} />
           <LiveBadge live={live} finished={finished} t={t} />
         </Group>
+      </Group>
+      <Group gap="xs" wrap="wrap">
+        {ticket !== null && ticket !== undefined ? (
+          repo ? <Anchor href={githubUrl(`https://github.com/${repo}/issues/${ticket}`)} target="_blank" rel="noopener noreferrer" size="sm">{t('sessions.ticket', { number: ticket })}</Anchor>
+            : <Text size="sm">{t('sessions.ticket', { number: ticket })}</Text>
+        ) : null}
+        {prNumber !== null && prNumber !== undefined ? <Text size="sm">{t('sessions.pr', { number: prNumber })}</Text> : null}
+        {ticket === null || ticket === undefined ? <Text size="sm" c="dimmed">{association}</Text> : null}
+        {drawers}
       </Group>
       {session.role || facts.modelId ? (
         <Group gap="xs" wrap="wrap">
@@ -117,6 +148,19 @@ function LiveBadge({ live, finished, t }: { live: LiveState; finished: boolean; 
     return <Text size="xs" c="dimmed">{t('sessions.streamFinished')}</Text>;
   }
   return <Text size="xs" c={live === 'live' ? 'green' : 'dimmed'}>{live === 'live' ? t('sessions.streamLive') : t('status.loading')}</Text>;
+}
+
+/** The reported token counts of a session, or "not reported" (the same wording as the list). */
+function usage(session: SessionView, t: TFunction): string {
+  const tokens = sessionTokens(session);
+  if (!tokens) {
+    return t('sessions.notReported');
+  }
+  const value = (n: number | null) => (n === null ? t('sessions.notReported') : String(n));
+  return t('sessions.tokens', {
+    input: value(tokens.input), output: value(tokens.output), reasoning: value(tokens.reasoning),
+    read: value(tokens.cacheRead), write: value(tokens.cacheWrite),
+  });
 }
 
 /** Raw guard title, ids, directory and the tokens and cost: kept accessible, not on the first screen. */
@@ -149,9 +193,18 @@ function Details({ session, t, association, ticket, prNumber, repo }: {
             <Text component="div" size="sm" ff="monospace" maw="16rem"><LongValue>{session.parent_id}</LongValue></Text>
           </Fact>
         ) : null}
+        {session.title ? (
+          <Fact label={t('sessions.detailsTitle')}><Text size="xs" ff="monospace"><LongValue>{session.title}</LongValue></Text></Fact>
+        ) : null}
         {session.id ? (
           <Fact label={t('sessions.detailsRaw')}><Text size="xs" ff="monospace"><LongValue>{session.id}</LongValue></Text></Fact>
         ) : null}
+        <Fact label={t('sessions.tokensLabel')}>
+          <Text size="xs">{usage(session, t)}</Text>
+        </Fact>
+        <Fact label={t('sessions.costLabel')}>
+          <Text size="xs">{typeof session.cost === 'number' ? t('sessions.cost', { cost: session.cost }) : t('sessions.notReported')}</Text>
+        </Fact>
         {session.directory ? (
           <Fact label={t('sessions.directory')}><Text size="xs" ff="monospace"><LongValue>{session.directory}</LongValue></Text></Fact>
         ) : null}
@@ -161,18 +214,14 @@ function Details({ session, t, association, ticket, prNumber, repo }: {
 }
 
 /** The changed files (in a drawer) and the child tree (in a drawer): both open from the header, not below it. */
-function ChangesAndTree({ id, session, children, childrenTruncated, t }: {
-  id: string; session: SessionView; children: SessionView[]; childrenTruncated: boolean; t: TFunction;
+function ChangesAndTree({ id, session, children, childrenTruncated, open, setOpen, t }: {
+  id: string; session: SessionView; children: SessionView[]; childrenTruncated: boolean;
+  open: 'changes' | 'tree' | null; setOpen: (value: 'changes' | 'tree' | null) => void; t: TFunction;
 }) {
-  const [open, setOpen] = useState<'changes' | 'tree' | null>(null);
   const diff = useSessionDiff(id);
   const files = diff.data?.files ?? [];
   return (
     <>
-      <Group gap="xs">
-        {files.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('changes')}>{t('sessions.changes', { count: files.length })}</Button> : null}
-        {children.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('tree')}>{t('sessions.hierarchy')}</Button> : null}
-      </Group>
       <Drawer opened={open === 'changes'} onClose={() => setOpen(null)} position="right" size="lg" title={t('sessions.changesTitle')}>
         <ChangedFiles files={files as Dict[]} truncated={diff.data?.truncated ?? false} t={t} />
       </Drawer>

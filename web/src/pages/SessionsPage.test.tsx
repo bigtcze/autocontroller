@@ -253,10 +253,10 @@ describe('Session detail', () => {
       }),
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    await screen.findByText('Parent run');
-    // Role and model are not printed in the header. The one "Not reported" left is the Details copy (inside <details>).
+    await screen.findByRole('link', { name: 'Back to sessions' });
+    // Role and model are not printed in the header. Every "Not reported" is inside Details (inside <details>).
     const notReported = screen.getAllByText('Not reported');
-    expect(notReported).toHaveLength(1);
+    expect(notReported.length).toBeGreaterThan(0);
     for (const node of notReported) {
       expect(node.closest('details')).not.toBeNull();
     }
@@ -282,7 +282,8 @@ describe('Session detail', () => {
       }),
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    expect(await screen.findByText(/PR #9/)).toBeTruthy();
+    // The PR is in the header (item 8) and again in Details: both show it.
+    expect((await screen.findAllByText(/PR #9/)).length).toBeGreaterThanOrEqual(1);
   });
 
   it('a cyclic or repeated child id terminates the tree and is placed once', async () => {

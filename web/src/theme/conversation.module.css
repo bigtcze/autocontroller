@@ -93,9 +93,9 @@
   gap: 10px;
 }
 
+/* Assistant prose flows: a single newline inside a paragraph is a space (Markdown soft break), not a hard break. */
 .paragraph {
   margin: 0;
-  white-space: pre-wrap;
 }
 
 .heading {
@@ -236,13 +236,19 @@
 
 .muted { color: var(--conv-muted); }
 .label { font-weight: 530; }
+/* Only the preview shrinks: the label, status and chevron keep their size, so a long command never pushes the chevron out. */
 .preview {
+  flex: 0 1 auto;
   font-family: 'JetBrains Mono', ui-monospace, monospace;
   color: var(--conv-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.content > :not(.preview) {
+  flex-shrink: 0;
 }
 
 .failed { color: var(--conv-del); }
