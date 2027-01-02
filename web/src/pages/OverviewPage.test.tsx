@@ -458,6 +458,48 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(within(alert).getByText('Controller: Failed')).toBeTruthy();
   });
 
+  it('does not list a runtime that is still deactivating, or an unknown Engram, inside a restart window (#294 review)', async () => {
+    const stopping = status(FOUR, {
+      runtime: { live: false, health: 'unknown', unit: { state: 'deactivating' } },
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    const unknownEngram = { state: 'unknown', problems: ['last Engram record is a clean stop from an earlier run'], notes: [], evidence: 'historical', cause: null, next_step: null, phase: null };
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(stopping),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+      'GET /api/v1/engram': () => json(unknownEngram),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Needs attention' });
+    expect(screen.queryByText('Runtime: Starting')).toBeNull();
+    expect(screen.queryByText(/Engram memory:/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('still lists a failed Engram inside a restart window (#294 review)', async () => {
+    const restarting = status(FOUR, {
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(restarting),
+      'GET /api/v1/projects': () => json({ projects: FOUR }),
+      'GET /api/v1/engram': () => json({ state: 'failed', problems: ['Engram socket is missing.'], notes: [], evidence: 'current' }),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Engram memory: Failed')).toBeTruthy();
+  });
+
+  it('lists a runtime that is deactivating outside a restart window (#294 review)', async () => {
+    const stopping = status(FOUR, { runtime: { live: false, health: 'unknown', unit: { state: 'deactivating' } } });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(stopping), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Runtime: Starting')).toBeTruthy();
+  });
+
   it('lists a stopped controller once the restart wait has expired (#294 review)', async () => {
     const expired = status(FOUR, {
       controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },

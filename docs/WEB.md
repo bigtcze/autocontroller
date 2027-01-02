@@ -15,8 +15,9 @@ collapsible, keyboard-accessible sidebar, grouped by task: Work (Overview, Proje
 (AI Agents, AI Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, Troubleshooting). Light,
 dark and system colour schemes are available. **Overview** shows real controller, runtime, web and project state from
 the management API, in this order: a notice when services are not healthy (it names each one with its state and links
-to Troubleshooting and Logs; a service that is stopped inside an Apply restart's server wait is expected downtime, not
-listed, while a failed unit or Engram is always listed; an Apply restart that is still starting is a waiting line
+to Troubleshooting and Logs; inside an Apply restart's server wait, a controller or runtime unit that is stopped, stopping or
+not yet healthy, and Engram unless it failed, are expected downtime and not listed, while a failed unit, a unit in a crash
+loop (auto-restart) and a failed Engram are always listed; an Apply restart that is still starting is a waiting line
 instead; an unknown Engram with no health record and an inactive controller are not listed on a fresh install with no
 projects, or while the project list is still loading; a cleanly stopped Engram is not listed; a unit starting with an
 ordinary start is not listed); **Needs attention**, where the rows that need a person (a release waiting for approval,

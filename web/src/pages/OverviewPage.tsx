@@ -123,11 +123,12 @@ export function OverviewPage() {
     const list: Degraded[] = [];
     if (snapshot) {
       for (const [service, unit] of [['controller', snapshot.controller], ['runtime', snapshot.runtime]] as const) {
-        // A failed unit is listed even when it is expected downtime: expected downtime is only a stop, not a failure.
+        // Inside a restart's window a stop, a stop in progress or a not-yet-healthy start is expected. A failed unit and
+        // a crash loop (auto-restart) are always listed, and so is a unit that is expected downtime but has failed.
+        const crashLoop = unit.unit.state === 'activating' && unit.unit.sub === 'auto-restart';
+        if (inRestartWindow && !crashLoop && unit.unit.state !== 'failed') continue;
         if (expected.includes(service) && unit.unit.state !== 'failed') continue;
-        const stopped = unit.unit.state === 'inactive';
-        if (stopped && inRestartWindow) continue;
-        if (stopped && service === 'controller') {
+        if (unit.unit.state === 'inactive' && service === 'controller') {
           if (!freshInstall && !projectsPending) list.push({ service, state: statusLabel('unit', 'inactive', t) });
         } else if (unit.unit.state === 'activating' && unit.unit.sub?.startsWith('start')) {
           // An ordinary start (the unit is starting, not failing): not degraded.
@@ -143,9 +144,11 @@ export function OverviewPage() {
     const controllerStopped = !snapshot || snapshot.controller.unit.state === 'inactive';
     const freshEngram = engramData?.state === 'unknown' && engramData.evidence === 'unknown';
     const engramNotYetInstalled = freshEngram && controllerStopped && (freshInstall || projectsPending);
-    const engramStopping = inRestartWindow && engramData?.state === 'stopped';
-    const engramExpected = expected.includes('engram') && engramData?.state !== 'failed';
-    if (engramData && !engramExpected && !engramNotYetInstalled && !engramStopping
+    // Inside a restart's window Engram is expected downtime unless it failed; outside it, only a failed Engram is listed
+    // when it is expected. Engram unknown is the stale clean stop of a unit that is still stopping, so it is not listed.
+    const engramFailed = engramData?.state === 'failed';
+    const engramExpected = !engramFailed && (expected.includes('engram') || inRestartWindow);
+    if (engramData && !engramExpected && !engramNotYetInstalled
       && (!['healthy', 'starting', 'stopped'].includes(engramData.state) || engramData.problems.length > 0)) {
       list.push({ service: 'engram', state: statusLabel('engram', engramData.state, t) });
     }
