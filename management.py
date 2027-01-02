@@ -4135,10 +4135,11 @@ _DELIMITER_RUN = re.compile(r'[,;&}]++')
 # The pair that ends a delimiter run's value: `name=` (no colon) and a value character, so `name=` alone or `name=` before
 # whitespace or a line break does not count.
 _PAIR_AFTER_DELIMITER = re.compile(r'[A-Za-z0-9_-]++=(?=[^=\s])')
-# A YAML block scalar header after `key:`: up to two tags/anchors, `|` or `>`, indicators, an optional short comment, then
-# the end of the line (or of the text). Its content is the following lines that are blank or indented deeper than the key.
 # The indentation of a key's line: leading spaces/tabs and `- ` list markers (possessive, so the match is linear).
 _LINE_INDENT = re.compile(r'[ \t]*+(?:-[ \t]++)*+')
+# A YAML block scalar header after `key:`: up to two tags/anchors, `|` or `>`, indicators, an optional short comment, then
+# the end of the line (or of the text). Its content is the following lines that are blank or indented deeper than the
+# key's line.
 _BLOCK_HEADER = re.compile(r'(?:[!&]\S{0,64}[ \t]+){0,2}[|>][0-9+-]{0,2}(?:[ \t]+#[^\r\n]{0,200})?[ \t]*(?=\r?\n|\Z)')
 _UNQUOTED = re.compile(_WORD + r"++(?:[^\S\r\n]++(?![A-Za-z0-9_-]++=)" + _WORD + r"++)*+")
 # Quoted values: a backslash escapes the next character; in a `'` value an apostrophe between two alphanumerics is
