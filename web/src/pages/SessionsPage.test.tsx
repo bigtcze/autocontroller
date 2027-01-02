@@ -470,6 +470,63 @@ describe('Session detail', () => {
     expect(screen.getAllByText('Thinking…')).toHaveLength(1);
   });
 
+  it('does not show "Thinking…" for an unfinished message on a finished session (an aborted turn)', async () => {
+    const finished = session({ id: 'ses_parent', parent_id: null, role: 'orchestrator', title: 'Parent run',
+      outcome: 'aborted', timing: { created: 1, updated: 2, busy: 1, idle: 3 } });
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: finished, children: [], children_truncated: false, association: 'controller', pr_number: null, ticket: 42,
+      }),
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'msg_ab', type: 'assistant', role: 'assistant', model: {}, time: { created: 1 }, finish: null, error: null,
+          content: [{ type: 'reasoning', text: 'stopped mid-thought', truncated: false, completed: false }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    // The reasoning is still shown, as a normal Thought row, and never as "Thinking…" on a finished session.
+    expect(await screen.findByRole('button', { name: /Thought/ })).toBeTruthy();
+    expect(screen.queryByText('Thinking…')).toBeNull();
+  });
+
+  it('a shell command with no output is not expandable: no chevron and no aria-expanded', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'sh_q', type: 'shell', command: 'git status', status: 'completed', exit: 0, content: [] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    const row = await screen.findByText('git status');
+    const button = row.closest('button');
+    expect(button).not.toBeNull();
+    expect(button?.hasAttribute('aria-expanded')).toBe(false);
+    expect(button?.querySelector('svg')).toBeNull();
+  });
+
+  it('shows a tool preview relative to the directory only for a path, never a command or a pattern', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: { ...PARENT, directory: '/home/example/work' }, children: [CHILD, GRANDCHILD], children_truncated: false,
+        association: 'controller', pr_number: null, ticket: 42,
+      }),
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'rk', type: 'assistant', role: 'assistant', model: {}, time: { created: 1, completed: 2 }, finish: 'stop',
+          error: null, content: [
+            { type: 'tool', id: 'call_c', name: 'bash', status: 'completed', input: { command: 'cat /home/example/work/a.ts' },
+              output: '', output_truncated: false, error: null, exit: 0 },
+            { type: 'tool', id: 'call_g', name: 'grep', status: 'completed', input: { pattern: '/home/example/work/x' },
+              output: '', output_truncated: false, error: null, exit: 0 },
+          ] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    // The shell command is shown exactly as given, and so is the grep pattern.
+    expect((await screen.findByRole('button', { name: /cat \/home\/example\/work\/a\.ts/ })).textContent).toContain('cat /home/example/work/a.ts');
+    expect(screen.getByRole('button', { name: /\/home\/example\/work\/x/ }).textContent).toContain('/home/example/work/x');
+  });
+
   it('shows reasoning as wrapped prose, not a code block, when the row is opened', async () => {
     const long = 'The user wants a review in order. '.repeat(8);
     mockApi(detailRoutes({
@@ -686,18 +743,28 @@ describe('Session detail', () => {
     // page. The stubbed height grows when that older page is read, before the view applies its anchor.
     let loadedOlder = false;
     let height = 1000;
+    let above = 0;
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => {
         if (!loadedOlder) {
           return json({ items: [newest], cursor: 'older', truncated: true });
         }
-        height = 1400;
+        // During the load, live text grows at the bottom by 300px (scrollHeight only; the held turn does not move).
+        height += 300;
+        // The older page lands: 400px are added above the held turn, before the view applies its anchor.
+        above = 400;
+        height += 400;
         return json({ items: [older, newest], cursor: null, truncated: false });
       },
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
     await screen.findByText('Newest.');
     const log = screen.getByRole('log');
+    // Stubbed layout (jsdom has none): the held turn's offsetTop is `above`, set by the height added above it. Bottom
+    // growth only changes scrollHeight, so it must not move the anchor.
+    const turn = log.querySelector<HTMLElement>('[data-turn-anchor="first"]');
+    expect(turn).not.toBeNull();
+    Object.defineProperty(turn, 'offsetTop', { configurable: true, get: () => above });
     Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
     Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
     log.scrollTop = 200;
@@ -706,7 +773,8 @@ describe('Session detail', () => {
     loadedOlder = true;
     await userEvent.click(screen.getByRole('button', { name: 'Load earlier' }));
     await waitFor(() => expect(screen.getByText('Earlier.')).toBeTruthy());
-    // The older page added 400px above: the anchor moves the scroll by the same amount, so the place stays put.
+    // The older page added 400px above the held turn, and the live text grew below it by the same route. The anchor
+    // moves the scroll by the 400px above only: the place stays put, the bottom growth does not move it.
     expect(log.scrollTop).toBe(200 + 400);
   });
 

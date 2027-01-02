@@ -16,8 +16,8 @@ describe('relativePath', () => {
     expect(relativePath('src/a.ts', null)).toBe('src/a.ts');
   });
 
-  it('shows the directory itself as an empty path only when it is the file', () => {
+  it('never yields an empty label: a path equal to the directory is shown in full, with or without a trailing slash', () => {
     expect(relativePath('/home/example/work', '/home/example/work')).toBe('/home/example/work');
-    expect(relativePath('/home/example/work/', '/home/example/work')).toBe('');
+    expect(relativePath('/home/example/work/', '/home/example/work')).toBe('/home/example/work/');
   });
 });

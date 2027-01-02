@@ -28,6 +28,8 @@ type Props = {
   onLoadEarlier: () => void;
   /** The session directory, so file paths inside it are shown relative to it. */
   directory: string | null;
+  /** The session is active (busy, not yet idle): only then can an unfinished message be "Thinking…". */
+  active: boolean;
   t: TFunction;
 };
 
@@ -36,7 +38,7 @@ type Props = {
  * prompt and the assistant's steps in order. The view opens at the latest activity and follows it while the reader is
  * at the bottom; when the reader scrolls up, the position is kept and a "Jump to latest" control appears.
  */
-export function ConversationView({ snapshot, onLoadEarlier, directory, t }: Props) {
+export function ConversationView({ snapshot, onLoadEarlier, directory, active, t }: Props) {
   const items = snapshot.items as Dict[];
   const turns = turnsOf(items);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -83,18 +85,20 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, t }: Prop
 
   // Load earlier keeps the reader's place: the height added above is the scroll shift. The shift is applied in a layout
   // effect, before paint, so the reader never sees the older messages pushed in above them.
-  const pendingAnchor = useRef<{ el: HTMLDivElement | null; before: number } | null>(null);
+  // The anchor is the first turn held at the click: growth above it moves it down, growth below it (live text at the
+  // bottom) and the reader's own scrolling during the load do not count, so only the height added above is compensated.
+  const pendingAnchor = useRef<{ el: HTMLDivElement | null; node: HTMLElement | null; top: number } | null>(null);
   const loadEarlier = () => {
     const el = scrollRef.current;
-    const before = el ? el.scrollHeight : 0;
+    const node = el?.querySelector<HTMLElement>('[data-turn-anchor="first"]') ?? null;
+    pendingAnchor.current = { el, node, top: node ? node.offsetTop : 0 };
     following.current = false;
-    pendingAnchor.current = { el, before };
     onLoadEarlier();
   };
   useLayoutEffect(() => {
     const anchor = pendingAnchor.current;
-    if (anchor?.el && !snapshot.loadingOlder) {
-      anchor.el.scrollTop += anchor.el.scrollHeight - anchor.before;
+    if (anchor?.el && anchor.node && !snapshot.loadingOlder) {
+      anchor.el.scrollTop += anchor.node.offsetTop - anchor.top;
       pendingAnchor.current = null;
     }
   }, [snapshot.loadingOlder, snapshot.items]);
@@ -113,7 +117,7 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, t }: Prop
               </Button>
             </Group>
           ) : null}
-          {turns.map((turn) => <TurnView key={turn.key} turn={turn} t={t} />)}
+          {turns.map((turn, index) => <TurnView key={turn.key} turn={turn} active={active} first={index === 0} t={t} />)}
         </div>
       </div>
       </ConversationContext.Provider>
@@ -127,9 +131,9 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, t }: Prop
   );
 }
 
-function TurnView({ turn, t }: { turn: Turn; t: TFunction }) {
+function TurnView({ turn, active, first, t }: { turn: Turn; active: boolean; first: boolean; t: TFunction }) {
   return (
-    <section className={classes.turn} aria-label={t('sessions.turn')}>
+    <section className={classes.turn} aria-label={t('sessions.turn')} data-turn-anchor={first ? 'first' : undefined}>
       {turn.user ? (
         <div className={classes.promptRow}>
           <div className={classes.prompt}>{partsOf(turn.user).map((part, index) => (
@@ -141,7 +145,7 @@ function TurnView({ turn, t }: { turn: Turn; t: TFunction }) {
         </div>
       ) : null}
       <div className={classes.assistant}>
-        {turn.steps.map((step, index) => <StepView key={String(step.id ?? index)} step={step} t={t} />)}
+        {turn.steps.map((step, index) => <StepView key={String(step.id ?? index)} step={step} active={active} t={t} />)}
       </div>
       <TurnDetails steps={turn.steps} t={t} />
     </section>
@@ -164,19 +168,19 @@ function TurnDetails({ steps, t }: { steps: Dict[]; t: TFunction }) {
   );
 }
 
-function StepView({ step, t }: { step: Dict; t: TFunction }) {
+function StepView({ step, active, t }: { step: Dict; active: boolean; t: TFunction }) {
   const kind = typeof step.type === 'string' ? step.type : null;
   const id = String(step.id ?? '');
   if (kind === 'assistant') {
     const parts = partsOf(step);
-    // An unfinished message (no time.completed, the same rule as the backend's live flag): its last content part may
-    // still be streaming. A reasoning part counts as "Thinking…" only when it is that last part; once text follows it
-    // (or the message finished), it is a normal Thought row.
+    // "Thinking…" needs three things: the session is active, the message is unfinished (no time.completed, the backend's
+    // live rule), and the reasoning part is the message's last part. An aborted message keeps no time.completed, so it
+    // must not think forever on a finished session. Otherwise reasoning is a normal Thought row.
     const unfinished = asDict(step.time)?.completed === null || asDict(step.time)?.completed === undefined;
     return (
       <>
         {parts.map((part, index) => <PartView key={`${id}-${index}`} part={part}
-          stateKey={`${id}#${index}`} live={unfinished && index === parts.length - 1} t={t} />)}
+          stateKey={`${id}#${index}`} live={active && unfinished && index === parts.length - 1} t={t} />)}
         <ErrorLine error={step.error} t={t} />
         {asDict(step.retry) !== null ? <ErrorLine error={asDict(step.retry)?.error} t={t} /> : null}
       </>

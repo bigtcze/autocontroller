@@ -10,7 +10,7 @@ import { Notice } from '../components/Notice';
 import { useSessionLive, type LiveState } from '../api/sessionLive';
 import { useTranscript, useTranscriptStore } from '../api/transcript';
 import type { TFunction } from 'i18next';
-import { sessionFacts, sessionTokens } from '../api/sessionView';
+import { sessionFacts, sessionState, sessionTokens } from '../api/sessionView';
 import { sessionStatus } from './sessionFormat';
 import { Fact, Facts, LongValue, Section } from '../components/PageLayout';
 import { StatusBadge } from '../components/StatusBadge';
@@ -77,7 +77,7 @@ function SessionPage() {
       ) : null}
       {transcript.items.length > 0 || transcript.loading ? (
         <ConversationView key={id} snapshot={transcript} onLoadEarlier={() => void store.loadOlder()}
-          directory={session.directory ?? null} t={t} />
+          directory={session.directory ?? null} active={sessionState(session) === 'active'} t={t} />
       ) : null}
     </Stack>
   );

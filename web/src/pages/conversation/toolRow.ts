@@ -1,7 +1,13 @@
 import { asDict, text, num, type Dict } from '../../api/readers';
 
-/** The label key (an `sessions.tool*` key) and the one-line preview of a tool part, from its name and input. */
-export type ToolSummary = { labelKey: string; preview: string | null };
+/**
+ * The label key (an `sessions.tool*` key), the one-line preview of a tool part, and whether the preview is a file path
+ * (only a path is shown relative to the session directory; a command, pattern, url or description never is).
+ */
+export type ToolSummary = { labelKey: string; preview: string | null; pathPreview: boolean };
+
+/** The input keys that hold a file path. */
+const PATH_KEYS = new Set(['filePath', 'file_path', 'path']);
 
 const LABELS: Record<string, string> = {
   bash: 'toolShell', shell: 'toolShell', edit: 'toolEdit', write: 'toolWrite', read: 'toolRead', glob: 'toolGlob',
@@ -13,19 +19,19 @@ export function toolSummary(part: Dict): ToolSummary {
   const name = text(part.name) ?? '';
   const input = asDict(part.input) ?? {};
   const labelKey = LABELS[name.toLowerCase()] ?? 'toolOther';
-  const pick = (...keys: string[]) => {
-    for (const key of keys) {
-      const value = text(input[key]);
-      if (value !== null) {
-        return value;
-      }
+  let key: string | null = null;
+  let value: string | null = null;
+  for (const candidate of labelKey === 'toolSubagent'
+    ? ['description', 'prompt']
+    : ['command', 'filePath', 'file_path', 'path', 'pattern', 'url', 'query', 'description']) {
+    const found = text(input[candidate]);
+    if (found !== null) {
+      key = candidate;
+      value = found;
+      break;
     }
-    return null;
-  };
-  const preview = labelKey === 'toolSubagent'
-    ? pick('description', 'prompt')
-    : pick('command', 'filePath', 'file_path', 'path', 'pattern', 'url', 'query', 'description');
-  return { labelKey, preview };
+  }
+  return { labelKey, preview: value, pathPreview: key !== null && PATH_KEYS.has(key) };
 }
 
 /** A failure is visible collapsed: the status is error, or the shell exited non-zero. */

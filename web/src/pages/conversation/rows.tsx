@@ -107,8 +107,9 @@ export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t
   const diffs = Array.isArray(part.diffs) ? part.diffs.filter((diff): diff is Dict => typeof diff === 'object' && diff !== null) : [];
   const hasDetail = input !== null || output !== null || error !== null || diffs.length > 0 || part.output_truncated === true
     || part.input_truncated === true || part.error_truncated === true || part.diffs_truncated === true;
-  // A file path in the preview is shown relative to the session directory, as the Changes drawer shows it.
-  const preview = summary.preview === null ? null : relativePath(summary.preview, directory);
+  // Only a file path is shown relative to the session directory (as the Changes drawer shows it); a command, pattern,
+  // url or description is shown as it was given.
+  const preview = summary.preview === null ? null : summary.pathPreview ? relativePath(summary.preview, directory) : summary.preview;
 
   const child = typeof part.child_session_id === 'string' && part.child_session_id !== '' ? part.child_session_id : null;
   return (
@@ -196,11 +197,17 @@ export function ShellRow({ step, stateKey, t }: { step: Dict; stateKey: string; 
   const failed = exit !== null && exit !== 0;
   const status = exit === null ? null : t('sessions.exitCode', { code: exit });
   const output = bodyOf(step);
+  // A command with no output has nothing to open: the row is not expandable (no chevron, no aria-expanded).
+  const body = output.text !== '' || output.shortened ? (
+    <>
+      {output.text !== '' ? <LongText text={output.text} showKey={`${stateKey}:output`} t={t} /> : null}
+      {output.shortened ? <Shortened t={t} /> : null}
+    </>
+  ) : undefined;
   return (
     <>
       <Row label={t('sessions.toolShell')} preview={command} status={status} failed={failed} running={false} stateKey={stateKey}>
-        {output.text !== '' ? <LongText text={output.text} showKey={`${stateKey}:output`} t={t} /> : undefined}
-        {output.shortened ? <Shortened t={t} /> : null}
+        {body}
       </Row>
       {step.command_truncated === true ? <Shortened t={t} /> : null}
     </>

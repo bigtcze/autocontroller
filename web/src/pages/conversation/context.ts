@@ -23,11 +23,18 @@ export function useOpen(key: string): [boolean, () => void] {
   return [open.has(key), () => toggle(key)];
 }
 
-/** A path shown relative to the session directory when it lies inside it; any other path is shown unchanged. */
+/**
+ * A path shown relative to the session directory when it lies inside it; any other path is shown unchanged. The
+ * directory itself (which leaves an empty relative path) is shown as its full path, so a label never renders empty.
+ */
 export function relativePath(path: string, directory: string | null): string {
   if (!directory) {
     return path;
   }
   const base = directory.endsWith('/') ? directory : `${directory}/`;
-  return path.startsWith(base) ? path.slice(base.length) : path;
+  if (!path.startsWith(base)) {
+    return path;
+  }
+  const relative = path.slice(base.length);
+  return relative === '' ? path : relative;
 }

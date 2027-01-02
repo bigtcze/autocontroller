@@ -351,7 +351,7 @@ model when the runtime reported them (a missing role or model is left out of the
 The issue is a link to GitHub when the repository is known; the PR is shown as text. The **Changes (n)** and **Session tree** controls are in the header too. The raw guard title, the
 session id, the directory, the association, the model, the tokens and the cost are in a **Details** disclosure, where a
 value the runtime did not report reads "Not reported". Each turn has its own **Details** disclosure with its assistant messages' finish codes. The conversation
-sits below the header in a centred column of at most 696 px (full width with 18 px sides on a phone). Each turn shows the
+sits below the header in a centred column whose text measure is 696 px (the column is 732 px with its 18 px sides; on a phone it is full width with 18 px sides). Each turn shows the
 user prompt as a right-aligned bubble, then the assistant's steps in order: its text, its reasoning, and its tool calls.
 A tool call is one row (for example "Shell" with its command, or "Edit" with its path) that shows "Running" while it
 runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default.
@@ -367,8 +367,9 @@ common languages by a single left-to-right scan per language, in linear time. A 
 in orange: a prompt, reasoning, a message's text, a compaction summary, a shell command or its output, a tool's input,
 output or error, a file's patch, and an error message. A tool call that lists more files than it shows says so too ("More
 files exist than are shown.").
-A reasoning part shows "Thinking…" only while it is the last part of a message that is still streaming; once text follows
-it, or the message finishes, it is a normal "Thought" row (no row when it has no text). **Changes (n)** opens the changed
+A reasoning part shows "Thinking…" only while the session is active and it is the last part of a message that is still
+unfinished; once text follows it, or the message finishes, or the session is no longer active, it is a normal "Thought"
+row (no row when it has no text). **Changes (n)** opens the changed
 files in a drawer, and a patch opens when its file is selected; **Session tree** opens the child tree of every role,
 nested by parent, in a drawer. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an
 8-second budget; when a cap or the budget is hit, a child's listing fails, or a page of children may hide more, the page
