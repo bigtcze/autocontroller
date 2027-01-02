@@ -456,6 +456,28 @@ describe('Session detail', () => {
     expect(screen.queryByRole('heading', { name: /guard:1-1/ })).toBeNull();
   });
 
+  it('keeps an opened tool row open and its output growing when the session updates', async () => {
+    let output = 'first line';
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'a_live', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
+          content: [{ type: 'tool', id: 'call_live', name: 'bash', status: 'running', input: { command: 'make' },
+            output, output_truncated: false, error: null, exit: null }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: /make/ }));
+    expect(await screen.findByText('first line')).toBeTruthy();
+    await openLiveStream();
+
+    // The runtime appends output to the same call: the row keeps its open state and shows the new text in place.
+    output = 'first line\nsecond line';
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+    expect(await screen.findByText(/second line/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /make/ }).getAttribute('aria-expanded')).toBe('true');
+  });
+
   it('keeps an opened tool row open when an older page is prepended above it', async () => {
     const older = { id: 'a_old', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
       content: [{ type: 'text', text: 'Earlier text.', truncated: false }] };
