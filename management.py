@@ -4125,9 +4125,12 @@ _TOKEN_PATTERNS = (
 # any key length. Only the credential predicate decides whether the value that follows is masked.
 _ASSIGN_KEY = re.compile(r'(?i)(?P<pre>(?<![A-Za-z0-9_-])(?:\\{1,15})?["\']?(?P<key>[A-Za-z0-9_-]++)(?:\\{1,15})?["\']?\s*+[=:]\s*)')
 # An escaped quote opens a value inside serialized JSON: `\"abc def\"` (n backslashes, then the quote). The closer is the
-# same quote after a backslash run of k with k % (2n+2) == n. Each alternative consumes a whole run, so the scan is linear.
+# same quote after a backslash run of k with k % (2n+2) == n. One closer pattern per (quote, n), searched from the opener:
+# the lookbehind pins the start of a run, and the run is matched whole, so each search is linear.
 _ESCAPED_OPEN = re.compile(r'(\\{1,15})(["\'])')
-_ESCAPED_SCAN = {'"': re.compile(r'(\\++)"|[^\\"]++|\\++'), "'": re.compile(r"(\\++)'|[^\\']++|\\++")}
+_ESCAPED_CLOSER = {(q, n): re.compile(r'(?<!\\)\\(?:\\{' + str(2 * n + 2) + r'})*+\\{' + str(n - 1) + '}' + q
+                   if n > 1 else r'(?<!\\)\\(?:\\{4})*+' + q)
+                   for q in '"\'' for n in range(1, 16)}
 # Unquoted: a first token (an apostrophe inside a word is content), then more words on the same line, stopping before a
 # following `name=` assignment. Every repeat is possessive, so the match is linear.
 _WORD = r"""(?:[^\s,;&'"}]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))"""
@@ -4207,22 +4210,16 @@ def _closes_escaped_string(text: str, at: int, level: int, quote: str) -> bool:
 
 def _escaped_value_span(text: str, at: int, opener):
     """(end, closed) of a value that opens with the escaped quote `opener` (`\\"abc def\\"`), or None when it encloses a
-    serialized string. Without a closer it runs to the end of the text (fail closed). Each backslash run is scanned
-    once, so the cost is linear."""
+    serialized string. Without a closer it runs to the end of the text (fail closed). The closer search is one regex
+    search, so the cost is linear."""
     level = len(opener.group(1))
-    modulus = 2 * level + 2
     quote = opener.group(2)
-    scan = _ESCAPED_SCAN[quote]
-    pos = opener.end()
-    while True:
-        hit = scan.search(text, pos)
-        if hit is None:
-            if _closes_escaped_string(text, at, level, quote):
-                return None
-            return len(text), False
-        if hit.group(1) is not None and len(hit.group(1)) % modulus == level:
-            return hit.end(), True
-        pos = hit.end()
+    closer = _ESCAPED_CLOSER[quote, level].search(text, opener.end())
+    if closer is not None:
+        return closer.end(), True
+    if _closes_escaped_string(text, at, level, quote):
+        return None
+    return len(text), False
 
 
 def _block_span(text: str, at: int, key_start: int):

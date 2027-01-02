@@ -3605,7 +3605,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'key in an unquoted value opening a block': 'password: a secret: |\n' * 20000,
                        'block header comment then many spaces': 'a:| #' * 40 + ' ' * 200000 + 'x',
                        'token block header comment then many spaces': 'token:| #' * 22 + ' ' * 200000 + 'x',
-                       'many block header comments on many lines': ('a:| #' * 40 + ' ' * 2000 + 'x\n') * 100}
+                       'many block header comments on many lines': ('a:| #' * 40 + ' ' * 2000 + 'x\n') * 100,
+                       'every escaped opener level and quote, no closer, then a backslash run':
+                           ''.join('password=' + '\\' * n + q + 'x ' for q in '"\'' for n in range(15, 0, -1))
+                           + '\\a' * 130000}
         for label, value in adversarial.items():
             started = time.monotonic()
             mgmt._redact_text(value)
