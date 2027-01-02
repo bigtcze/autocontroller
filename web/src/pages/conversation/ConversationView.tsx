@@ -48,6 +48,9 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
   const turns = turnsOf(items);
   const scrollRef = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  /** A smooth jump to the latest is running: its intermediate scroll events do not change the follow state. */
+  const jumping = useRef(false);
+  const jumpFrom = useRef(0);
   const [behind, setBehind] = useState(false);
   const [openRows, setOpenRows] = useState<ReadonlySet<string>>(() => new Set());
   const toggle = (key: string) => setOpenRows((current) => {
@@ -61,17 +64,31 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
   });
   const context = { open: openRows, toggle, directory };
 
-  // Keep the bottom in view on new content while following; a reader who scrolled up keeps their place.
+  // Keep the bottom in view on new content while following; a reader who scrolled up keeps their place. It runs when the
+  // transcript changes only (not on a row toggle or "Show all"), so opening a row never yanks the reader down.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el && following.current) {
       el.scrollTop = el.scrollHeight;
     }
-  });
+  }, [snapshot.items]);
 
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) {
+      return;
+    }
+    // A smooth jump to the latest passes through positions that are not at the bottom. While it runs, scroll events must
+    // not turn following off, so the jump lands at the bottom and stays following.
+    if (jumping.current) {
+      // The jump ends at the bottom. A reader scrolling up during the jump (scrollTop falls) also ends it.
+      const movedUp = el.scrollTop < jumpFrom.current;
+      jumpFrom.current = el.scrollTop;
+      if (atBottom(el) || movedUp) {
+        jumping.current = false;
+        following.current = atBottom(el);
+        setBehind(!following.current);
+      }
       return;
     }
     const bottom = atBottom(el);
@@ -83,6 +100,8 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
     const el = scrollRef.current;
     if (el) {
       following.current = true;
+      jumping.current = reducedMotion() ? false : true;
+      jumpFrom.current = el.scrollTop;
       setBehind(false);
       el.scrollTo({ top: el.scrollHeight, behavior: reducedMotion() ? 'auto' : 'smooth' });
     }
@@ -143,6 +162,13 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
   );
 }
 
+/** The attachment names of a user message (strings only; the backend sends the names, never the file content). */
+function attachmentNames(message: Dict): string[] {
+  return Array.isArray(message.attachments)
+    ? message.attachments.filter((name): name is string => typeof name === 'string' && name !== '')
+    : [];
+}
+
 /** A message's box: it carries the id the load-earlier anchor finds again. Its spacing is the same as its parts'. */
 function Message({ id, children }: { id: string; children: ReactNode }) {
   return <div className={classes.message} data-message-id={id || undefined}>{children}</div>;
@@ -159,6 +185,13 @@ function TurnView({ turn, active, t }: { turn: Turn; active: boolean; t: TFuncti
             ))}</div>
             {partsOf(turn.user).some((part) => part.truncated === true) ? (
               <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text>
+            ) : null}
+            {attachmentNames(turn.user).length > 0 ? (
+              <div className={classes.attachments} aria-label={t('sessions.attachments')}>
+                {attachmentNames(turn.user).map((name, index) => (
+                  <span key={index} className={classes.attachment}>{name}</span>
+                ))}
+              </div>
             ) : null}
           </div>
         </Message>
@@ -235,7 +268,9 @@ function PartView({ part, stateKey, live, t }: { part: Dict; stateKey: string; l
 }
 
 /** A labelled row that hides its body until pressed: background results and system notes are collapsed by default. */
-function CollapsedNote({ label, body, stateKey }: { label: string; body: string; stateKey: string }) {
+function CollapsedNote({ label, body, shortened, stateKey, t }: {
+  label: string; body: string; shortened: boolean; stateKey: string; t: TFunction;
+}) {
   const [open, toggle] = useOpen(stateKey);
   if (body === '') {
     return <Text size="xs" c="dimmed">{label}</Text>;
@@ -250,6 +285,7 @@ function CollapsedNote({ label, body, stateKey }: { label: string; body: string;
         </span>
       </Button>
       {open ? <Markdown source={body} /> : null}
+      {shortened ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
     </div>
   );
 }
@@ -262,8 +298,9 @@ function OtherMessage({ step, stateKey, t }: { step: Dict; stateKey: string; t: 
   }
   if (kind === 'synthetic' || kind === 'system' || kind === 'skill') {
     const body = partsOf(step).map((part) => String(part.text ?? '')).join('\n').trim();
+    const shortened = partsOf(step).some((part) => part.truncated === true);
     const label = kind === 'synthetic' ? t('sessions.kindSynthetic') : kind === 'system' ? t('sessions.kindSystem') : t('sessions.kindSkill');
-    return <CollapsedNote label={label} body={body} stateKey={stateKey} />;
+    return <CollapsedNote label={label} body={body} shortened={shortened} stateKey={stateKey} t={t} />;
   }
   if (kind === 'shell') {
     return <ShellRow step={step} stateKey={stateKey} t={t} />;
@@ -278,8 +315,10 @@ function OtherMessage({ step, stateKey, t }: { step: Dict; stateKey: string; t: 
 function IdleLine({ step, t }: { step: Dict; t: TFunction }) {
   const outcome = typeof step.outcome === 'string' ? step.outcome : '';
   const failed = outcome === 'failed' || outcome === 'interrupted' || asDict(step.error) !== null;
+  // Only a reported outcome is named. An unknown or missing one is "Not reported", never "Completed".
   const label = outcome === 'failed' ? t('sessions.outcomeFailed')
-    : outcome === 'interrupted' ? t('sessions.outcomeInterrupted') : t('sessions.outcomeCompleted');
+    : outcome === 'interrupted' ? t('sessions.outcomeInterrupted')
+      : outcome === 'completed' ? t('sessions.outcomeCompleted') : t('sessions.notReported');
   return (
     <div>
       <Text size="sm" c={failed ? 'red' : 'dimmed'} fw={failed ? 600 : 400}>{label}</Text>
