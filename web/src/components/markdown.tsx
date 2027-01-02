@@ -33,7 +33,7 @@ export function Markdown({ source }: { source: string }): ReactNode {
   } catch {
     return <div className={classes.plain}>{source}</div>;
   }
-  return <>{blocks(tokens, 0)}</>;
+  return <div className={classes.markdown}>{blocks(tokens, 0)}</div>;
 }
 
 function blocks(tokens: Token[], depth: number): ReactNode[] {

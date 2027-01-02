@@ -977,6 +977,11 @@ export const en = {
     streamFinished: 'Finished',
     refreshFailed: 'The latest update could not be read. The conversation shows what was last read.',
     messageUnknown: 'Unknown message',
+    kind_synthetic: 'Background result',
+    kind_system: 'System message',
+    kind_skill: 'Skill',
+    openChild: 'Open subagent session',
+    backToParentSession: 'Back to parent session',
   },
   troubleshooting: {
     title: 'Troubleshooting',

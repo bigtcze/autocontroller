@@ -165,5 +165,14 @@ function OtherMessage({ step, t }: { step: Dict; t: TFunction }) {
       </Text>
     );
   }
-  return <Text size="xs" c="dimmed">{typeof kind === 'string' ? kind : t('sessions.messageUnknown')}</Text>;
+  if (kind === 'synthetic' || kind === 'system' || kind === 'skill') {
+    const body = partsOf(step).map((part) => String(part.text ?? '')).join('\n').trim();
+    return (
+      <div>
+        <Text size="xs" c="dimmed">{t(`sessions.kind_${kind}` as 'sessions.messageUnknown')}</Text>
+        {body !== '' ? <Markdown source={body} /> : null}
+      </div>
+    );
+  }
+  return <Text size="xs" c="dimmed">{t('sessions.messageUnknown')}</Text>;
 }

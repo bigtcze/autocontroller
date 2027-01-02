@@ -55,7 +55,7 @@ export function SessionDetailPage() {
   const roots = data.children;
   const repo = repoFor(projects.data?.projects ?? [], session.project ?? '');
   return (
-    <Stack gap="sm" className={classes.root} style={{ height: 'calc(100vh - 120px)', minHeight: 420 }}>
+    <Stack gap="sm" className={classes.root} style={{ height: 'calc(100dvh - 84px - 32px)', minHeight: 420 }}>
       <Header session={session} t={t} live={live} association={data.association} ticket={data.ticket}
         prNumber={data.pr_number} repo={repo} />
       {live === 'paused' ? <Notice tone="warn">{t('sessions.pausedDetail')}</Notice> : null}

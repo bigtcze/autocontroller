@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
-import { Button, Text } from '@mantine/core';
+import { Anchor, Button, Text } from '@mantine/core';
 import { ChevronDown } from 'lucide-react';
+import { Link } from 'react-router';
 import type { TFunction } from 'i18next';
 import type { Dict } from '../../api/readers';
 import { CodeBlock } from '../../components/CodeBlock';
@@ -72,9 +73,11 @@ export function ToolRow({ part, t }: { part: Dict; t: TFunction }) {
   const diffs = Array.isArray(part.diffs) ? part.diffs.filter((diff): diff is Dict => typeof diff === 'object' && diff !== null) : [];
   const hasDetail = input !== null || output !== null || error !== null || diffs.length > 0 || part.output_truncated === true;
 
+  const child = typeof part.child_session_id === 'string' && part.child_session_id !== '' ? part.child_session_id : null;
   return (
-    <Row label={label} preview={summary.preview} status={status} failed={failed} running={running}>
-      {hasDetail ? (
+    <>
+      <Row label={label} preview={summary.preview} status={status} failed={failed} running={running}>
+        {hasDetail ? (
         <>
           {input !== null && summary.labelKey !== 'toolShell' ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolInput')}</Text><LongText text={input} t={t} /></> : null}
           {output !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolOutput')}</Text><LongText text={output} t={t} /></> : null}
@@ -85,7 +88,13 @@ export function ToolRow({ part, t }: { part: Dict; t: TFunction }) {
           {part.error_truncated === true ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
         </>
       ) : undefined}
-    </Row>
+      </Row>
+      {child !== null ? (
+        <Anchor component={Link} to={`/sessions/${encodeURIComponent(child)}`} size="xs" className={classes.childLink}>
+          {t('sessions.openChild')}
+        </Anchor>
+      ) : null}
+    </>
   );
 }
 
