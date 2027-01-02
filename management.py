@@ -1197,6 +1197,10 @@ class RuntimeUnavailable(ManagementError):
     """The OpenCode runtime cannot be reached: the adapter answers 503 runtime_unavailable."""
 
 
+class RuntimeAnswerTooLarge(RuntimeUnavailable):
+    """The runtime answered with more bytes than the request's cap. Session message pages retry with a smaller limit."""
+
+
 class RuntimeNotReady(RuntimeUnavailable):
     """The runtime answers, but its catalog is not loaded yet (a cold start). The adapter answers 503 runtime_not_ready.
 
@@ -2373,7 +2377,7 @@ _RUNTIME_QUERY = re.compile(r'[A-Za-z0-9_.%=&+~-]{0,1024}')
 
 
 def runtime_call(install_root: Path, method: str, path: str, body=None, timeout: float = RUNTIME_REQUEST_TIMEOUT,
-                 query: str = ''):
+                 query: str = '', max_bytes: int = RUNTIME_MAX_BYTES):
     """One request to the live loopback OpenCode server. Never logs or echoes the request body or the secret.
 
     `query` is an already encoded query string (without the `?`), e.g. urllib.parse.urlencode output.
@@ -2409,7 +2413,7 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=timeout) as response:
-            raw = response.read(RUNTIME_MAX_BYTES + 1)
+            raw = response.read(max_bytes + 1)
     except urllib.error.HTTPError as exc:
         # The submitted key or code is masked before the message is cut, so no part of it can survive at the cut.
         sent = [body[k] for k in ('key', 'code') if isinstance(body, dict) and isinstance(body.get(k), str)]
@@ -2417,8 +2421,8 @@ def runtime_call(install_root: Path, method: str, path: str, body=None, timeout:
     except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
         # HTTPException (IncompleteRead, BadStatusLine) is not an OSError: a runtime killed mid-answer raises it.
         raise RuntimeUnavailable(f'runtime did not answer: {exc.__class__.__name__}') from None
-    if len(raw) > RUNTIME_MAX_BYTES:
-        raise RuntimeUnavailable('runtime answer is too large')
+    if len(raw) > max_bytes:
+        raise RuntimeAnswerTooLarge('runtime answer is too large')
     if not raw:
         return None
     try:
@@ -2450,9 +2454,16 @@ def _runtime_http_error(exc, secrets=()):
 
 SESSION_PAGE_DEFAULT = 50
 SESSION_PAGE_MAX = 200
-SESSION_TEXT_BYTES = 4000
-SESSION_MESSAGES_DEFAULT = 100
-SESSION_MESSAGES_MAX = 500
+# Content caps (UTF-8 bytes, applied after redaction): prose and reasoning are kept whole up to 256 KiB; tool output,
+# tool input strings, patches and shell text up to 64 KiB. SESSION_SCRUB_BYTES is the generic cap of _scrub_value.
+SESSION_TEXT_BYTES = 256 * 1024
+SESSION_TOOL_BYTES = 64 * 1024
+SESSION_SCRUB_BYTES = 4000
+SESSION_MESSAGES_DEFAULT = 50
+SESSION_MESSAGES_MAX = 200
+# A message page is much larger than a list page: the runtime answer is read up to this many bytes, and a page that
+# still exceeds it is requested again with a smaller limit (the cursor stays the same, so paging remains correct).
+RUNTIME_MESSAGES_MAX_BYTES = 8 * 1024 * 1024
 SESSION_CHILD_MAX = 50
 SESSION_ID = re.compile(r'ses_[A-Za-z0-9]{6,64}')
 SESSION_ROLES = frozenset({'orchestrator', 'fixer', 'oracle', 'designer', 'explorer'})
@@ -2565,6 +2576,7 @@ def _normalize_session(doc: dict, project: str, secrets=()) -> dict:
                                            'cache_write': _int_or_none(cache.get('write'))},
         'cost': cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
         'ticket': ticket,
+        'activity': _activity_view(title, project),
     }
 
 
@@ -2730,91 +2742,242 @@ def session_detail(install_root: Path, session_id: str) -> dict:
             'ticket': view['ticket']}
 
 
-_MESSAGE_TYPES = frozenset({'user', 'assistant', 'idle', 'synthetic', 'compaction'})
+_MESSAGE_TYPES = frozenset({'user', 'assistant', 'synthetic', 'system', 'skill', 'shell', 'compaction', 'idle',
+                            'agent-switched', 'model-switched', 'location-switched'})
+_TOOL_STATUSES = frozenset({'streaming', 'running', 'completed', 'error'})
+_FILE_DIFF_STATUSES = frozenset({'added', 'deleted', 'modified'})
+_DIFF_FILES_MAX = 50
+
+
+def _scrub_str(value, secrets=(), limit: int = 200):
+    """A redacted, capped string, or None. Used for every short field (names, ids, statuses, paths)."""
+    return _cap(value, secrets, limit)[0]
+
+
+def _diff_file(row, secrets=()) -> dict | None:
+    """One per-file diff from a tool's state.metadata (`files`): the FileDiff shape, redacted and bounded."""
+    if not isinstance(row, dict):
+        return None
+    patch, patch_cut = _cap(row.get('patch'), secrets, SESSION_TOOL_BYTES)
+    status = row.get('status') if row.get('status') in _FILE_DIFF_STATUSES else None
+    return {'file': _scrub_str(row.get('file'), secrets, 500), 'status': status,
+            'additions': _int_or_none(row.get('additions')), 'deletions': _int_or_none(row.get('deletions')),
+            'patch': patch, 'patch_truncated': patch_cut}
+
+
+def _tool_part(part: dict, secrets=()) -> dict:
+    """A tool call: its id, name, status, input, output, error, exit, file names and per-file diffs. Raw metadata is
+    never passed through; only the named fields below leave the server (all redacted and bounded)."""
+    state = part.get('state') if isinstance(part.get('state'), dict) else {}
+    status = state.get('status') if state.get('status') in _TOOL_STATUSES else None
+    # The streaming input is the raw, still-incomplete JSON string: it is not exposed. Other states keep the object.
+    raw_input = state.get('input')
+    input_doc = raw_input if isinstance(raw_input, dict) else None
+    content = state.get('content') if isinstance(state.get('content'), list) else []
+    text_parts = [p for p in content if isinstance(p, dict) and isinstance(p.get('text'), str)]
+    output, output_cut = _cap('\n'.join(p['text'] for p in text_parts), secrets, SESSION_TOOL_BYTES)
+    file_names = [_scrub_str(p.get('name'), secrets, 500) for p in content
+                  if isinstance(p, dict) and p.get('type') == 'file']
+    error = state.get('error')
+    message = error.get('message') if isinstance(error, dict) else error
+    error_text, error_cut = _cap(message, secrets, 1000)
+    metadata = state.get('metadata') if isinstance(state.get('metadata'), dict) else {}
+    diffs_raw = metadata.get('files') if isinstance(metadata.get('files'), list) else []
+    diffs = [d for d in (_diff_file(row, secrets) for row in diffs_raw[:_DIFF_FILES_MAX]) if d is not None]
+    child = metadata.get('sessionID')
+    return {'type': 'tool', 'id': _scrub_str(part.get('id'), secrets, 200),
+            'name': _scrub_str(part.get('name'), secrets, 200), 'status': status,
+            'input': None if input_doc is None else _scrub_value(input_doc, secrets, SESSION_TOOL_BYTES),
+            'output': output, 'output_truncated': output_cut,
+            'files': file_names, 'diffs': diffs, 'diffs_truncated': len(diffs_raw) > _DIFF_FILES_MAX,
+            'error': error_text, 'error_truncated': error_cut,
+            'exit': _int_or_none(metadata.get('exit')),
+            'child_session_id': child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None}
 
 
 def _normalize_part(part: dict, secrets=()) -> dict:
-    """One assistant content part. Tool parts keep input and output (redacted, capped); unknown kinds keep only type."""
+    """One content part. Text and reasoning keep their text (redacted, capped); a reasoning part says whether it
+    completed. Tool parts keep the fields of `_tool_part`. Unknown kinds keep only their type."""
     kind = part.get('type') if isinstance(part.get('type'), str) else None
-    if kind in ('text', 'reasoning'):
-        text, cut = _cap(part.get('text'), secrets)
-        return {'type': kind, 'text': text, 'truncated': cut}
+    if kind == 'text':
+        text, cut = _cap(part.get('text'), secrets, SESSION_TEXT_BYTES)
+        return {'type': 'text', 'text': text, 'truncated': cut}
+    if kind == 'reasoning':
+        text, cut = _cap(part.get('text'), secrets, SESSION_TEXT_BYTES)
+        time_doc = part.get('time') if isinstance(part.get('time'), dict) else {}
+        return {'type': 'reasoning', 'text': text, 'truncated': cut,
+                'completed': _int_or_none(time_doc.get('completed')) is not None}
     if kind == 'tool':
-        state = part.get('state') if isinstance(part.get('state'), dict) else {}
-        output_parts = state.get('content') if isinstance(state.get('content'), list) else []
-        output = '\n'.join(p['text'] for p in output_parts
-                           if isinstance(p, dict) and isinstance(p.get('text'), str))
-        out_text, out_cut = _cap(output, secrets)
-        error = state.get('error')
-        message = error.get('message') if isinstance(error, dict) else error
-        error_text, _ = _cap(message, secrets, 1000)
-        metadata = state.get('metadata') if isinstance(state.get('metadata'), dict) else {}
-        input_doc = state.get('input') if isinstance(state.get('input'), dict) else None
-        return {'type': 'tool', 'name': _cap(part.get('name'), secrets, 200)[0],
-                'status': _cap(state.get('status'), secrets, 100)[0],
-                'input': _scrub_value(input_doc, secrets), 'output': out_text, 'output_truncated': out_cut,
-                'error': error_text, 'exit': _int_or_none(metadata.get('exit'))}
+        return _tool_part(part, secrets)
     return {'type': kind}
 
 
-def _scrub_value(value, secrets=()):
-    """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed). Past 100
-    entries the rest is dropped and a '(truncated)' marker says so."""
+def _scrub_value(value, secrets=(), limit: int = SESSION_SCRUB_BYTES):
+    """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed). Each string
+    is capped at `limit` bytes. Past 100 entries the rest is dropped and a '(truncated)' marker says so."""
     if isinstance(value, str):
-        return _redact_text(value, secrets, limit=SESSION_TEXT_BYTES)
+        return _redact_text(value, secrets, limit=limit)
     if isinstance(value, dict):
-        out = {str(k)[:200]: (REDACTED if _is_credential_key(k) and v is not None else _scrub_value(v, secrets))
+        out = {str(k)[:200]: (REDACTED if _is_credential_key(k) and v is not None else _scrub_value(v, secrets, limit))
                for k, v in list(value.items())[:100]}
         if len(value) > 100:
             out['(truncated)'] = True
         return out
     if isinstance(value, list):
-        out = [_scrub_value(v, secrets) for v in value[:100]]
+        out = [_scrub_value(v, secrets, limit) for v in value[:100]]
         return out + ['(truncated)'] if len(value) > 100 else out
     if isinstance(value, (int, float, bool)) or value is None:
         return value
     return None
 
 
+def _named(rows, secrets=(), limit: int = 200) -> list:
+    """Names of up to 50 attachment-like rows (objects with a `name`), redacted; a non-list is an empty list."""
+    if not isinstance(rows, list):
+        return []
+    return [_scrub_str(r.get('name'), secrets, limit) for r in rows[:50] if isinstance(r, dict)]
+
+
+_TOKEN_CHARS = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./+=~:@%')
+
+
+def _hold_back_token(text: str) -> str:
+    """The text without its trailing unfinished credential-shaped run (ASCII letters, digits and `_-./+=~:@%`). Only that
+    run is held back; prose (including non-ASCII) before it is kept, so the live text still grows. A backward scan, so
+    the cost is linear in the text (a regex search would be quadratic on a long run that ends in another character)."""
+    end = len(text)
+    while end > 0 and text[end - 1] in _TOKEN_CHARS:
+        end -= 1
+    return text[:end]
+
+
+def _activity_view(title, project: str) -> dict | None:
+    """The controller's activity in a guarded title: "<project> <kind> #<n> [guard:a-b]" (controller_execution.py
+    `--title`, opencode-project-safe.py guard). Parsed only for this session's configured project. `kind` is the
+    controller's activity kind (issue, renovate, selection); None for any other title."""
+    if not isinstance(title, str) or not isinstance(project, str):
+        return None
+    match = re.fullmatch(re.escape(project) + r' (issue|renovate|selection) #(\d+) \[guard:\d+-\d+\]', title)
+    if match is None:
+        return None
+    return {'kind': match.group(1), 'number': int(match.group(2))}
+
+
 def _normalize_message(doc: dict, secrets=()) -> dict:
+    """One runtime message as the API view, for every runtime type the transcript needs. Unknown types keep only
+    `type: null` and no content, so a newer runtime cannot put unrecognised payloads on the wire."""
     kind = doc.get('type') if isinstance(doc.get('type'), str) and doc.get('type') in _MESSAGE_TYPES else None
     time_doc = doc.get('time') if isinstance(doc.get('time'), dict) else {}
     model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
     parts = doc.get('content') if isinstance(doc.get('content'), list) else []
-    if kind == 'user' and isinstance(doc.get('text'), str):
-        text, cut = _cap(doc['text'], secrets)
+    content: list = []
+    extra: dict = {}
+    if kind == 'user':
+        text, cut = _cap(doc.get('text'), secrets, SESSION_TEXT_BYTES)
         content = [{'type': 'text', 'text': text, 'truncated': cut}]
-    else:
-        content = [_normalize_part(p, secrets) for p in parts[:100] if isinstance(p, dict)]
-    error = doc.get('error') if isinstance(doc.get('error'), dict) else None
-    error_view = None
-    if error is not None:
-        error_view = {'type': _text(error.get('type')), 'status': _int_or_none(error.get('status')),
-                      'message': _cap(error.get('message'), secrets, 1000)[0]}
-    return {'id': _text(doc.get('id')), 'type': kind,
+        files = doc.get('files') if isinstance(doc.get('files'), list) else []
+        extra['attachments'] = _named(files, secrets, 500)
+        extra['agents'] = _named(doc.get('agents'), secrets, 200)
+        extra['skills'] = _named(doc.get('skills'), secrets, 200)
+    elif kind == 'assistant':
+        # A message still streaming (no time.completed) has its live text in the last text part. That part's trailing
+        # run of credential-shaped characters may be the start of a token, so it is held back until the message completes.
+        live = _int_or_none(time_doc.get('completed')) is None
+        parts = [p for p in parts[:100] if isinstance(p, dict)]
+        last_text = max((i for i, p in enumerate(parts) if p.get('type') == 'text'), default=None)
+        if live and last_text is not None and isinstance(parts[last_text].get('text'), str):
+            parts[last_text] = {**parts[last_text], 'text': _hold_back_token(parts[last_text]['text'])}
+        content = [_normalize_part(p, secrets) for p in parts]
+        extra['finish'] = _scrub_str(doc.get('finish'), secrets, 100)
+        extra['error'] = _error_view(doc.get('error'), secrets)
+        extra['retry'] = _retry_view(doc.get('retry'), secrets)
+        extra['cost'] = _number_or_none(doc.get('cost'))
+    elif kind in ('synthetic', 'system', 'skill'):
+        text, cut = _cap(doc.get('text'), secrets, SESSION_TEXT_BYTES)
+        content = [{'type': 'text', 'text': text, 'truncated': cut}]
+        extra['description'] = _scrub_str(doc.get('description'), secrets, 500)
+        if kind == 'skill':
+            extra['name'] = _scrub_str(doc.get('name'), secrets, 200)
+    elif kind == 'shell':
+        output = doc.get('output') if isinstance(doc.get('output'), dict) else None
+        text = output.get('output') if output is not None else None
+        out, cut = _cap(text, secrets, SESSION_TOOL_BYTES)
+        content = [{'type': 'text', 'text': out, 'truncated': cut}]
+        extra['command'], command_cut = _cap(doc.get('command'), secrets, SESSION_TOOL_BYTES)
+        extra['status'] = _scrub_str(doc.get('status'), secrets, 100)
+        extra['exit'] = _int_or_none(doc.get('exit'))
+        extra['command_truncated'] = command_cut
+    elif kind == 'compaction':
+        extra['status'] = _scrub_str(doc.get('status'), secrets, 100)
+        extra['reason'] = _scrub_str(doc.get('reason'), secrets, 100)
+        summary, cut = _cap(doc.get('summary'), secrets, SESSION_TEXT_BYTES)
+        content = [{'type': 'text', 'text': summary, 'truncated': cut}] if summary is not None else []
+        extra['error'] = _error_view(doc.get('error'), secrets)
+    elif kind == 'idle':
+        extra['outcome'] = _scrub_str(doc.get('outcome'), secrets, 100)
+        extra['error'] = _error_view(doc.get('error'), secrets)
+    elif kind in ('agent-switched', 'model-switched', 'location-switched'):
+        # Type only: the switch's own fields (agent names, model refs, paths) are not needed for the transcript.
+        pass
+    return {'id': _scrub_str(doc.get('id'), secrets, 200), 'type': kind,
             'role': doc.get('agent') if isinstance(doc.get('agent'), str) and doc.get('agent') in SESSION_ROLES else None,
-            'model': {'id': _cap(model.get('id'), secrets, 200)[0], 'variant': _cap(model.get('variant'), secrets, 100)[0]},
+            'model': {'id': _scrub_str(model.get('id'), secrets, 200), 'variant': _scrub_str(model.get('variant'), secrets, 100)},
             'time': {'created': _int_or_none(time_doc.get('created')), 'completed': _int_or_none(time_doc.get('completed'))},
-            'finish': _text(doc.get('finish')), 'error': error_view, 'content': content}
+            'content': content, **extra}
+
+
+def _error_view(error, secrets=()) -> dict | None:
+    """A structured session error (type, status, message), redacted and bounded; None when absent or not an object."""
+    if not isinstance(error, dict):
+        return None
+    message, cut = _cap(error.get('message'), secrets, 1000)
+    return {'type': _scrub_str(error.get('type'), secrets, 200), 'status': _int_or_none(error.get('status')),
+            'message': message, 'message_truncated': cut}
+
+
+def _retry_view(retry, secrets=()) -> dict | None:
+    if not isinstance(retry, dict):
+        return None
+    return {'attempt': _int_or_none(retry.get('attempt')), 'at': _int_or_none(retry.get('at')),
+            'error': _error_view(retry.get('error'), secrets)}
+
+
+def _number_or_none(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def session_messages(install_root: Path, session_id: str, *, cursor: str | None = None,
                      limit: int = SESSION_MESSAGES_DEFAULT) -> dict:
+    """One page of messages, oldest first. Without a cursor it is the newest `limit` messages; with a cursor it is the
+    page of older messages before that cursor (the runtime's cursor carries its own order, so `order` is never sent
+    with it). `cursor` in the result is the token for the next older page, or None when there is none."""
     sid = _session_id(session_id)
     _session_doc(install_root, sid)
     if not 1 <= limit <= SESSION_MESSAGES_MAX:
         raise ManagementError(f'limit must be 1..{SESSION_MESSAGES_MAX}')
     if cursor is not None and not SESSION_CURSOR.fullmatch(cursor):
         raise ManagementError('invalid cursor')
-    params = {'limit': limit, 'order': 'asc', **({'cursor': cursor} if cursor else {})}
-    doc = runtime_call(install_root, 'GET', f'/api/session/{sid}/message', timeout=RUNTIME_TIMEOUT,
-                       query=urllib.parse.urlencode(params))
+    secrets = _runtime_secrets(install_root)
+    size = limit
+    while True:
+        params = {'limit': size, **({'cursor': cursor} if cursor else {'order': 'desc'})}
+        try:
+            doc = runtime_call(install_root, 'GET', f'/api/session/{sid}/message', timeout=RUNTIME_TIMEOUT,
+                               query=urllib.parse.urlencode(params), max_bytes=RUNTIME_MESSAGES_MAX_BYTES)
+            break
+        except RuntimeAnswerTooLarge:
+            # An oversized answer is retried with half the rows; the cursor is unchanged, so no row is skipped or repeated.
+            if size == 1:
+                raise
+            size = max(1, size // 2)
     rows = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), list) else []
     nxt = doc.get('cursor', {}).get('next') if isinstance(doc, dict) and isinstance(doc.get('cursor'), dict) else None
-    secrets = _runtime_secrets(install_root)
-    return {'items': [_normalize_message(r, secrets) for r in rows if isinstance(r, dict)],
-            'cursor': nxt if isinstance(nxt, str) else None,
-            'truncated': isinstance(nxt, str)}
+    # The runtime lists newest first; the API returns the page oldest first, as the transcript reads.
+    items = [_normalize_message(r, secrets) for r in reversed(rows) if isinstance(r, dict)]
+    # The runtime sets `next` on every non-empty page. It is the next OLDER page only when this page was full: a short
+    # page is the last one, so the cursor is null there and `truncated` is false.
+    nxt_token = nxt if isinstance(nxt, str) and len(rows) >= size else None
+    return {'items': items, 'cursor': nxt_token, 'truncated': nxt_token is not None}
 
 
 # The runtime sends `: heartbeat` about every 15 s on an idle /api/event. The read timeout sits above that, so an idle but

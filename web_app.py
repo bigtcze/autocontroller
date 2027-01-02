@@ -438,6 +438,7 @@ class SessionOutView(_Out):
     tokens: dict[str, Any] | None = None
     cost: float | None = None
     ticket: int | None = None
+    activity: dict[str, Any] | None = None
 
 
 class SessionListOut(_Out):
@@ -1562,7 +1563,7 @@ def create_app(install_root: Path, web: dict) -> FastAPI:
              response_model=SessionMessagesOut,
              responses={**ERR_UNAUTH, **ERR_NOT_FOUND, **ERR_RUNTIME, **ERR_BODY})
     def session_messages(session_id: str, cursor: str | None = None,
-                         limit: Annotated[int, Field(ge=1, le=500)] = 100):
+                         limit: Annotated[int, Field(ge=1, le=200)] = 50):
         return _call(mgmt.session_messages, root, session_id, cursor=cursor, limit=limit)
 
     @app.get(f'{API_PREFIX}/sessions/{{session_id}}/diff', dependencies=[Depends(_require_session)],
