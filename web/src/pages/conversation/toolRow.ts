@@ -4,7 +4,7 @@ import { asDict, text, num, type Dict } from '../../api/readers';
  * The label key (an `sessions.tool*` key), the one-line preview of a tool part, and whether the preview is a file path
  * (only a path is shown relative to the session directory; a command, pattern, url or description never is).
  */
-export type ToolSummary = { labelKey: string; preview: string | null; pathPreview: boolean };
+export type ToolSummary = { labelKey: string; preview: string | null; pathPreview: boolean; agent: string | null };
 
 /** The input keys that hold a file path. */
 const PATH_KEYS = new Set(['filePath', 'file_path', 'path']);
@@ -37,7 +37,9 @@ export function toolSummary(part: Dict): ToolSummary {
       break;
     }
   }
-  return { labelKey, preview: value, pathPreview: key !== null && PATH_KEYS.has(key) };
+  // A subagent row is titled with the agent's own name (its `agent` input), when the input gives one.
+  const agent = labelKey === 'toolSubagent' ? text(input.agent)?.trim() || null : null;
+  return { labelKey, preview: value, pathPreview: key !== null && PATH_KEYS.has(key), agent };
 }
 
 /** A failure is visible collapsed: the status is error, or the shell exited non-zero. */

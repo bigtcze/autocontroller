@@ -99,7 +99,7 @@ export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t
   const failed = toolFailed(part);
   const running = part.status === 'streaming' || part.status === 'running';
   const fallback = toolFallbackName(part);
-  const label = fallback ?? t(`sessions.${summary.labelKey}` as 'sessions.toolOther');
+  const label = fallback ?? summary.agent ?? t(`sessions.${summary.labelKey}` as 'sessions.toolOther');
   const status = running ? t('sessions.toolRunning') : failed ? (typeof part.exit === 'number' ? t('sessions.exitCode', { code: part.exit }) : t('sessions.toolFailed')) : null;
   const input = part.input === null || part.input === undefined ? null : JSON.stringify(part.input, null, 2);
   const output = typeof part.output === 'string' && part.output !== '' ? part.output : null;

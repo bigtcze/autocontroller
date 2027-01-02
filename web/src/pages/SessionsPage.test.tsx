@@ -1111,6 +1111,29 @@ describe('Session detail', () => {
     expect(back.getAttribute('href')).toBe('/sessions/ses_parent');
   });
 
+  it('titles a subagent row with its agent name when the input gives one, and "Subagent" when it does not', async () => {
+    const subagent = (id: string, input: unknown) => ({ id, type: 'assistant', role: 'assistant', model: {}, time: {},
+      finish: null, error: null,
+      content: [{ type: 'tool', id: `call_${id}`, name: 'task', status: 'completed', input, output: 'done',
+        output_truncated: false, error: null, exit: 0, child_session_id: 'ses_child' }] });
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [
+          subagent('named', { agent: 'explorer', description: 'sweep' }),
+          subagent('blank', { agent: '   ', description: 'no name' }),
+          subagent('typed', { agent: 7, description: 'not text' }),
+        ],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    // The agent name is the row title; the description stays as the preview. Its child link is unchanged.
+    expect(await screen.findByText('explorer')).toBeTruthy();
+    expect(screen.getByText('sweep')).toBeTruthy();
+    expect(screen.getAllByText('Subagent').length).toBe(2);
+    expect(screen.getAllByRole('link', { name: 'Open subagent session' }).length).toBe(3);
+  });
+
   it('shows a 503 runtime_unavailable on the detail page as an error, not as an idle session', async () => {
     mockApi(detailRoutes({ 'GET /api/v1/sessions/ses_parent': () => apiError(503, 'runtime_unavailable') }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
