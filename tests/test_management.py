@@ -3427,14 +3427,17 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                      'I changed the prompt to `"Password: "`.', 'searching `grep "token="` now'):
             with self.subTest(text):
                 self.assertEqual(mgmt._redact_text(text + after), text + after)
-        # A `"` followed by punctuation (`?`, `!`, `*`, `_`, `<`, `/`, `=`, `\`) is not an enclosing closer here: the
-        # credential value is masked, and the following lines stay visible.
-        for text in ('see `"token=?"` for', 'it is `"token=!"` ok', 'set `"password=*"` here', 'a `"password=_"` b',
-                     'a `"password=<"` b', 'a `"password=/"` b', 'a `"password==" b', 'a `"password=\\" b'):
+        # A closing quote right after `=` with punctuation after it is an enclosing closer: the text stays unchanged.
+        for punct in ('?', '!', '*', '_', '<', '/', '=', '\\', '—'):
+            text = 'see "token="' + punct + ' for'
             with self.subTest(text):
-                out = mgmt._redact_text(text + after)
-                self.assertTrue(out.endswith(after), text)
-                self.assertIn(mgmt.REDACTED, out, text)
+                self.assertEqual(mgmt._redact_text(text + after), text + after)
+        # A quote followed by a letter is never an enclosing closer, even after an earlier quote on the line: the value
+        # runs to the end of the text.
+        self.assertEqual(mgmt._redact_text('x = "Password: "abc def' + after), 'x = "Password: ' + mgmt.REDACTED)
+        # A key that ends its line: its value is taken from the next line; the line after that stays.
+        self.assertEqual(mgmt._redact_text('Password:\nfirst words here\nnext line'),
+                         'Password:\n' + mgmt.REDACTED + '\nnext line')
         self.assertEqual(mgmt._redact_text('Set the title: "Hello there'), 'Set the title: "Hello there',
                          'an open quote with no credential key is prose')
         self.assertEqual(mgmt._redact_text('tokens: 1200 used'), 'tokens: 1200 used')
