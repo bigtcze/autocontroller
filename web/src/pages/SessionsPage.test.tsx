@@ -368,6 +368,94 @@ describe('Session detail', () => {
     expect(await screen.findByText('Title shortened')).toBeTruthy();
   });
 
+  it('renders a shell message as a row with its command, exit status and output collapsed, failure visible', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'sh_1', type: 'shell', command: 'npm test', status: 'completed', exit: 2,
+          content: [{ type: 'text', text: 'FAIL parser.test.ts', truncated: false }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    const row = await screen.findByRole('button', { name: /npm test/ });
+    expect(screen.queryByText('Unknown message')).toBeNull();
+    // The failed exit is visible while the row is collapsed; the output is not.
+    expect(row.textContent).toContain('exit 2');
+    expect(screen.queryByText('FAIL parser.test.ts')).toBeNull();
+    await userEvent.click(row);
+    expect(await screen.findByText('FAIL parser.test.ts')).toBeTruthy();
+  });
+
+  it('renders a compaction with its status and a visible error, and its summary only when opened', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'cp_1', type: 'compaction', status: 'failed', reason: 'auto',
+          summary: 'Earlier steps condensed.', error: { type: 'ContextOverflow', status: 400, message: 'context too long' },
+          content: [{ type: 'text', text: 'Earlier steps condensed.', truncated: false }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText(/Error \(400\): context too long/)).toBeTruthy();
+    expect(screen.queryByText('Unknown message')).toBeNull();
+    expect(screen.queryByText('Earlier steps condensed.')).toBeNull();
+  });
+
+  it('shows an assistant error and a retry error prominently, and an idle error message under its outcome', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [
+          { id: 'a_err', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: 'error',
+            error: { type: 'APIError', status: 500, message: 'upstream closed' },
+            retry: { attempt: 2, at: 1, error: { type: 'APIError', status: 503, message: 'busy' } },
+            content: [{ type: 'text', text: 'Partial answer.', truncated: false }] },
+          { id: 'idle_1', type: 'idle', outcome: 'failed', error: { type: 'Runtime', status: null, message: 'tool crashed' } },
+        ],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText(/Error \(500\): upstream closed/)).toBeTruthy();
+    expect(screen.getByText(/Error \(503\): busy/)).toBeTruthy();
+    expect(screen.getByText('Failed')).toBeTruthy();
+    expect(screen.getByText(/Error: tool crashed/)).toBeTruthy();
+  });
+
+  it('shows a failed tool and a running tool in the row while collapsed', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'a_tools', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
+          content: [
+            { type: 'tool', id: 'call_fail', name: 'bash', status: 'completed', input: { command: 'make' },
+              output: 'boom', output_truncated: false, error: null, exit: 1 },
+            { type: 'tool', id: 'call_run', name: 'bash', status: 'running', input: { command: 'sleep 9' },
+              output: null, output_truncated: false, error: null, exit: null },
+          ] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    const failed = await screen.findByRole('button', { name: /make/ });
+    expect(failed.textContent).toContain('exit 1');
+    expect(screen.queryByText('boom')).toBeNull();
+    const running = screen.getByRole('button', { name: /sleep 9/ });
+    expect(running.textContent).toContain('Running');
+  });
+
+  it('titles a selection session "Issue #0" in the header, with the project', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: session({ id: 'ses_parent', title: 'example-project selection #0 [guard:1-1]',
+          activity: { kind: 'selection', number: 0 } }),
+        children: [], children_truncated: false, association: 'controller', pr_number: null, ticket: null,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText('example-project · Selecting work · Issue #0')).toBeTruthy();
+    // The raw guarded title is not the header text; it stays in Details.
+    expect(screen.queryByRole('heading', { name: /guard:1-1/ })).toBeNull();
+  });
+
   it('shows a 503 runtime_unavailable on the detail page as an error, not as an idle session', async () => {
     mockApi(detailRoutes({ 'GET /api/v1/sessions/ses_parent': () => apiError(503, 'runtime_unavailable') }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
