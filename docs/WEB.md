@@ -358,8 +358,9 @@ runs and "Failed" or the exit code on failure; the row opens to its input, outpu
 A subagent's tool row links to its child session ("Open subagent session"). A background result (a runtime message that
 returns a subagent's output to the parent) is one labelled row, "Background result", whose body opens only when pressed.
 Long blocks show their first 24 lines and a **Show all** control; a diff shows its first 48 lines before **Show all**.
-A fenced code block in prose is shown in full. Text and reasoning are shown as Markdown (headings,
-lists, quotes, tables, inline and fenced code with a copy button). The renderer uses the `marked` lexer only and builds React
+A fenced code block in prose is shown in full. Text is shown as Markdown (headings,
+lists, quotes, tables, inline and fenced code with a copy button); reasoning is shown as wrapped plain text, with the same
+first-lines limit and **Show all**. The renderer uses the `marked` lexer only and builds React
 elements from its tokens: it never injects HTML, so raw HTML in a message is shown as text; images are not loaded (their
 alt text is shown); and a link keeps only `http`, `https` or `mailto` and opens in a new tab. Code is highlighted for
 common languages by a single left-to-right scan per language, in linear time. A part the runtime shortened is marked
