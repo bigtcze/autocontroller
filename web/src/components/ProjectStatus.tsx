@@ -229,7 +229,7 @@ export function TaskOnly({ project }: { project: ProjectSummary }) {
 }
 
 /**
- * The status of a project, the same on Overview, Projects and project detail: its current activity (or, without one, the
+ * The status of a project as Projects and project detail show it: its current activity (or, without one, the
  * owned task), a project state that adds to it, and a pending release. The background waits are shown by `Current`
  * within the activity; `full` shows every wait and whole reasons.
  */

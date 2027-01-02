@@ -500,10 +500,11 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(within(alert).getByText('Runtime: Starting')).toBeTruthy();
   });
 
-  it('lists a stopped controller once the restart wait has expired (#294 review)', async () => {
+  it('lists a stopped controller when an applying restart has an expired wait (#294 review)', async () => {
+    // The apply unit still runs (activating) but the server's wait has expired: outside the window, so the stop is listed.
     const expired = status(FOUR, {
       controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
-      apply: { record: { status: 'applied', message: 'Applied.', at: 't1', restarted: ['controller'] }, unit: { state: 'inactive' }, wait: 'expired' },
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'expired' },
     });
     mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(expired), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
     renderApp(<App />, '/');
@@ -511,12 +512,79 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(within(alert).getByText('Controller: Inactive')).toBeTruthy();
   });
 
-  it('does not treat an activating unit with an ordinary start sub as degraded, but does list auto-restart (#294 review)', async () => {
+  it('does not treat an activating unit with an ordinary start sub as degraded (#294 review)', async () => {
     const starting = status(FOUR, { runtime: { live: false, health: 'unknown', unit: { state: 'activating', sub: 'start' } } });
     mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(starting), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
     renderApp(<App />, '/');
     await screen.findByRole('region', { name: 'Needs attention' });
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('shows a pending release approval as attention when the controller is stopped and the activity unknown (#294 review)', async () => {
+    const list = [project('tendo', 'UNKNOWN', activity('unknown'), {
+      release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 },
+    })];
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status(list, { controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
+      'GET /api/v1/projects': () => json({ projects: list }),
+    });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    const link = within(attention).getByRole('link', { name: 'Issue #40' });
+    expect(link.getAttribute('href')).toBe('https://github.com/example-owner/tendo/issues/40');
+    expect(within(attention).getByText('Release needs approval')).toBeTruthy();
+    expect(within(attention).getByRole('link', { name: 'Review approval' }).getAttribute('href')).toBe('/releases');
+    // The release phase badge is left out on an approval row: the row's label already says it. The tag is shown once for
+    // the project, on its first row, which here is the unknown primary under other projects.
+    expect(within(attention).queryByText('Awaiting approval')).toBeNull();
+    expect(screen.getAllByText('v1.3.0')).toHaveLength(1);
+  });
+
+  it('adds the approval row next to a working project, and keeps the working row in current work (#294 review)', async () => {
+    const list = [project('tendo', 'RUNNING', activity('task_implementation', {
+      work: { kind: 'issue', number: 12 }, since: ago(5),
+    }), { release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 } })];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getByRole('link', { name: 'Review approval' })).toBeTruthy();
+    const current = screen.getByRole('region', { name: 'Current work' });
+    expect(within(current).getByRole('link', { name: 'tendo' })).toBeTruthy();
+  });
+
+  it('does not duplicate the approval row when a release_approval wait already shows it (#294 review)', async () => {
+    const list = [project('tendo', 'WAITING', activity('task_implementation', {
+      work: { kind: 'issue', number: 12 }, since: ago(5),
+      blockers: [{ code: 'release_approval', kind: 'issue', number: 40, title: null, url: `${GITHUB}/issues/40`,
+        reason: 'Release v1.3.0 waits for the owner', since: ago(90), until: null }],
+    }), { release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 } })];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const attention = await screen.findByRole('region', { name: 'Needs attention' });
+    expect(within(attention).getAllByRole('link', { name: 'Review approval' })).toHaveLength(1);
+  });
+
+  it('adds no approval row for a disabled project or a release outside approval (#294 review)', async () => {
+    const list = [
+      project('legacy', 'DISABLED', null, { enabled: false, release: { type: 'FEATURE', phase: 'approval', tag: 'v1.3.0', number: 40 } }),
+      project('docs-site', 'IDLE', activity('idle'), { release: { type: 'FEATURE', phase: 'qualification', tag: 'v1.4.0', number: 41 } }),
+    ];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Other projects' });
+    expect(screen.queryByRole('region', { name: 'Needs attention' })).toBeNull();
+  });
+
+  it('lists a crash-looping runtime during a restart window, even though startup lists it as not ready (#294 review)', async () => {
+    const looping = status(FOUR, {
+      runtime: { live: false, health: 'unknown', unit: { state: 'activating', sub: 'auto-restart' } },
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(looping), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Runtime: Starting')).toBeTruthy();
   });
 
   it('lists an activating unit in auto-restart as degraded (#294 review)', async () => {

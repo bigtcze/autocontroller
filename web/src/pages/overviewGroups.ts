@@ -95,6 +95,21 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
         project, state, activity, blocker, waits: omitted && index === 0 ? quiet : [], rank: rankOf(blocker.code, false),
       });
     });
+    // A pending release approval is attention whatever the live activity says (a controller that is stopped, or an
+    // activity that is unknown). It gets its own row unless the activity or a wait already shows it.
+    const approvalPending = project.enabled && project.release?.type === 'FEATURE' && project.release.phase === 'approval'
+      && typeof project.release.number === 'number' && Boolean(project.repo);
+    const approvalShown = (activity !== null && activity.code === 'release_approval')
+      || attentionWaits.some((wait) => wait.code === 'release_approval');
+    if (approvalPending && !approvalShown) {
+      add(attention, {
+        project, state, activity, rank: rankOf('release_approval', false), waits: [],
+        blocker: {
+          code: 'release_approval', kind: 'issue', number: project.release?.number ?? null, title: null, url: null,
+          reason: null, since: null, until: null,
+        },
+      });
+    }
   }
   // Array sort is stable: within one rank the project order, and a project's primary before its waits, are kept.
   attention.sort((a, b) => a.rank - b.rank);

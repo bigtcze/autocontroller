@@ -22,9 +22,11 @@ instead; an unknown Engram with no health record and an inactive controller are 
 projects, or while the project list is still loading; a cleanly stopped Engram is not listed; a unit starting with an
 ordinary start is not listed); **Needs attention**, where the rows that need a person (a release waiting for approval,
 with a link to Releases, and a project waiting for input) come first in project order, then failed or danger states,
-then other attention, each with its Issue or PR link; **Current work**, with the projects that are working now, or a
-plain "No project is working right now" (or "No other project is working right now" when an item in Needs attention is
-itself work, such as a blocked merge or a repair); **Other projects**, one compact line each; and a system strip with
+then other attention, each with its Issue or PR link; an enabled project whose release awaits approval always has its
+approval row, whatever its live activity, unless a release-approval wait already shows it; **Current work**, with the
+projects that are working now, or a plain "No project is working right now" (or "No other project is working right now"
+when an item in Needs attention is itself work, such as a blocked merge or a repair, and "Current work is not known for
+every project." when an enabled project's work cannot be read); **Other projects**, one compact line each; and a system strip with
 Controller, Runtime, Web service and Engram memory health, the versions, and a link to Troubleshooting. A background
 wait that needs attention is its own row. Quiet background waits are listed by label on the project's row. Overview
 rows show no repository line and no pause buttons, and a project's release phase and tag show once. A project's state

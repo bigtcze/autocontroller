@@ -123,11 +123,11 @@ export function OverviewPage() {
     const list: Degraded[] = [];
     if (snapshot) {
       for (const [service, unit] of [['controller', snapshot.controller], ['runtime', snapshot.runtime]] as const) {
-        // Inside a restart's window a stop, a stop in progress or a not-yet-healthy start is expected. A failed unit and
-        // a crash loop (auto-restart) are always listed, and so is a unit that is expected downtime but has failed.
-        const crashLoop = unit.unit.state === 'activating' && unit.unit.sub === 'auto-restart';
-        if (inRestartWindow && !crashLoop && unit.unit.state !== 'failed') continue;
-        if (expected.includes(service) && unit.unit.state !== 'failed') continue;
+        // A failed unit or a crash loop (auto-restart, also queued) is always listed: it is broken, not expected downtime.
+        // Otherwise a unit is expected while an Apply restart's window is open, or when startup lists it as not ready.
+        const broken = unit.unit.state === 'failed'
+          || (unit.unit.state === 'activating' && (unit.unit.sub ?? '').startsWith('auto-restart'));
+        if (!broken && (inRestartWindow || expected.includes(service))) continue;
         if (unit.unit.state === 'inactive' && service === 'controller') {
           if (!freshInstall && !projectsPending) list.push({ service, state: statusLabel('unit', 'inactive', t) });
         } else if (unit.unit.state === 'activating' && unit.unit.sub?.startsWith('start')) {
