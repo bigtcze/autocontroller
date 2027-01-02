@@ -479,6 +479,34 @@ describe('Session detail', () => {
     expect(screen.getByText('kept output')).toBeTruthy();
   });
 
+  it('follows the latest message at the bottom, keeps the place when scrolled up, and Jump to latest returns', async () => {
+    mockApi(detailRoutes());
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('Checking the parser now.');
+    const log = screen.getByRole('log');
+    // jsdom has no layout: the reader's geometry is set directly (a 600px view over 2000px of content). jsdom also has
+    // no Element.scrollTo, so the smooth scroll is modelled as a jump of scrollTop to the requested position.
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, value: 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
+    log.scrollTo = ((options: ScrollToOptions) => { log.scrollTop = options.top ?? 0; }) as Element['scrollTo'];
+    log.scrollTop = 1400;
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    // At the bottom: no Jump control.
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+
+    // Scrolled up: the place is kept, and the Jump control appears.
+    log.scrollTop = 300;
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeTruthy();
+    expect(log.scrollTop).toBe(300);
+
+    // Jump to latest: the view moves to the bottom and the control goes away.
+    await userEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
+    expect(log.scrollTop).toBe(2000);
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+  });
+
   it('a notice for this session through the EventSource refreshes the transcript', async () => {
     const { calls } = mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
