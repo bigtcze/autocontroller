@@ -609,6 +609,16 @@ describe('Session detail', () => {
     expect(screen.queryByText('Completed')).toBeNull();
   });
 
+  it('an idle record with the runtime\'s "succeeded" outcome reads "Completed"', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'idle_ok', type: 'idle', outcome: 'succeeded' }], cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText('Completed')).toBeTruthy();
+  });
+
   it('a diff with no reported counts shows "Not reported" for them, never 0', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/diff': () => json({

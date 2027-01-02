@@ -318,7 +318,7 @@ function IdleLine({ step, t }: { step: Dict; t: TFunction }) {
   // Only a reported outcome is named. An unknown or missing one is "Not reported", never "Completed".
   const label = outcome === 'failed' ? t('sessions.outcomeFailed')
     : outcome === 'interrupted' ? t('sessions.outcomeInterrupted')
-      : outcome === 'completed' ? t('sessions.outcomeCompleted') : t('sessions.notReported');
+      : outcome === 'succeeded' ? t('sessions.outcomeCompleted') : t('sessions.notReported');
   return (
     <div>
       <Text size="sm" c={failed ? 'red' : 'dimmed'} fw={failed ? 600 : 400}>{label}</Text>
