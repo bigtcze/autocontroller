@@ -489,19 +489,35 @@ describe('Session detail', () => {
     expect(screen.queryByText('Thinking…')).toBeNull();
   });
 
-  it('a shell command with no output is not expandable: no chevron and no aria-expanded', async () => {
+  it('a shell command with no output is still expandable: opening it shows the full command', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => json({
-        items: [{ id: 'sh_q', type: 'shell', command: 'git status', status: 'completed', exit: 0, content: [] }],
+        items: [{ id: 'sh_q', type: 'shell', command: 'git status\n  --short', status: 'completed', exit: 0, content: [] }],
         cursor: null, truncated: false,
       }),
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    const row = await screen.findByText('git status');
-    const button = row.closest('button');
-    expect(button).not.toBeNull();
-    expect(button?.hasAttribute('aria-expanded')).toBe(false);
-    expect(button?.querySelector('svg')).toBeNull();
+    const button = (await screen.findByRole('button', { name: /git status/ }));
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    await userEvent.click(button);
+    // The full command (both lines) is the opened body, copyable. The collapsed preview also shows it, so the check is
+    // on the code block inside the opened row.
+    expect(await screen.findByRole('button', { name: 'Copy code' })).toBeTruthy();
+    const block = screen.getByRole('button', { name: 'Copy code' }).parentElement;
+    expect(block?.querySelector('pre')?.textContent).toBe('git status\n  --short');
+  });
+
+  it('a shell command that was shortened shows its marker inside the opened command', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'sh_c', type: 'shell', command: 'make all', status: 'completed', exit: 0, command_truncated: true,
+          content: [] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: /make all/ }));
+    expect(await screen.findByText('Shortened: the full text is longer than the display limit.')).toBeTruthy();
   });
 
   it('shows a tool preview relative to the directory only for a path, never a command or a pattern', async () => {
@@ -560,6 +576,56 @@ describe('Session detail', () => {
     expect(screen.queryByText('FAIL parser.test.ts')).toBeNull();
     await userEvent.click(row);
     expect(await screen.findByText('FAIL parser.test.ts')).toBeTruthy();
+  });
+
+  it('shows the attachment names under the prompt bubble, as text only', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'u_att', type: 'user', text: 'Review these', files: [], attachments: ['spec.pdf', '<img src=x>'],
+          agents: [], skills: [], content: [{ type: 'text', text: 'Review these', truncated: false }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    const list = await screen.findByLabelText('Attachments');
+    expect(within(list).getByText('spec.pdf')).toBeTruthy();
+    expect(within(list).getByText('<img src=x>')).toBeTruthy();
+    expect(list.querySelector('img')).toBeNull();
+  });
+
+  it('an idle record with an unknown or missing outcome is "Not reported", never "Completed"', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [
+          { id: 'idle_new', type: 'idle', outcome: 'paused_by_new_runtime' },
+          { id: 'idle_none', type: 'idle' },
+        ],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findAllByText('Not reported');
+    expect(screen.queryByText('Completed')).toBeNull();
+  });
+
+  it('a diff with no reported counts shows "Not reported" for them, never 0', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/diff': () => json({
+        files: [{ file: 'src/x.ts', status: 'modified', additions: null, deletions: null,
+          patch: '@@ -1 +1 @@\n-a\n+b', patch_truncated: false }],
+        truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: 'Changes (1)' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Changed files' });
+    // The file row shows both counts as "Not reported" (never 0) before the patch is opened.
+    // Both counts share one line, so the check is on its text: two "Not reported", and no "0 additions" or "0 deletions".
+    const countsLine = within(drawer).getByText(/Not reported/);
+    expect(countsLine.textContent).toBe('Not reported Not reported');
+    expect(drawer.textContent).not.toMatch(/\b0 (additions?|deletions?)/);
+    await userEvent.click(within(drawer).getByRole('button', { name: 'src/x.ts' }));
+    expect(await within(drawer).findByText(/@@ -1 \+1 @@/)).toBeTruthy();
   });
 
   it('renders a compaction with its status and a visible error, and its summary only when opened', async () => {
@@ -652,6 +718,32 @@ describe('Session detail', () => {
     act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
     expect(await screen.findByText(/second line/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /make/ }).getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('a failed detail refresh after a row is opened keeps the view and the row open, with a notice', async () => {
+    let fail = false;
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => (fail
+        ? json({ detail: 'boom' }, 500)
+        : json({ session: PARENT, children: [CHILD, GRANDCHILD], children_truncated: false,
+          association: 'controller', pr_number: null, ticket: 42 })),
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'sh_keep', type: 'shell', command: 'make keep', status: 'completed', exit: 0,
+          content: [{ type: 'text', text: 'kept output', truncated: false }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: /make keep/ }));
+    expect(await screen.findByText('kept output')).toBeTruthy();
+
+    // The next detail read fails: the page is not replaced by the error view, the row stays open, a notice shows.
+    fail = true;
+    await openLiveStream();
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+    expect(await screen.findByText('The latest update could not be read. The conversation shows what was last read.')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /make keep/ }).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('kept output')).toBeTruthy();
   });
 
   it('keeps an opened tool row open when an older page is prepended above it', async () => {

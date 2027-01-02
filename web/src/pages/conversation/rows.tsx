@@ -117,10 +117,17 @@ export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t
       <Row label={label} preview={preview} status={status} failed={failed} running={running} stateKey={stateKey}>
         {hasDetail ? (
         <>
-          {input !== null && summary.labelKey !== 'toolShell' ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolInput')}</Text><LongText text={input} showKey={`${stateKey}:input`} t={t} /></> : null}
-          {output !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolOutput')}</Text><LongText text={output} showKey={`${stateKey}:output`} t={t} /></> : null}
-          {part.input_truncated === true ? <Shortened t={t} /> : null}
-          {part.output_truncated === true ? <Shortened t={t} /> : null}
+          {summary.labelKey === 'toolShell' ? (
+            <ShellBody command={text(asDict(part.input)?.command)} commandTruncated={part.input_truncated === true}
+              output={{ text: output ?? '', shortened: part.output_truncated === true }} stateKey={stateKey} t={t} />
+          ) : (
+            <>
+              {input !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolInput')}</Text><LongText text={input} showKey={`${stateKey}:input`} t={t} /></> : null}
+              {part.input_truncated === true ? <Shortened t={t} /> : null}
+              {output !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolOutput')}</Text><LongText text={output} showKey={`${stateKey}:output`} t={t} /></> : null}
+              {part.output_truncated === true ? <Shortened t={t} /> : null}
+            </>
+          )}
           {error !== null ? <><Text size="xs" c="red">{t('sessions.toolError')}</Text><LongText text={error} showKey={`${stateKey}:error`} t={t} /></> : null}
           {part.error_truncated === true ? <Shortened t={t} /> : null}
           {diffs.map((diff, index) => <DiffView key={index} diff={diff} showKey={`${stateKey}:diff${index}`} t={t} />)}
@@ -145,10 +152,15 @@ function DiffView({ diff, showKey, t }: { diff: Dict; showKey: string; t: TFunct
   const file = typeof diff.file === 'string' ? relativePath(diff.file, directory) : t('sessions.notReported');
   const lines = patch.split('\n');
   const shownLines = all ? lines : lines.slice(0, SHOW_LINES * 2);
+  // A count the runtime did not report is "Not reported", never 0.
+  const additions = num(diff.additions);
+  const deletions = num(diff.deletions);
   return (
     <div>
-      <Text size="xs" ff="monospace">{file} <span className={classes.added}>{t('sessions.additions', { count: Number(diff.additions ?? 0) })}</span>{' '}
-        <span className={classes.removed}>{t('sessions.deletions', { count: Number(diff.deletions ?? 0) })}</span></Text>
+      <Text size="xs" ff="monospace">{file} <span className={classes.added}>{additions !== null
+        ? t('sessions.additions', { count: additions }) : t('sessions.notReported')}</span>{' '}
+        <span className={classes.removed}>{deletions !== null
+          ? t('sessions.deletions', { count: deletions }) : t('sessions.notReported')}</span></Text>
       {shownLines.map((line, index) => (
         <div key={index} className={`${classes.diffLine} ${line.startsWith('+') ? classes.diffAdd : line.startsWith('-') ? classes.diffDel : ''}`}>{line || ' '}</div>
       ))}
@@ -190,26 +202,42 @@ function bodyOf(step: Dict): { text: string; shortened: boolean } {
   };
 }
 
-/** A shell command: its command is the preview, its output the collapsed body, and a non-zero exit shows in red. */
+/**
+ * A shell command's body: the full command first (multi-line, wrapped, copyable, with its shortened marker), then the
+ * output. Both a tool call and a shell message open to this.
+ */
+export function ShellBody({ command, commandTruncated, output, stateKey, t }: {
+  command: string | null; commandTruncated: boolean; output: { text: string; shortened: boolean }; stateKey: string; t: TFunction;
+}) {
+  return (
+    <>
+      {command !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.command')}</Text>
+        <CodeBlock code={command} wrap /></> : null}
+      {commandTruncated ? <Shortened t={t} /> : null}
+      {output.text !== '' ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolOutput')}</Text>
+        <LongText text={output.text} showKey={`${stateKey}:output`} t={t} /></> : null}
+      {output.shortened ? <Shortened t={t} /> : null}
+    </>
+  );
+}
+
+/**
+ * A shell command: its command is the preview. It opens to the full command and its output; a non-zero exit shows in
+ * red. A command with neither output nor a shortened marker is still openable (the command itself is the detail).
+ */
 export function ShellRow({ step, stateKey, t }: { step: Dict; stateKey: string; t: TFunction }) {
   const command = text(step.command);
   const exit = num(step.exit);
   const failed = exit !== null && exit !== 0;
   const status = exit === null ? null : t('sessions.exitCode', { code: exit });
   const output = bodyOf(step);
-  // A command with no output has nothing to open: the row is not expandable (no chevron, no aria-expanded).
-  const body = output.text !== '' || output.shortened ? (
-    <>
-      {output.text !== '' ? <LongText text={output.text} showKey={`${stateKey}:output`} t={t} /> : null}
-      {output.shortened ? <Shortened t={t} /> : null}
-    </>
-  ) : undefined;
   return (
     <>
       <Row label={t('sessions.toolShell')} preview={command} status={status} failed={failed} running={false} stateKey={stateKey}>
-        {body}
+        {command !== null || output.text !== '' || output.shortened || step.command_truncated === true ? (
+          <ShellBody command={command} commandTruncated={step.command_truncated === true} output={output} stateKey={stateKey} t={t} />
+        ) : undefined}
       </Row>
-      {step.command_truncated === true ? <Shortened t={t} /> : null}
     </>
   );
 }

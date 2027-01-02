@@ -354,7 +354,9 @@ value the runtime did not report reads "Not reported". Each turn has its own **D
 sits below the header in a centred column whose text measure is 696 px (the column is 732 px with its 18 px sides; on a phone it is full width with 18 px sides). Each turn shows the
 user prompt as a right-aligned bubble, then the assistant's steps in order: its text, its reasoning, and its tool calls.
 A tool call is one row (for example "Shell" with its command, or "Edit" with its path) that shows "Running" while it
-runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default.
+runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default. A shell
+row opens to the full command (multi-line, wrapped, copyable, with its shortened marker when the runtime cut it) and then its
+output; a shell command with no output is still openable for its command.
 A subagent's tool row links to its child session ("Open subagent session"). A background result (a runtime message that
 returns a subagent's output to the parent) is one labelled row, "Background result", whose body opens only when pressed.
 Long blocks show their first 24 lines and a **Show all** control; a diff shows its first 48 lines before **Show all**.
