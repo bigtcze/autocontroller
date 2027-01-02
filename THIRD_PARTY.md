@@ -92,16 +92,16 @@ licences, read from each installed wheel's own metadata for the matching pin set
 
 | Package | Version | Licence |
 | --- | --- | --- |
-| fastapi | 0.170.4 | MIT |
+| fastapi | 0.170.5 | MIT |
 | uvicorn | 0.58.0 | BSD-3-Clause |
 | starlette | 1.11.2 | BSD-3-Clause |
 | pydantic | 2.14.4 | MIT |
 | pydantic-core | 2.50.5 | MIT |
-| anyio | 4.16.0 | MIT |
+| anyio | 4.17.0 | MIT |
 | h11 | 0.16.0 | MIT |
 | click | 8.5.1 | BSD-3-Clause |
 | typing-extensions | 4.16.0 | PSF-2.0 |
-| annotated-types | 0.8.0 | MIT |
+| annotated-types | 0.9.0 | MIT |
 | typing-inspection | 0.4.5 | MIT |
 | idna | 3.22 | BSD-3-Clause |
 | annotated-doc | 0.0.7 | MIT |
