@@ -6,6 +6,7 @@ import { App } from '../App';
 import { SessionDetailPage } from './SessionDetailPage';
 import { SessionsPage } from './SessionsPage';
 import { SESSION_BACKOFF_MS } from '../api/sessionLive';
+import { SESSION_DETAIL_RETRY_MS } from '../api/queries';
 import { FOLLOW_PX } from './conversation/ConversationView';
 import { apiError, json, mockApi, pickOption, renderApp } from '../test/render';
 import { EventSourceStub } from '../test/setup';
@@ -609,14 +610,15 @@ describe('Session detail', () => {
     expect(screen.queryByText('Completed')).toBeNull();
   });
 
-  it('an idle record with the runtime\'s "succeeded" outcome reads "Completed"', async () => {
+  it('an idle record with the runtime\'s "succeeded" outcome reads "Succeeded", the same word as the header', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => json({
         items: [{ id: 'idle_ok', type: 'idle', outcome: 'succeeded' }], cursor: null, truncated: false,
       }),
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    expect(await screen.findByText('Completed')).toBeTruthy();
+    expect(await screen.findByText('Succeeded')).toBeTruthy();
+    expect(screen.queryByText('Completed')).toBeNull();
   });
 
   it('a diff with no reported counts shows "Not reported" for them, never 0', async () => {
@@ -757,6 +759,44 @@ describe('Session detail', () => {
     expect(screen.getByText('kept output')).toBeTruthy();
   });
 
+  it('a failed detail read is re-read slowly with no notice event: the next success clears the warning and updates the status', async () => {
+    // Fake timers are installed before the page mounts, so the re-read interval is registered on the fake clock.
+    // `shouldAdvanceTime` lets the waits in findBy/waitFor progress with real time.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'], shouldAdvanceTime: true });
+    try {
+      let fail = false;
+      // Active (no idle time) until the runtime answers again, then succeeded: the status badge is what changes.
+      let finished = false;
+      const detail = () => ({ session: { ...PARENT, title: 'Fix parser',
+        outcome: finished ? 'succeeded' : null,
+        timing: { created: 1, updated: 2, busy: 1, idle: finished ? 3 : null } },
+      children: [], children_truncated: false, association: 'controller', pr_number: null, ticket: 42 });
+      mockApi(detailRoutes({
+        'GET /api/v1/sessions/ses_parent': () => (fail ? json({ detail: 'boom' }, 500) : json(detail())),
+      }));
+      renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+      await waitFor(() => expect(screen.getAllByText('Fix parser').length).toBeGreaterThan(0));
+      expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
+
+      // The detail read fails on a live notice: the notice shows, the last data stays on screen.
+      fail = true;
+      await openLiveStream();
+      act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+      await waitFor(() => expect(screen.getByText('The latest update could not be read. The conversation shows what was last read.')).toBeTruthy());
+      expect(screen.getAllByText('Fix parser').length).toBeGreaterThan(0);
+
+      // The runtime answers again. No notice event is sent: only the slow re-read can clear the warning now.
+      fail = false;
+      finished = true;
+      await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_DETAIL_RETRY_MS + 1_000); });
+      expect(screen.queryByText('The latest update could not be read. The conversation shows what was last read.')).toBeNull();
+      expect(screen.queryAllByText('Active')).toHaveLength(0);
+      expect(screen.getAllByText('Succeeded').length).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps an opened tool row open when an older page is prepended above it', async () => {
     const older = { id: 'a_old', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
       content: [{ type: 'text', text: 'Earlier text.', truncated: false }] };
@@ -852,6 +892,53 @@ describe('Session detail', () => {
     // The follow effect assigns scrollTop = scrollHeight (a browser clamps it to the bottom; jsdom keeps the value).
     await waitFor(() => expect(log.scrollTop).toBe(2600));
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+  });
+
+  it('a child listing that failed with no children shows its notice on the page, without opening a drawer', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: PARENT, children: [], children_truncated: true,
+        association: 'controller', pr_number: null, ticket: 42,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText('More child sessions exist than are shown.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Session tree' })).toBeNull();
+  });
+
+  it('a smooth Jump to latest that the reader stops partway (wheel) does not keep following: the button returns', async () => {
+    mockApi(detailRoutes());
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('Checking the parser now.');
+    const log = screen.getByRole('log');
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, value: 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
+    // The smooth scroll moves one step (not yet at the bottom); the reader then wheels.
+    log.scrollTo = ((options: ScrollToOptions) => {
+      log.scrollTop = Math.min(options.top ?? 0, 1400, log.scrollTop + 200);
+      act(() => { log.dispatchEvent(new Event('scroll')); });
+    }) as Element['scrollTo'];
+
+    log.scrollTop = 300;
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    await userEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
+    expect(log.scrollTop).toBe(500);
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+
+    // The reader wheels away from the jump: the jump stops, the control returns.
+    await act(async () => { log.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true })); });
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeTruthy();
+
+    // Not following any more: growth at the end does not pull the reader down.
+    let height = 2000;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    height = 2600;
+    await openLiveStream();
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    expect(log.scrollTop).toBe(500);
+    expect(screen.getByRole('button', { name: 'Jump to latest' })).toBeTruthy();
   });
 
   it('keeps the end in view while following at the bottom as new text grows', async () => {

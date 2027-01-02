@@ -1031,6 +1031,13 @@ export function useSessionList(project: string | null) {
 }
 
 /** One session with its child tree. 503 runtime_unavailable is an error, distinct from an empty result. */
+/** Re-read interval while the detail read fails and its last data stays on screen, in ms (slower than the live refresh). */
+export const SESSION_DETAIL_RETRY_MS = 10_000;
+
+/**
+ * The session detail. A failed re-read with data held is re-read slowly, so the notice clears by itself once the runtime
+ * answers again, without a live stream. A 404 is final (the session is gone): it is not re-read.
+ */
 export function useSessionDetail(id: string) {
   return useHeld(useQuery({
     queryKey: [...SESSION_QUERY_ROOT, 'detail', id],
@@ -1039,6 +1046,8 @@ export function useSessionDetail(id: string) {
       signal,
     })),
     retry: false,
+    refetchInterval: (query) => (query.state.error !== null && query.state.data !== undefined
+      && !(query.state.error instanceof ApiError && query.state.error.code === 'not_found') ? SESSION_DETAIL_RETRY_MS : false),
   }), [...SESSION_QUERY_ROOT, 'detail', id]);
 }
 

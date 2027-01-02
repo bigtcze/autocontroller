@@ -96,6 +96,21 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
     setBehind(!bottom);
   };
 
+  // The reader takes control during a smooth jump (wheel, touch, pointer or a key): the jump stops, and the view stops
+  // following until the reader is at the bottom again. The input is read before the scroll moves, so it is seen even
+  // when the position change is small or downward.
+  const onReaderInput = () => {
+    if (!jumping.current) {
+      return;
+    }
+    jumping.current = false;
+    following.current = false;
+    // The Jump control shows as soon as the reader has moved away from the bottom (the scroll event that follows
+    // recomputes it, and this is not the bottom while the view is still moving).
+    const el = scrollRef.current;
+    setBehind(el ? !atBottom(el) : true);
+  };
+
   const jump = () => {
     const el = scrollRef.current;
     if (el) {
@@ -137,7 +152,8 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
   return (
     <div className={classes.root} style={{ position: 'relative', flex: 1, minHeight: 0 }}>
       <ConversationContext.Provider value={context}>
-      <div ref={scrollRef} onScroll={onScroll} role="log" aria-live="polite" aria-relevant="additions"
+      <div ref={scrollRef} onScroll={onScroll} onWheel={onReaderInput} onTouchStart={onReaderInput}
+        onPointerDown={onReaderInput} onKeyDown={onReaderInput} role="log" aria-live="polite" aria-relevant="additions"
         style={{ height: '100%', overflowY: 'auto', padding: '16px 0' }}>
         <div className={classes.column}>
           {snapshot.error ? <Notice tone="warn">{t('sessions.refreshFailed')}</Notice> : null}
@@ -315,10 +331,11 @@ function OtherMessage({ step, stateKey, t }: { step: Dict; stateKey: string; t: 
 function IdleLine({ step, t }: { step: Dict; t: TFunction }) {
   const outcome = typeof step.outcome === 'string' ? step.outcome : '';
   const failed = outcome === 'failed' || outcome === 'interrupted' || asDict(step.error) !== null;
-  // Only a reported outcome is named. An unknown or missing one is "Not reported", never "Completed".
+  // The same words as the session header (StatusBadge's session table). Only a reported outcome is named: an unknown or
+  // missing one is "Not reported", never "Succeeded".
   const label = outcome === 'failed' ? t('sessions.outcomeFailed')
     : outcome === 'interrupted' ? t('sessions.outcomeInterrupted')
-      : outcome === 'succeeded' ? t('sessions.outcomeCompleted') : t('sessions.notReported');
+      : outcome === 'succeeded' ? t('sessions.outcomeSucceeded') : t('sessions.notReported');
   return (
     <div>
       <Text size="sm" c={failed ? 'red' : 'dimmed'} fw={failed ? 600 : 400}>{label}</Text>

@@ -70,7 +70,8 @@ function SessionPage() {
   return (
     <Stack gap="sm" className={classes.root} style={{ height: 'calc(100dvh - 84px - 32px)', minHeight: 420 }}>
       <Header session={session} t={t} live={live} association={data.association} ticket={data.ticket}
-        prNumber={data.pr_number} repo={repo} drawers={<DrawerButtons id={id} children={roots} setOpen={setDrawer} t={t} />} />
+        prNumber={data.pr_number} repo={repo} drawers={<DrawerButtons id={id} children={roots}
+          childrenTruncated={data.children_truncated} setOpen={setDrawer} t={t} />} />
       {live === 'paused' ? <Notice tone="warn">{t('sessions.pausedDetail')}</Notice> : null}
       {detail.isError ? <Notice tone="warn">{t('sessions.refreshFailed')}</Notice> : null}
       {session.title_truncated ? <Notice tone="warn">{t('sessions.titleTruncated')}</Notice> : null}
@@ -97,15 +98,20 @@ function associationLabel(association: string, t: TFunction): string {
 }
 
 /** The header's Changes and Session tree controls: shown only when there is something to open. */
-function DrawerButtons({ id, children, setOpen, t }: {
-  id: string; children: SessionView[]; setOpen: (value: 'changes' | 'tree' | null) => void; t: TFunction;
+function DrawerButtons({ id, children, childrenTruncated, setOpen, t }: {
+  id: string; children: SessionView[]; childrenTruncated: boolean; setOpen: (value: 'changes' | 'tree' | null) => void; t: TFunction;
 }) {
   const files = useSessionDiff(id).data?.files ?? [];
+  // A listing that failed (or was cut) with no child rows has no tree to open: the notice is shown here, on the page.
+  const listingHidden = children.length === 0 && childrenTruncated;
   return (
-    <Group gap="xs">
-      {files.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('changes')}>{t('sessions.changes', { count: files.length })}</Button> : null}
-      {children.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('tree')}>{t('sessions.hierarchy')}</Button> : null}
-    </Group>
+    <Stack gap={4}>
+      <Group gap="xs">
+        {files.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('changes')}>{t('sessions.changes', { count: files.length })}</Button> : null}
+        {children.length > 0 ? <Button size="compact-xs" variant="default" onClick={() => setOpen('tree')}>{t('sessions.hierarchy')}</Button> : null}
+      </Group>
+      {listingHidden ? <Notice tone="warn">{t('sessions.childrenTruncated')}</Notice> : null}
+    </Stack>
   );
 }
 

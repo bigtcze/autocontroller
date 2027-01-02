@@ -375,7 +375,7 @@ row (no row when it has no text). **Changes (n)** opens the changed
 files in a drawer, and a patch opens when its file is selected; **Session tree** opens the child tree of every role,
 nested by parent, in a drawer. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an
 8-second budget; when a cap or the budget is hit, a child's listing fails, or a page of children may hide more, the page
-says so. A cycle or repeated id in the runtime's data is shown once. Nothing on these pages starts, stops, or changes a session.
+says so: with child rows, the notice is in the tree drawer; with none, it shows on the page beside the tree button. A cycle or repeated id in the runtime's data is shown once. Nothing on these pages starts, stops, or changes a session.
 
 The view opens at the latest activity and follows it while the reader is at the bottom. Scrolling up keeps the
 position and shows **Jump to latest**. **Load earlier** reads the previous page of messages (the runtime's cursor), keeping
@@ -388,7 +388,9 @@ its own schedule; after a reconnect it reads the newest page and, when more than
 held messages are reached (up to 20 pages; past that, the view shows the newest page and **Load earlier** reaches the
 rest). When the runtime is unreachable the page says "Live updates paused", reconnects with increasing delays up to 30
 seconds, and resyncs all session data when the stream returns. A failed refresh keeps what is on screen and says so.
-Closing the page closes the stream. Without a live stream the pages do not refresh by themselves.
+Closing the page closes the stream. Without a live stream the pages do not refresh by themselves, with two exceptions that
+keep working without it: a failed transcript read is retried with a bounded backoff, and a failed detail read with data on
+screen is re-read slowly (every 10 seconds), so the warning clears by itself once the runtime answers again.
 
 ### Troubleshooting
 

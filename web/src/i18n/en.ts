@@ -969,7 +969,7 @@ export const en = {
     issueWork: 'Issue work',
     sessionTitleSelection: '{{project}} · Selecting work · Issue #0',
     sessionTitle: '{{project}} · {{activity}}',
-    outcomeCompleted: 'Completed',
+    outcomeSucceeded: 'Succeeded',
     outcomeFailed: 'Failed',
     outcomeInterrupted: 'Interrupted',
     streamLive: 'Live',
