@@ -1,0 +1,117 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TranscriptStore, CATCH_UP_MAX_PAGES, TRANSCRIPT_PAGE } from './transcript';
+import { json } from '../test/render';
+
+/** A message with a stable id, so ordering and de-duplication can be checked. */
+const msg = (n: number) => ({ id: `msg_${String(n).padStart(4, '0')}`, type: 'assistant', content: [] });
+type Msg = ReturnType<typeof msg>;
+
+/**
+ * Serves the messages route from `history()` (read at each call, so a test can grow the session). The newest page is
+ * the last TRANSCRIPT_PAGE messages; a cursor is the index of the next older message, so pages never overlap or skip.
+ */
+function serve(history: () => Msg[]) {
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (request: Request) => {
+    const url = new URL(request.url);
+    calls.push(url.search);
+    const all = history();
+    const cursor = url.searchParams.get('cursor');
+    const end = cursor === null ? all.length : Number(cursor);
+    const start = Math.max(0, end - TRANSCRIPT_PAGE);
+    return json({ items: all.slice(start, end), cursor: start > 0 ? String(start) : null, truncated: start > 0 });
+  }));
+  return { calls };
+}
+
+async function settled(store: TranscriptStore) {
+  await vi.waitFor(() => expect(store.getSnapshot().loading).toBe(false));
+}
+
+describe('TranscriptStore', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('reads the newest page on start and keeps the older cursor for "Load earlier"', async () => {
+    const all = Array.from({ length: 120 }, (_, i) => msg(i));
+    serve(() => all);
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    const snap = store.getSnapshot();
+    expect(snap.items).toHaveLength(TRANSCRIPT_PAGE);
+    expect(snap.items[0].id).toBe(msg(70).id);
+    expect(snap.olderCursor).not.toBeNull();
+    store.stop();
+  });
+
+  it('merges an older page without duplicates and keeps ascending order', async () => {
+    const all = Array.from({ length: 120 }, (_, i) => msg(i));
+    serve(() => all);
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    await store.loadOlder();
+    const ids = store.getSnapshot().items.map((m) => m.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toEqual([...ids].sort());
+    expect(ids).toEqual(all.slice(20).map((m) => m.id));
+    store.stop();
+  });
+
+  it('catches up a missed burst larger than a page: missed messages appear exactly once', async () => {
+    let all = Array.from({ length: 30 }, (_, i) => msg(i));
+    const { calls } = serve(() => all);
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    expect(store.getSnapshot().items).toHaveLength(30);
+
+    // 120 new messages arrive while the reader is away: more than a page.
+    all = Array.from({ length: 150 }, (_, i) => msg(i));
+    const before = calls.length;
+    store.refresh();
+    await vi.waitFor(() => expect(store.getSnapshot().items).toHaveLength(150));
+    const ids = store.getSnapshot().items.map((m) => m.id);
+    expect(new Set(ids).size).toBe(150);
+    expect(ids).toEqual(all.map((m) => m.id));
+    expect(calls.length - before).toBeGreaterThan(1);
+    store.stop();
+  });
+
+  it('resets to the newest page when the bound is hit, and "Load earlier" reaches the rest', async () => {
+    const big = Array.from({ length: TRANSCRIPT_PAGE * (CATCH_UP_MAX_PAGES + 5) }, (_, i) => msg(i));
+    let all = big.slice(0, TRANSCRIPT_PAGE);
+    serve(() => all);
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    all = big;
+    store.refresh();
+    await vi.waitFor(() => expect(store.getSnapshot().items.at(-1)?.id).toBe(big.at(-1)?.id));
+    expect(store.getSnapshot().items).toHaveLength(TRANSCRIPT_PAGE);
+    expect(store.getSnapshot().olderCursor).not.toBeNull();
+    store.stop();
+  });
+
+  it('a failed refresh keeps the shown transcript and records the error', async () => {
+    const all = Array.from({ length: 30 }, (_, i) => msg(i));
+    let fail = false;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      if (fail) {
+        return new Response('{}', { status: 503 });
+      }
+      return json({ items: all, cursor: null, truncated: false });
+    }));
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    const shown = store.getSnapshot().items;
+    fail = true;
+    store.refresh();
+    await vi.waitFor(() => expect(store.getSnapshot().error).not.toBeNull());
+    expect(store.getSnapshot().items).toBe(shown);
+    store.stop();
+  });
+});

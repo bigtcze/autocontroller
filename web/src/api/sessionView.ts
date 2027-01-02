@@ -27,14 +27,15 @@ export function sessionFacts(session: SessionView): SessionFacts {
 }
 
 /**
- * Active or finished, from the envelope alone (no extra backend call). `timing.idle` is the epoch time a session went
- * idle; a session without it is still running. A session with it is finished and shows its outcome. The list and
- * detail pages label the state, so a running session is never shown as finished.
+ * Active or finished, from the envelope alone (no extra backend call). A session is active when `timing.idle` is
+ * absent, or when it went busy after it last went idle (`busy > idle`: a new turn started). Otherwise it is finished
+ * and shows its outcome. The list and detail pages label the state, so a running session is never shown as finished.
  */
 export type SessionState = 'active' | 'finished';
 
 export function sessionState(session: SessionView): SessionState {
-  return sessionFacts(session).idle === null ? 'active' : 'finished';
+  const { busy, idle } = sessionFacts(session);
+  return idle === null || (busy !== null && busy > idle) ? 'active' : 'finished';
 }
 
 export type TokenCounts = {

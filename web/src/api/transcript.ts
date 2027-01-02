@@ -1,0 +1,173 @@
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { api, unwrap, type SessionMessagesResponse } from './client';
+import { coalesce, type Coalesced } from './sessionLive';
+
+/** One message as the API returns it (its shape is read by the view, see ./messageView). */
+export type TranscriptMessage = { [key: string]: unknown };
+
+/** Messages per page: the newest page on open, each older page on "Load earlier", and each catch-up page. */
+export const TRANSCRIPT_PAGE = 50;
+/** Older pages read in one refresh while looking for the held messages. Past this, the view resets to the newest page. */
+export const CATCH_UP_MAX_PAGES = 20;
+/** Minimum gap between two transcript refreshes, in ms. A burst of notices during a turn costs one read, plus one more. */
+export const TRANSCRIPT_REFRESH_MS = 500;
+
+export type TranscriptSnapshot = {
+  /** Oldest first, one entry per message id (an id-less message is kept as it is). */
+  items: TranscriptMessage[];
+  /** The token for the next older page, or null when the start of the session is loaded. */
+  olderCursor: string | null;
+  /** The first read has not finished and nothing is held yet. */
+  loading: boolean;
+  /** A read for "Load earlier" is in flight. */
+  loadingOlder: boolean;
+  /** The last read (a refresh or an older page) failed. The held items stay on screen. */
+  error: unknown;
+};
+
+const messageKey = (message: TranscriptMessage): unknown =>
+  typeof message.id === 'string' && message.id !== '' ? message.id : message;
+
+/** Unique messages in first-seen order; a later copy replaces the content of an earlier one, in place. */
+function dedupe(list: TranscriptMessage[]): TranscriptMessage[] {
+  const byKey = new Map<unknown, TranscriptMessage>();
+  for (const message of list) {
+    byKey.set(messageKey(message), message);
+  }
+  return [...byKey.values()];
+}
+
+async function fetchPage(sessionId: string, cursor: string | null): Promise<SessionMessagesResponse> {
+  return unwrap<SessionMessagesResponse>(api.GET('/api/v1/sessions/{session_id}/messages', {
+    params: { path: { session_id: sessionId }, query: { cursor: cursor ?? undefined, limit: TRANSCRIPT_PAGE } },
+  }));
+}
+
+/**
+ * The transcript of one session: the newest page, plus older pages on demand, merged by message id. A refresh reads the
+ * newest page; when it does not overlap what is held (more than a page was missed), it keeps reading older pages
+ * until it does, so missed messages appear exactly once. If that takes more than CATCH_UP_MAX_PAGES, the store resets
+ * to the newest page and "Load earlier" reaches the rest. A failed read keeps the held items and records the error.
+ */
+export class TranscriptStore {
+  private snapshot: TranscriptSnapshot = {
+    items: [], olderCursor: null, loading: true, loadingOlder: false, error: null,
+  };
+  private readonly listeners = new Set<() => void>();
+  private lane: Coalesced | null = null;
+  private generation = 0;
+
+  constructor(readonly sessionId: string) {}
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  readonly getSnapshot = (): TranscriptSnapshot => this.snapshot;
+
+  /** Starts the store: the first refresh. Called again after a StrictMode remount, so it is safe to repeat. */
+  start() {
+    this.generation += 1;
+    this.lane?.dispose();
+    this.lane = coalesce(() => this.refreshNewest(), TRANSCRIPT_REFRESH_MS);
+    this.lane.request();
+  }
+
+  /** Stops the store: no read completes into it afterwards. */
+  stop() {
+    this.generation += 1;
+    this.lane?.dispose();
+    this.lane = null;
+  }
+
+  /** Asks for a refresh. While a read is in flight this never cancels it (see coalesce). */
+  refresh() {
+    this.lane?.request();
+  }
+
+  /** Reads one older page and prepends it. A second call while one is in flight is ignored. */
+  async loadOlder() {
+    const { olderCursor, loadingOlder } = this.snapshot;
+    if (olderCursor === null || loadingOlder) {
+      return;
+    }
+    const generation = this.generation;
+    this.set({ loadingOlder: true });
+    try {
+      const page = await fetchPage(this.sessionId, olderCursor);
+      if (generation !== this.generation) {
+        return;
+      }
+      this.set({ items: dedupe([...page.items, ...this.snapshot.items]), olderCursor: page.cursor ?? null,
+        loadingOlder: false, error: null });
+    } catch (error) {
+      if (generation === this.generation) {
+        this.set({ loadingOlder: false, error });
+      }
+    }
+  }
+
+  private async refreshNewest() {
+    const generation = this.generation;
+    try {
+      const newest = await fetchPage(this.sessionId, null);
+      const pages: TranscriptMessage[][] = [newest.items];
+      const held = new Set(this.snapshot.items.map(messageKey));
+      const overlaps = (items: TranscriptMessage[]) => items.some((message) => held.has(messageKey(message)));
+      let cursor = newest.cursor ?? null;
+      let overlap = held.size === 0 || overlaps(newest.items);
+      for (let read = 1; !overlap && cursor !== null && read < CATCH_UP_MAX_PAGES; read += 1) {
+        const older = await fetchPage(this.sessionId, cursor);
+        if (generation !== this.generation) {
+          return;
+        }
+        pages.unshift(older.items);
+        cursor = older.cursor ?? null;
+        overlap = overlaps(older.items);
+      }
+      if (generation !== this.generation) {
+        return;
+      }
+      const fetched = pages.flat();
+      if (overlap) {
+        // The held messages older than the fetched window stay in front; the window replaces their copies in place.
+        const window = new Set(fetched.map(messageKey));
+        const before = this.snapshot.items.filter((message) => !window.has(messageKey(message)));
+        this.set({ items: dedupe([...before, ...fetched]), olderCursor: held.size === 0 ? newest.cursor ?? null
+          : this.snapshot.olderCursor, loading: false, error: null });
+      } else if (cursor === null) {
+        // The whole session was read and nothing is held in common: the runtime's list is the truth.
+        this.set({ items: dedupe(fetched), olderCursor: null, loading: false, error: null });
+      } else {
+        // The bound was reached: the view resets to the newest page, and "Load earlier" reads the rest.
+        this.set({ items: dedupe(newest.items), olderCursor: newest.cursor ?? null, loading: false, error: null });
+      }
+    } catch (error) {
+      if (generation === this.generation) {
+        this.set({ loading: false, error });
+      }
+    }
+  }
+
+  private set(patch: Partial<TranscriptSnapshot>) {
+    this.snapshot = { ...this.snapshot, ...patch };
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+}
+
+/** The store of one session id: created on id change, started on mount, stopped on unmount or id change. */
+export function useTranscriptStore(sessionId: string): TranscriptStore {
+  const store = useMemo(() => new TranscriptStore(sessionId), [sessionId]);
+  useEffect(() => {
+    store.start();
+    return () => store.stop();
+  }, [store]);
+  return store;
+}
+
+export function useTranscript(store: TranscriptStore): TranscriptSnapshot {
+  return useSyncExternalStore(store.subscribe, store.getSnapshot);
+}

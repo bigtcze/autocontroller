@@ -344,18 +344,36 @@ not gone idle for is **Active**; a finished session shows its outcome. The busy 
 Tokens and cost show only when the runtime reported them; otherwise the row says "Not reported", never zero. A project filter narrows the list, and **Load more** fetches the next page by the runtime's
 cursor. A runtime that is down shows "The AI runtime is not reachable"; that is not an empty list.
 
-**Session detail** (`/sessions/{id}`) shows the session's facts, its association (controller session, another session
-or unknown), the pull request number when the controller recorded one, and the child tree of every role, nested by
-parent. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an 8-second budget; when a cap
-or the budget is hit, a child's listing fails, or a page of children may hide more, the page says so. A cycle or repeated id in the runtime's data is shown once. Messages page with **Load more**: text, reasoning, and
-tool calls with their input (pretty-printed JSON), output and error. A part the runtime shortened is marked. Changed
-files are listed; a patch opens when its file is selected. Nothing on these pages starts, stops, or changes a session.
-All text is plain text: session and message content is never rendered as HTML or Markdown.
+**Session detail** (`/sessions/{id}`) is a read-only chat view of the session, matching the OpenCode client. A compact
+header shows a back link, the parent link when there is one, the title (the project and the activity: an issue or
+renovate number, or "Selecting work · Issue #0" for a selection session), the status, the live state, the role and the
+model. Raw guard title, ids, directory, association, ticket and PR are in a **Details** disclosure. The conversation
+sits below the header in a centred column of at most 696 px (full width with 18 px sides on a phone). Each turn shows the
+user prompt as a right-aligned bubble, then the assistant's steps in order: its text, its reasoning, and its tool calls.
+A tool call is one row (for example "Shell" with its command, or "Edit" with its path) that shows "Running" while it
+runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default.
+Long blocks show their first 24 lines and a **Show all** control. Text and reasoning are shown as Markdown (headings,
+lists, quotes, tables, inline and fenced code with a copy button). The renderer uses the `marked` lexer only and builds React
+elements from its tokens: it never injects HTML, so raw HTML in a message is shown as text; images are not loaded (their
+alt text is shown); and a link keeps only `http`, `https` or `mailto` and opens in a new tab. Code is highlighted for
+common languages without regular expressions. A part the runtime shortened is marked. **Changes (n)** opens the changed
+files in a drawer, and a patch opens when its file is selected; **Session tree** opens the child tree of every role,
+nested by parent, in a drawer. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an
+8-second budget; when a cap or the budget is hit, a child's listing fails, or a page of children may hide more, the page
+says so. A cycle or repeated id in the runtime's data is shown once. Nothing on these pages starts, stops, or changes a session.
+
+The view opens at the latest activity and follows it while the reader is at the bottom. Scrolling up keeps the
+position and shows **Jump to latest**. **Load earlier** reads the previous page of messages (the runtime's cursor), keeping
+the reader's place. Messages merge by id, so a message is never shown twice.
 
 Live updates: a Sessions page holds one event stream (`GET sessions/events`). A notice for a session refreshes its
-rows, detail, messages and diff, and a notice for a child session also refreshes the open parent's tree. When the runtime is unreachable the page says "Live updates paused", reconnects with
-increasing delays up to 30 seconds, and refreshes all session data when the stream returns. Closing the page closes the
-stream. Without a live stream the pages do not refresh by themselves.
+rows, detail and diff, and a notice for a child session also refreshes the open parent's tree. Reads coalesce: a notice
+never cancels a read in flight; a notice during a read causes one more read after it. The transcript is refreshed on
+its own schedule; after a reconnect it reads the newest page and, when more than a page was missed, older pages until the
+held messages are reached (up to 20 pages; past that, the view shows the newest page and **Load earlier** reaches the
+rest). When the runtime is unreachable the page says "Live updates paused", reconnects with increasing delays up to 30
+seconds, and resyncs all session data when the stream returns. A failed refresh keeps what is on screen and says so.
+Closing the page closes the stream. Without a live stream the pages do not refresh by themselves.
 
 ### Troubleshooting
 

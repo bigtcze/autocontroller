@@ -230,7 +230,7 @@ describe('Session detail', () => {
   it('a notice for a child session also refreshes the open parent detail', async () => {
     const { calls } = mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    await screen.findByText(/oracle · Child review/);
+    await screen.findByRole('button', { name: 'Session tree' });
     await openLiveStream();
     const before = calls.filter((call) => call.key === 'GET /api/v1/sessions/ses_parent').length;
     act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_grand' }));
@@ -261,6 +261,7 @@ describe('Session detail', () => {
       }),
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: 'Session tree' }));
     expect(await screen.findByText(/explorer · Looping child/)).toBeTruthy();
     expect(screen.getAllByText(/oracle · Child review/)).toHaveLength(1);
     expect(screen.queryByText(/orchestrator · Parent run/)).toBeNull();
@@ -269,6 +270,7 @@ describe('Session detail', () => {
   it('shows the child hierarchy of all roles, nested by parent', async () => {
     mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: 'Session tree' }));
     const child = await screen.findByText(/oracle · Child review/);
     // The grandchild is nested under the child, so it sits inside the child's own list item.
     const childItem = child.closest('li');
@@ -276,18 +278,22 @@ describe('Session detail', () => {
     expect(within(childItem as HTMLElement).getByText(/explorer · Grandchild search/)).toBeTruthy();
   });
 
-  it('shows tool input as pretty-printed text and output as text', async () => {
+  it('shows tool input as pretty-printed text and output as text, collapsed until the row is opened', async () => {
     mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    expect(await screen.findByText(/"path": "src\/parser.ts"/)).toBeTruthy();
+    expect(await screen.findByText('Checking the parser now.')).toBeTruthy();
+    expect(screen.queryByText('export const parse = () => 1;')).toBeNull();
+    await userEvent.click(await screen.findByRole('button', { name: /src\/parser\.ts/ }));
+    expect(screen.getByText(/"path": "src\/parser.ts"/)).toBeTruthy();
     expect(screen.getByText('export const parse = () => 1;')).toBeTruthy();
-    expect(screen.getByText('Checking the parser now.')).toBeTruthy();
   });
 
   it('shows the changed file list and the patch when it is opened', async () => {
     mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    await userEvent.click(await screen.findByRole('button', { name: 'src/parser.ts' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Changes (1)' }));
+    const drawer = await screen.findByRole('dialog', { name: 'Changed files' });
+    await userEvent.click(within(drawer).getByRole('button', { name: 'src/parser.ts' }));
     expect(await screen.findByText(/@@ -1 \+1 @@/)).toBeTruthy();
   });
 
@@ -312,7 +318,7 @@ describe('Session detail', () => {
       }),
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    expect(await screen.findByText('More messages exist. Load more to continue.')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Load earlier' })).toBeTruthy();
   });
 
   it('shows the shortened-title notice when the runtime cut the title', async () => {
