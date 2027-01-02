@@ -66,6 +66,18 @@ function LongText({ text, t }: { text: string; t: TFunction }) {
   );
 }
 
+/** Prose (reasoning, a compaction summary): wraps in the text font, no code box; the same first-lines limit applies. */
+function ProseText({ text, t }: { text: string; t: TFunction }) {
+  const [all, setAll] = useState(false);
+  const { shown, more } = firstLines(text);
+  return (
+    <div>
+      <Text size="sm" className={classes.prose}>{all ? text : shown}</Text>
+      {more && !all ? <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={() => setAll(true)}>{t('sessions.showAll')}</Button> : null}
+    </div>
+  );
+}
+
 export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t: TFunction }) {
   const summary = toolSummary(part);
   const failed = toolFailed(part);
@@ -171,7 +183,7 @@ export function CompactionRow({ step, stateKey, t }: { step: Dict; stateKey: str
   return (
     <>
       <Row label={t('sessions.compaction')} preview={text(step.status)} failed={failed} running={false} stateKey={stateKey}>
-        {summary !== '' ? <LongText text={summary} t={t} /> : undefined}
+        {summary !== '' ? <ProseText text={summary} t={t} /> : undefined}
       </Row>
       <ErrorLine error={step.error} t={t} />
     </>
@@ -186,7 +198,7 @@ export function ReasoningRow({ part, stateKey, t }: { part: Dict; stateKey: stri
   }
   return (
     <Row label={t('sessions.thought')} failed={false} running={false} stateKey={stateKey}>
-      {body !== '' ? <LongText text={body} t={t} /> : undefined}
+      {body !== '' ? <ProseText text={body} t={t} /> : undefined}
       {part.truncated === true ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
     </Row>
   );

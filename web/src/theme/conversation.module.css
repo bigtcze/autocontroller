@@ -166,6 +166,12 @@
   padding: 4px 8px;
 }
 
+/* Prose inside a row (reasoning, a compaction summary): the text font, wrapped, no code box. */
+.prose {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .codeBlock {
   position: relative;
   border: 1px solid var(--conv-code-border);

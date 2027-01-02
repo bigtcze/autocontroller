@@ -379,6 +379,23 @@ describe('Session detail', () => {
     expect(screen.queryByText('unknown')).toBeNull();
   });
 
+  it('shows reasoning as wrapped prose, not a code block, when the row is opened', async () => {
+    const long = 'The user wants a review in order. '.repeat(8);
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'msg_r', type: 'assistant', role: 'assistant', model: { id: 'model-alpha', variant: null },
+          time: { created: 1, completed: 2 }, finish: 'stop', error: null,
+          content: [{ type: 'reasoning', text: long, truncated: false, completed: true }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: /Thought/ }));
+    const body = await screen.findByText(long.trim(), { exact: false });
+    // Prose, not a code block: no <pre> ancestor.
+    expect(body.closest('pre')).toBeNull();
+  });
+
   it('renders a shell message as a row with its command, exit status and output collapsed, failure visible', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => json({
