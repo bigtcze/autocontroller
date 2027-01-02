@@ -6,6 +6,7 @@ import { App } from '../App';
 import { SessionDetailPage } from './SessionDetailPage';
 import { SessionsPage } from './SessionsPage';
 import { SESSION_BACKOFF_MS } from '../api/sessionLive';
+import { FOLLOW_PX } from './conversation/ConversationView';
 import { apiError, json, mockApi, pickOption, renderApp } from '../test/render';
 import { EventSourceStub } from '../test/setup';
 
@@ -794,6 +795,52 @@ describe('Session detail', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
     expect(log.scrollTop).toBe(2000);
     await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+  });
+
+  it('a smooth Jump to latest: its intermediate scroll positions do not turn following off, and it lands following', async () => {
+    mockApi(detailRoutes());
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('Checking the parser now.');
+    const log = screen.getByRole('log');
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, value: 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
+    // A smooth scroll: the position moves in steps and each step fires a scroll event, the way a browser animates it.
+    // None of the intermediate positions is at the bottom.
+    const steps: number[] = [];
+    // The scroll range is scrollHeight - clientHeight (1400 here): a browser never moves past it.
+    const maxScroll = 2000 - 600;
+    // The animation runs to completion inside the call (no timers), so no step outlives the test.
+    log.scrollTo = ((options: ScrollToOptions) => {
+      const target = Math.min(options.top ?? 0, maxScroll);
+      for (let position = log.scrollTop; position < target;) {
+        position = Math.min(target, position + 200);
+        log.scrollTop = position;
+        steps.push(position);
+        act(() => { log.dispatchEvent(new Event('scroll')); });
+      }
+    }) as Element['scrollTo'];
+
+    log.scrollTop = 300;
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    await userEvent.click(screen.getByRole('button', { name: 'Jump to latest' }));
+    expect(log.scrollTop).toBe(maxScroll);
+    expect(steps.length).toBeGreaterThan(1);
+    // Every position before the arrival is outside the follow zone (FOLLOW_PX from the bottom), so the jump's own arrival
+    // is the only thing that puts the reader back at the bottom.
+    const gapAt = (p: number) => 2000 - p - 600;
+    expect(steps.slice(0, -1).every((p) => gapAt(p) > FOLLOW_PX), `steps ${steps.join(',')}`).toBe(true);
+    // Arrived at the bottom: the control is gone, and the follow state is on.
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+
+    // Following after the jump: the transcript grows, and the new end is reached while following (no new control).
+    let height = 2000;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    height = 2600;
+    await openLiveStream();
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+    // The follow effect assigns scrollTop = scrollHeight (a browser clamps it to the bottom; jsdom keeps the value).
+    await waitFor(() => expect(log.scrollTop).toBe(2600));
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
   });
 
