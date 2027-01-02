@@ -218,6 +218,13 @@
   cursor: default;
 }
 
+/* Mantine's inner wrappers would otherwise grow to the full text; let the preview shrink and ellipsise instead. */
+.row :global(.mantine-Button-inner),
+.row :global(.mantine-Button-label) {
+  min-width: 0;
+  max-width: 100%;
+}
+
 /* Mantine's button wraps its children in a block box, so the row's own flex gap is applied to this inner line. */
 .content {
   display: flex;

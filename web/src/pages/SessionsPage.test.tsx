@@ -227,6 +227,41 @@ describe('Session detail', () => {
     });
   }
 
+  it('shows a background result as a labelled row whose body opens only on press', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'msg_bg', type: 'synthetic', content: [
+          { type: 'text', text: 'Subagent finished: the parser is fine.' },
+        ] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    const row = await screen.findByRole('button', { name: 'Background result' });
+    expect(row.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('Subagent finished: the parser is fine.')).toBeNull();
+    await userEvent.click(row);
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(await screen.findByText('Subagent finished: the parser is fine.')).toBeTruthy();
+  });
+
+  it('omits role and model from the header when they are not reported, and keeps the raw value in Details', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: session({ id: 'ses_parent', parent_id: null, role: null, model: null, title: 'Parent run' }),
+        children: [], children_truncated: false, association: 'controller', pr_number: null, ticket: 42,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('Parent run');
+    // Role and model are not printed in the header. The one "Not reported" left is the Details copy (inside <details>).
+    const notReported = screen.getAllByText('Not reported');
+    expect(notReported).toHaveLength(1);
+    for (const node of notReported) {
+      expect(node.closest('details')).not.toBeNull();
+    }
+  });
+
   it('a notice for a child session also refreshes the open parent detail', async () => {
     const { calls } = mockApi(detailRoutes());
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');

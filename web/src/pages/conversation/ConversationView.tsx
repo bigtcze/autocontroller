@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ActionIcon, Button, Group, Text } from '@mantine/core';
-import { ArrowDown } from 'lucide-react';
+import { ArrowDown, ChevronDown } from 'lucide-react';
 import type { TFunction } from 'i18next';
 import { Notice } from '../../components/Notice';
 import { Markdown } from '../../components/markdown';
@@ -151,6 +151,24 @@ function PartView({ part, t }: { part: Dict; t: TFunction }) {
   return null;
 }
 
+/** A labelled row that hides its body until pressed: background results and system notes are collapsed by default. */
+function CollapsedNote({ label, body }: { label: string; body: string }) {
+  const [open, setOpen] = useState(false);
+  if (body === '') {
+    return <Text size="xs" c="dimmed">{label}</Text>;
+  }
+  return (
+    <div>
+      <Button variant="subtle" color="gray" size="compact-sm" justify="flex-start" aria-expanded={open}
+        onClick={() => setOpen((value) => !value)} fullWidth={false}>
+        <Text component="span" size="xs" c="dimmed">{label}</Text>
+        <ChevronDown size={14} aria-hidden="true" style={{ transform: open ? 'rotate(180deg)' : undefined }} />
+      </Button>
+      {open ? <Markdown source={body} /> : null}
+    </div>
+  );
+}
+
 /** A compact row for a non-conversation message: shell, compaction, idle outcome and unknown types. */
 function OtherMessage({ step, t }: { step: Dict; t: TFunction }) {
   const kind = step.type;
@@ -167,12 +185,8 @@ function OtherMessage({ step, t }: { step: Dict; t: TFunction }) {
   }
   if (kind === 'synthetic' || kind === 'system' || kind === 'skill') {
     const body = partsOf(step).map((part) => String(part.text ?? '')).join('\n').trim();
-    return (
-      <div>
-        <Text size="xs" c="dimmed">{t(`sessions.kind_${kind}` as 'sessions.messageUnknown')}</Text>
-        {body !== '' ? <Markdown source={body} /> : null}
-      </div>
-    );
+    const label = kind === 'synthetic' ? t('sessions.kindSynthetic') : kind === 'system' ? t('sessions.kindSystem') : t('sessions.kindSkill');
+    return <CollapsedNote label={label} body={body} />;
   }
   return <Text size="xs" c="dimmed">{t('sessions.messageUnknown')}</Text>;
 }

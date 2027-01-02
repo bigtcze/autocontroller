@@ -92,10 +92,12 @@ function Header({ session, t, live, association, ticket, prNumber, repo }: {
           <LiveBadge live={live} finished={finished} t={t} />
         </Group>
       </Group>
-      <Group gap="xs" wrap="wrap">
-        <Text size="xs" c="dimmed">{session.role ?? t('sessions.notReported')}</Text>
-        <Text size="xs" c="dimmed" ff="monospace">{facts.modelId ?? t('sessions.notReported')}</Text>
-      </Group>
+      {session.role || facts.modelId ? (
+        <Group gap="xs" wrap="wrap">
+          {session.role ? <Text size="xs" c="dimmed">{session.role}</Text> : null}
+          {facts.modelId ? <Text size="xs" c="dimmed" ff="monospace">{facts.modelId}</Text> : null}
+        </Group>
+      ) : null}
       <Details session={session} t={t} association={association} ticket={ticket} prNumber={prNumber} repo={repo} />
     </Stack>
   );
