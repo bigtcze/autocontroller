@@ -2870,14 +2870,22 @@ def _hold_back_token(text: str) -> str:
 
 
 def _unterminated_assignment(text: str) -> int | None:
-    """Where the first credential assignment whose quoted value has no closing quote yet starts (`password: "hunter`),
-    or None. The key is found by `_ASSIGN_KEY`; the search for the closing quote stops at the first same quote character,
-    and each opener is one quote, so the total work is linear."""
+    """Where the first credential assignment whose quoted value is still open on the current line starts (`password:
+    "hunter`), or None. The masker never matches a quoted value across a newline, so only an opener with no closing
+    quote and no newline after it (up to the end of the text) is held; an opener followed by a newline is prose. The
+    scan for each opener stops at its quote or at a newline, and the scans of one quote character never overlap, so
+    the total work is linear."""
     for match in _ASSIGN_KEY.finditer(text):
         if not _is_credential_key(match.group('key')):
             continue
         at = match.end()
-        if at < len(text) and text[at] in ('"', "'") and text.find(text[at], at + 1) == -1:
+        if at >= len(text) or text[at] not in ('"', "'"):
+            continue
+        quote = text[at]
+        end = at + 1
+        while end < len(text) and text[end] not in (quote, '\n'):
+            end += 1
+        if end == len(text):
             return match.start('pre')
     return None
 

@@ -2255,6 +2255,13 @@ class SessionMessageContentTests(unittest.TestCase):
         self.assertNotIn('internal', json.dumps(part), 'raw metadata is never passed through')
         self.assertNotIn('extra', json.dumps(part))
 
+    def test_a_tool_input_dict_with_more_than_100_keys_sets_input_truncated(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'x', 'state': {
+            'status': 'completed', 'input': {f'k{i}': i for i in range(150)}}})
+        self.assertTrue(part['input_truncated'])
+        self.assertEqual(len([k for k in part['input'] if k.startswith('k')]), 100)
+        self.assertIn('(truncated)', part['input'])
+
     def test_a_long_tool_input_string_is_kept_up_to_64_kib_and_not_cut_at_4000_bytes(self):
         part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'write', 'state': {
             'status': 'completed', 'input': {'content': 'x' * 20000}}})
@@ -2336,6 +2343,17 @@ class SessionMessageContentTests(unittest.TestCase):
             {'type': 'text', 'text': 'Set the title: "Hello there'}]})
         self.assertEqual(plain['content'][0]['text'], 'Set the title: "Hello ',
                          'a non-credential key with an open quote is prose; only a trailing token word is held back')
+
+    def test_an_open_quote_followed_by_a_newline_does_not_withhold_the_prose_after_it(self):
+        # `Token: "` early in live prose: the masker never matches a quoted value across a newline, so nothing after
+        # the newline is held back by the open quote.
+        prose = 'Token: "\nLong prose continues here with many more words and sentences, all of it ordinary text. '
+        self.assertEqual(mgmt._hold_back_live(prose), prose)
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': prose}]})
+        self.assertEqual(doc['content'][0]['text'], prose)
+        # The same opener with no newline after it is still held from its key, as before.
+        self.assertEqual(mgmt._hold_back_live('Token: "still typing'), '')
 
     def test_the_unterminated_quote_scan_is_linear_on_many_openers(self):
         started = time.monotonic()
