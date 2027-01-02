@@ -348,7 +348,7 @@ cursor. A runtime that is down shows "The AI runtime is not reachable"; that is 
 header shows a back link, the parent link when there is one, the title (the project and the activity: an issue or
 renovate number, or "Selecting work · Issue #0" for a selection session), the status, the live state, and the role and
 model when the runtime reported them (a missing role or model is left out of the header, never shown as "Not reported").
-The issue and PR links and the **Changes (n)** and **Session tree** controls are in the header too. The raw guard title, the
+The issue is a link to GitHub when the repository is known; the PR is shown as text. The **Changes (n)** and **Session tree** controls are in the header too. The raw guard title, the
 session id, the directory, the association, the model, the tokens and the cost are in a **Details** disclosure, where a
 value the runtime did not report reads "Not reported". Each turn has its own **Details** disclosure with its assistant messages' finish codes. The conversation
 sits below the header in a centred column of at most 696 px (full width with 18 px sides on a phone). Each turn shows the
@@ -364,7 +364,11 @@ first-lines limit and **Show all**. The renderer uses the `marked` lexer only an
 elements from its tokens: it never injects HTML, so raw HTML in a message is shown as text; images are not loaded (their
 alt text is shown); and a link keeps only `http`, `https` or `mailto` and opens in a new tab. Code is highlighted for
 common languages by a single left-to-right scan per language, in linear time. A part the runtime shortened is marked
-(a prompt, reasoning, a tool's input or output, or a message's text). **Changes (n)** opens the changed
+in orange: a prompt, reasoning, a message's text, a compaction summary, a shell command or its output, a tool's input,
+output or error, a file's patch, and an error message. A tool call that lists more files than it shows says so too ("More
+files exist than are shown.").
+A reasoning part shows "Thinking…" only while it is the last part of a message that is still streaming; once text follows
+it, or the message finishes, it is a normal "Thought" row (no row when it has no text). **Changes (n)** opens the changed
 files in a drawer, and a patch opens when its file is selected; **Session tree** opens the child tree of every role,
 nested by parent, in a drawer. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an
 8-second budget; when a cap or the budget is hit, a child's listing fails, or a page of children may hide more, the page

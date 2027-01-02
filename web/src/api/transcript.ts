@@ -56,7 +56,11 @@ export class TranscriptStore {
   private readonly listeners = new Set<() => void>();
   private lane: Coalesced | null = null;
   private generation = 0;
-  /** Bumped whenever the window is replaced by a refresh (a reset or a catch-up), so older reads in flight go stale. */
+  /**
+   * Bumped only when the older boundary moves (a reset, or a catch-up that reads past the held cursor): an older read in
+   * flight across that change belongs to the old boundary and goes stale. A normal refresh keeps the boundary, so it
+   * leaves an older read in flight valid.
+   */
   private windowEpoch = 0;
 
   constructor(readonly sessionId: string) {}
@@ -137,20 +141,24 @@ export class TranscriptStore {
       if (generation !== this.generation) {
         return;
       }
-      // The refresh replaces the window (or a part of it): an older read that started before this is now stale.
-      this.windowEpoch += 1;
       const fetched = pages.flat();
       if (overlap) {
         // The held messages older than the fetched window stay in front; the window replaces their copies in place.
+        // The older boundary moves only when nothing is held yet (the first read); otherwise it is kept.
         const window = new Set(fetched.map(messageKey));
         const before = this.snapshot.items.filter((message) => !window.has(messageKey(message)));
-        this.set({ items: dedupe([...before, ...fetched]), olderCursor: held.size === 0 ? newest.cursor ?? null
-          : this.snapshot.olderCursor, loading: false, error: null });
+        const olderCursor = held.size === 0 ? newest.cursor ?? null : this.snapshot.olderCursor;
+        if (olderCursor !== this.snapshot.olderCursor) {
+          this.windowEpoch += 1;
+        }
+        this.set({ items: dedupe([...before, ...fetched]), olderCursor, loading: false, error: null });
       } else if (cursor === null) {
         // The whole session was read and nothing is held in common: the runtime's list is the truth.
+        this.windowEpoch += 1;
         this.set({ items: dedupe(fetched), olderCursor: null, loading: false, error: null });
       } else {
         // The bound was reached: the view resets to the newest page, and "Load earlier" reads the rest.
+        this.windowEpoch += 1;
         this.set({ items: dedupe(newest.items), olderCursor: newest.cursor ?? null, loading: false, error: null });
       }
     } catch (error) {

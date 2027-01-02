@@ -168,10 +168,15 @@ function StepView({ step, t }: { step: Dict; t: TFunction }) {
   const kind = typeof step.type === 'string' ? step.type : null;
   const id = String(step.id ?? '');
   if (kind === 'assistant') {
+    const parts = partsOf(step);
+    // An unfinished message (no time.completed, the same rule as the backend's live flag): its last content part may
+    // still be streaming. A reasoning part counts as "Thinking…" only when it is that last part; once text follows it
+    // (or the message finished), it is a normal Thought row.
+    const unfinished = asDict(step.time)?.completed === null || asDict(step.time)?.completed === undefined;
     return (
       <>
-        {partsOf(step).map((part, index) => <PartView key={`${id}-${index}`} part={part}
-          stateKey={`${id}#${index}`} t={t} />)}
+        {parts.map((part, index) => <PartView key={`${id}-${index}`} part={part}
+          stateKey={`${id}#${index}`} live={unfinished && index === parts.length - 1} t={t} />)}
         <ErrorLine error={step.error} t={t} />
         {asDict(step.retry) !== null ? <ErrorLine error={asDict(step.retry)?.error} t={t} /> : null}
       </>
@@ -183,8 +188,11 @@ function StepView({ step, t }: { step: Dict; t: TFunction }) {
   return <OtherMessage step={step} stateKey={`${id}#0`} t={t} />;
 }
 
-/** One part. A tool row keys on its call id (stable across pages); text, reasoning and others key on message and index. */
-function PartView({ part, stateKey, t }: { part: Dict; stateKey: string; t: TFunction }) {
+/**
+ * One part. A tool row keys on its call id (stable across pages); text, reasoning and others key on message and index.
+ * `live` is true for the message's last part while the message is unfinished (see StepView).
+ */
+function PartView({ part, stateKey, live, t }: { part: Dict; stateKey: string; live: boolean; t: TFunction }) {
   if (part.type === 'text') {
     return (
       <div>
@@ -194,7 +202,7 @@ function PartView({ part, stateKey, t }: { part: Dict; stateKey: string; t: TFun
     );
   }
   if (part.type === 'reasoning') {
-    return <ReasoningRow part={part} stateKey={stateKey} t={t} />;
+    return <ReasoningRow part={part} stateKey={stateKey} live={live} t={t} />;
   }
   if (part.type === 'tool') {
     const callId = typeof part.id === 'string' && part.id !== '' ? part.id : stateKey;

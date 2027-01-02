@@ -26,6 +26,13 @@ describe('safe Markdown', () => {
     expect(container.textContent).toContain('bad');
   });
 
+  it('a single newline inside prose is a soft break: no <br> element', () => {
+    const { container } = renderApp(<Markdown source={'first line\nsecond line'} />);
+    expect(container.querySelector('br')).toBeNull();
+    expect(container.textContent).toContain('first line');
+    expect(container.textContent).toContain('second line');
+  });
+
   it('never loads an image: the alt text stands for it', () => {
     const { container } = renderApp(<Markdown source={'![alt text](https://example.com/p.png)'} />);
     expect(container.querySelector('img')).toBeNull();

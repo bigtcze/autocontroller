@@ -343,6 +343,71 @@ describe('Session detail', () => {
     expect(await screen.findByText('Shortened: the full text is longer than the display limit.')).toBeTruthy();
   });
 
+  it('shows a shortened marker for a shell command, its output, a compaction summary, an error message and a patch', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [
+          { id: 'sh_t', type: 'shell', command: 'make', status: 'completed', exit: 0, command_truncated: true,
+            content: [{ type: 'text', text: 'built', truncated: true }] },
+          { id: 'cp_t', type: 'compaction', status: 'done', error: null,
+            content: [{ type: 'text', text: 'summary text', truncated: true }] },
+          { id: 'id_t', type: 'idle', outcome: 'failed',
+            error: { type: 'x', status: 500, message: 'boom', message_truncated: true } },
+          { id: 'tl_t', type: 'assistant', role: 'assistant', model: {}, time: { created: 1, completed: 2 }, finish: 'stop',
+            error: null, content: [{ type: 'tool', id: 'call_t', name: 'edit', status: 'completed', input: { path: 'a.ts' },
+              output: '', output_truncated: false, error: null, exit: 0,
+              diffs: [{ file: 'a.ts', additions: 1, deletions: 0, patch: '@@ -0 +1 @@\n+x', patch_truncated: true }] }] },
+        ],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    // The command is shortened (shown beside the collapsed row), and so is the output part.
+    expect(await screen.findAllByText('Shortened: the full text is longer than the display limit.')).not.toHaveLength(0);
+    // The error message is shortened: the marker sits under the error line.
+    expect(screen.getByText(/boom/)).toBeTruthy();
+    // The patch is shortened: it is shown once the row is opened.
+    await userEvent.click(await screen.findByRole('button', { name: /a\.ts/ }));
+    expect(await screen.findByText('+x')).toBeTruthy();
+  });
+
+  it('keeps "Show all" open across a remount of its turn (the state is in the conversation store)', async () => {
+    const long = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n');
+    const item = { id: 'sh_long', type: 'shell', command: 'seq 30', status: 'completed', exit: 0,
+      content: [{ type: 'text', text: long, truncated: false }] };
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({ items: [item], cursor: null, truncated: false }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: /seq 30/ }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Show all' }));
+    expect(await screen.findByText(/line 30/)).toBeTruthy();
+    // Collapse and reopen the row: the output block is remounted, and "Show all" stays shown.
+    await userEvent.click(screen.getByRole('button', { name: /seq 30/ }));
+    await userEvent.click(screen.getByRole('button', { name: /seq 30/ }));
+    expect(await screen.findByText(/line 30/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Show all' })).toBeNull();
+  });
+
+  it('shows a tool file path relative to the session directory in the row preview', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent': () => json({
+        session: { ...PARENT, directory: '/home/example/work' }, children: [CHILD, GRANDCHILD], children_truncated: false,
+        association: 'controller', pr_number: null, ticket: 42,
+      }),
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'rp', type: 'assistant', role: 'assistant', model: {}, time: { created: 1, completed: 2 }, finish: 'stop',
+          error: null, content: [{ type: 'tool', id: 'call_p', name: 'read', status: 'completed',
+            input: { path: '/home/example/work/src/parser.ts' }, output: '', output_truncated: false, error: null, exit: 0 }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    const row = await screen.findByRole('button', { name: /src\/parser\.ts/ });
+    expect(row.textContent).toContain('src/parser.ts');
+    expect(row.textContent).not.toContain('/home/example/work/');
+  });
+
   it('shows a message-paging truncation and a shortened title', async () => {
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => json({
@@ -377,6 +442,32 @@ describe('Session detail', () => {
     // Shown in the header and again in Details (both render the same readable label).
     expect((await screen.findAllByText('Link unknown: the controller store cannot be read')).length).toBe(2);
     expect(screen.queryByText('unknown')).toBeNull();
+  });
+
+  it('shows "Thinking…" only for reasoning that is the last part of an unfinished message', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [
+          // Unfinished, reasoning last: still thinking.
+          { id: 'msg_a', type: 'assistant', role: 'assistant', model: {}, time: { created: 1 }, finish: null, error: null,
+            content: [{ type: 'reasoning', text: 'weighing options', truncated: false, completed: false }] },
+          // Unfinished, but text streams after the reasoning: the reasoning is a Thought row, not "Thinking…".
+          { id: 'msg_b', type: 'assistant', role: 'assistant', model: {}, time: { created: 2 }, finish: null, error: null,
+            content: [
+              { type: 'reasoning', text: 'planned the edit', truncated: false, completed: false },
+              { type: 'text', text: 'Now writing the file.', truncated: false },
+            ] },
+        ],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    expect(await screen.findByText('Now writing the file.')).toBeTruthy();
+    // The first message: its reasoning is still the last part, so it shows the thinking line.
+    expect(screen.getByText('Thinking…')).toBeTruthy();
+    // The second message: the reasoning is followed by text, so it is a Thought row (collapsed), not "Thinking…".
+    expect(screen.getAllByRole('button', { name: /Thought/ })).toHaveLength(1);
+    expect(screen.getAllByText('Thinking…')).toHaveLength(1);
   });
 
   it('shows reasoning as wrapped prose, not a code block, when the row is opened', async () => {
@@ -555,6 +646,68 @@ describe('Session detail', () => {
     expect(log.scrollTop).toBe(2000);
     await act(async () => { log.dispatchEvent(new Event('scroll')); });
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+  });
+
+  it('keeps the end in view while following at the bottom as new text grows', async () => {
+    let text = 'first part';
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'grow', type: 'assistant', role: 'assistant', model: {}, time: { created: 1 }, finish: null, error: null,
+          content: [{ type: 'text', text, truncated: false }] }],
+        cursor: null, truncated: false,
+      }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('first part');
+    const log = screen.getByRole('log');
+    // Stubbed geometry: the reader is at the bottom of a 600px view over a content height that grows with the text.
+    let height = 1000;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
+    log.scrollTop = height - 600;
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    await openLiveStream();
+
+    // New text arrives and the content grows: while following, the view stays pinned to the end.
+    height = 1600;
+    text = 'first part\nsecond part';
+    act(() => EventSourceStub.emit('session', { type: 'message.updated', sessionID: 'ses_parent' }));
+    expect(await screen.findByText(/second part/)).toBeTruthy();
+    await waitFor(() => expect(log.scrollTop).toBe(1600));
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+  });
+
+  it('Load earlier keeps the scroll anchor: the older messages grow above and the place stays put', async () => {
+    const newest = { id: 'a_new', type: 'assistant', role: 'assistant', model: {}, time: { created: 2, completed: 3 }, finish: 'stop',
+      error: null, content: [{ type: 'text', text: 'Newest.', truncated: false }] };
+    const older = { id: 'a_old', type: 'assistant', role: 'assistant', model: {}, time: { created: 1, completed: 2 }, finish: 'stop',
+      error: null, content: [{ type: 'text', text: 'Earlier.', truncated: false }] };
+    // One route: the first read returns the newest page with an older cursor; the "Load earlier" read returns the older
+    // page. The stubbed height grows when that older page is read, before the view applies its anchor.
+    let loadedOlder = false;
+    let height = 1000;
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => {
+        if (!loadedOlder) {
+          return json({ items: [newest], cursor: 'older', truncated: true });
+        }
+        height = 1400;
+        return json({ items: [older, newest], cursor: null, truncated: false });
+      },
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await screen.findByText('Newest.');
+    const log = screen.getByRole('log');
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
+    log.scrollTop = 200;
+    await act(async () => { log.dispatchEvent(new Event('scroll')); });
+
+    loadedOlder = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Load earlier' }));
+    await waitFor(() => expect(screen.getByText('Earlier.')).toBeTruthy());
+    // The older page added 400px above: the anchor moves the scroll by the same amount, so the place stays put.
+    expect(log.scrollTop).toBe(200 + 400);
   });
 
   it('a notice for this session through the EventSource refreshes the transcript', async () => {

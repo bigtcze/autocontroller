@@ -1,4 +1,4 @@
-import { useContext, useState, type ReactNode } from 'react';
+import { useContext, type ReactNode } from 'react';
 import { Anchor, Button, Text } from '@mantine/core';
 import { ChevronDown } from 'lucide-react';
 import { Link } from 'react-router';
@@ -54,31 +54,47 @@ function Row({ label, preview, status, failed, running, stateKey, children }: {
   );
 }
 
+/**
+ * "Show all" for a long block: its open state is per session (the conversation's store), keyed by `showKey`, so a turn
+ * that remounts keeps it open.
+ */
+function useShowAll(showKey: string): [boolean, () => void] {
+  const { open, toggle } = useContext(ConversationContext);
+  const key = `${showKey}:all`;
+  return [open.has(key), () => toggle(key)];
+}
+
 /** Shows text; a long block shows its first lines and a "Show all" control, never a nested scroll area. */
-function LongText({ text, t }: { text: string; t: TFunction }) {
-  const [all, setAll] = useState(false);
+function LongText({ text, showKey, t }: { text: string; showKey: string; t: TFunction }) {
+  const [all, toggleAll] = useShowAll(showKey);
   const { shown, more } = firstLines(text);
   return (
     <div>
       <CodeBlock code={all ? text : shown} />
-      {more && !all ? <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={() => setAll(true)}>{t('sessions.showAll')}</Button> : null}
+      {more && !all ? <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={toggleAll}>{t('sessions.showAll')}</Button> : null}
     </div>
   );
 }
 
 /** Prose (reasoning, a compaction summary): wraps in the text font, no code box; the same first-lines limit applies. */
-function ProseText({ text, t }: { text: string; t: TFunction }) {
-  const [all, setAll] = useState(false);
+function ProseText({ text, showKey, t }: { text: string; showKey: string; t: TFunction }) {
+  const [all, toggleAll] = useShowAll(showKey);
   const { shown, more } = firstLines(text);
   return (
     <div>
       <Text size="sm" className={classes.prose}>{all ? text : shown}</Text>
-      {more && !all ? <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={() => setAll(true)}>{t('sessions.showAll')}</Button> : null}
+      {more && !all ? <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={toggleAll}>{t('sessions.showAll')}</Button> : null}
     </div>
   );
 }
 
+/** The marker for a part the runtime shortened: one orange line, the same wording everywhere. */
+function Shortened({ t }: { t: TFunction }) {
+  return <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text>;
+}
+
 export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t: TFunction }) {
+  const { directory } = useContext(ConversationContext);
   const summary = toolSummary(part);
   const failed = toolFailed(part);
   const running = part.status === 'streaming' || part.status === 'running';
@@ -90,22 +106,24 @@ export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t
   const error = typeof part.error === 'string' && part.error !== '' ? part.error : null;
   const diffs = Array.isArray(part.diffs) ? part.diffs.filter((diff): diff is Dict => typeof diff === 'object' && diff !== null) : [];
   const hasDetail = input !== null || output !== null || error !== null || diffs.length > 0 || part.output_truncated === true
-    || part.input_truncated === true;
+    || part.input_truncated === true || part.error_truncated === true || part.diffs_truncated === true;
+  // A file path in the preview is shown relative to the session directory, as the Changes drawer shows it.
+  const preview = summary.preview === null ? null : relativePath(summary.preview, directory);
 
   const child = typeof part.child_session_id === 'string' && part.child_session_id !== '' ? part.child_session_id : null;
   return (
     <>
-      <Row label={label} preview={summary.preview} status={status} failed={failed} running={running} stateKey={stateKey}>
+      <Row label={label} preview={preview} status={status} failed={failed} running={running} stateKey={stateKey}>
         {hasDetail ? (
         <>
-          {input !== null && summary.labelKey !== 'toolShell' ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolInput')}</Text><LongText text={input} t={t} /></> : null}
-          {output !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolOutput')}</Text><LongText text={output} t={t} /></> : null}
-          {part.input_truncated === true ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
-          {part.output_truncated === true ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
-          {error !== null ? <><Text size="xs" c="red">{t('sessions.toolError')}</Text><LongText text={error} t={t} /></> : null}
-          {diffs.map((diff, index) => <DiffView key={index} diff={diff} t={t} />)}
+          {input !== null && summary.labelKey !== 'toolShell' ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolInput')}</Text><LongText text={input} showKey={`${stateKey}:input`} t={t} /></> : null}
+          {output !== null ? <><Text size="xs" className={classes.blockLabel}>{t('sessions.toolOutput')}</Text><LongText text={output} showKey={`${stateKey}:output`} t={t} /></> : null}
+          {part.input_truncated === true ? <Shortened t={t} /> : null}
+          {part.output_truncated === true ? <Shortened t={t} /> : null}
+          {error !== null ? <><Text size="xs" c="red">{t('sessions.toolError')}</Text><LongText text={error} showKey={`${stateKey}:error`} t={t} /></> : null}
+          {part.error_truncated === true ? <Shortened t={t} /> : null}
+          {diffs.map((diff, index) => <DiffView key={index} diff={diff} showKey={`${stateKey}:diff${index}`} t={t} />)}
           {part.diffs_truncated === true ? <Text size="xs" c="orange">{t('sessions.diffTruncated')}</Text> : null}
-          {part.error_truncated === true ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
         </>
       ) : undefined}
       </Row>
@@ -118,12 +136,13 @@ export function ToolRow({ part, stateKey, t }: { part: Dict; stateKey: string; t
   );
 }
 
-function DiffView({ diff, t }: { diff: Dict; t: TFunction }) {
+/** One changed file of a tool call: its path, counts, and coloured lines (48 at first, then "Show all"). */
+function DiffView({ diff, showKey, t }: { diff: Dict; showKey: string; t: TFunction }) {
   const { directory } = useContext(ConversationContext);
+  const [all, toggleAll] = useShowAll(showKey);
   const patch = typeof diff.patch === 'string' ? diff.patch : '';
   const file = typeof diff.file === 'string' ? relativePath(diff.file, directory) : t('sessions.notReported');
   const lines = patch.split('\n');
-  const [all, setAll] = useState(false);
   const shownLines = all ? lines : lines.slice(0, SHOW_LINES * 2);
   return (
     <div>
@@ -133,8 +152,9 @@ function DiffView({ diff, t }: { diff: Dict; t: TFunction }) {
         <div key={index} className={`${classes.diffLine} ${line.startsWith('+') ? classes.diffAdd : line.startsWith('-') ? classes.diffDel : ''}`}>{line || ' '}</div>
       ))}
       {!all && lines.length > SHOW_LINES * 2 ? (
-        <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={() => setAll(true)}>{t('sessions.showAll')}</Button>
+        <Button size="compact-xs" variant="subtle" className={classes.showAll} onClick={toggleAll}>{t('sessions.showAll')}</Button>
       ) : null}
+      {diff.patch_truncated === true ? <Shortened t={t} /> : null}
     </div>
   );
 }
@@ -151,15 +171,22 @@ export function ErrorLine({ error, t }: { error: unknown; t: TFunction }) {
     return null;
   }
   return (
-    <Text size="sm" c="red" fw={600}>
-      {t('sessions.errorLine')}{status !== null ? ` (${status})` : ''}{message !== null ? `: ${message}` : ''}
-    </Text>
+    <>
+      <Text size="sm" c="red" fw={600}>
+        {t('sessions.errorLine')}{status !== null ? ` (${status})` : ''}{message !== null ? `: ${message}` : ''}
+      </Text>
+      {view.message_truncated === true ? <Shortened t={t} /> : null}
+    </>
   );
 }
 
-/** The text of a message's parts, joined in order and trimmed. */
-function bodyOf(step: Dict): string {
-  return partsOf(step).map((part) => String(part.text ?? '')).join('\n').trim();
+/** The text of a message's parts, joined in order and trimmed; true when any of those parts was shortened. */
+function bodyOf(step: Dict): { text: string; shortened: boolean } {
+  const parts = partsOf(step);
+  return {
+    text: parts.map((part) => String(part.text ?? '')).join('\n').trim(),
+    shortened: parts.some((part) => part.truncated === true),
+  };
 }
 
 /** A shell command: its command is the preview, its output the collapsed body, and a non-zero exit shows in red. */
@@ -170,9 +197,13 @@ export function ShellRow({ step, stateKey, t }: { step: Dict; stateKey: string; 
   const status = exit === null ? null : t('sessions.exitCode', { code: exit });
   const output = bodyOf(step);
   return (
-    <Row label={t('sessions.toolShell')} preview={command} status={status} failed={failed} running={false} stateKey={stateKey}>
-      {output !== '' ? <LongText text={output} t={t} /> : undefined}
-    </Row>
+    <>
+      <Row label={t('sessions.toolShell')} preview={command} status={status} failed={failed} running={false} stateKey={stateKey}>
+        {output.text !== '' ? <LongText text={output.text} showKey={`${stateKey}:output`} t={t} /> : undefined}
+        {output.shortened ? <Shortened t={t} /> : null}
+      </Row>
+      {step.command_truncated === true ? <Shortened t={t} /> : null}
+    </>
   );
 }
 
@@ -183,23 +214,31 @@ export function CompactionRow({ step, stateKey, t }: { step: Dict; stateKey: str
   return (
     <>
       <Row label={t('sessions.compaction')} preview={text(step.status)} failed={failed} running={false} stateKey={stateKey}>
-        {summary !== '' ? <ProseText text={summary} t={t} /> : undefined}
+        {summary.text !== '' ? <ProseText text={summary.text} showKey={`${stateKey}:summary`} t={t} /> : undefined}
+        {summary.shortened ? <Shortened t={t} /> : null}
       </Row>
       <ErrorLine error={step.error} t={t} />
     </>
   );
 }
 
-export function ReasoningRow({ part, stateKey, t }: { part: Dict; stateKey: string; t: TFunction }) {
-  const completed = part.completed === true;
+/**
+ * Reasoning. While the message is still streaming and this part is its last content, the part is "Thinking…" (the
+ * runtime may not close reasoning until the response ends). Once text follows it, or the message has finished, it is a
+ * normal "Thought" row; with no text it shows nothing.
+ */
+export function ReasoningRow({ part, stateKey, t, live }: { part: Dict; stateKey: string; t: TFunction; live: boolean }) {
   const body = typeof part.text === 'string' ? part.text : '';
-  if (!completed) {
+  if (live) {
     return <Text size="sm" className={classes.shimmer}>{t('sessions.thinking')}</Text>;
+  }
+  if (body === '' && part.truncated !== true) {
+    return null;
   }
   return (
     <Row label={t('sessions.thought')} failed={false} running={false} stateKey={stateKey}>
-      {body !== '' ? <ProseText text={body} t={t} /> : undefined}
-      {part.truncated === true ? <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text> : null}
+      {body !== '' ? <ProseText text={body} showKey={`${stateKey}:text`} t={t} /> : undefined}
+      {part.truncated === true ? <Shortened t={t} /> : null}
     </Row>
   );
 }

@@ -143,18 +143,58 @@ describe('TranscriptStore', () => {
     const older = store.loadOlder();
     // The older read must reach the network and be held before the reset, or the race is not exercised.
     await vi.waitFor(() => expect(pending).toHaveLength(1));
-    // While the older page is in flight, the session is replaced by a reset to a newer window.
-    all = Array.from({ length: TRANSCRIPT_PAGE * (CATCH_UP_MAX_PAGES + 2) }, (_, i) => msg(i));
+    // While the older page is in flight, the session grows past the catch-up bound, so the refresh resets the window to
+    // the newest page: the held messages no longer overlap the bounded read (the reset path in refreshNewest).
+    all = Array.from({ length: TRANSCRIPT_PAGE * (CATCH_UP_MAX_PAGES + 3) }, (_, i) => msg(i));
     hold = false;
     store.refresh();
     await vi.waitFor(() => expect(store.getSnapshot().items.at(-1)?.id).toBe(all.at(-1)?.id));
     const window = store.getSnapshot();
+    expect(window.items).toHaveLength(TRANSCRIPT_PAGE);
     // Now the stale older page is released: it must not be merged into the new window.
     pending.forEach((release) => release());
     await older;
     const after = store.getSnapshot();
     expect(after.items.map((m) => m.id)).toEqual(window.items.map((m) => m.id));
     expect(after.olderCursor).toBe(window.olderCursor);
+    expect(after.loadingOlder).toBe(false);
+    store.stop();
+  });
+
+  it('an older page that resolves after a normal refresh is applied: the boundary did not move', async () => {
+    let all = Array.from({ length: TRANSCRIPT_PAGE * 3 }, (_, i) => msg(i));
+    const pending: (() => void)[] = [];
+    let hold = false;
+    vi.stubGlobal('fetch', vi.fn(async (request: Request) => {
+      const url = new URL(request.url);
+      const cursor = url.searchParams.get('cursor');
+      const end = cursor === null ? all.length : Number(cursor);
+      const start = Math.max(0, end - TRANSCRIPT_PAGE);
+      const body = json({ items: all.slice(start, end), cursor: start > 0 ? String(start) : null, truncated: start > 0 });
+      if (cursor !== null && hold) {
+        await new Promise<void>((resolve) => pending.push(resolve));
+      }
+      return body;
+    }));
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    hold = true;
+    const older = store.loadOlder();
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    // Two new messages arrive: a normal refresh overlaps the held window and keeps the older boundary.
+    all = Array.from({ length: all.length + 2 }, (_, i) => msg(i));
+    hold = false;
+    store.refresh();
+    await vi.waitFor(() => expect(store.getSnapshot().items.at(-1)?.id).toBe(all.at(-1)?.id));
+    pending.forEach((release) => release());
+    await older;
+    const after = store.getSnapshot();
+    // The older page (messages 50..99, cursor 50) is prepended to the refreshed window (100..151): the "Load earlier"
+    // click was not dropped, and the window is 50..151 in order with no gap or duplicate.
+    expect(after.items.map((m) => m.id)).toEqual(all.slice(TRANSCRIPT_PAGE).map((m) => m.id));
+    expect(after.items).toHaveLength(TRANSCRIPT_PAGE + 2 + TRANSCRIPT_PAGE);
+    expect(after.olderCursor).toBe(String(TRANSCRIPT_PAGE));
     expect(after.loadingOlder).toBe(false);
     store.stop();
   });

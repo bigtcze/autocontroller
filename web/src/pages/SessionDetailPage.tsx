@@ -19,6 +19,7 @@ import { headerTitle } from './conversation/header';
 import { githubUrl } from '../api/githubUrl';
 import { useProjects } from '../api/queries';
 import classes from '../theme/conversation.module.css';
+import { relativePath } from './conversation/context';
 
 /**
  * One session: a compact header (back, parent, title, status, role and model), the conversation directly below it, and
@@ -230,7 +231,7 @@ function ChangesAndTree({ id, session, children, childrenTruncated, open, setOpe
   return (
     <>
       <Drawer opened={open === 'changes'} onClose={() => setOpen(null)} position="right" size="lg" title={t('sessions.changesTitle')}>
-        <ChangedFiles files={files as Dict[]} truncated={diff.data?.truncated ?? false} t={t} />
+        <ChangedFiles files={files as Dict[]} truncated={diff.data?.truncated ?? false} directory={session.directory ?? null} t={t} />
       </Drawer>
       <Drawer opened={open === 'tree'} onClose={() => setOpen(null)} position="right" size="md" title={t('sessions.hierarchy')}>
         <Section title={t('sessions.hierarchy')}>
@@ -245,7 +246,9 @@ function ChangesAndTree({ id, session, children, childrenTruncated, open, setOpe
 }
 
 /** Changed files: each row opens its patch (coloured +/- lines, first lines then "Show all"). */
-function ChangedFiles({ files, truncated, t }: { files: Dict[]; truncated: boolean; t: TFunction }) {
+function ChangedFiles({ files, truncated, directory, t }: {
+  files: Dict[]; truncated: boolean; directory: string | null; t: TFunction;
+}) {
   const [open, setOpen] = useState<string | null>(null);
   return (
     <Stack gap="sm">
@@ -259,7 +262,7 @@ function ChangedFiles({ files, truncated, t }: { files: Dict[]; truncated: boole
             <Group gap="xs" wrap="nowrap">
               <Button variant="subtle" size="compact-sm" aria-expanded={open === key}
                 onClick={() => setOpen(open === key ? null : key)}>
-                <Text component="span" size="sm" ff="monospace">{name || t('sessions.notReported')}</Text>
+                <Text component="span" size="sm" ff="monospace">{name ? relativePath(name, directory) : t('sessions.notReported')}</Text>
               </Button>
               <Text size="xs" c="dimmed">
                 {typeof file.additions === 'number' ? t('sessions.additions', { count: file.additions }) : t('sessions.notReported')}{' '}
