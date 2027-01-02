@@ -2754,25 +2754,34 @@ def _scrub_str(value, secrets=(), limit: int = 200):
     return _cap(value, secrets, limit)[0]
 
 
+def _one_of(value, allowed: frozenset):
+    """The value when it is a string in `allowed`, else None. A non-string (even an unhashable one) never reaches the
+    membership test."""
+    return value if isinstance(value, str) and value in allowed else None
+
+
 def _diff_file(row, secrets=()) -> dict | None:
     """One per-file diff from a tool's state.metadata (`files`): the FileDiff shape, redacted and bounded."""
     if not isinstance(row, dict):
         return None
     patch, patch_cut = _cap(row.get('patch'), secrets, SESSION_TOOL_BYTES)
-    status = row.get('status') if row.get('status') in _FILE_DIFF_STATUSES else None
+    status = _one_of(row.get('status'), _FILE_DIFF_STATUSES)
     return {'file': _scrub_str(row.get('file'), secrets, 500), 'status': status,
             'additions': _int_or_none(row.get('additions')), 'deletions': _int_or_none(row.get('deletions')),
             'patch': patch, 'patch_truncated': patch_cut}
 
 
-def _tool_part(part: dict, secrets=()) -> dict:
+def _tool_part(part: dict, secrets=(), children=frozenset()) -> dict:
     """A tool call: its id, name, status, input, output, error, exit, file names and per-file diffs. Raw metadata is
-    never passed through; only the named fields below leave the server (all redacted and bounded)."""
+    never passed through; only the named fields below leave the server (all redacted and bounded). A child session id
+    is shown only when `children` (the page's verified children of this session, see `_child_session_ids`) holds it."""
     state = part.get('state') if isinstance(part.get('state'), dict) else {}
-    status = state.get('status') if state.get('status') in _TOOL_STATUSES else None
+    status = _one_of(state.get('status'), _TOOL_STATUSES)
     # The streaming input is the raw, still-incomplete JSON string: it is not exposed. Other states keep the object.
     raw_input = state.get('input')
     input_doc = raw_input if isinstance(raw_input, dict) else None
+    input_cut: list = []
+    input_out = None if input_doc is None else _scrub_value(input_doc, secrets, SESSION_TOOL_BYTES, input_cut)
     content = state.get('content') if isinstance(state.get('content'), list) else []
     text_parts = [p for p in content if isinstance(p, dict) and isinstance(p.get('text'), str)]
     output, output_cut = _cap('\n'.join(p['text'] for p in text_parts), secrets, SESSION_TOOL_BYTES)
@@ -2787,15 +2796,15 @@ def _tool_part(part: dict, secrets=()) -> dict:
     child = metadata.get('sessionID')
     return {'type': 'tool', 'id': _scrub_str(part.get('id'), secrets, 200),
             'name': _scrub_str(part.get('name'), secrets, 200), 'status': status,
-            'input': None if input_doc is None else _scrub_value(input_doc, secrets, SESSION_TOOL_BYTES),
+            'input': input_out, 'input_truncated': bool(input_cut),
             'output': output, 'output_truncated': output_cut,
             'files': file_names, 'diffs': diffs, 'diffs_truncated': len(diffs_raw) > _DIFF_FILES_MAX,
             'error': error_text, 'error_truncated': error_cut,
             'exit': _int_or_none(metadata.get('exit')),
-            'child_session_id': child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None}
+            'child_session_id': child if isinstance(child, str) and child in children else None}
 
 
-def _normalize_part(part: dict, secrets=()) -> dict:
+def _normalize_part(part: dict, secrets=(), children=frozenset()) -> dict:
     """One content part. Text and reasoning keep their text (redacted, capped); a reasoning part says whether it
     completed. Tool parts keep the fields of `_tool_part`. Unknown kinds keep only their type."""
     kind = part.get('type') if isinstance(part.get('type'), str) else None
@@ -2808,23 +2817,32 @@ def _normalize_part(part: dict, secrets=()) -> dict:
         return {'type': 'reasoning', 'text': text, 'truncated': cut,
                 'completed': _int_or_none(time_doc.get('completed')) is not None}
     if kind == 'tool':
-        return _tool_part(part, secrets)
+        return _tool_part(part, secrets, children)
     return {'type': kind}
 
 
-def _scrub_value(value, secrets=(), limit: int = SESSION_SCRUB_BYTES):
+def _scrub_value(value, secrets=(), limit: int = SESSION_SCRUB_BYTES, cut: list | None = None):
     """A JSON value with every string redacted (tool input is shown as-is, so its strings must be scrubbed). Each string
-    is capped at `limit` bytes. Past 100 entries the rest is dropped and a '(truncated)' marker says so."""
+    is redacted, then capped at `limit` UTF-8 bytes. Past 100 entries the rest is dropped and a '(truncated)' marker
+    says so. Every cut (a string or a collection) appends True to `cut` when it is given, so a caller can flag it."""
     if isinstance(value, str):
-        return _redact_text(value, secrets, limit=limit)
+        text, was_cut = _cap(value, secrets, limit)
+        if was_cut and cut is not None:
+            cut.append(True)
+        return text
     if isinstance(value, dict):
-        out = {str(k)[:200]: (REDACTED if _is_credential_key(k) and v is not None else _scrub_value(v, secrets, limit))
+        if len(value) > 100 and cut is not None:
+            cut.append(True)
+        out = {str(k)[:200]: (REDACTED if _is_credential_key(k) and v is not None
+                              else _scrub_value(v, secrets, limit, cut))
                for k, v in list(value.items())[:100]}
         if len(value) > 100:
             out['(truncated)'] = True
         return out
     if isinstance(value, list):
-        out = [_scrub_value(v, secrets, limit) for v in value[:100]]
+        if len(value) > 100 and cut is not None:
+            cut.append(True)
+        out = [_scrub_value(v, secrets, limit, cut) for v in value[:100]]
         return out + ['(truncated)'] if len(value) > 100 else out
     if isinstance(value, (int, float, bool)) or value is None:
         return value
@@ -2851,6 +2869,26 @@ def _hold_back_token(text: str) -> str:
     return text[:end]
 
 
+def _unterminated_assignment(text: str) -> int | None:
+    """Where the first credential assignment whose quoted value has no closing quote yet starts (`password: "hunter`),
+    or None. The key is found by `_ASSIGN_KEY`; the search for the closing quote stops at the first same quote character,
+    and each opener is one quote, so the total work is linear."""
+    for match in _ASSIGN_KEY.finditer(text):
+        if not _is_credential_key(match.group('key')):
+            continue
+        at = match.end()
+        if at < len(text) and text[at] in ('"', "'") and text.find(text[at], at + 1) == -1:
+            return match.start('pre')
+    return None
+
+
+def _hold_back_live(text: str) -> str:
+    """The live text without what may still become a secret: an unterminated quoted credential assignment (from its key
+    on), then the trailing unfinished credential-shaped run. Completed text is never passed through this."""
+    cut = _unterminated_assignment(text)
+    return _hold_back_token(text if cut is None else text[:cut])
+
+
 def _activity_view(title, project: str) -> dict | None:
     """The controller's activity in a guarded title: "<project> <kind> #<n> [guard:a-b]" (controller_execution.py
     `--title`, opencode-project-safe.py guard). Parsed only for this session's configured project. `kind` is the
@@ -2863,9 +2901,10 @@ def _activity_view(title, project: str) -> dict | None:
     return {'kind': match.group(1), 'number': int(match.group(2))}
 
 
-def _normalize_message(doc: dict, secrets=()) -> dict:
+def _normalize_message(doc: dict, secrets=(), children=frozenset()) -> dict:
     """One runtime message as the API view, for every runtime type the transcript needs. Unknown types keep only
-    `type: null` and no content, so a newer runtime cannot put unrecognised payloads on the wire."""
+    `type: null` and no content, so a newer runtime cannot put unrecognised payloads on the wire. `children` is the
+    page's verified child session ids (see `_verified_children`)."""
     kind = doc.get('type') if isinstance(doc.get('type'), str) and doc.get('type') in _MESSAGE_TYPES else None
     time_doc = doc.get('time') if isinstance(doc.get('time'), dict) else {}
     model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
@@ -2884,10 +2923,12 @@ def _normalize_message(doc: dict, secrets=()) -> dict:
         # run of credential-shaped characters may be the start of a token, so it is held back until the message completes.
         live = _int_or_none(time_doc.get('completed')) is None
         parts = [p for p in parts[:100] if isinstance(p, dict)]
-        last_text = max((i for i, p in enumerate(parts) if p.get('type') == 'text'), default=None)
-        if live and last_text is not None and isinstance(parts[last_text].get('text'), str):
-            parts[last_text] = {**parts[last_text], 'text': _hold_back_token(parts[last_text]['text'])}
-        content = [_normalize_part(p, secrets) for p in parts]
+        # Held back only when the live text is the message's LAST part: a finished text followed by a running tool
+        # (or any later part) is complete, so its final word is not cut.
+        last = len(parts) - 1
+        if live and last >= 0 and parts[last].get('type') == 'text' and isinstance(parts[last].get('text'), str):
+            parts[last] = {**parts[last], 'text': _hold_back_live(parts[last]['text'])}
+        content = [_normalize_part(p, secrets, children) for p in parts]
         extra['finish'] = _scrub_str(doc.get('finish'), secrets, 100)
         extra['error'] = _error_view(doc.get('error'), secrets)
         extra['retry'] = _retry_view(doc.get('retry'), secrets)
@@ -2946,13 +2987,45 @@ def _number_or_none(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _child_candidates(rows: list) -> set:
+    """The child session ids that tool parts in this page name (`state.metadata.sessionID`), well-formed only."""
+    found = set()
+    for row in rows:
+        for part in (row.get('content') if isinstance(row, dict) and isinstance(row.get('content'), list) else []):
+            state = part.get('state') if isinstance(part, dict) and isinstance(part.get('state'), dict) else {}
+            metadata = state.get('metadata') if isinstance(state.get('metadata'), dict) else {}
+            child = metadata.get('sessionID')
+            if isinstance(child, str) and SESSION_ID.fullmatch(child):
+                found.add(child)
+    return found
+
+
+def _verified_children(install_root: Path, sid: str, project: str, candidates: set) -> frozenset:
+    """The candidates that are children of `sid` in this project. One bounded `parentID` listing, run only when the page
+    names a child. A failed listing, or an id not in it (or out of scope), yields no child: fail closed."""
+    if not candidates:
+        return frozenset()
+    try:
+        raw = runtime_call(install_root, 'GET', '/api/session', timeout=RUNTIME_TIMEOUT,
+                           query=urllib.parse.urlencode({'parentID': sid, 'limit': 200}))
+    except ManagementError:
+        return frozenset()
+    rows = raw.get('data') if isinstance(raw, dict) and isinstance(raw.get('data'), list) else []
+    entries = _project_entries(install_root)
+    listed = {row['id'] for row in rows
+              if isinstance(row, dict) and row.get('parentID') == sid and isinstance(row.get('id'), str)
+              and SESSION_ID.fullmatch(row['id'])
+              and _in_scope(install_root, _session_directory(row), entries) == project}
+    return frozenset(candidates & listed)
+
+
 def session_messages(install_root: Path, session_id: str, *, cursor: str | None = None,
                      limit: int = SESSION_MESSAGES_DEFAULT) -> dict:
     """One page of messages, oldest first. Without a cursor it is the newest `limit` messages; with a cursor it is the
     page of older messages before that cursor (the runtime's cursor carries its own order, so `order` is never sent
     with it). `cursor` in the result is the token for the next older page, or None when there is none."""
     sid = _session_id(session_id)
-    _session_doc(install_root, sid)
+    project = _in_scope(install_root, _session_directory(_session_doc(install_root, sid)))
     if not 1 <= limit <= SESSION_MESSAGES_MAX:
         raise ManagementError(f'limit must be 1..{SESSION_MESSAGES_MAX}')
     if cursor is not None and not SESSION_CURSOR.fullmatch(cursor):
@@ -2973,7 +3046,8 @@ def session_messages(install_root: Path, session_id: str, *, cursor: str | None 
     rows = doc.get('data') if isinstance(doc, dict) and isinstance(doc.get('data'), list) else []
     nxt = doc.get('cursor', {}).get('next') if isinstance(doc, dict) and isinstance(doc.get('cursor'), dict) else None
     # The runtime lists newest first; the API returns the page oldest first, as the transcript reads.
-    items = [_normalize_message(r, secrets) for r in reversed(rows) if isinstance(r, dict)]
+    children = _verified_children(install_root, sid, project, _child_candidates(rows))
+    items = [_normalize_message(r, secrets, children) for r in reversed(rows) if isinstance(r, dict)]
     # The runtime sets `next` on every non-empty page. It is the next OLDER page only when this page was full: a short
     # page is the last one, so the cursor is null there and `truncated` is false.
     nxt_token = nxt if isinstance(nxt, str) and len(rows) >= size else None
