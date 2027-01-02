@@ -105,7 +105,8 @@ describe('overview and navigation', () => {
     mockApi(SIGNED_IN);
     renderApp(<App />);
     expect(await screen.findByText('1.2.3')).toBeTruthy();
-    expect(within(screen.getByRole('main')).getByText('example-owner/example-project')).toBeTruthy();
+    // Overview rows carry no repository line (the name links to the project); the repository is on Projects.
+    expect(within(screen.getByRole('main')).queryByText('example-owner/example-project')).toBeNull();
     expect(screen.getByText('2.5.1')).toBeTruthy();
     // controller, runtime and web units are all 'active' in the fixture, so the label appears more than once.
     expect((await screen.findAllByText('Active')).length).toBeGreaterThan(0);

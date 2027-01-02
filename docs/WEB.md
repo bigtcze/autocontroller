@@ -10,22 +10,42 @@ thin client over it.
 ## The GUI
 
 The GUI is a React + TypeScript single-page app in `web/` (Mantine, TanStack Query, React Router, i18next). It has a
-login and first-run setup screen, a password change, and an authenticated shell with thirteen sections in a collapsible,
-keyboard-accessible sidebar, grouped by task: Work (Overview, Projects, Sessions, Releases), Configuration (AI Agents, AI
-Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, Troubleshooting). Light, dark and system
-colour schemes are available. **Overview** shows real controller,
-runtime, web and project state from the management API. Controller and runtime show a health badge (`Healthy`, `Unhealthy`
-or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state otherwise. Messages sit below
-these entries: a notice when the runtime restarted automatically in the last 24 hours (time in the browser's locale),
-Engram problems, and read errors with Retry. On phones, Escape closes the navigation menu. **AI Providers** lists the runtime's providers (connected
-first, searchable, with a connected-only filter) and connects them with an API key or a sign-in, adds custom providers,
-and offers advanced JSON; see "AI Providers" below. Controller, runtime, web and project
-states come from the status snapshot: they update from the live event stream when it is delivering. Overview, Projects and
-Project detail also poll the status and project list every 15 seconds, including while the stream is open but silent.
-Engram state polls every 15 seconds. The project list (names and repositories) polls every 15 seconds on Overview, Projects
-and Project detail, and loads once per page view elsewhere. The runtime version loads once per page view and does not
-poll; Overview's Refresh reloads it. A failed status read shows an error with Retry, never a healthy badge,
-and a failed refresh shows the error rather than the last good values.
+login and first-run setup screen, a password change, and an authenticated shell with thirteen sections in a
+collapsible, keyboard-accessible sidebar, grouped by task: Work (Overview, Projects, Sessions, Releases), Configuration
+(AI Agents, AI Providers, Models, MCP Servers, Settings, Setup) and Diagnostics (Logs, Memory, Troubleshooting). Light,
+dark and system colour schemes are available. **Overview** shows real controller, runtime, web and project state from
+the management API, in this order: a notice when services are not healthy (it names each one with its state and links
+to Troubleshooting and Logs; inside an Apply restart's server wait, a controller or runtime unit that is stopped, stopping or
+not yet healthy, and Engram unless it failed, are expected downtime and not listed, while a failed unit, a unit in a crash
+loop (auto-restart) and a failed Engram are always listed; an Apply restart that is still starting is a waiting line
+instead; an unknown Engram with no health record and an inactive controller are not listed on a fresh install with no
+projects, or while the project list is still loading; a cleanly stopped Engram is not listed; a unit starting with an
+ordinary start is not listed); **Needs attention**, where the rows that need a person (a release waiting for approval,
+with a link to Releases, and a project waiting for input) come first in project order, then failed or danger states,
+then other attention, each with its Issue or PR link; an enabled project whose release awaits approval always has its
+approval row, whatever its live activity, unless a release-approval wait already shows it; **Current work**, with the
+projects that are working now, or a plain "No project is working right now" (or "No other project is working right now"
+when an item in Needs attention is itself work, such as a blocked merge or a repair, and "Current work is not known for
+every project." when an enabled project's work cannot be read); **Other projects**, one compact line each; and a system strip with
+Controller, Runtime, Web service and Engram memory health, the versions, and a link to Troubleshooting. A background
+wait that needs attention is its own row. Quiet background waits are listed by label on the project's row. Overview
+rows show no repository line and no pause buttons, and a project's release phase and tag show once. A project's state
+(Recovering, Recovery failed, Unverified, Disabled) is shown beside its activity whenever it adds to it. A project that
+does not report its activity is never shown as idle. If the projects read fails, the project sections show its error,
+not earlier rows. A failed status read does not hide the project rows, which still render from the projects read; only
+the system strip and the services notice are affected. The system strip shows Controller and Runtime health badges
+(`Healthy`, `Unhealthy` or `Unknown`; only Healthy has a green dot) once the unit is active, and the unit state
+otherwise. Below the strip: a notice when the runtime restarted automatically in the last 24 hours (time in the
+browser's locale), and read errors with Retry. Engram problems appear in the services notice at the top. On phones,
+Escape closes the navigation menu. **AI Providers** lists the runtime's providers (connected first, searchable, with a
+connected-only filter) and connects them with an API key or a sign-in, adds custom providers, and offers advanced JSON;
+see "AI Providers" below. Controller, runtime, web and project states come from the status snapshot: they update from
+the live event stream when it is delivering. Overview, Projects and Project detail also poll the status and project
+list every 15 seconds, including while the stream is open but silent. Engram state polls every 15 seconds. The project
+list (names and repositories) polls every 15 seconds on Overview, Projects and Project detail, and loads once per page
+view elsewhere. The runtime version loads once per page view and does not poll; Overview's Refresh reloads it. A failed
+status read shows an error with Retry, never a healthy badge, and a failed refresh shows the error rather than the last
+good values.
 
 **Pending database (#301).** `GET status` carries `database.state`: `normal`, `pending_migration` (controller.db's
 `user_version` is below this release's schema, after an upgrade that has not been started yet), `absent` (not
@@ -424,10 +444,15 @@ an Issue), `since` and `until` as ISO-8601 UTC (null when unknown, never invente
 `session` evidence), and `blockers`, the background waits that hold the project alongside any active work. `unknown`
 means no trustworthy source; it is never shown as idle.
 
-Overview, Projects and project detail show this activity with the same block: the current step, the Issue or Renovate PR,
-the reason, elapsed time, the next retry or deadline when known, and links to GitHub and the session. Background waits
-are listed apart from active work (list rows show the first three; detail shows all). The release phase badge is kept.
-A failed read shows the error, not the earlier activity.
+Projects and project detail show this activity with the same block: the current step, the Issue or Renovate PR, the reason,
+elapsed time, the next retry or deadline when known, and links to GitHub and the session. Background waits are listed apart
+from active work (list rows show the first three; detail shows all). The release phase badge is kept. A failed read shows
+the error, not the earlier activity.
+
+Overview uses the same words, tones and links, arranged for a quick scan (see **Overview** above): an attention wait is its
+own row with its reason, elapsed time, deadline and Issue or PR link; a waiting or idle project is one compact line with
+its label, and its quiet background waits are listed by label only. Its elapsed time and full background detail are on the
+project's page.
 
 **Project detail** (`/projects/{name}`) has two actions. **Diagnose** reads `GET projects/{name}/diagnostics` and changes
 nothing, so it asks for no confirmation. **Recover project** always opens a confirmation first: the running session is

@@ -64,6 +64,11 @@ function knownCode(code: string): code is ActivityCode {
   return Object.hasOwn(CODES, code);
 }
 
+/** The tone and type of a code without words. A code this console does not know is unknown, never idle. */
+export function codeEntry(code: string): Entry {
+  return knownCode(code) ? CODES[code] : { tone: 'unknown', type: 'idle' };
+}
+
 /** The words and tone of a code. A code this console does not know is named as such, never guessed or read as idle. */
 export function describeCode(code: string, t: TFunction): Entry & { label: string; note: string | null } {
   if (!knownCode(code)) {
