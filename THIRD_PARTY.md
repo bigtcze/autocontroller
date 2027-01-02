@@ -72,7 +72,8 @@ No third-party binaries are committed to this repository.
 The compiled GUI is built once per release from the exact `web/package-lock.json` with `vite build`. Its
 bundled npm dependencies (JavaScript and fonts) and their licence texts are emitted by Vite into
 `web/dist/THIRD_PARTY_LICENSES.md` (`build.license` in `web/vite.config.ts`); that file is the authoritative
-per-package list for the GUI. At the time of writing it covers 28 packages, all MIT except:
+per-package list for the GUI. At the time of writing it covers 29 packages (`marked` 18.4.5 is the Markdown lexer for session
+text), all MIT except:
 
 - `@fontsource/inter` 5.3.2 and `@fontsource/jetbrains-mono` 5.3.1: SIL Open Font License 1.1
   (Inter: https://github.com/rsms/inter; JetBrains Mono: https://github.com/JetBrains/JetBrainsMono).
