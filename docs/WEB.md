@@ -348,19 +348,22 @@ cursor. A runtime that is down shows "The AI runtime is not reachable"; that is 
 header shows a back link, the parent link when there is one, the title (the project and the activity: an issue or
 renovate number, or "Selecting work · Issue #0" for a selection session), the status, the live state, and the role and
 model when the runtime reported them (a missing role or model is left out of the header, never shown as "Not reported").
-Raw guard title, ids, directory, association, ticket, PR and the model are in a **Details** disclosure, where a value the
-runtime did not report reads "Not reported". The conversation
+The issue and PR links and the **Changes (n)** and **Session tree** controls are in the header too. The raw guard title, the
+session id, the directory, the association, the model, the tokens, the cost and the finish codes are in a **Details**
+disclosure, where a value the runtime did not report reads "Not reported". The conversation
 sits below the header in a centred column of at most 696 px (full width with 18 px sides on a phone). Each turn shows the
 user prompt as a right-aligned bubble, then the assistant's steps in order: its text, its reasoning, and its tool calls.
 A tool call is one row (for example "Shell" with its command, or "Edit" with its path) that shows "Running" while it
 runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default.
 A subagent's tool row links to its child session ("Open subagent session"). A background result (a runtime message that
 returns a subagent's output to the parent) is one labelled row, "Background result", whose body opens only when pressed.
-Long blocks show their first 24 lines and a **Show all** control. Text and reasoning are shown as Markdown (headings,
+Long blocks show their first 24 lines and a **Show all** control; a diff shows its first 48 lines before **Show all**.
+A fenced code block in prose is shown in full. Text and reasoning are shown as Markdown (headings,
 lists, quotes, tables, inline and fenced code with a copy button). The renderer uses the `marked` lexer only and builds React
 elements from its tokens: it never injects HTML, so raw HTML in a message is shown as text; images are not loaded (their
 alt text is shown); and a link keeps only `http`, `https` or `mailto` and opens in a new tab. Code is highlighted for
-common languages without regular expressions. A part the runtime shortened is marked. **Changes (n)** opens the changed
+common languages by a single left-to-right scan per language, in linear time. A part the runtime shortened is marked
+(a prompt, reasoning, a tool's input or output, or a message's text). **Changes (n)** opens the changed
 files in a drawer, and a patch opens when its file is selected; **Session tree** opens the child tree of every role,
 nested by parent, in a drawer. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an
 8-second budget; when a cap or the budget is hit, a child's listing fails, or a page of children may hide more, the page

@@ -1,7 +1,7 @@
 /**
  * A small highlighter for code in session text: comments, strings, numbers and keywords for py, js/ts, sh and json.
- * Each language is a single left-to-right scan with no regular expressions, so the cost is linear in the input and no
- * pattern can backtrack. Any other language (or none) is returned as one plain token.
+ * Each language is a single left-to-right scan, so the cost is linear in the input. Its character tests are one-character
+ * checks, not patterns that can backtrack. Any other language (or none) is returned as one plain token.
  */
 
 export type TokenKind = 'plain' | 'comment' | 'string' | 'number' | 'keyword';
