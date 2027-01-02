@@ -86,6 +86,20 @@
   overflow-wrap: anywhere;
 }
 
+/*
+ * A message's box. Its parts keep the 10px gap they had as direct children of the turn or the assistant column; a box with
+ * no content adds no gap at all.
+ */
+.message {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.message:empty {
+  display: none;
+}
+
 /* Markdown blocks of one message: a gap between blocks (reference: 10px under a heading, paragraphs separated). */
 .markdown {
   display: flex;

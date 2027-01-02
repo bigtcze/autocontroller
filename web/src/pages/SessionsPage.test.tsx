@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Route, Routes } from 'react-router';
@@ -734,47 +734,54 @@ describe('Session detail', () => {
     expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
   });
 
-  it('Load earlier keeps the scroll anchor: the older messages grow above and the place stays put', async () => {
-    const newest = { id: 'a_new', type: 'assistant', role: 'assistant', model: {}, time: { created: 2, completed: 3 }, finish: 'stop',
-      error: null, content: [{ type: 'text', text: 'Newest.', truncated: false }] };
-    const older = { id: 'a_old', type: 'assistant', role: 'assistant', model: {}, time: { created: 1, completed: 2 }, finish: 'stop',
-      error: null, content: [{ type: 'text', text: 'Earlier.', truncated: false }] };
-    // One route: the first read returns the newest page with an older cursor; the "Load earlier" read returns the older
-    // page. The stubbed height grows when that older page is read, before the view applies its anchor.
+  it('Load earlier keeps the held message in place when the older page brings its turn prompt (the turn is rekeyed)', async () => {
+    // The newest page starts mid-turn: its turn has no user message, so it is keyed by its first message. The older page
+    // brings the turn's prompt and an earlier step, so that turn is rekeyed by the prompt and its node is replaced.
+    const prompt = { id: 'u1', type: 'user', content: [{ type: 'text', text: 'Fix the parser.', truncated: false }] };
+    const early = { id: 'a1', type: 'assistant', role: 'assistant', model: {}, time: { created: 2, completed: 3 }, finish: 'stop',
+      error: null, content: [{ type: 'text', text: 'Reading the file.', truncated: false }] };
+    const held = { id: 'a2', type: 'assistant', role: 'assistant', model: {}, time: { created: 4, completed: 5 }, finish: 'stop',
+      error: null, content: [{ type: 'text', text: 'Found the bug.', truncated: false }] };
+    // Content position of each message (jsdom has no layout), by data-message-id.
+    const layout: Record<string, number> = { a2: 500 };
     let loadedOlder = false;
     let height = 1000;
-    let above = 0;
     mockApi(detailRoutes({
       'GET /api/v1/sessions/ses_parent/messages': () => {
         if (!loadedOlder) {
-          return json({ items: [newest], cursor: 'older', truncated: true });
+          return json({ items: [held], cursor: 'older', truncated: true });
         }
-        // During the load, live text grows at the bottom by 300px (scrollHeight only; the held turn does not move).
+        // While the older page is in flight, live text grows below the held message: scrollHeight only.
         height += 300;
-        // The older page lands: 400px are added above the held turn, before the view applies its anchor.
-        above = 400;
-        height += 400;
-        return json({ items: [older, newest], cursor: null, truncated: false });
+        // The older page lands: the prompt and the earlier step add 400px above the held message.
+        layout.u1 = 100;
+        layout.a1 = 250;
+        layout.a2 = 900;
+        return json({ items: [prompt, early, held], cursor: null, truncated: false });
       },
     }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
-    await screen.findByText('Newest.');
+    await screen.findByText('Found the bug.');
     const log = screen.getByRole('log');
-    // Stubbed layout (jsdom has none): the held turn's offsetTop is `above`, set by the height added above it. Bottom
-    // growth only changes scrollHeight, so it must not move the anchor.
-    const turn = log.querySelector<HTMLElement>('[data-turn-anchor="first"]');
-    expect(turn).not.toBeNull();
-    Object.defineProperty(turn, 'offsetTop', { configurable: true, get: () => above });
+    // Each message's box is placed by its content position minus the scroll; the scroller's own top is 0.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const id = this.dataset.messageId;
+      const top = id !== undefined && id in layout ? layout[id] - log.scrollTop : 0;
+      return { top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    });
     Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
     Object.defineProperty(log, 'clientHeight', { configurable: true, value: 600 });
     log.scrollTop = 200;
     await act(async () => { log.dispatchEvent(new Event('scroll')); });
+    // Before the load the held message is at 500 - 200 = 300px in the viewport.
+    const heldBefore = layout.a2 - log.scrollTop;
 
     loadedOlder = true;
     await userEvent.click(screen.getByRole('button', { name: 'Load earlier' }));
-    await waitFor(() => expect(screen.getByText('Earlier.')).toBeTruthy());
-    // The older page added 400px above the held turn, and the live text grew below it by the same route. The anchor
-    // moves the scroll by the 400px above only: the place stays put, the bottom growth does not move it.
+    await waitFor(() => expect(screen.getByText('Fix the parser.')).toBeTruthy());
+    // The older messages landed above it, and bottom growth (+300px) happened too. The anchor moves the scroll by the
+    // 400px above the held message only, so the message keeps its place in the viewport.
+    expect(layout.a2 - log.scrollTop).toBe(heldBefore);
     expect(log.scrollTop).toBe(200 + 400);
   });
 

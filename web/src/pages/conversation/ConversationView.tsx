@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ActionIcon, Button, Group, Text } from '@mantine/core';
 import { ArrowDown, ChevronDown } from 'lucide-react';
 import type { TFunction } from 'i18next';
@@ -16,6 +16,11 @@ export const FOLLOW_PX = 48;
 
 export function atBottom(el: { scrollHeight: number; clientHeight: number; scrollTop: number }): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_PX;
+}
+
+/** A message's top in the scroll content (its distance from the top of the scrolled area, not the viewport). */
+function contentTop(node: HTMLElement, scroller: HTMLElement): number {
+  return node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
 }
 
 /** True when the reader asks for less motion: scrolling then jumps instead of animating. */
@@ -83,23 +88,30 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
     }
   };
 
-  // Load earlier keeps the reader's place: the height added above is the scroll shift. The shift is applied in a layout
-  // effect, before paint, so the reader never sees the older messages pushed in above them.
-  // The anchor is the first turn held at the click: growth above it moves it down, growth below it (live text at the
-  // bottom) and the reader's own scrolling during the load do not count, so only the height added above is compensated.
-  const pendingAnchor = useRef<{ el: HTMLDivElement | null; node: HTMLElement | null; top: number } | null>(null);
+  // Load earlier keeps the reader's place. The anchor is the first message held at the click, found again by its id
+  // after the load (a node is never held: React may reuse or replace it when a turn is rekeyed). Its position in the
+  // scroll content is compared before and after, so growth above it moves the scroll, while bottom growth and the
+  // reader's own scrolling during the load do not count. The shift is applied in a layout effect, before paint.
+  const pendingAnchor = useRef<{ el: HTMLDivElement; id: string; top: number } | null>(null);
   const loadEarlier = () => {
     const el = scrollRef.current;
-    const node = el?.querySelector<HTMLElement>('[data-turn-anchor="first"]') ?? null;
-    pendingAnchor.current = { el, node, top: node ? node.offsetTop : 0 };
+    // An empty message wrapper is hidden (no gap), so the anchor is the first message that is shown.
+    const first = el?.querySelector<HTMLElement>('[data-message-id]:not(:empty)');
+    const id = first?.dataset.messageId;
+    pendingAnchor.current = el && first && id ? { el, id, top: contentTop(first, el) } : null;
     following.current = false;
     onLoadEarlier();
   };
   useLayoutEffect(() => {
     const anchor = pendingAnchor.current;
-    if (anchor?.el && anchor.node && !snapshot.loadingOlder) {
-      anchor.el.scrollTop += anchor.node.offsetTop - anchor.top;
-      pendingAnchor.current = null;
+    if (!anchor || snapshot.loadingOlder) {
+      return;
+    }
+    pendingAnchor.current = null;
+    const node = Array.from(anchor.el.querySelectorAll<HTMLElement>('[data-message-id]:not(:empty)'))
+      .find((candidate) => candidate.dataset.messageId === anchor.id);
+    if (node) {
+      anchor.el.scrollTop += contentTop(node, anchor.el) - anchor.top;
     }
   }, [snapshot.loadingOlder, snapshot.items]);
 
@@ -117,7 +129,7 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
               </Button>
             </Group>
           ) : null}
-          {turns.map((turn, index) => <TurnView key={turn.key} turn={turn} active={active} first={index === 0} t={t} />)}
+          {turns.map((turn) => <TurnView key={turn.key} turn={turn} active={active} t={t} />)}
         </div>
       </div>
       </ConversationContext.Provider>
@@ -131,18 +143,25 @@ export function ConversationView({ snapshot, onLoadEarlier, directory, active, t
   );
 }
 
-function TurnView({ turn, active, first, t }: { turn: Turn; active: boolean; first: boolean; t: TFunction }) {
+/** A message's box: it carries the id the load-earlier anchor finds again. Its spacing is the same as its parts'. */
+function Message({ id, children }: { id: string; children: ReactNode }) {
+  return <div className={classes.message} data-message-id={id || undefined}>{children}</div>;
+}
+
+function TurnView({ turn, active, t }: { turn: Turn; active: boolean; t: TFunction }) {
   return (
-    <section className={classes.turn} aria-label={t('sessions.turn')} data-turn-anchor={first ? 'first' : undefined}>
+    <section className={classes.turn} aria-label={t('sessions.turn')}>
       {turn.user ? (
-        <div className={classes.promptRow}>
-          <div className={classes.prompt}>{partsOf(turn.user).map((part, index) => (
-            <span key={index}>{String(part.text ?? '')}</span>
-          ))}</div>
-          {partsOf(turn.user).some((part) => part.truncated === true) ? (
-            <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text>
-          ) : null}
-        </div>
+        <Message id={String(turn.user.id ?? '')}>
+          <div className={classes.promptRow}>
+            <div className={classes.prompt}>{partsOf(turn.user).map((part, index) => (
+              <span key={index}>{String(part.text ?? '')}</span>
+            ))}</div>
+            {partsOf(turn.user).some((part) => part.truncated === true) ? (
+              <Text size="xs" c="orange">{t('sessions.partTruncated')}</Text>
+            ) : null}
+          </div>
+        </Message>
       ) : null}
       <div className={classes.assistant}>
         {turn.steps.map((step, index) => <StepView key={String(step.id ?? index)} step={step} active={active} t={t} />)}
@@ -178,18 +197,18 @@ function StepView({ step, active, t }: { step: Dict; active: boolean; t: TFuncti
     // must not think forever on a finished session. Otherwise reasoning is a normal Thought row.
     const unfinished = asDict(step.time)?.completed === null || asDict(step.time)?.completed === undefined;
     return (
-      <>
+      <Message id={id}>
         {parts.map((part, index) => <PartView key={`${id}-${index}`} part={part}
           stateKey={`${id}#${index}`} live={active && unfinished && index === parts.length - 1} t={t} />)}
         <ErrorLine error={step.error} t={t} />
         {asDict(step.retry) !== null ? <ErrorLine error={asDict(step.retry)?.error} t={t} /> : null}
-      </>
+      </Message>
     );
   }
   if (kind === 'user') {
     return null;
   }
-  return <OtherMessage step={step} stateKey={`${id}#0`} t={t} />;
+  return <Message id={id}><OtherMessage step={step} stateKey={`${id}#0`} t={t} /></Message>;
 }
 
 /**
