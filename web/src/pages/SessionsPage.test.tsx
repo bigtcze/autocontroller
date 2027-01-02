@@ -479,6 +479,33 @@ describe('Session detail', () => {
     expect(screen.getByText('kept output')).toBeTruthy();
   });
 
+  it('a subagent row links to its child session, and the child page links back to the parent', async () => {
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({
+        items: [{ id: 'a_sub', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
+          content: [{ type: 'tool', id: 'call_sub', name: 'task', status: 'completed',
+            input: { description: 'Review parser' }, output: 'done', output_truncated: false, error: null, exit: 0,
+            child_session_id: 'ses_child' }] }],
+        cursor: null, truncated: false,
+      }),
+      'GET /api/v1/sessions/ses_child': () => json({
+        session: CHILD, children: [], children_truncated: false, association: 'controller', pr_number: null, ticket: 42,
+      }),
+      'GET /api/v1/sessions/ses_child/messages': () => json({ items: [], cursor: null, truncated: false }),
+      'GET /api/v1/sessions/ses_child/diff': () => json({ files: [], truncated: false }),
+    }));
+    renderApp(<Routes>
+      <Route path="/sessions/:id" element={<SessionDetailPage />} />
+    </Routes>, '/sessions/ses_parent');
+    const link = await screen.findByRole('link', { name: 'Open subagent session' });
+    expect(link.getAttribute('href')).toBe('/sessions/ses_child');
+    await userEvent.click(link);
+    // The child page is a fresh session page: its header names the child, and it links back to the parent.
+    expect((await screen.findAllByText('Child review')).length).toBeGreaterThanOrEqual(1);
+    const back = await screen.findByRole('link', { name: 'Parent session' });
+    expect(back.getAttribute('href')).toBe('/sessions/ses_parent');
+  });
+
   it('shows a 503 runtime_unavailable on the detail page as an error, not as an idle session', async () => {
     mockApi(detailRoutes({ 'GET /api/v1/sessions/ses_parent': () => apiError(503, 'runtime_unavailable') }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
