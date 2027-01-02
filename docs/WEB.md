@@ -349,8 +349,8 @@ header shows a back link, the parent link when there is one, the title (the proj
 renovate number, or "Selecting work · Issue #0" for a selection session), the status, the live state, and the role and
 model when the runtime reported them (a missing role or model is left out of the header, never shown as "Not reported").
 The issue and PR links and the **Changes (n)** and **Session tree** controls are in the header too. The raw guard title, the
-session id, the directory, the association, the model, the tokens, the cost and the finish codes are in a **Details**
-disclosure, where a value the runtime did not report reads "Not reported". The conversation
+session id, the directory, the association, the model, the tokens and the cost are in a **Details** disclosure, where a
+value the runtime did not report reads "Not reported". Each turn has its own **Details** disclosure with its assistant messages' finish codes. The conversation
 sits below the header in a centred column of at most 696 px (full width with 18 px sides on a phone). Each turn shows the
 user prompt as a right-aligned bubble, then the assistant's steps in order: its text, its reasoning, and its tool calls.
 A tool call is one row (for example "Shell" with its command, or "Edit" with its path) that shows "Running" while it
