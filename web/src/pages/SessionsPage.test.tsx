@@ -456,6 +456,29 @@ describe('Session detail', () => {
     expect(screen.queryByRole('heading', { name: /guard:1-1/ })).toBeNull();
   });
 
+  it('keeps an opened tool row open when an older page is prepended above it', async () => {
+    const older = { id: 'a_old', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
+      content: [{ type: 'text', text: 'Earlier text.', truncated: false }] };
+    const newest = { id: 'a_new', type: 'assistant', role: 'assistant', model: {}, time: {}, finish: null, error: null,
+      content: [{ type: 'tool', id: 'call_keep', name: 'read', status: 'completed', input: { path: 'src/keep.ts' },
+        output: 'kept output', output_truncated: false, error: null, exit: 0 }] };
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({ items: [newest], cursor: 'older', truncated: true }),
+    }));
+    renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
+    await userEvent.click(await screen.findByRole('button', { name: /src\/keep\.ts/ }));
+    expect(await screen.findByText('kept output')).toBeTruthy();
+
+    // The older page arrives above the row: the row remounts in a new position, but it stays open.
+    mockApi(detailRoutes({
+      'GET /api/v1/sessions/ses_parent/messages': () => json({ items: [older, newest], cursor: null, truncated: false }),
+    }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Load earlier' }));
+    await waitFor(() => expect(screen.getByText('Earlier text.')).toBeTruthy());
+    expect(screen.getByRole('button', { name: /src\/keep\.ts/ }).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('kept output')).toBeTruthy();
+  });
+
   it('shows a 503 runtime_unavailable on the detail page as an error, not as an idle session', async () => {
     mockApi(detailRoutes({ 'GET /api/v1/sessions/ses_parent': () => apiError(503, 'runtime_unavailable') }));
     renderApp(<Routes><Route path="/sessions/:id" element={<SessionDetailPage />} /></Routes>, '/sessions/ses_parent');
