@@ -289,7 +289,7 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
       ...SIGNED_IN,
       'GET /api/v1/status': () => json(status(FOUR)),
       'GET /api/v1/projects': () => json({ projects: FOUR }),
-      'GET /api/v1/engram': () => json({ state: 'degraded', problems: ['Engram database is unreadable.'], notes: [], evidence: 'current' }),
+      'GET /api/v1/engram': () => json({ state: 'unhealthy', problems: ['Engram database is unreadable.'], notes: [], evidence: 'current' }),
     });
     renderApp(<App />, '/');
     const alert = await screen.findByRole('alert');
@@ -394,6 +394,106 @@ describe('Overview: attention, all idle, degraded, first run and errors (#294)',
     expect(within(alert).getByText('Engram memory: Stopped')).toBeTruthy();
   });
 
+  it('does not flag the real fresh-install Engram payload (unknown with no record) on a first run (#294 review)', async () => {
+    const fresh = { state: 'unknown', phase: null, problems: ['no readable Engram health record (state/memory/health.json)'],
+      notes: [], evidence: 'unknown', cause: null, next_step: null };
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([], { controller: { running: false, health: 'unknown', unit: { state: 'inactive' } } })),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/engram': () => json(fresh),
+    });
+    renderApp(<App />, '/');
+    await screen.findByRole('link', { name: 'Finish setup' });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('lists an unknown Engram on a first run when the controller is running (#294 review)', async () => {
+    const fresh = { state: 'unknown', phase: null, problems: ['unrecognized Engram phase \'x\''], notes: [], evidence: 'current', cause: null, next_step: null };
+    mockApi({
+      ...SIGNED_IN,
+      'GET /api/v1/status': () => json(status([])),
+      'GET /api/v1/projects': () => json({ projects: [] }),
+      'GET /api/v1/engram': () => json(fresh),
+    });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Engram memory: Unknown')).toBeTruthy();
+  });
+
+  it('does not list an expected stop during an Apply restart whose controller is stopped and runtime healthy (#294 review)', async () => {
+    const restarting = status(FOUR, {
+      controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Needs attention' });
+    expect(screen.queryByText('Controller: Inactive')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not list a stopped controller and runtime during a restart within its wait (#294 review)', async () => {
+    const restarting = status(FOUR, {
+      controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+      runtime: { live: false, health: 'unknown', unit: { state: 'inactive' } },
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Needs attention' });
+    expect(screen.queryByText('Controller: Inactive')).toBeNull();
+    expect(screen.queryByText('Runtime: Inactive')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('still lists a failed unit during a restart within its wait (#294 review)', async () => {
+    const restarting = status(FOUR, {
+      controller: { running: false, health: 'unknown', unit: { state: 'failed' } },
+      apply: { record: { status: 'applying', message: 'Applying.', at: 't1' }, unit: { state: 'activating' }, wait: 'pending' },
+    });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Controller: Failed')).toBeTruthy();
+  });
+
+  it('lists a stopped controller once the restart wait has expired (#294 review)', async () => {
+    const expired = status(FOUR, {
+      controller: { running: false, health: 'unknown', unit: { state: 'inactive' } },
+      apply: { record: { status: 'applied', message: 'Applied.', at: 't1', restarted: ['controller'] }, unit: { state: 'inactive' }, wait: 'expired' },
+    });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(expired), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Controller: Inactive')).toBeTruthy();
+  });
+
+  it('does not treat an activating unit with an ordinary start sub as degraded, but does list auto-restart (#294 review)', async () => {
+    const starting = status(FOUR, { runtime: { live: false, health: 'unknown', unit: { state: 'activating', sub: 'start' } } });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(starting), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    await screen.findByRole('region', { name: 'Needs attention' });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('lists an activating unit in auto-restart as degraded (#294 review)', async () => {
+    const restarting = status(FOUR, { runtime: { live: false, health: 'unknown', unit: { state: 'activating', sub: 'auto-restart' } } });
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(restarting), 'GET /api/v1/projects': () => json({ projects: FOUR }) });
+    renderApp(<App />, '/');
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText('Runtime: Starting')).toBeTruthy();
+  });
+
+  it('says current work is not known when an enabled project\'s activity is unrecognised (#294 review)', async () => {
+    const list = [project('ops', 'RUNNING', activity('mystery_step'))];
+    mockApi({ ...SIGNED_IN, 'GET /api/v1/status': () => json(status(list)), 'GET /api/v1/projects': () => json({ projects: list }) });
+    renderApp(<App />, '/');
+    const current = await screen.findByRole('region', { name: 'Current work' });
+    expect(within(current).getByText('Current work is not known for every project.')).toBeTruthy();
+    expect(within(current).queryByText('No project is working right now.')).toBeNull();
+  });
+
   it('shows the finish-setup card as the first content on a first run', async () => {
     mockApi({
       ...SIGNED_IN,
@@ -455,7 +555,7 @@ describe('Overview shows a real Engram problem after a settled Apply (#288)', ()
     await screen.findByRole('heading', { name: 'Overview' });
 
     // Engram now reports a real problem, still inside the bound. The next Engram poll shows it.
-    engram = { state: 'degraded', problems: ['Engram database is unreadable.'], notes: [], evidence: 'current' };
+    engram = { state: 'unhealthy', problems: ['Engram database is unreadable.'], notes: [], evidence: 'current' };
     const shown = await screen.findByText('Engram database is unreadable.', {}, { timeout: 20000 });
     expect(shown).toBeTruthy();
     expect(screen.queryByText(/starting after Apply/)).toBeNull();

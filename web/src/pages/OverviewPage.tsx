@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { engramObservation, useStartupView } from '../api/applyState';
+import { engramObservation, restartWithinWait, useStartupView } from '../api/applyState';
 import { POLL_MS, useEngram, useProjects, useRuntime, useStatus, queryKeys } from '../api/queries';
 import { Fact, localTime, PageHeader, RowList, Section } from '../components/PageLayout';
 import { EmptyState, ErrorState, LoadingState } from '../components/StateViews';
@@ -45,10 +45,10 @@ function attentionKey(item: Item): string {
 type Service = 'controller' | 'runtime' | 'web' | 'engram';
 type Degraded = { service: Service; state: string };
 const SERVICE_NAME: Record<Service, (t: TFunction) => string> = {
-  controller: (t) => t('overview.controllerService'),
-  runtime: (t) => t('overview.runtimeService'),
-  web: (t) => t('overview.webService'),
-  engram: (t) => t('overview.engramService'),
+  controller: (t) => t('overview.controller'),
+  runtime: (t) => t('overview.runtime'),
+  web: (t) => t('overview.web'),
+  engram: (t) => t('overview.engram'),
 };
 
 /**
@@ -76,6 +76,9 @@ export function OverviewPage() {
   const runtimeData = runtime.isError ? undefined : runtime.data;
   // During an Apply restart, the services not ready yet are expected downtime (#288): a waiting line, not a red alert.
   const startup = useStartupView(snapshot, engramObservation(engram));
+  // Inside a restart's server wait, a stopped controller, runtime or Engram is expected downtime (an Apply stops them in
+  // turn). A failed unit or Engram state is always listed, even when it is in startup.notReady.
+  const inRestartWindow = restartWithinWait(snapshot);
   // Joined to a string so the degraded memo below sees the same value on every render, not a new array each time.
   const expectedKey = startup.kind === 'starting' ? startup.notReady.join(',') : '';
   const restart = snapshot?.runtime.last_restart;
@@ -116,13 +119,18 @@ export function OverviewPage() {
   // A clean Engram stop is not degraded: the controller entry already reports it.
   const degraded = useMemo<Degraded[]>(() => {
     const expected = expectedKey ? expectedKey.split(',') : [];
-    const list: Degraded[] = [];
     const freshInstall = projectRows !== undefined && projectRows.projects.length === 0;
+    const list: Degraded[] = [];
     if (snapshot) {
       for (const [service, unit] of [['controller', snapshot.controller], ['runtime', snapshot.runtime]] as const) {
-        if (expected.includes(service)) continue;
-        if (unit.unit.state === 'inactive' && service === 'controller') {
-          if (!freshInstall && !projects.isPending) list.push({ service, state: statusLabel('unit', 'inactive', t) });
+        // A failed unit is listed even when it is expected downtime: expected downtime is only a stop, not a failure.
+        if (expected.includes(service) && unit.unit.state !== 'failed') continue;
+        const stopped = unit.unit.state === 'inactive';
+        if (stopped && inRestartWindow) continue;
+        if (stopped && service === 'controller') {
+          if (!freshInstall && !projectsPending) list.push({ service, state: statusLabel('unit', 'inactive', t) });
+        } else if (unit.unit.state === 'activating' && unit.unit.sub?.startsWith('start')) {
+          // An ordinary start (the unit is starting, not failing): not degraded.
         } else if (unit.unit.state !== 'active') list.push({ service, state: statusLabel('unit', unit.unit.state, t) });
         else if (unit.health !== 'healthy') list.push({ service, state: statusLabel('health', unit.health, t) });
       }
@@ -130,12 +138,19 @@ export function OverviewPage() {
         list.push({ service: 'web', state: statusLabel('unit', snapshot.web.unit.state, t) });
       }
     }
-    if (engramData && !expected.includes('engram')
+    // A fresh install has no Engram health record yet: Engram reports unknown with evidence unknown. That is normal while the
+    // controller is not running and no project is configured (or none are loaded yet); it is listed in every other case.
+    const controllerStopped = !snapshot || snapshot.controller.unit.state === 'inactive';
+    const freshEngram = engramData?.state === 'unknown' && engramData.evidence === 'unknown';
+    const engramNotYetInstalled = freshEngram && controllerStopped && (freshInstall || projectsPending);
+    const engramStopping = inRestartWindow && engramData?.state === 'stopped';
+    const engramExpected = expected.includes('engram') && engramData?.state !== 'failed';
+    if (engramData && !engramExpected && !engramNotYetInstalled && !engramStopping
       && (!['healthy', 'starting', 'stopped'].includes(engramData.state) || engramData.problems.length > 0)) {
       list.push({ service: 'engram', state: statusLabel('engram', engramData.state, t) });
     }
     return list;
-  }, [snapshot, engramData, expectedKey, projectRows, projectsPending, t]);
+  }, [snapshot, engramData, expectedKey, inRestartWindow, projectRows, projectsPending, t]);
 
   const grouped = useMemo(() => (projectRows
     ? groupProjects(projectRows.projects, (project) => projectState(snapshot, project)) : null), [projectRows, snapshot]);
@@ -215,7 +230,8 @@ export function OverviewPage() {
             </RowList>
           ) : (
             <Text size="sm" c="dimmed" mt="sm">
-              {grouped.attentionWorking ? t('overview.noCurrentAttention') : t('overview.noCurrent')}
+              {grouped.workUnknown ? t('overview.currentUnknown')
+                : grouped.attentionWorking ? t('overview.noCurrentAttention') : t('overview.noCurrent')}
             </Text>
           )}
         </Section>

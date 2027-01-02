@@ -32,6 +32,8 @@ export type Overview = {
   other: Item[];
   /** Whether a primary row in attention is itself work (a blocked merge, a repair): the note then says "no other project". */
   attentionWorking: boolean;
+  /** True when an enabled project's work is unknown: an unknown or unrecognised activity, or no activity with state unknown. */
+  workUnknown: boolean;
 };
 
 function isAttentionTone(code: string): boolean {
@@ -57,9 +59,13 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
   const current: Item[] = [];
   const other: Item[] = [];
   let attentionWorking = false;
+  let workUnknown = false;
   for (const project of projects) {
     const state = stateOf(project);
     const activity = project.activity ?? null;
+    if (project.enabled && (activity ? codeEntry(activity.code).tone === 'unknown' : state.split(' ')[0] === 'unknown')) {
+      workUnknown = true;
+    }
     const word = state.split(' ')[0];
     const recoveryFailed = word === 'RECOVERY_FAILED';
     const background = activity ? splitActivity(activity).background : [];
@@ -92,5 +98,5 @@ export function groupProjects(projects: ProjectSummary[], stateOf: (project: Pro
   }
   // Array sort is stable: within one rank the project order, and a project's primary before its waits, are kept.
   attention.sort((a, b) => a.rank - b.rank);
-  return { attention, current, other, attentionWorking };
+  return { attention, current, other, attentionWorking, workUnknown };
 }

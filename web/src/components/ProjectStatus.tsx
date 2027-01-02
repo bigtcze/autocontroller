@@ -230,8 +230,8 @@ export function TaskOnly({ project }: { project: ProjectSummary }) {
 
 /**
  * The status of a project, the same on Overview, Projects and project detail: its current activity (or, without one, the
- * owned task), a project state that adds to it, a pending release and the background waits. `full` shows every wait and
- * whole reasons.
+ * owned task), a project state that adds to it, and a pending release. The background waits are shown by `Current`
+ * within the activity; `full` shows every wait and whole reasons.
  */
 export function ProjectStatus({ project, state, full = false }: { project: ProjectSummary; state: string; full?: boolean }) {
   const { activity, release } = project;

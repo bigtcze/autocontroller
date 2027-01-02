@@ -13,15 +13,19 @@ import type { Item } from './overviewGroups';
 
 const detailPath = (name: string) => `/projects/${encodeURIComponent(name)}`;
 
-/** The release phase badge and tag, shown once on a project's first row. */
+/**
+ * The release phase badge and tag, shown once on a project's first row. On a release_approval row the row's own label is
+ * already "Awaiting approval", so the phase badge is left out and only the tag is shown.
+ */
 function Release({ item }: { item: Item }) {
   const release = item.project.release;
   if (!item.release || !release?.phase) {
     return null;
   }
+  const approvalRow = item.blocker?.code === 'release_approval' || item.activity?.code === 'release_approval';
   return (
     <Group gap="xs">
-      <StatusBadge kind="release" value={release.phase} />
+      {approvalRow ? null : <StatusBadge kind="release" value={release.phase} />}
       {release.tag ? <Text span size="xs" c="dimmed" ff="monospace">{release.tag}</Text> : null}
     </Group>
   );

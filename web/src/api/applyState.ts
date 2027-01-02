@@ -332,6 +332,24 @@ export function engramObservation(query: { isSuccess: boolean; data?: { state: s
 }
 
 /**
+ * The restart facts both startupView and restartWithinWait use, so they never disagree. `applying`: the apply unit runs,
+ * or the record says applying with the unit unreadable. `newRestart`: a running unit whose record is not `applying` yet;
+ * the lock wait comes before the record is written (onboarding.py), so an older record's wait (possibly `expired`) does
+ * not apply to it, and it waits. `wait`: the server's wait, `pending` for a new restart.
+ */
+function restartFacts(status: StatusResponse): { applying: boolean; newRestart: boolean; wait: string | null } {
+  const record = applyRecord(status);
+  const unit = applyUnitState(status);
+  const running = RUNNING_UNIT_STATES.has(unit);
+  const newRestart = running && record?.status !== 'applying';
+  return {
+    applying: running || (record?.status === 'applying' && unit === 'unknown'),
+    newRestart,
+    wait: newRestart ? 'pending' : applyWait(status),
+  };
+}
+
+/**
  * The services after an Apply, from one status snapshot, the Engram observation and the settled latch (`settled`: the
  * record key that was once seen with every required service ready). Pure.
  *
@@ -356,11 +374,7 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
   if (record?.status === 'failed' && !running) {
     return { kind: 'idle' };
   }
-  // A running apply unit whose record is not `applying` yet is a new restart: the lock wait comes before the record is
-  // written (onboarding.py), so the older record's wait (possibly `expired`) does not apply to it. It waits.
-  const newRestart = running && record?.status !== 'applying';
-  const wait = newRestart ? 'pending' : applyWait(status);
-  const applying = running || (record?.status === 'applying' && unit === 'unknown');
+  const { newRestart, wait, applying } = restartFacts(status);
   const applied = record?.status === 'applied';
   if (!applying && !applied) {
     return { kind: 'idle' };
@@ -412,6 +426,19 @@ export function startupView(status: StatusResponse | undefined, engram: EngramOb
     return { kind: 'starting', notReady };
   }
   return wait === 'expired' ? late() : { kind: 'idle' };
+}
+
+/**
+ * A restart is running within its server wait: the apply unit runs (or is about to), or the record says it is applying,
+ * and the wait is still `pending`. It uses the same rules as startupView, so the two never disagree. Expired, null (past
+ * the server's window) and interrupted records are outside it, so a stopped service is not expected downtime there.
+ */
+export function restartWithinWait(status: StatusResponse | undefined): boolean {
+  if (status === undefined) {
+    return false;
+  }
+  const { applying, wait } = restartFacts(status);
+  return applying && wait === 'pending';
 }
 
 /**

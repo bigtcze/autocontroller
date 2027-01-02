@@ -201,8 +201,8 @@
 .wrap { overflow-wrap: anywhere; }
 /* Overview (pages/OverviewPage.tsx): the live and updated slots keep their width, so a change never moves the header. */
 .meta { min-width: 0; }
-.liveSlot { display: inline-block; min-width: 2.5rem; text-align: end; font-variant-numeric: tabular-nums; }
-.updatedSlot { display: inline-block; min-width: 10rem; text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.liveSlot { display: inline-block; min-width: 2.5rem; text-align: start; font-variant-numeric: tabular-nums; }
+.updatedSlot { display: inline-block; min-width: 10rem; text-align: start; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* The services and versions on one quiet line that wraps; not a panel. */
 .strip {
   display: flex;
