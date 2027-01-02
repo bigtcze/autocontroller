@@ -95,6 +95,47 @@ describe('TranscriptStore', () => {
     store.stop();
   });
 
+  it('an older page that resolves after a reset is discarded, so the window has no gap and no stale cursor', async () => {
+    const big = Array.from({ length: TRANSCRIPT_PAGE * 3 }, (_, i) => msg(i));
+    let all = big;
+    const pending: (() => void)[] = [];
+    let hold = false;
+    vi.stubGlobal('fetch', vi.fn(async (request: Request) => {
+      const url = new URL(request.url);
+      const cursor = url.searchParams.get('cursor');
+      const end = cursor === null ? all.length : Number(cursor);
+      const start = Math.max(0, end - TRANSCRIPT_PAGE);
+      const body = json({ items: all.slice(start, end), cursor: start > 0 ? String(start) : null, truncated: start > 0 });
+      // An older page (a cursor read) waits until the test releases it: that is the race.
+      if (cursor !== null && hold) {
+        await new Promise<void>((resolve) => pending.push(resolve));
+      }
+      return body;
+    }));
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    const oldCursor = store.getSnapshot().olderCursor;
+    expect(oldCursor).not.toBeNull();
+
+    hold = true;
+    const older = store.loadOlder();
+    // While the older page is in flight, the session is replaced by a reset to a newer window.
+    all = Array.from({ length: TRANSCRIPT_PAGE * (CATCH_UP_MAX_PAGES + 2) }, (_, i) => msg(i));
+    hold = false;
+    store.refresh();
+    await vi.waitFor(() => expect(store.getSnapshot().items.at(-1)?.id).toBe(all.at(-1)?.id));
+    const window = store.getSnapshot();
+    // Now the stale older page is released: it must not be merged into the new window.
+    pending.forEach((release) => release());
+    await older;
+    const after = store.getSnapshot();
+    expect(after.items.map((m) => m.id)).toEqual(window.items.map((m) => m.id));
+    expect(after.olderCursor).toBe(window.olderCursor);
+    expect(after.loadingOlder).toBe(false);
+    store.stop();
+  });
+
   it('a failed refresh keeps the shown transcript and records the error', async () => {
     const all = Array.from({ length: 30 }, (_, i) => msg(i));
     let fail = false;
