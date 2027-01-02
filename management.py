@@ -4140,7 +4140,7 @@ _LINE_INDENT = re.compile(r'[ \t]*+(?:-[ \t]++)*+')
 # A YAML block scalar header after `key:`: up to two tags/anchors, `|` or `>`, indicators, an optional short comment, then
 # the end of the line (or of the text). Its content is the following lines that are blank or indented deeper than the
 # key's line.
-_BLOCK_HEADER = re.compile(r'(?:[!&]\S{0,64}[ \t]+){0,2}[|>][0-9+-]{0,2}(?:[ \t]+#[^\r\n]{0,200})?[ \t]*(?=\r?\n|\Z)')
+_BLOCK_HEADER = re.compile(r'(?:[!&]\S{0,64}[ \t]+){0,2}[|>][0-9+-]{0,2}(?:[ \t]+#[^\r\n]{0,200}+)?[ \t]*+(?=\r?\n|\Z)')
 _UNQUOTED = re.compile(_WORD + r"++(?:[^\S\r\n]++(?![A-Za-z0-9_-]++=)" + _WORD + r"++)*+")
 # Quoted values: a backslash escapes the next character; in a `'` value an apostrophe between two alphanumerics is
 # content. Group 1 is the closing quote, so it is None when the value runs to the end of the text (unterminated).
@@ -4288,8 +4288,10 @@ def _value_span(text: str, at: int, key_start: int):
 def _credential_values(text: str):
     """(key match, end, closed) for each credential assignment's value. A key whose value starts inside an earlier
     unquoted value is that value's content (`password=a token: x`: the first value already covers `token: x`), so it
-    is skipped. Any other key is evaluated, even inside an earlier quoted value, so a key that hides in a quoted value
-    is masked too (`token: "abc\\npassword="x"`). Overlapping spans are merged by the caller."""
+    is skipped. The exception: such a key is still evaluated when its value is an escaped opener or a block header
+    (`password: foo token: \\"abc\\"`, `password: foo secret: |`). Any other key is evaluated, even inside an earlier quoted
+    value, so a key that hides in a quoted value is masked too (`token: "abc\\npassword="x"`). Overlapping spans are
+    merged by the caller."""
     unquoted_end = block_end = 0
     for match in _ASSIGN_KEY.finditer(text):
         at = match.end()

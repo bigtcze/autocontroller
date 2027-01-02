@@ -3602,7 +3602,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                        'unquoted server path with backslashes': 'password: \\\\srv\\x ' * 20000,
                        'unquoted token with a backslash': 'token:\\d ' * 30000,
                        'key in an unquoted value opening an escaped quote': 'password: a token: \\"x ' * 30000,
-                       'key in an unquoted value opening a block': 'password: a secret: |\n' * 20000}
+                       'key in an unquoted value opening a block': 'password: a secret: |\n' * 20000,
+                       'block header comment then many spaces': 'a:| #' * 40 + ' ' * 200000 + 'x',
+                       'token block header comment then many spaces': 'token:| #' * 22 + ' ' * 200000 + 'x',
+                       'many block header comments on many lines': ('a:| #' * 40 + ' ' * 2000 + 'x\n') * 100}
         for label, value in adversarial.items():
             started = time.monotonic()
             mgmt._redact_text(value)
