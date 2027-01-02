@@ -206,6 +206,15 @@
   cursor: default;
 }
 
+/* Mantine's button wraps its children in a block box, so the row's own flex gap is applied to this inner line. */
+.content {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .muted { color: var(--conv-muted); }
 .label { font-weight: 530; }
 .preview {

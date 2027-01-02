@@ -35,10 +35,12 @@ function Row({ label, preview, status, failed, running, children }: {
         aria-expanded={expandable ? open : undefined} disabled={!expandable}
         onClick={() => setOpen((value) => !value)} fullWidth={false}
         style={{ color: failed ? 'var(--conv-del)' : undefined }}>
-        <span className={running ? classes.shimmer : classes.label}>{label}</span>
-        {preview ? <span className={classes.preview}>{preview}</span> : null}
-        {status ? <span className={failed ? classes.failedBanner : classes.muted}>{status}</span> : null}
-        {expandable ? <ChevronDown size={14} aria-hidden="true" style={{ transform: open ? 'rotate(180deg)' : undefined }} /> : null}
+        <span className={classes.content}>
+          <span className={running ? classes.shimmer : classes.label}>{label}</span>
+          {preview ? <span className={classes.preview}>{preview}</span> : null}
+          {status ? <span className={failed ? classes.failedBanner : classes.muted}>{status}</span> : null}
+          {expandable ? <ChevronDown size={14} aria-hidden="true" style={{ transform: open ? 'rotate(180deg)' : undefined }} /> : null}
+        </span>
       </Button>
       {open && expandable ? <div className={classes.detail}>{children}</div> : null}
     </div>
