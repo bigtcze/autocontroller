@@ -344,18 +344,53 @@ not gone idle for is **Active**; a finished session shows its outcome. The busy 
 Tokens and cost show only when the runtime reported them; otherwise the row says "Not reported", never zero. A project filter narrows the list, and **Load more** fetches the next page by the runtime's
 cursor. A runtime that is down shows "The AI runtime is not reachable"; that is not an empty list.
 
-**Session detail** (`/sessions/{id}`) shows the session's facts, its association (controller session, another session
-or unknown), the pull request number when the controller recorded one, and the child tree of every role, nested by
-parent. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an 8-second budget; when a cap
-or the budget is hit, a child's listing fails, or a page of children may hide more, the page says so. A cycle or repeated id in the runtime's data is shown once. Messages page with **Load more**: text, reasoning, and
-tool calls with their input (pretty-printed JSON), output and error. A part the runtime shortened is marked. Changed
-files are listed; a patch opens when its file is selected. Nothing on these pages starts, stops, or changes a session.
-All text is plain text: session and message content is never rendered as HTML or Markdown.
+**Session detail** (`/sessions/{id}`) is a read-only chat view of the session, matching the OpenCode client. A compact
+header shows a back link, the parent link when there is one, the title (the project and the activity: an issue or
+renovate number, or "Selecting work · Issue #0" for a selection session), the status, the live state, and the role and
+model when the runtime reported them (a missing role or model is left out of the header, never shown as "Not reported").
+The issue is a link to GitHub when the repository is known; the PR is shown as text. The **Changes (n)** and **Session tree** controls are in the header too. The raw guard title, the
+session id, the directory, the association, the model, the tokens and the cost are in a **Details** disclosure, where a
+value the runtime did not report reads "Not reported". Each turn has its own **Details** disclosure with its assistant messages' finish codes. The conversation
+sits below the header in a centred column whose text measure is 696 px (the column is 732 px with its 18 px sides; on a phone it is full width with 18 px sides). Each turn shows the
+user prompt as a right-aligned bubble, then the assistant's steps in order: its text, its reasoning, and its tool calls.
+A tool call is one row (for example "Shell" with its command, or "Edit" with its path) that shows "Running" while it
+runs and "Failed" or the exit code on failure; the row opens to its input, output, error and diffs, collapsed by default. A shell
+row opens to the full command (multi-line, wrapped, copyable, with its shortened marker when the runtime cut it) and then its
+output; a shell command with no output is still openable for its command.
+A subagent's tool row is titled with the agent's name and links to its child session ("Open subagent session"). A background result (a runtime message that
+returns a subagent's output to the parent) is one labelled row, "Background result", whose body opens only when pressed.
+Long blocks show their first 24 lines and a **Show all** control; a diff shows its first 48 lines before **Show all**.
+A fenced code block in prose is shown in full. Text is shown as Markdown (headings,
+lists, quotes, tables, inline and fenced code with a copy button); reasoning is shown as wrapped plain text, with the same
+first-lines limit and **Show all**. The renderer uses the `marked` lexer only and builds React
+elements from its tokens: it never injects HTML, so raw HTML in a message is shown as text; images are not loaded (their
+alt text is shown); and a link keeps only `http`, `https` or `mailto` and opens in a new tab. Code is highlighted for
+common languages by a single left-to-right scan per language, in linear time. A part the runtime shortened is marked
+in orange: a prompt, reasoning, a message's text, a compaction summary, a shell command or its output, a tool's input,
+output or error, a file's patch, and an error message. A tool call that lists more files than it shows says so too ("More
+files exist than are shown.").
+A reasoning part shows "Thinking…" only while the session is active and it is the last part of a message that is still
+unfinished; once text follows it, or the message finishes, or the session is no longer active, it is a normal "Thought"
+row (no row when it has no text). **Changes (n)** opens the changed
+files in a drawer, and a patch opens when its file is selected; **Session tree** opens the child tree of every role,
+nested by parent, in a drawer. The tree is read breadth-first, at most 50 descendants and 5 levels deep, within an
+8-second budget; when a cap or the budget is hit, a child's listing fails, or a page of children may hide more, the page
+says so: with child rows, the notice is in the tree drawer; with none, it shows on the page beside the tree button. A cycle or repeated id in the runtime's data is shown once. Nothing on these pages starts, stops, or changes a session.
+
+The view opens at the latest activity and follows it while the reader is at the bottom. Scrolling up keeps the
+position and shows **Jump to latest**. **Load earlier** reads the previous page of messages (the runtime's cursor), keeping
+the reader's place. Messages merge by id, so a message is never shown twice.
 
 Live updates: a Sessions page holds one event stream (`GET sessions/events`). A notice for a session refreshes its
-rows, detail, messages and diff, and a notice for a child session also refreshes the open parent's tree. When the runtime is unreachable the page says "Live updates paused", reconnects with
-increasing delays up to 30 seconds, and refreshes all session data when the stream returns. Closing the page closes the
-stream. Without a live stream the pages do not refresh by themselves.
+rows, detail and diff, and a notice for a child session also refreshes the open parent's tree. Reads coalesce: a notice
+never cancels a read in flight; a notice during a read causes one more read after it. The transcript is refreshed on
+its own schedule; after a reconnect it reads the newest page and, when more than a page was missed, older pages until the
+held messages are reached (up to 20 pages; past that, the view shows the newest page and **Load earlier** reaches the
+rest). When the runtime is unreachable the page says "Live updates paused", reconnects with increasing delays up to 30
+seconds, and resyncs all session data when the stream returns. A failed refresh keeps what is on screen and says so.
+Closing the page closes the stream. Without a live stream the pages do not refresh by themselves, with two exceptions that
+keep working without it: a failed transcript read is retried with a bounded backoff, and a failed detail read with data on
+screen is re-read slowly (every 10 seconds), so the warning clears by itself once the runtime answers again.
 
 ### Troubleshooting
 
@@ -665,7 +700,7 @@ Base path `/api/v1`. Responses are JSON; the event stream is `text/event-stream`
 | Status | `GET status` (includes `pending` and the apply record), `GET events` (SSE: `status` events, `: keepalive` every 15 s) |
 | Projects | `GET projects`, `GET projects/{name}/diagnostics`, `GET`/`POST projects/{name}/recovery`, `GET projects/{name}/logs`, `GET projects/{name}/logs/{file}` |
 | Services | `GET engram`, `GET runtime` |
-| Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope, bounded child tree, PR, ticket and `association`: `controller`, `other` or `unknown`), `GET sessions/{id}/messages` (`cursor`, `limit` ≤500, `truncated`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`, and `: keepalive` on each runtime heartbeat; `429 too_many_streams` with `Retry-After: 5` when the stream cap is full) |
+| Sessions (issue #125, read-only) | `GET sessions` (`project`, `cursor`, `limit` ≤200), `GET sessions/{id}` (envelope with `activity` `{kind, number}` or null, parsed from the controller's guarded title for this project, bounded child tree, PR, ticket and `association`: `controller`, `other` or `unknown`), `GET sessions/{id}/messages` (no `cursor`: the newest `limit` messages, default 50, max 200; `items` are oldest first; `cursor` is the token for the next older page, or null when there is none, and `truncated` is `cursor != null`), `GET sessions/{id}/diff`, `GET sessions/events` (SSE `session` events `{type, sessionID}` only, plus `connected`/`unavailable`, and `: keepalive` on each runtime heartbeat; `429 too_many_streams` with `Retry-After: 5` when the stream cap is full) |
 | Memory (issue #137) | `GET memory` (`scope`, `status`, `q`, `page`, `page_size` ≤100), `GET`/`PATCH`/`DELETE memory/{scope}/{ident}`; see "Memory page" |
 | Troubleshooting (issue #125, read-only) | `GET troubleshooting` (200 even when the controller, runtime or Engram is down; each section is fault-isolated, with `unknown`/`unavailable` markers) |
 | Logs (issue #125, read-only) | `GET logs` (`sources`, `project`, `severity`, `since`, `until` (epoch seconds, integers; `since` is a bound, sent to journalctl only on a batch with no cursor), `older`, `after`, `limit` ≤500; always newest first, with `older` (the oldest row the walk examined, page back) and `newest` (the newest row examined, the `after` cursor for a live tail); `severity` is applied in Python: the `LEVEL` word in the message (`CRITICAL`, `ERROR`, ...) wins, else journald `PRIORITY`, because units write plain stdout (an `ERROR` line is stored at `PRIORITY=6`); it filters over a bounded walk of up to 5 journalctl batches of at least 200 rows, within one 12 s deadline (each journalctl call at most 10 s); if the deadline passes after a good batch the rows read so far are returned with `truncated: true`; `GET troubleshooting` gives its logs section the time left of its 12 s budget (the budget bounds section starts and the journal/runtime calls, not each unit-state read); `available: false` when journalctl is missing, times out before any batch succeeds, or is unreadable) |

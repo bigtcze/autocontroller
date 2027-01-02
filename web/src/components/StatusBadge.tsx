@@ -126,6 +126,12 @@ const TABLES = {
 
 export type StatusKind = keyof typeof TABLES;
 
+/** The table entry for a backend value: own keys only, so `constructor` or `__proto__` is an unknown value. */
+function entryOf(kind: StatusKind, value: string): StatusEntry | undefined {
+  const table: Record<string, StatusEntry> = TABLES[kind];
+  return Object.hasOwn(table, value) ? table[value] : undefined;
+}
+
 const STAMP = /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/;
 
 /**
@@ -162,13 +168,13 @@ export function StatusLabel({ tone, raw, children }: { tone: Tone; raw?: boolean
 
 /** The translated label for a backend value, from the same table as `StatusBadge`. Unknown codes return the value. */
 export function statusLabel(kind: StatusKind, value: string, t: TFunction): string {
-  const entry = TABLES[kind][value];
+  const entry = entryOf(kind, value);
   return entry ? t(entry.key) : value;
 }
 
 /** A translated status label for a backend value. Unknown codes show the backend value verbatim. */
 export function StatusBadge({ kind, value }: { kind: StatusKind; value: string }) {
   const { t } = useTranslation();
-  const entry = TABLES[kind][value];
+  const entry = entryOf(kind, value);
   return <StatusLabel tone={entry?.tone ?? 'idle'} raw={!entry}>{entry ? t(entry.key) : value}</StatusLabel>;
 }

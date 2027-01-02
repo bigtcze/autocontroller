@@ -10,7 +10,7 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type RecoveryResponse, type ReleasesResponse, type GithubReleasesResponse, type SettingsResponse,
   type ApplyLaunch, type UpdatesStatusResponse, type UpdatesAvailableResponse, type UpdateLaunch,
   type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
-  type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
+  type SessionDetailResponse, type SessionDiffResponse, type TroubleshootingResponse,
   type LogsResponse, type MemoryDeletedResponse, type MemoryDetailResponse, type MemoryEdit, type MemoryListResponse,
   type MemoryStatus, type OmoEffectiveResponse, type OmoSettingsResponse } from './client';
 
@@ -1031,6 +1031,13 @@ export function useSessionList(project: string | null) {
 }
 
 /** One session with its child tree. 503 runtime_unavailable is an error, distinct from an empty result. */
+/** Re-read interval while the detail read fails and its last data stays on screen, in ms (slower than the live refresh). */
+export const SESSION_DETAIL_RETRY_MS = 10_000;
+
+/**
+ * The session detail. A failed re-read with data held is re-read slowly, so the notice clears by itself once the runtime
+ * answers again, without a live stream. A 404 is final (the session is gone): it is not re-read.
+ */
 export function useSessionDetail(id: string) {
   return useHeld(useQuery({
     queryKey: [...SESSION_QUERY_ROOT, 'detail', id],
@@ -1039,21 +1046,9 @@ export function useSessionDetail(id: string) {
       signal,
     })),
     retry: false,
+    refetchInterval: (query) => (query.state.error !== null && query.state.data !== undefined
+      && !(query.state.error instanceof ApiError && query.state.error.code === 'not_found') ? SESSION_DETAIL_RETRY_MS : false),
   }), [...SESSION_QUERY_ROOT, 'detail', id]);
-}
-
-/** Messages of one session, paged by the runtime cursor ("load more"). */
-export function useSessionMessages(id: string) {
-  return useHeld(useInfiniteQuery({
-    queryKey: [...SESSION_QUERY_ROOT, 'messages', id],
-    queryFn: ({ signal, pageParam }) => unwrap<SessionMessagesResponse>(api.GET('/api/v1/sessions/{session_id}/messages', {
-      params: { path: { session_id: id }, query: { cursor: pageParam ?? undefined, limit: 100 } },
-      signal,
-    })),
-    initialPageParam: null as string | null,
-    getNextPageParam: (last) => last.cursor ?? undefined,
-    retry: false,
-  }), [...SESSION_QUERY_ROOT, 'messages', id]);
 }
 
 /** The changed files and patches of one session. */

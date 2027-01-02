@@ -2020,6 +2020,411 @@ class SessionNormalizerTypeGuardTests(unittest.TestCase):
         self.assertIsNone(mgmt._normalize_message({'type': {'x': 1}})['type'])
 
 
+class SessionMessagePagingTests(unittest.TestCase):
+    """Issue #289 slice 1: the newest page first, returned oldest first; an older page only with a cursor (no `order`
+    beside it); a short page has no cursor; an oversized answer is retried with a smaller limit, same cursor."""
+
+    SID = 'ses_abcdefgh1234'
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix='ac-page-'))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.project = self.base / 'proj'
+        self.project.mkdir()
+        (self.base / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.project), 'enabled': True}]}),
+            encoding='utf-8')
+        self.queries = []
+
+    def runtime(self, rows, next_token='CUR-OLDER', too_large_above=None):
+        def call(install_root, method, path, *, timeout=None, query=None, max_bytes=None, **_):
+            if path == f'/api/session/{self.SID}':
+                return {'data': {'id': self.SID, 'location': {'directory': str(self.project)}}}
+            params = dict(p.split('=', 1) for p in (query or '').split('&') if '=' in p)
+            self.queries.append(params)
+            if too_large_above is not None and int(params['limit']) > too_large_above:
+                raise mgmt.RuntimeAnswerTooLarge('runtime answer is too large')
+            return {'data': rows[:int(params['limit'])], 'cursor': {'next': next_token if rows else None}}
+        return call
+
+    def page(self, rows, **kwargs):
+        runtime_kwargs = {k: kwargs.pop(k) for k in ('next_token', 'too_large_above') if k in kwargs}
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=self.runtime(rows, **runtime_kwargs)), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=()):
+            return mgmt.session_messages(self.base, self.SID, **kwargs)
+
+    @staticmethod
+    def user(n):
+        return {'id': f'msg_{n:04d}', 'type': 'user', 'text': f'message {n}'}
+
+    def test_a_live_message_on_the_newest_page_holds_back_its_token_but_an_interrupted_one_does_not(self):
+        # Newest first. The live message (no completion, no later idle) is held back; the interrupted one (no completion,
+        # followed by a newer idle record) is final, so its trailing text is returned whole.
+        live = {'id': 'msg_live', 'type': 'assistant', 'time': {'created': 2},
+                'content': [{'type': 'text', 'text': 'Key: sk-live-abcdef12'}]}
+        idle = {'id': 'msg_idle', 'type': 'idle', 'outcome': 'interrupted'}
+        interrupted = {'id': 'msg_cut', 'type': 'assistant', 'time': {'created': 1},
+                       'content': [{'type': 'text', 'text': 'Key: sk-cut-abcdef12'}]}
+        doc = self.page([live, idle, interrupted], limit=3)
+        by_id = {item['id']: item for item in doc['items']}
+        self.assertEqual(by_id['msg_live']['content'][0]['text'], 'Key: ',
+                         'the live unfinished message on the newest page is held back')
+        # Not live, so it is not held back: the token is not a partial stream, and it is redacted as any completed text.
+        self.assertEqual(by_id['msg_cut']['content'][0]['text'], 'Key: ********',
+                         'an unfinished message with a later idle record is not live: it is redacted, not held back')
+
+    def test_an_older_page_never_holds_back_a_message_even_when_it_is_unfinished(self):
+        unfinished = {'id': 'msg_old', 'type': 'assistant', 'time': {'created': 1},
+                      'content': [{'type': 'text', 'text': 'Key: sk-old-abcdef12'}]}
+        doc = self.page([unfinished], limit=1, cursor='CUR-OLDER')
+        self.assertEqual(doc['items'][0]['content'][0]['text'], 'Key: ********',
+                         'a message on an older page (a cursor was sent) is not live: never held back, and redacted')
+
+    def test_first_page_is_the_newest_in_ascending_order_and_has_an_older_cursor(self):
+        newest_first = [self.user(n) for n in (9, 8, 7)]  # the runtime's order=desc page
+        doc = self.page(newest_first, limit=3)
+        self.assertEqual(self.queries[-1]['order'], 'desc')
+        self.assertNotIn('cursor', self.queries[-1])
+        self.assertEqual([i['content'][0]['text'] for i in doc['items']], ['message 7', 'message 8', 'message 9'])
+        self.assertEqual(doc['cursor'], 'CUR-OLDER')
+        self.assertTrue(doc['truncated'])
+
+    def test_older_page_sends_the_cursor_and_never_order(self):
+        doc = self.page([self.user(3), self.user(2)], cursor='CUR-OLDER', limit=5)
+        self.assertEqual(self.queries[-1], {'limit': '5', 'cursor': 'CUR-OLDER'})
+        self.assertEqual([i['content'][0]['text'] for i in doc['items']], ['message 2', 'message 3'])
+
+    def test_a_short_page_is_the_last_one_with_no_cursor(self):
+        doc = self.page([self.user(1)], limit=5)
+        self.assertIsNone(doc['cursor'])
+        self.assertFalse(doc['truncated'])
+
+    def test_a_full_page_at_the_oldest_message_still_has_a_cursor_the_next_page_resolves(self):
+        # The runtime sets `next` on every non-empty page, so a full page is the only case that keeps the cursor.
+        doc = self.page([self.user(2), self.user(1)], limit=2)
+        self.assertEqual(doc['cursor'], 'CUR-OLDER')
+
+    def test_an_oversized_answer_is_retried_with_a_smaller_limit_and_the_same_cursor(self):
+        rows = [self.user(n) for n in range(10, 0, -1)]
+        doc = self.page(rows, cursor='CUR-OLDER', limit=8, too_large_above=2)
+        sent = [(q['limit'], q.get('cursor')) for q in self.queries]
+        self.assertEqual(sent, [('8', 'CUR-OLDER'), ('4', 'CUR-OLDER'), ('2', 'CUR-OLDER')])
+        self.assertEqual(len(doc['items']), 2)
+
+    def test_a_single_row_too_large_is_refused_not_retried_forever(self):
+        with self.assertRaises(mgmt.RuntimeAnswerTooLarge):
+            self.page([self.user(1)], limit=1, too_large_above=0)
+        self.assertEqual(len(self.queries), 1)
+
+    def test_the_message_read_allows_a_page_larger_than_the_list_cap(self):
+        seen = []
+
+        def call(install_root, method, path, *, timeout=None, query=None, max_bytes=None, **_):
+            if path == f'/api/session/{self.SID}':
+                return {'data': {'id': self.SID, 'location': {'directory': str(self.project)}}}
+            seen.append(max_bytes)
+            return {'data': [], 'cursor': {'next': None}}
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=call), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=()):
+            mgmt.session_messages(self.base, self.SID)
+        self.assertEqual(seen, [mgmt.RUNTIME_MESSAGES_MAX_BYTES])
+        self.assertGreater(mgmt.RUNTIME_MESSAGES_MAX_BYTES, mgmt.RUNTIME_MAX_BYTES)
+
+    def test_limit_and_cursor_are_validated(self):
+        with self.assertRaises(mgmt.ManagementError):
+            self.page([], limit=0)
+        with self.assertRaises(mgmt.ManagementError):
+            self.page([], limit=mgmt.SESSION_MESSAGES_MAX + 1)
+        with self.assertRaises(mgmt.ManagementError):
+            self.page([], cursor='bad cursor!')
+
+
+class SessionChildScopeTests(unittest.TestCase):
+    """Issue #289 correction 1: a child session id reaches the API only when ONE `parentID` listing of this session, in
+    this project, holds it. Any other id is null; a failed listing fails closed; no per-id lookup is made."""
+
+    SID = 'ses_abcdefgh1234'
+
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix='ac-child-'))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.project = self.base / 'proj'
+        self.project.mkdir()
+        self.outside = self.base / 'elsewhere'
+        self.outside.mkdir()
+        (self.base / 'config.json').write_text(json.dumps({'projects': [
+            {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.project), 'enabled': True}]}),
+            encoding='utf-8')
+        self.calls = []
+
+    def page(self, messages, listing=None, listing_error=None):
+        def call(install_root, method, path, *, timeout=None, query=None, max_bytes=None, **_):
+            self.calls.append((path, query))
+            if path == f'/api/session/{self.SID}':
+                return {'data': {'id': self.SID, 'location': {'directory': str(self.project)}}}
+            if path == '/api/session':
+                if listing_error is not None:
+                    raise listing_error
+                return {'data': listing or []}
+            return {'data': messages, 'cursor': {'next': None}}
+        with mock.patch.object(mgmt, 'runtime_call', side_effect=call), \
+                mock.patch.object(mgmt, '_runtime_secrets', return_value=()):
+            return mgmt.session_messages(self.base, self.SID, limit=5)
+
+    def child_message(self, *child_ids):
+        return {'id': 'msg_1', 'type': 'assistant', 'time': {'completed': 1}, 'content': [
+            {'type': 'tool', 'id': f'call_{i}', 'name': 'task',
+             'state': {'status': 'completed', 'input': {}, 'metadata': {'sessionID': cid}}}
+            for i, cid in enumerate(child_ids)]}
+
+    def child_row(self, cid, directory=None, parent=None):
+        return {'id': cid, 'parentID': parent or self.SID, 'location': {'directory': directory or str(self.project)}}
+
+    @staticmethod
+    def shown(doc):
+        return [p['child_session_id'] for m in doc['items'] for p in m['content'] if p['type'] == 'tool']
+
+    def listing_calls(self):
+        return [query for path, query in self.calls if path == '/api/session']
+
+    def test_a_child_listed_under_this_session_in_this_project_is_shown(self):
+        doc = self.page([self.child_message('ses_childaaaa11')], listing=[self.child_row('ses_childaaaa11')])
+        self.assertEqual(self.shown(doc), ['ses_childaaaa11'])
+
+    def test_one_listing_serves_every_candidate_and_no_id_is_looked_up_alone(self):
+        doc = self.page([self.child_message('ses_childaaaa11', 'ses_childbbbb22')],
+                        listing=[self.child_row('ses_childaaaa11'), self.child_row('ses_childbbbb22')])
+        self.assertEqual(self.shown(doc), ['ses_childaaaa11', 'ses_childbbbb22'])
+        self.assertEqual(self.listing_calls(), [f'parentID={self.SID}&limit=200'])
+        self.assertEqual([p for p, _ in self.calls if p.startswith('/api/session/ses_child')], [])
+
+    def test_a_child_the_listing_does_not_hold_is_null(self):
+        doc = self.page([self.child_message('ses_childaaaa11')], listing=[])
+        self.assertEqual(self.shown(doc), [None])
+
+    def test_a_listed_child_in_another_project_is_null(self):
+        doc = self.page([self.child_message('ses_childaaaa11')],
+                        listing=[self.child_row('ses_childaaaa11', str(self.outside))])
+        self.assertEqual(self.shown(doc), [None])
+
+    def test_a_listed_row_under_another_parent_is_null(self):
+        doc = self.page([self.child_message('ses_childaaaa11')],
+                        listing=[self.child_row('ses_childaaaa11', parent='ses_otherparent1')])
+        self.assertEqual(self.shown(doc), [None])
+
+    def test_a_failed_listing_fails_closed_and_the_messages_still_return(self):
+        doc = self.page([self.child_message('ses_childaaaa11')], listing_error=mgmt.RuntimeUnavailable('down'))
+        self.assertEqual(self.shown(doc), [None])
+        self.assertEqual(len(doc['items']), 1)
+
+    def test_no_listing_is_made_when_the_page_names_no_well_formed_child(self):
+        doc = self.page([self.child_message('not-a-session')], listing=[])
+        self.assertEqual(self.shown(doc), [None])
+        self.assertEqual(self.listing_calls(), [])
+
+
+class SessionMessageContentTests(unittest.TestCase):
+    """Issue #289 slice 1: content caps, the tool part shape, redaction negatives and the streaming hold-back."""
+
+    SECRET = 'sk-live-abcdef123456'
+
+    def test_prose_and_reasoning_are_kept_whole_up_to_256_kib_and_tool_output_to_64_kib(self):
+        prose = 'a' * (200 * 1024)
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'completed': 1},
+                                       'content': [{'type': 'text', 'text': prose},
+                                                   {'type': 'reasoning', 'text': 'r' * 100 * 1024, 'time': {'completed': 2}},
+                                                   {'type': 'tool', 'id': 'call_1', 'name': 'shell',
+                                                    'state': {'status': 'completed', 'input': {},
+                                                              'content': [{'type': 'text', 'text': 'o' * 100 * 1024}]}}]})
+        text, reasoning, tool = doc['content']
+        self.assertEqual(text['text'], prose, 'a 200 KiB answer is not cut short')
+        self.assertFalse(text['truncated'])
+        self.assertEqual(len(reasoning['text']), 100 * 1024)
+        self.assertTrue(reasoning['completed'])
+        self.assertLessEqual(len(tool['output'].encode('utf-8')), mgmt.SESSION_TOOL_BYTES)
+        self.assertTrue(tool['output_truncated'])
+        huge = mgmt._normalize_message({'type': 'assistant', 'time': {'completed': 1},
+                                        'content': [{'type': 'text', 'text': 'a' * (300 * 1024)}]})
+        self.assertTrue(huge['content'][0]['truncated'])
+        self.assertLessEqual(len(huge['content'][0]['text'].encode('utf-8')), mgmt.SESSION_TEXT_BYTES)
+
+    def test_secrets_are_redacted_before_the_cap_and_never_leak_in_any_text_field(self):
+        doc = mgmt._normalize_message({'type': 'user', 'text': f'use {self.SECRET} now',
+                                       'files': [{'name': f'{self.SECRET}.txt'}]}, secrets=(self.SECRET,))
+        self.assertNotIn(self.SECRET, json.dumps(doc))
+        tool = mgmt._normalize_message({'type': 'assistant', 'time': {'completed': 1}, 'content': [{
+            'type': 'tool', 'id': 'call_2', 'name': 'shell',
+            'state': {'status': 'error', 'input': {'command': f'curl -H "Authorization: Bearer {self.SECRET}"'},
+                      'error': {'message': f'failed with token={self.SECRET}'},
+                      'metadata': {'files': [{'file': 'a.py', 'status': 'modified', 'additions': 1, 'deletions': 0,
+                                              'patch': f'+TOKEN={self.SECRET}'}]}}}]}, secrets=(self.SECRET,))
+        self.assertNotIn(self.SECRET, json.dumps(tool))
+
+    def test_tool_part_keeps_id_status_exit_files_diffs_and_child_session_and_no_raw_metadata(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'call_9', 'name': 'shell', 'state': {
+            'status': 'completed', 'input': {'command': 'echo hi'}, 'content': [{'type': 'text', 'text': 'hi'},
+                                                                                {'type': 'file', 'uri': 'u',
+                                                                                 'mime': 'image/png', 'name': 'shot.png'}],
+            'metadata': {'exit': 0, 'internal': 'do-not-pass', 'sessionID': 'ses_childabc123',
+                         'files': [{'file': 'a.py', 'status': 'added', 'additions': 3, 'deletions': 0, 'patch': '@@',
+                                    'extra': 'x'}]}}})
+        self.assertEqual(part['id'], 'call_9')
+        self.assertEqual(part['status'], 'completed')
+        self.assertEqual(part['exit'], 0)
+        self.assertEqual(part['files'], ['shot.png'])
+        self.assertIsNone(part['child_session_id'], 'a named child is shown only when the parent listing verifies it')
+        self.assertEqual(part['diffs'][0], {'file': 'a.py', 'status': 'added', 'additions': 3, 'deletions': 0,
+                                            'patch': '@@', 'patch_truncated': False})
+        self.assertNotIn('internal', json.dumps(part), 'raw metadata is never passed through')
+        self.assertNotIn('extra', json.dumps(part))
+
+    def test_a_tool_input_dict_with_more_than_100_keys_sets_input_truncated(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'x', 'state': {
+            'status': 'completed', 'input': {f'k{i}': i for i in range(150)}}})
+        self.assertTrue(part['input_truncated'])
+        self.assertEqual(len([k for k in part['input'] if k.startswith('k')]), 100)
+        self.assertIn('(truncated)', part['input'])
+
+    def test_a_long_tool_input_string_is_kept_up_to_64_kib_and_not_cut_at_4000_bytes(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'write', 'state': {
+            'status': 'completed', 'input': {'content': 'x' * 20000}}})
+        self.assertEqual(len(part['input']['content']), 20000, 'tool input is not cut at the generic 4000-byte cap')
+        huge = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'write', 'state': {
+            'status': 'completed', 'input': {'content': 'x' * (mgmt.SESSION_TOOL_BYTES + 100)}}})
+        self.assertLessEqual(len(huge['input']['content'].encode('utf-8')), mgmt.SESSION_TOOL_BYTES)
+
+    def test_a_streaming_tool_has_no_raw_input_and_an_invalid_child_id_is_dropped(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'call_s', 'name': 'shell', 'state': {
+            'status': 'streaming', 'input': '{"command": "echo hid',
+            'metadata': {'sessionID': 'not-a-session'}}})
+        self.assertEqual(part['status'], 'streaming')
+        self.assertIsNone(part['input'], 'the raw streaming string is not exposed')
+        self.assertIsNone(part['child_session_id'])
+
+    def test_a_tool_status_outside_the_known_set_reads_as_unknown(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'x', 'state': {'status': 'weird'}})
+        self.assertIsNone(part['status'])
+
+    def test_more_than_the_diff_bound_is_flagged(self):
+        files = [{'file': f'f{i}.py', 'status': 'modified', 'additions': 1, 'deletions': 0, 'patch': '@@'}
+                 for i in range(mgmt._DIFF_FILES_MAX + 5)]
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'patch',
+                                     'state': {'status': 'completed', 'input': {}, 'metadata': {'files': files}}})
+        self.assertEqual(len(part['diffs']), mgmt._DIFF_FILES_MAX)
+        self.assertTrue(part['diffs_truncated'])
+
+    def test_a_reasoning_part_without_time_completed_is_not_complete(self):
+        self.assertFalse(mgmt._normalize_part({'type': 'reasoning', 'text': 'x', 'time': {'created': 1}})['completed'])
+        self.assertTrue(mgmt._normalize_part({'type': 'reasoning', 'text': 'x', 'time': {'completed': 2}})['completed'])
+
+    def test_a_live_assistant_text_holds_back_its_unfinished_token_and_keeps_prose(self):
+        live = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': 'Here is the key: sk-live-abcdef12'}]}, live_candidate=True)
+        self.assertEqual(live['content'][0]['text'], 'Here is the key: ',
+                         'the unfinished credential-shaped run is held back, the prose before it is kept')
+        done = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1, 'completed': 2}, 'content': [
+            {'type': 'text', 'text': 'Here is the key: sk-live-abcdef12'}]})
+        self.assertEqual(done['content'][0]['text'], 'Here is the key: ********',
+                         'a completed message is returned whole, with its credential redacted (never the raw token)')
+        prose = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': 'Grüße aus Köln, naïve café'}]})
+        self.assertEqual(prose['content'][0]['text'], 'Grüße aus Köln, naïve café',
+                         'non-ASCII prose is not held back wholesale')
+
+    def test_an_unhashable_status_or_diff_status_reads_as_unknown_and_does_not_raise(self):
+        part = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'x', 'state': {
+            'status': ['completed'], 'metadata': {'files': [{'file': 'a.py', 'status': {'k': 1}, 'patch': '@@'}]}}})
+        self.assertIsNone(part['status'])
+        self.assertIsNone(part['diffs'][0]['status'])
+
+    def test_a_tool_input_cut_by_a_string_or_a_collection_sets_input_truncated(self):
+        long_string = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'write', 'state': {
+            'status': 'completed', 'input': {'content': 'x' * (mgmt.SESSION_TOOL_BYTES + 1)}}})
+        self.assertTrue(long_string['input_truncated'])
+        long_list = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'x', 'state': {
+            'status': 'completed', 'input': {'items': list(range(150))}}})
+        self.assertTrue(long_list['input_truncated'])
+        small = mgmt._normalize_part({'type': 'tool', 'id': 'c', 'name': 'x', 'state': {
+            'status': 'completed', 'input': {'command': 'ls', 'items': [1, 2]}}})
+        self.assertFalse(small['input_truncated'])
+
+    def test_a_finished_text_before_a_running_tool_keeps_its_last_word(self):
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': 'I will check the repo status now'},
+            {'type': 'tool', 'id': 'c', 'name': 'shell', 'state': {'status': 'running', 'input': {}}}]})
+        self.assertEqual(doc['content'][0]['text'], 'I will check the repo status now',
+                         'a text part that is not the last part is complete, so it is not held back')
+
+    def test_a_live_unterminated_quoted_credential_is_held_back_from_its_key(self):
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': 'Use password: "hunter'}]}, live_candidate=True)
+        self.assertEqual(doc['content'][0]['text'], 'Use ', 'the key and the open quote are held back')
+        closed = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': 'Use password: "hunter2"'}]})
+        self.assertNotIn('hunter2', json.dumps(closed))
+        plain = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': 'Set the title: "Hello there'}]}, live_candidate=True)
+        self.assertEqual(plain['content'][0]['text'], 'Set the title: "Hello ',
+                         'a non-credential key with an open quote is prose; only a trailing token word is held back')
+
+    def test_an_open_quote_followed_by_a_newline_does_not_withhold_the_prose_after_it(self):
+        # `Token: "` early in live prose: the masker never matches a quoted value across a newline, so nothing after
+        # the newline is held back by the open quote.
+        prose = 'Token: "\nLong prose continues here with many more words and sentences, all of it ordinary text. '
+        self.assertEqual(mgmt._hold_back_live(prose), prose)
+        doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
+            {'type': 'text', 'text': prose}]})
+        self.assertEqual(doc['content'][0]['text'], prose)
+        # The same opener with no newline after it is still held from its key, as before.
+        self.assertEqual(mgmt._hold_back_live('Token: "still typing'), '')
+
+    def test_the_unterminated_quote_scan_is_linear_on_many_openers(self):
+        started = time.monotonic()
+        text = 'password: "' * 5000
+        # Every opener but the last is closed by the next opener's quote. The hold-back starts at the key pattern's
+        # optional leading quote (the previous opener's `"`), one character before the last key: it over-holds by one
+        # quote, which is the fail-closed direction.
+        self.assertEqual(mgmt._hold_back_live(text), text[:4998 * 11 + 10])
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_the_hold_back_scan_is_linear_on_a_long_credential_run(self):
+        started = time.monotonic()
+        self.assertEqual(mgmt._hold_back_token('a' * 200000 + ' '), 'a' * 200000 + ' ')
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_the_activity_is_parsed_only_for_this_projects_guarded_title(self):
+        self.assertEqual(mgmt._activity_view('alpha issue #7 [guard:1700000000-42]', 'alpha'),
+                         {'kind': 'issue', 'number': 7})
+        self.assertEqual(mgmt._activity_view('alpha selection #0 [guard:1700000000-42]', 'alpha'),
+                         {'kind': 'selection', 'number': 0})
+        self.assertEqual(mgmt._activity_view('alpha renovate #412 [guard:1-2]', 'alpha'),
+                         {'kind': 'renovate', 'number': 412})
+        self.assertIsNone(mgmt._activity_view('beta issue #7 [guard:1-2]', 'alpha'), 'another project is not this one')
+        self.assertIsNone(mgmt._activity_view('alpha issue #7', 'alpha'), 'an unguarded title is not a controller run')
+        self.assertIsNone(mgmt._activity_view('alpha.x issue #7 [guard:1-2]', 'alpha'))
+        self.assertIsNone(mgmt._activity_view(None, 'alpha'))
+
+    def test_transcript_types_pass_through_with_their_fields_and_unknown_types_stay_safe(self):
+        idle = mgmt._normalize_message({'type': 'idle', 'outcome': 'failed',
+                                        'error': {'type': 'provider.quota', 'status': 429, 'message': 'quota'}})
+        self.assertEqual(idle['outcome'], 'failed')
+        self.assertEqual(idle['error']['status'], 429)
+        shell = mgmt._normalize_message({'type': 'shell', 'command': 'ls', 'status': 'exited', 'exit': 0,
+                                         'output': {'output': 'a.txt', 'cursor': 5, 'size': 5, 'truncated': False}})
+        self.assertEqual((shell['command'], shell['exit'], shell['content'][0]['text']), ('ls', 0, 'a.txt'))
+        skill = mgmt._normalize_message({'type': 'skill', 'name': 'simplify', 'text': 'body', 'description': 'd'})
+        self.assertEqual((skill['name'], skill['description']), ('simplify', 'd'))
+        compaction = mgmt._normalize_message({'type': 'compaction', 'status': 'completed', 'reason': 'auto',
+                                              'summary': 'summary text'})
+        self.assertEqual((compaction['status'], compaction['content'][0]['text']), ('completed', 'summary text'))
+        switched = mgmt._normalize_message({'type': 'agent-switched', 'agent': 'fixer', 'previous': 'orchestrator'})
+        self.assertEqual(switched, {**switched, 'type': 'agent-switched', 'content': []})
+        unknown = mgmt._normalize_message({'type': 'future-kind', 'text': 'secret payload'})
+        self.assertIsNone(unknown['type'])
+        self.assertEqual(unknown['content'], [])
+        self.assertNotIn('secret payload', json.dumps(unknown))
+
+
 class SessionTicketAndTaskNumberTests(unittest.TestCase):
     """Only an Issue session title carries a ticket number; a selection or Renovate title never does,
     and a selection checkpoint shows no number (never Issue #0)."""
@@ -2044,6 +2449,14 @@ class SessionTicketAndTaskNumberTests(unittest.TestCase):
         self.assertEqual(view['kind'], 'selection')
         view = mgmt._task_view({'kind': 'selection', 'number': None, 'phase': 'selection', 'url': None})
         self.assertIsNone(view['number'])
+
+    def test_the_session_view_carries_the_activity_of_its_own_project_only(self):
+        """Issue #289: `activity` is parsed from this project's guarded title; `ticket` stays Issue-only."""
+        view = mgmt._normalize_session({'id': 'ses_x', 'title': 'alpha selection #0 [guard:1-2]'}, 'alpha')
+        self.assertEqual(view['activity'], {'kind': 'selection', 'number': 0})
+        self.assertIsNone(view['ticket'], 'a selection is not an Issue ticket')
+        other = mgmt._normalize_session({'id': 'ses_x', 'title': 'beta issue #7 [guard:1-2]'}, 'alpha')
+        self.assertIsNone(other['activity'])
 
     def test_issue_task_view_keeps_its_number(self):
         self.assertEqual(mgmt._task_view({'kind': 'issue', 'number': 5, 'phase': 'code', 'url': None})['number'], 5)
@@ -2971,10 +3384,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertNotIn('AAAA', unterminated, 'an unterminated PEM block masks to the end (fail closed)')
 
     def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
-        """N1: the assignment pattern is linear, and _cap bounds its input, so a 200k-character run is quick and the
+        """N1: the assignment pattern is linear, so a run longer than the text cap is scrubbed quickly and the
         truncated flag stays correct. A generous wall bound keeps this deterministic, not a load test."""
         import time
-        run = 'a' * 200000
+        run = 'a' * (mgmt.SESSION_TEXT_BYTES + 1000)
         started = time.monotonic()
         text, truncated = mgmt._cap(run + ' token=hidden-tail')
         self.assertLess(time.monotonic() - started, 5.0, 'the scrub of a long run is linear')

@@ -37,6 +37,12 @@ describe('health and project state badges (issue #322)', () => {
     expect(screen.getByText('Idle').getAttribute('data-tone')).toBe('idle');
   });
 
+  it('treats an inherited object key (constructor, __proto__) as an unknown value, shown verbatim', () => {
+    renderWith(<StatusBadge kind="unit" value="constructor" />);
+    expect(screen.getByText('constructor')).toBeTruthy();
+    expect(screen.queryByText('[object Object]')).toBeNull();
+  });
+
   it('keeps an unknown backend value verbatim', () => {
     renderWith(<StatusBadge kind="release" value="something-new" />);
     expect(screen.getByText('something-new')).toBeTruthy();

@@ -2211,6 +2211,10 @@ export interface components {
         };
         /** SessionOutView */
         SessionOutView: {
+            /** Activity */
+            activity?: {
+                [key: string]: unknown;
+            } | null;
             /** Cost */
             cost?: number | null;
             /** Directory */

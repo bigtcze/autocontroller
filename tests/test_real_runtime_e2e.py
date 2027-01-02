@@ -1617,6 +1617,36 @@ class WebRuntimeTests(unittest.TestCase):
         rr.require_real_runtime(self)
         self.rt = rr.RealRuntime(self, default_state=True)
 
+    def test_session_messages_pages_the_real_transcript_newest_first_with_a_tool_part(self):
+        """Issue #289 slice 1 over the pinned OpenCode: the newest page is ascending, an older page follows the cursor
+        without `order`, and a shell tool part carries its id, completed status and exit code."""
+        import management as mgmt
+        self.rt.set_roles({'orchestrator': ('fixture/fixture-alt', 'high')})
+        self.rt.start()
+        project = {'name': 'alpha', 'repo': 'example-owner/alpha', 'directory': str(self.rt.repo), 'enabled': True}
+        (self.rt.install_root / 'config.json').write_text(json.dumps({'projects': [project]}), encoding='utf-8')
+        # script() replaces the whole step list, so both runs' steps go in one call, in the order the runs consume them.
+        self.rt.fixture.script({'tool': 'shell', 'args': {'command': 'echo page-one'}}, {'text': 'FIRST-DONE'},
+                               {'text': 'SECOND-DONE'})
+        first, events = self.rt.run_json('first', title='alpha pages')
+        self.assertEqual(first.returncode, 0, first.stderr[-300:])
+        sid = _session_id(events)
+        second, _ = self.rt.run_json('second', title='alpha pages', session=sid)
+        self.assertEqual(second.returncode, 0, second.stderr[-300:])
+        newest = mgmt.session_messages(self.rt.install_root, sid, limit=2)
+        created = [m['time']['created'] for m in newest['items']]
+        self.assertEqual(len(newest['items']), 2)
+        self.assertEqual(created, sorted(created), 'items are returned oldest first')
+        self.assertTrue(newest['truncated'], 'more older messages exist beyond the newest two')
+        self.assertIsNotNone(newest['cursor'])
+        older = mgmt.session_messages(self.rt.install_root, sid, cursor=newest['cursor'], limit=50)
+        older_created = [m['time']['created'] for m in older['items']]
+        self.assertTrue(older_created and max(older_created) <= min(created),
+                        'the older page ends before the newest page starts')
+        tool_parts = [p for m in older['items'] + newest['items'] for p in m['content'] if p['type'] == 'tool']
+        self.assertTrue(any(p['name'] == 'shell' and p['id'] and p['status'] == 'completed' and p['exit'] == 0
+                            for p in tool_parts), tool_parts)
+
     def test_web_runtime_route_reports_the_pinned_version_and_is_authenticated(self):
         import test_web_service as tws
         import management as mgmt

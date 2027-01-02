@@ -2044,6 +2044,16 @@ class SessionLogRouteTests(WebTestBase):
                   '/api/v1/sessions/ses_abcdefgh1234/messages', '/api/v1/sessions/ses_abcdefgh1234/diff',
                   '/api/v1/troubleshooting', '/api/v1/logs')
 
+    def test_the_message_page_bounds_are_the_paging_contract(self):
+        """Issue #289 slice 1: a message page is the newest 50 by default and at most 200; the API schema says so."""
+        root, server, _ = self._server_with_journal()
+        headers, _csrf = self.admin(root, server)
+        status, _, raw = server.request('GET', '/api/v1/openapi.json', headers=headers)
+        self.assertEqual(status, 200, raw)
+        route = json.loads(raw)['paths']['/api/v1/sessions/{session_id}/messages']['get']
+        limit = next(p for p in route['parameters'] if p['name'] == 'limit')
+        self.assertEqual((limit['schema']['default'], limit['schema']['maximum']), (50, 200))
+
     def _journal(self, root, entries):
         """Writes the fake journal's JSON-lines answer; the shim reads FAKE_JOURNAL_FILE on every call."""
         path = root / 'journal.jsonl'
