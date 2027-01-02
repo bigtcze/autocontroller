@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TranscriptStore, CATCH_UP_MAX_PAGES, TRANSCRIPT_PAGE } from './transcript';
+import { TranscriptStore, CATCH_UP_MAX_PAGES, TRANSCRIPT_PAGE, TRANSCRIPT_RETRY_MS } from './transcript';
 import { json } from '../test/render';
 
 /** A message with a stable id, so ordering and de-duplication can be checked. */
@@ -217,5 +217,57 @@ describe('TranscriptStore', () => {
     await vi.waitFor(() => expect(store.getSnapshot().error).not.toBeNull());
     expect(store.getSnapshot().items).toBe(shown);
     store.stop();
+  });
+
+  it('a failed refresh is retried with a bounded delay, and a later success clears the error', async () => {
+    vi.useFakeTimers();
+    try {
+      const all = Array.from({ length: 30 }, (_, i) => msg(i));
+      let failures = 2;
+      const fetchMock = vi.fn(async () => {
+        if (failures > 0) {
+          failures -= 1;
+          return new Response('{}', { status: 503 });
+        }
+        return json({ items: all, cursor: null, truncated: false });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const store = new TranscriptStore('ses_a');
+      store.start();
+      // The first read fails (no notice needed): the retry is scheduled, then fails too, then succeeds.
+      await vi.waitFor(() => expect(store.getSnapshot().error).not.toBeNull());
+      const reads = () => fetchMock.mock.calls.length;
+      const before = reads();
+      await vi.advanceTimersByTimeAsync(TRANSCRIPT_RETRY_MS[0]);
+      expect(reads()).toBeGreaterThan(before);
+      await vi.advanceTimersByTimeAsync(TRANSCRIPT_RETRY_MS[1]);
+      await vi.waitFor(() => expect(store.getSnapshot().error).toBeNull());
+      expect(store.getSnapshot().items).toHaveLength(30);
+      store.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a retry that is still failing keeps retrying slowly, and stop cancels the pending retry', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn(async () => new Response('{}', { status: 503 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const store = new TranscriptStore('ses_a');
+      store.start();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      // Every delay of the schedule, with the last one repeating: the reads keep coming while mounted.
+      for (const delay of [...TRANSCRIPT_RETRY_MS, TRANSCRIPT_RETRY_MS[TRANSCRIPT_RETRY_MS.length - 1]]) {
+        await vi.advanceTimersByTimeAsync(delay + 1);
+      }
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(TRANSCRIPT_RETRY_MS.length);
+      store.stop();
+      const settledCount = fetchMock.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(TRANSCRIPT_RETRY_MS[TRANSCRIPT_RETRY_MS.length - 1] * 4);
+      expect(fetchMock.mock.calls.length).toBe(settledCount);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

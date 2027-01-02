@@ -10,7 +10,7 @@ import { ApiError, api, csrfHeaders, unwrap, type CsrfResponse, type EngramRespo
   type RecoveryResponse, type ReleasesResponse, type GithubReleasesResponse, type SettingsResponse,
   type ApplyLaunch, type UpdatesStatusResponse, type UpdatesAvailableResponse, type UpdateLaunch,
   type DiagnosticsResponse, type RecoveryRequestResponse, type SessionListResponse,
-  type SessionDetailResponse, type SessionMessagesResponse, type SessionDiffResponse, type TroubleshootingResponse,
+  type SessionDetailResponse, type SessionDiffResponse, type TroubleshootingResponse,
   type LogsResponse, type MemoryDeletedResponse, type MemoryDetailResponse, type MemoryEdit, type MemoryListResponse,
   type MemoryStatus, type OmoEffectiveResponse, type OmoSettingsResponse } from './client';
 
@@ -1040,20 +1040,6 @@ export function useSessionDetail(id: string) {
     })),
     retry: false,
   }), [...SESSION_QUERY_ROOT, 'detail', id]);
-}
-
-/** Messages of one session, paged by the runtime cursor ("load more"). */
-export function useSessionMessages(id: string) {
-  return useHeld(useInfiniteQuery({
-    queryKey: [...SESSION_QUERY_ROOT, 'messages', id],
-    queryFn: ({ signal, pageParam }) => unwrap<SessionMessagesResponse>(api.GET('/api/v1/sessions/{session_id}/messages', {
-      params: { path: { session_id: id }, query: { cursor: pageParam ?? undefined, limit: 100 } },
-      signal,
-    })),
-    initialPageParam: null as string | null,
-    getNextPageParam: (last) => last.cursor ?? undefined,
-    retry: false,
-  }), [...SESSION_QUERY_ROOT, 'messages', id]);
 }
 
 /** The changed files and patches of one session. */

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import { api, unwrap, type SessionMessagesResponse } from './client';
 import { coalesce, type Coalesced } from './sessionLive';
 
-/** One message as the API returns it (its shape is read by the view, see ./messageView). */
+/** One message as the API returns it (its shape is read by the conversation view, see pages/conversation). */
 export type TranscriptMessage = { [key: string]: unknown };
 
 /** Messages per page: the newest page on open, each older page on "Load earlier", and each catch-up page. */
@@ -11,6 +11,11 @@ export const TRANSCRIPT_PAGE = 50;
 export const CATCH_UP_MAX_PAGES = 20;
 /** Minimum gap between two transcript refreshes, in ms. A burst of notices during a turn costs one read, plus one more. */
 export const TRANSCRIPT_REFRESH_MS = 500;
+/**
+ * Retry delays after a failed refresh, in ms. The last value repeats, so a view that keeps failing is re-read slowly
+ * while mounted (not once, then stale until the next notice). A successful read resets the schedule.
+ */
+export const TRANSCRIPT_RETRY_MS = [2_000, 5_000, 15_000, 30_000];
 
 export type TranscriptSnapshot = {
   /** Oldest first, one entry per message id (an id-less message is kept as it is). */
@@ -56,6 +61,9 @@ export class TranscriptStore {
   private readonly listeners = new Set<() => void>();
   private lane: Coalesced | null = null;
   private generation = 0;
+  /** The pending retry after a failed refresh, and how many failures in a row it has answered. */
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private failures = 0;
   /**
    * Bumped only when the older boundary moves (a reset, or a catch-up that reads past the held cursor): an older read in
    * flight across that change belongs to the old boundary and goes stale. A normal refresh keeps the boundary, so it
@@ -76,20 +84,45 @@ export class TranscriptStore {
   start() {
     this.generation += 1;
     this.lane?.dispose();
+    this.cancelRetry();
+    this.failures = 0;
     this.lane = coalesce(() => this.refreshNewest(), TRANSCRIPT_REFRESH_MS);
     this.lane.request();
   }
 
-  /** Stops the store: no read completes into it afterwards. */
+  /** Stops the store: no read completes into it afterwards, and no retry is left pending. */
   stop() {
     this.generation += 1;
     this.lane?.dispose();
     this.lane = null;
+    this.cancelRetry();
   }
 
   /** Asks for a refresh. While a read is in flight this never cancels it (see coalesce). */
   refresh() {
     this.lane?.request();
+  }
+
+  private cancelRetry() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
+  /**
+   * After a failed refresh: one retry at the next delay of TRANSCRIPT_RETRY_MS (the last one repeats), unless a refresh
+   * is requested first. A success or a stop cancels it. Never more than one retry is pending.
+   */
+  private scheduleRetry() {
+    this.cancelRetry();
+    const delay = TRANSCRIPT_RETRY_MS[Math.min(this.failures, TRANSCRIPT_RETRY_MS.length - 1)];
+    this.failures += 1;
+    const generation = this.generation;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      if (generation === this.generation) {
+        this.lane?.request(true);
+      }
+    }, delay);
   }
 
   /** Reads one older page and prepends it. A second call while one is in flight is ignored. */
@@ -141,6 +174,8 @@ export class TranscriptStore {
       if (generation !== this.generation) {
         return;
       }
+      this.failures = 0;
+      this.cancelRetry();
       const fetched = pages.flat();
       if (overlap) {
         // The held messages older than the fetched window stay in front; the window replaces their copies in place.
@@ -164,6 +199,7 @@ export class TranscriptStore {
     } catch (error) {
       if (generation === this.generation) {
         this.set({ loading: false, error });
+        this.scheduleRetry();
       }
     }
   }

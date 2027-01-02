@@ -55,10 +55,15 @@ function SessionPage() {
   if (detail.error instanceof ApiError && detail.error.status === 404) {
     return <Notice tone="error">{t('sessions.notFound')}</Notice>;
   }
-  if (detail.isError) {
+  // A failed refresh with detail already on screen keeps the view mounted (open rows and drawers stay) and shows a notice.
+  // The full-page error is only for a read that has no data to show.
+  if (detail.isError && detail.data === undefined) {
     return <ErrorState error={detail.error} onRetry={() => detail.refetch()} />;
   }
   const data = detail.data;
+  if (data === undefined) {
+    return <LoadingState />;
+  }
   const session = data.session;
   const roots = data.children;
   const repo = repoFor(projects.data?.projects ?? [], session.project ?? '');
@@ -67,6 +72,7 @@ function SessionPage() {
       <Header session={session} t={t} live={live} association={data.association} ticket={data.ticket}
         prNumber={data.pr_number} repo={repo} drawers={<DrawerButtons id={id} children={roots} setOpen={setDrawer} t={t} />} />
       {live === 'paused' ? <Notice tone="warn">{t('sessions.pausedDetail')}</Notice> : null}
+      {detail.isError ? <Notice tone="warn">{t('sessions.refreshFailed')}</Notice> : null}
       {session.title_truncated ? <Notice tone="warn">{t('sessions.titleTruncated')}</Notice> : null}
       <ChangesAndTree key={id} id={id} session={session} children={roots} childrenTruncated={data.children_truncated}
         open={drawer} setOpen={setDrawer} t={t} />
