@@ -4132,8 +4132,13 @@ _ESCAPED_SCAN = {'"': re.compile(r'(\\++)"|[^\\"]++|\\++'), "'": re.compile(r"(\
 # following `name=` assignment. Every repeat is possessive, so the match is linear.
 _WORD = r"""(?:[^\s,;&'"}]|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))"""
 _DELIMITER_RUN = re.compile(r'[,;&}]++')
+# The pair that ends a delimiter run's value: `name=` (no colon) and a value character, so `name=` alone or `name=` before
+# whitespace or a line break does not count.
+_PAIR_AFTER_DELIMITER = re.compile(r'[A-Za-z0-9_-]++=(?=[^=\s])')
 # A YAML block scalar header after `key:`: up to two tags/anchors, `|` or `>`, indicators, an optional short comment, then
 # the end of the line (or of the text). Its content is the following lines that are blank or indented deeper than the key.
+# The indentation of a key's line: leading spaces/tabs and `- ` list markers (possessive, so the match is linear).
+_LINE_INDENT = re.compile(r'[ \t]*+(?:-[ \t]++)*+')
 _BLOCK_HEADER = re.compile(r'(?:[!&]\S{0,64}[ \t]+){0,2}[|>][0-9+-]{0,2}(?:[ \t]+#[^\r\n]{0,200})?[ \t]*(?=\r?\n|\Z)')
 _UNQUOTED = re.compile(_WORD + r"++(?:[^\S\r\n]++(?![A-Za-z0-9_-]++=)" + _WORD + r"++)*+")
 # Quoted values: a backslash escapes the next character; in a `'` value an apostrophe between two alphanumerics is
@@ -4187,6 +4192,18 @@ def _closes_outer_string(text: str, at: int, width: int = 1) -> bool:
     return count % 2 == 1
 
 
+def _closes_escaped_string(text: str, at: int, level: int, quote: str) -> bool:
+    """True when the escaped opener at `at` (`level` backslashes, then `quote`) closes an enclosing serialized string
+    (`{"cmd": "grep \\"token=\\" f"}`), so it is not a value. Used only for a value with no closer. The character after
+    the opener must not be alphanumeric, and the physical line before the opener must hold an odd number of the same
+    escaped quote."""
+    if text[at + level + 1:at + level + 2].isalnum():
+        return False
+    escaped = '\\' * level + quote
+    before = text[text.rfind('\n', 0, at) + 1:at]
+    return before.count(escaped) % 2 == 1
+
+
 def _escaped_value_span(text: str, at: int):
     """(end, closed) of a value that opens with an escaped quote (`\\"abc def\\"`), or None when `at` is not one. Without a
     closer it runs to the end of the text (fail closed). Each backslash run is scanned once, so the cost is linear."""
@@ -4195,11 +4212,14 @@ def _escaped_value_span(text: str, at: int):
         return None
     level = len(opener.group(1))
     modulus = 2 * level + 2
-    scan = _ESCAPED_SCAN[opener.group(2)]
+    quote = opener.group(2)
+    scan = _ESCAPED_SCAN[quote]
     pos = opener.end()
     while True:
         hit = scan.search(text, pos)
         if hit is None:
+            if _closes_escaped_string(text, at, level, quote):
+                return None
             return len(text), False
         if hit.group(1) is not None and len(hit.group(1)) % modulus == level:
             return hit.end(), True
@@ -4208,12 +4228,14 @@ def _escaped_value_span(text: str, at: int):
 
 def _block_span(text: str, at: int, key_start: int):
     """(end, True) of the YAML block scalar whose header starts at `at` (`secret: |`), or None when `at` is not a header.
-    Its content is the following lines that are blank or indented deeper than the key (`key_start` is the column of the
-    key, markers such as `- ` included). Trailing blank lines are not part of the span. Each line is read once."""
+    Its content is the following lines that are blank or indented deeper than the key's line (its leading whitespace and
+    `- ` list markers; the text before the key on that line does not count). Trailing blank lines are not part of the
+    span. Each line is read once."""
     header = _BLOCK_HEADER.match(text, at)
     if header is None:
         return None
-    column = key_start - (text.rfind('\n', 0, key_start) + 1)
+    line_start = text.rfind('\n', 0, key_start) + 1
+    column = _LINE_INDENT.match(text, line_start).end() - line_start
     end = pos = header.end()
     while pos < len(text):
         newline = text.find('\n', pos)
@@ -4232,9 +4254,9 @@ def _block_span(text: str, at: int, key_start: int):
 def _value_span(text: str, at: int, key_start: int):
     """(end, closed) of the credential value that starts at `at`, or None when it is not a value. An unclosed value runs
     to the end of the text (fail closed): `closed` is False. Each search is possessive, so the cost is linear."""
-    escaped = _escaped_value_span(text, at)
-    if escaped is not None:
-        return escaped
+    if _ESCAPED_OPEN.match(text, at) is not None:
+        # An escaped opener is never an unquoted value: an enclosing serialized string is not a value at all (None).
+        return _escaped_value_span(text, at)
     quote = text[at:at + 1]
     if quote not in ('"', "'"):
         block = _block_span(text, at, key_start)
@@ -4244,8 +4266,7 @@ def _value_span(text: str, at: int, key_start: int):
         if run is not None:
             # `password=;QUJD==`: the delimiters and the words after them are the value. Not when another assignment
             # follows (`password=&user=alice` keeps its pair), nor when no value character follows (`password=, next`).
-            following = _ASSIGN_KEY.match(text, run.end())
-            if following is not None and text[following.end():following.end() + 1] not in ('', '='):
+            if _PAIR_AFTER_DELIMITER.match(text, run.end()) is not None:
                 return None
             match = _UNQUOTED.match(text, run.end())
             return None if match is None else (match.end(), True)

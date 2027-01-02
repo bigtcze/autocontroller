@@ -3506,6 +3506,12 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                          'password=' + mgmt.REDACTED + ' after')
         # Without a closer the value runs to the end of the text (fail closed), and the cap path masks it too.
         self.assertEqual(mgmt._redact_text('password=' + B + '"abc def'), 'password=' + mgmt.REDACTED)
+        # An escaped quote that closes an enclosing serialized string is code, not a value: the text stays unchanged.
+        enclosing = ('{"c": "x = input(' + B + '"Password: ' + B + '")\nprint(1)", "k": 2}',
+                     '{"cmd": "grep ' + B + '"token=' + B + '" f", "k": 2}')
+        for text in enclosing:
+            with self.subTest(text):
+                self.assertEqual(mgmt._redact_text(text), text)
         text, _ = mgmt._cap('{"x": "password=' + B + '"abc def')
         self.assertNotIn('abc', text)
 
@@ -3535,6 +3541,9 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertEqual(mgmt._redact_text('secret: |x\n  abc'), 'secret: ' + mgmt.REDACTED + '\n  abc')
         # A key that is not credential-named leaves its block alone.
         self.assertEqual(mgmt._redact_text('title: |\n  hello'), 'title: |\n  hello')
+        # The indentation is the key line's: text before the key (a log prefix, a quoted key) is not indentation.
+        self.assertEqual(mgmt._redact_text('2027-01-02 INFO secret: |\n  abc'), '2027-01-02 INFO secret: ' + mgmt.REDACTED)
+        self.assertEqual(mgmt._redact_text('"secret": |\n abc'), '"secret": ' + mgmt.REDACTED)
 
     def test_a_delimiter_right_after_the_separator_starts_the_value_unless_another_pair_follows(self):
         """Issue #390 form 4: `password=,x` masks the delimiters and the words after them. A following `name=value` pair,
@@ -3544,6 +3553,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
                 self.assertNotIn('x', mgmt._redact_text(text).replace(mgmt.REDACTED, ''))
         self.assertEqual(mgmt._redact_text('password=&user=alice'), 'password=&user=alice')
         self.assertEqual(mgmt._redact_text('password=;Server=db'), 'password=;Server=db')
+        # Only `name=` with a value character after it is a following pair: a colon is not, nor `=` alone at a line end.
+        self.assertNotIn('def', mgmt._redact_text('password=;abc:def'))
+        self.assertNotIn('QUJD', mgmt._redact_text('password=;QUJD=\nnext').split('\n')[0])
+        self.assertEqual(mgmt._redact_text('password=;QUJD=\nnext'), 'password=' + mgmt.REDACTED + '\nnext')
         self.assertEqual(mgmt._redact_text('password=, next'), 'password=, next')
         self.assertEqual(mgmt._redact_text('{"a": "password=}"}'), '{"a": "password=}"}')
         self.assertEqual(mgmt._redact_text('password=,\nnext'), 'password=,\nnext')
