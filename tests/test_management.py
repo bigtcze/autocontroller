@@ -2057,6 +2057,29 @@ class SessionMessagePagingTests(unittest.TestCase):
     def user(n):
         return {'id': f'msg_{n:04d}', 'type': 'user', 'text': f'message {n}'}
 
+    def test_a_live_message_on_the_newest_page_holds_back_its_token_but_an_interrupted_one_does_not(self):
+        # Newest first. The live message (no completion, no later idle) is held back; the interrupted one (no completion,
+        # followed by a newer idle record) is final, so its trailing text is returned whole.
+        live = {'id': 'msg_live', 'type': 'assistant', 'time': {'created': 2},
+                'content': [{'type': 'text', 'text': 'Key: sk-live-abcdef12'}]}
+        idle = {'id': 'msg_idle', 'type': 'idle', 'outcome': 'interrupted'}
+        interrupted = {'id': 'msg_cut', 'type': 'assistant', 'time': {'created': 1},
+                       'content': [{'type': 'text', 'text': 'Key: sk-cut-abcdef12'}]}
+        doc = self.page([live, idle, interrupted], limit=3)
+        by_id = {item['id']: item for item in doc['items']}
+        self.assertEqual(by_id['msg_live']['content'][0]['text'], 'Key: ',
+                         'the live unfinished message on the newest page is held back')
+        # Not live, so it is not held back: the token is not a partial stream, and it is redacted as any completed text.
+        self.assertEqual(by_id['msg_cut']['content'][0]['text'], 'Key: ********',
+                         'an unfinished message with a later idle record is not live: it is redacted, not held back')
+
+    def test_an_older_page_never_holds_back_a_message_even_when_it_is_unfinished(self):
+        unfinished = {'id': 'msg_old', 'type': 'assistant', 'time': {'created': 1},
+                      'content': [{'type': 'text', 'text': 'Key: sk-old-abcdef12'}]}
+        doc = self.page([unfinished], limit=1, cursor='CUR-OLDER')
+        self.assertEqual(doc['items'][0]['content'][0]['text'], 'Key: ********',
+                         'a message on an older page (a cursor was sent) is not live: never held back, and redacted')
+
     def test_first_page_is_the_newest_in_ascending_order_and_has_an_older_cursor(self):
         newest_first = [self.user(n) for n in (9, 8, 7)]  # the runtime's order=desc page
         doc = self.page(newest_first, limit=3)
@@ -2296,7 +2319,7 @@ class SessionMessageContentTests(unittest.TestCase):
 
     def test_a_live_assistant_text_holds_back_its_unfinished_token_and_keeps_prose(self):
         live = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
-            {'type': 'text', 'text': 'Here is the key: sk-live-abcdef12'}]})
+            {'type': 'text', 'text': 'Here is the key: sk-live-abcdef12'}]}, live_candidate=True)
         self.assertEqual(live['content'][0]['text'], 'Here is the key: ',
                          'the unfinished credential-shaped run is held back, the prose before it is kept')
         done = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1, 'completed': 2}, 'content': [
@@ -2334,13 +2357,13 @@ class SessionMessageContentTests(unittest.TestCase):
 
     def test_a_live_unterminated_quoted_credential_is_held_back_from_its_key(self):
         doc = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
-            {'type': 'text', 'text': 'Use password: "hunter'}]})
+            {'type': 'text', 'text': 'Use password: "hunter'}]}, live_candidate=True)
         self.assertEqual(doc['content'][0]['text'], 'Use ', 'the key and the open quote are held back')
         closed = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
             {'type': 'text', 'text': 'Use password: "hunter2"'}]})
         self.assertNotIn('hunter2', json.dumps(closed))
         plain = mgmt._normalize_message({'type': 'assistant', 'time': {'created': 1}, 'content': [
-            {'type': 'text', 'text': 'Set the title: "Hello there'}]})
+            {'type': 'text', 'text': 'Set the title: "Hello there'}]}, live_candidate=True)
         self.assertEqual(plain['content'][0]['text'], 'Set the title: "Hello ',
                          'a non-credential key with an open quote is prose; only a trailing token word is held back')
 

@@ -2909,10 +2909,11 @@ def _activity_view(title, project: str) -> dict | None:
     return {'kind': match.group(1), 'number': int(match.group(2))}
 
 
-def _normalize_message(doc: dict, secrets=(), children=frozenset()) -> dict:
+def _normalize_message(doc: dict, secrets=(), children=frozenset(), *, live_candidate: bool = False) -> dict:
     """One runtime message as the API view, for every runtime type the transcript needs. Unknown types keep only
     `type: null` and no content, so a newer runtime cannot put unrecognised payloads on the wire. `children` is the
-    page's verified child session ids (see `_verified_children`)."""
+    page's verified child session ids (see `_verified_children`). `live_candidate` is True only for a message that may
+    still be streaming (the newest page, with no `idle` record after it): only then is its live text held back."""
     kind = doc.get('type') if isinstance(doc.get('type'), str) and doc.get('type') in _MESSAGE_TYPES else None
     time_doc = doc.get('time') if isinstance(doc.get('time'), dict) else {}
     model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
@@ -2929,7 +2930,8 @@ def _normalize_message(doc: dict, secrets=(), children=frozenset()) -> dict:
     elif kind == 'assistant':
         # A message still streaming (no time.completed) has its live text in the last text part. That part's trailing
         # run of credential-shaped characters may be the start of a token, so it is held back until the message completes.
-        live = _int_or_none(time_doc.get('completed')) is None
+        # An unfinished message with a later `idle` record (an interrupted or aborted turn) is not live: its text is final.
+        live = live_candidate and _int_or_none(time_doc.get('completed')) is None
         parts = [p for p in parts[:100] if isinstance(p, dict)]
         # Held back only when the live text is the message's LAST part: a finished text followed by a running tool
         # (or any later part) is complete, so its final word is not cut.
@@ -3055,7 +3057,17 @@ def session_messages(install_root: Path, session_id: str, *, cursor: str | None 
     nxt = doc.get('cursor', {}).get('next') if isinstance(doc, dict) and isinstance(doc.get('cursor'), dict) else None
     # The runtime lists newest first; the API returns the page oldest first, as the transcript reads.
     children = _verified_children(install_root, sid, project, _child_candidates(rows))
-    items = [_normalize_message(r, secrets, children) for r in reversed(rows) if isinstance(r, dict)]
+    # The live hold-back is for the newest page only. Rows are newest first: an `idle` record at a smaller index is newer
+    # than the row, so that row's turn has ended (an interrupted message has no completion but is not live).
+    # `newer_idle[i]` is True when a row with a smaller index (newer) is an `idle` record.
+    newer_idle = []
+    seen_idle = False
+    for r in rows:
+        newer_idle.append(seen_idle)
+        if isinstance(r, dict) and r.get('type') == 'idle':
+            seen_idle = True
+    items = [_normalize_message(r, secrets, children, live_candidate=not cursor and not newer_idle[index])
+             for index, r in reversed(list(enumerate(rows))) if isinstance(r, dict)]
     # The runtime sets `next` on every non-empty page. It is the next OLDER page only when this page was full: a short
     # page is the last one, so the cursor is null there and `truncated` is false.
     nxt_token = nxt if isinstance(nxt, str) and len(rows) >= size else None
