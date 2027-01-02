@@ -95,6 +95,27 @@ describe('TranscriptStore', () => {
     store.stop();
   });
 
+  it('reconnecting while reading earlier messages, after more than a page was missed, keeps each message once and matches the session', async () => {
+    // The reader holds the newest page and has read one older page; the stream is away while two full pages arrive.
+    let all = Array.from({ length: TRANSCRIPT_PAGE * 2 }, (_, i) => msg(i));
+    serve(() => all);
+    const store = new TranscriptStore('ses_a');
+    store.start();
+    await settled(store);
+    await store.loadOlder();
+    expect(store.getSnapshot().items).toHaveLength(TRANSCRIPT_PAGE * 2);
+
+    all = Array.from({ length: TRANSCRIPT_PAGE * 4 }, (_, i) => msg(i));
+    // The reconnect resyncs the transcript (onResync -> refresh), and the later notices trigger more refreshes.
+    store.refresh();
+    store.refresh();
+    await vi.waitFor(() => expect(store.getSnapshot().items).toHaveLength(TRANSCRIPT_PAGE * 4));
+    const ids = store.getSnapshot().items.map((m) => m.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toEqual(all.map((m) => m.id));
+    store.stop();
+  });
+
   it('an older page that resolves after a reset is discarded, so the window has no gap and no stale cursor', async () => {
     const big = Array.from({ length: TRANSCRIPT_PAGE * 3 }, (_, i) => msg(i));
     let all = big;
