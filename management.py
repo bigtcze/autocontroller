@@ -2919,7 +2919,8 @@ def _normalize_message(doc: dict, secrets=(), children=frozenset(), *, live_cand
     model = doc.get('model') if isinstance(doc.get('model'), dict) else {}
     parts = doc.get('content') if isinstance(doc.get('content'), list) else []
     content: list = []
-    extra: dict = {}
+    # `finish` and `error` are on every message (null when the type has none), as before the transcript view.
+    extra: dict = {'finish': None, 'error': None}
     if kind == 'user':
         text, cut = _cap(doc.get('text'), secrets, SESSION_TEXT_BYTES)
         content = [{'type': 'text', 'text': text, 'truncated': cut}]

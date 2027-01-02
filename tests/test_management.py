@@ -3384,10 +3384,10 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
         self.assertNotIn('AAAA', unterminated, 'an unterminated PEM block masks to the end (fail closed)')
 
     def test_a_long_credential_free_run_is_scrubbed_quickly_and_capped_correctly(self):
-        """N1: the assignment pattern is linear, and _cap bounds its input, so a 200k-character run is quick and the
+        """N1: the assignment pattern is linear, so a run longer than the text cap is scrubbed quickly and the
         truncated flag stays correct. A generous wall bound keeps this deterministic, not a load test."""
         import time
-        run = 'a' * 200000
+        run = 'a' * (mgmt.SESSION_TEXT_BYTES + 1000)
         started = time.monotonic()
         text, truncated = mgmt._cap(run + ' token=hidden-tail')
         self.assertLess(time.monotonic() - started, 5.0, 'the scrub of a long run is linear')
