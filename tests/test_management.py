@@ -3414,6 +3414,8 @@ class ProviderSecretGuardTests(ProviderRuntimeFixture):
             'password=x&user=alice': 'password=' + mgmt.REDACTED + '&user=alice',
             'password=x;user=alice': 'password=' + mgmt.REDACTED + ';user=alice',
             'password=x}user=alice': 'password=' + mgmt.REDACTED + '}user=alice',
+            # A value whose first character is not a delimiter is masked; the next line is kept.
+            'password=*hunter2\nnext': 'password=' + mgmt.REDACTED + '\nnext',
         }
         for text, expected in cases.items():
             with self.subTest(text):
