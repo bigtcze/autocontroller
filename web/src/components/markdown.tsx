@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from 'react';
+import { Fragment, useMemo, type ReactNode } from 'react';
 import { Lexer, type Token, type Tokens } from 'marked';
 import { CodeBlock } from './CodeBlock';
 import classes from '../theme/conversation.module.css';
@@ -23,14 +23,44 @@ export function safeHref(href: string): string | null {
   return null;
 }
 
+const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
+
+/**
+ * The text of a lexer text token with its character references decoded (`&lt;` becomes `<`). The result is only ever a
+ * React text node, never markup, so a decoded `<img onerror>` is shown as those characters and nothing more. Unknown
+ * names are left as written, and a numeric reference is decoded only within the Unicode code point range.
+ */
+export function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]*);/g, (match, body: string) => {
+    if (body.startsWith('#')) {
+      const hex = body[1] === 'x' || body[1] === 'X';
+      const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    }
+    return Object.hasOwn(NAMED_ENTITIES, body) ? NAMED_ENTITIES[body] : match;
+  });
+}
+
+/**
+ * The lexer's tokens for one message text, or null when the text is too long or the lexer fails (shown as plain text).
+ * Memoised by the text: a re-render of the conversation re-uses the parse of every message it already shows.
+ */
+function useTokens(source: string): Token[] | null {
+  return useMemo(() => {
+    if (source.length > MAX_CHARS) {
+      return null;
+    }
+    try {
+      return new Lexer({ gfm: true, breaks: false }).lex(source);
+    } catch {
+      return null;
+    }
+  }, [source]);
+}
+
 export function Markdown({ source }: { source: string }): ReactNode {
-  if (source.length > MAX_CHARS) {
-    return <div className={classes.plain}>{source}</div>;
-  }
-  let tokens: Token[];
-  try {
-    tokens = new Lexer({ gfm: true, breaks: false }).lex(source);
-  } catch {
+  const tokens = useTokens(source);
+  if (tokens === null) {
     return <div className={classes.plain}>{source}</div>;
   }
   return <div className={classes.markdown}>{blocks(tokens, 0)}</div>;
@@ -53,7 +83,7 @@ function block(token: Token, depth: number): ReactNode {
       return <p className={classes.paragraph}>{inlines((token as Tokens.Paragraph).tokens, depth)}</p>;
     case 'text': {
       const t = token as Tokens.Text;
-      return t.tokens ? <>{inlines(t.tokens, depth)}</> : <>{t.text}</>;
+      return t.tokens ? <>{inlines(t.tokens, depth)}</> : <>{decodeEntities(t.text)}</>;
     }
     case 'code': {
       const t = token as Tokens.Code;
@@ -114,10 +144,10 @@ function inline(token: Token, depth: number): ReactNode {
   switch (token.type) {
     case 'text': {
       const t = token as Tokens.Text;
-      return t.tokens ? <>{inlines(t.tokens, depth + 1)}</> : <>{t.text}</>;
+      return t.tokens ? <>{inlines(t.tokens, depth + 1)}</> : <>{decodeEntities(t.text)}</>;
     }
     case 'escape':
-      return <>{(token as Tokens.Escape).text}</>;
+      return <>{decodeEntities((token as Tokens.Escape).text)}</>;
     case 'codespan':
       return <code className={classes.inlineCode}>{(token as Tokens.Codespan).text}</code>;
     case 'strong':
