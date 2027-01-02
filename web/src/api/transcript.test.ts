@@ -141,6 +141,8 @@ describe('TranscriptStore', () => {
 
     hold = true;
     const older = store.loadOlder();
+    // The older read must reach the network and be held before the reset, or the race is not exercised.
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
     // While the older page is in flight, the session is replaced by a reset to a newer window.
     all = Array.from({ length: TRANSCRIPT_PAGE * (CATCH_UP_MAX_PAGES + 2) }, (_, i) => msg(i));
     hold = false;
