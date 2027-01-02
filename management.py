@@ -4138,8 +4138,11 @@ _QUOTED_ANY = {'"': re.compile(r'"(?:[^"\\]|\\.?)*+(")?', re.S),
                "'": re.compile(r"'(?:[^'\\]|\\.?|(?<=[A-Za-z0-9])'(?=[A-Za-z0-9]))*+(')?", re.S)}
 _TRIPLE = {'"': re.compile(r'"""(?:[^"\\]|\\.?|"(?!""))*+(""")?', re.S),
            "'": re.compile(r"'''(?:[^'\\]|\\.?|'(?!''))*+(''')?", re.S)}
+# A triple value that closes on its own line; only one that does not is tested for an enclosing string.
+_TRIPLE_LINE = {'"': re.compile(r'"""(?:[^"\\\n]|\\[^\n]|"(?!""))*+"""'),
+                "'": re.compile(r"'''(?:[^'\\\n]|\\[^\n]|'(?!''))*+'''")}
 _APOSTROPHE_OUTSIDE_WORD = re.compile(r"(?<![A-Za-z0-9])'|'(?![A-Za-z0-9])")
-_CLOSING = ')]}>,;.'
+_CLOSING = ')]}>,;.:+%|'
 # A PEM block runs from BEGIN to its END; a BEGIN without an END masks to the end of the input (fail closed). Each search
 # resumes where the last one ended, so the total work is linear however many BEGIN lines there are.
 _PEM_BEGIN = re.compile(r'-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----')
@@ -4163,16 +4166,23 @@ def _mask_pem(text: str) -> str:
     return ''.join(out)
 
 
-def _closes_outer_string(text: str, at: int) -> bool:
-    """True when the quote at `at` closes a string that opened on its line (`input("Password: ")`, `grep "password=" f`).
+def _closes_outer_string(text: str, at: int, width: int = 1) -> bool:
+    """True when the quote run at `at` (`width` characters: 1 for a single quote, 3 for a triple) closes a string that
+    opened on its line (`input("Password: ")`, a triple-quoted code string, `grep "password=" f`).
 
-    Only the current line is looked at. The quote must be followed by end of input, whitespace or closing punctuation,
-    and the line before it must hold an odd number of that quote (an apostrophe inside a word is not counted)."""
-    after = text[at + 1:at + 2]
+    Only the current line is looked at. The run must be followed by end of input, whitespace or closing punctuation,
+    and the line before it must hold an odd number of that quote (an apostrophe inside a word is not counted; a
+    triple is counted as one string)."""
+    after = text[at + width:at + width + 1]
     if after and not (after.isspace() or after in _CLOSING):
         return False
     before = text[text.rfind('\n', 0, at) + 1:at]
-    count = before.count('"') if text[at] == '"' else len(_APOSTROPHE_OUTSIDE_WORD.findall(before))
+    if width == 3:
+        count = before.count(text[at] * 3)
+    elif text[at] == '"':
+        count = before.count('"')
+    else:
+        count = len(_APOSTROPHE_OUTSIDE_WORD.findall(before))
     return count % 2 == 1
 
 
@@ -4184,6 +4194,11 @@ def _value_span(text: str, at: int):
         match = _UNQUOTED.match(text, at)
         return None if match is None else (match.end(), True)
     if text.startswith(quote * 3, at):
+        same_line = _TRIPLE_LINE[quote].match(text, at)
+        if same_line is not None:
+            return same_line.end(), True
+        if _closes_outer_string(text, at, 3):
+            return None
         match = _TRIPLE[quote].match(text, at)
         return match.end(), match.group(1) is not None
     match = _QUOTED_LINE[quote].match(text, at)
@@ -4196,25 +4211,33 @@ def _value_span(text: str, at: int):
 
 
 def _credential_values(text: str):
-    """(key match, end, closed) for each credential assignment's value. A key inside an earlier value is content, so it
-    is skipped; every search resumes past the last value, which keeps the total work linear."""
-    last = 0
+    """(key match, end, closed) for each credential assignment's value. A key whose value starts inside an earlier
+    unquoted value is that value's content (`password=a token: x`: the first value already covers `token: x`), so it
+    is skipped. Any other key is evaluated, even inside an earlier quoted value, so a key that hides in a quoted value
+    is masked too (`token: "abc\\npassword="x"`). Overlapping spans are merged by the caller."""
+    unquoted_end = 0
     for match in _ASSIGN_KEY.finditer(text):
-        if match.start('key') < last or not _is_credential_key(match.group('key')):
+        at = match.end()
+        if at < unquoted_end:
             continue
-        span = _value_span(text, match.end())
+        if not _is_credential_key(match.group('key')):
+            continue
+        span = _value_span(text, at)
         if span is None:
             continue
-        last = span[0]
-        yield match, span[0], span[1]
+        end, closed = span
+        if text[at:at + 1] not in ('"', "'"):
+            unquoted_end = end
+        yield match, end, closed
 
 
 def _mask_assignments(text: str) -> str:
     out, pos = [], 0
     for match, end, _closed in _credential_values(text):
-        out.append(text[pos:match.end()])
-        out.append(REDACTED)
-        pos = end
+        if match.end() > pos:
+            out.append(text[pos:match.end()])
+            out.append(REDACTED)
+        pos = max(pos, end)
     out.append(text[pos:])
     return ''.join(out)
 
